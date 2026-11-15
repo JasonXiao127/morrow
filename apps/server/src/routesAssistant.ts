@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { AgentError } from "@morrow/agent";
 import { getDb } from "@morrow/db";
-import { nowIso } from "@morrow/shared";
+import { isValidTimeZone, nowIso } from "@morrow/shared";
 import { authenticateRequest, isOwner, isStepUpFresh } from "./auth.js";
 import { parseCapture } from "./captureParse.js";
 import { AssistantError, type AssistantService } from "./assistant.js";
@@ -320,6 +320,9 @@ export async function registerAssistantRoutes(
       proposals,
       running: service.isRunning(id),
       status,
+      // A reconnecting client must be able to rebuild the error banner: the
+      // conversation carries it, but the panel reads the snapshot directly.
+      lastError: conversation.lastError,
       cursor: snapshotCursor,
     });
     const replayAfter = Math.max(lastEventId ?? 0, snapshotCursor);
@@ -384,6 +387,10 @@ export async function registerAssistantRoutes(
       typeof body["timezone"] === "string" && body["timezone"].trim()
         ? body["timezone"].trim()
         : (auth.user.timezone ?? "UTC");
+    if (!isValidTimeZone(timezone)) {
+      badRequest(req, reply, "timezone must be an IANA zone name.", "invalid_timezone");
+      return;
+    }
 
     let deterministic: ReturnType<typeof parseCapture> | null = null;
     try {

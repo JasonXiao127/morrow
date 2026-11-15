@@ -241,6 +241,11 @@ export function AssistantPanel({ onClose }: { onClose?: () => void }) {
         setDraft("");
         setToolName(null);
         setStreamError(null);
+        // Rebuild the error banner on reconnect; the snapshot carries it.
+        setLastError(
+          (data["lastError"] as ConversationLastError | null | undefined) ??
+            null,
+        );
         return;
       }
       if (event.type === "assistant.message") {

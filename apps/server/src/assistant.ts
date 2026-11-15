@@ -152,6 +152,7 @@ export class AssistantService {
   private readonly drafts = new Map<string, string>();
   /** callId → tool name, populated from `session.tool.input.started`. */
   private readonly toolNames = new Map<string, string>();
+  private readonly startingPrompts = new Set<string>();
   /** Latest `assistant.run.failed` payload per conversation (cleared on success). */
   private readonly runFailures = new Map<
     string,
@@ -416,7 +417,36 @@ export class AssistantService {
     return this.store.listMessages(conversationId, 200);
   }
 
+  /**
+   * One run per conversation. Two prompts at once used to overwrite
+   * `activeRuns` and interleave `drafts`, so the second reply was attributed to
+   * the wrong run. The starting set closes the window between this check and
+   * the first await (session creation).
+   */
   async sendPrompt(
+    conversationId: string,
+    text: string,
+    opts: { files?: PromptFile[] } = {},
+  ): Promise<{ message: AssistantMessageRecord; runId: string; status: AgentStatus }> {
+    if (
+      this.activeRuns.has(conversationId) ||
+      this.startingPrompts.has(conversationId)
+    ) {
+      throw new AssistantError(
+        "run_in_progress",
+        "The assistant is still answering. Wait for it to finish or stop the run.",
+        409,
+      );
+    }
+    this.startingPrompts.add(conversationId);
+    try {
+      return await this.startPrompt(conversationId, text, opts);
+    } finally {
+      this.startingPrompts.delete(conversationId);
+    }
+  }
+
+  private async startPrompt(
     conversationId: string,
     text: string,
     opts: { files?: PromptFile[] } = {},
@@ -581,6 +611,12 @@ export class AssistantService {
       const active = this.activeRuns.get(conversationId);
       if (active?.runId === runId) this.activeRuns.delete(conversationId);
       this.drafts.delete(conversationId);
+      // A failed or timed-out run never receives the matching
+      // `assistant.tool.finished`, so its entries would leak for the life of
+      // the process and mislabel a later tool call.
+      for (const key of this.toolNames.keys()) {
+        if (key.startsWith(`${conversationId}:`)) this.toolNames.delete(key);
+      }
     }
   }
 

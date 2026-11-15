@@ -167,4 +167,14 @@ describe("POST /api/capture/parse (contract)", () => {
     });
     expect(badTz.statusCode).toBe(400);
   });
+
+  it("rejects an unknown timezone on the AI path with a typed code", async () => {
+    // mode=auto takes the assistant preHandler; an invalid zone used to reach
+    // the Temporal polyfill and surface as an unhandled 500.
+    const res = await api("POST", "/api/capture/parse", {
+      payload: { text: "Buy milk tomorrow", mode: "auto", timezone: "Mars/Olympus" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect((res.json() as { code?: string }).code).toBe("invalid_timezone");
+  });
 });
