@@ -27,6 +27,7 @@ import {
 } from "./time.js";
 import {
   generateOccurrences,
+  nextOccurrenceForMode,
   type Occurrence,
   type RecurrenceInput,
 } from "./recurrence.js";
@@ -366,6 +367,165 @@ export function reResolveReminderForTimezone(
     // caller via resolveAllDayReminder; here we handle full datetimes.
     const resolved = resolveWallTime(wallLocal, tz);
     return applyReminderOffset(resolved.instantIso, offsetMin ?? 0);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Schedule merge / advance (pure)
+// ---------------------------------------------------------------------------
+
+/** The schedule-defining subset of a task row. */
+export interface ScheduleState {
+  recurrenceCount: number | null;
+  recurrenceUntilUtc: string | null;
+  recurrenceUntilDate: string | null;
+  allDay: boolean;
+  dueDate: string | null;
+  dueAt: string | null;
+  rrule: string | null;
+  dtstartLocal: string | null;
+}
+
+export type SchedulePatch = Partial<ScheduleState>;
+
+/** Merge a PATCH into the current schedule without touching persistence. */
+export function mergeSchedulePatch(
+  current: ScheduleState,
+  patch: SchedulePatch,
+): ScheduleState {
+  return {
+    recurrenceCount:
+      patch.recurrenceCount !== undefined
+        ? patch.recurrenceCount
+        : current.recurrenceCount,
+    recurrenceUntilUtc:
+      patch.recurrenceUntilUtc !== undefined
+        ? patch.recurrenceUntilUtc
+        : current.recurrenceUntilUtc,
+    recurrenceUntilDate:
+      patch.recurrenceUntilDate !== undefined
+        ? patch.recurrenceUntilDate
+        : current.recurrenceUntilDate,
+    allDay: patch.allDay !== undefined ? patch.allDay : current.allDay,
+    dueDate: patch.dueDate !== undefined ? patch.dueDate : current.dueDate,
+    dueAt: patch.dueAt !== undefined ? patch.dueAt : current.dueAt,
+    rrule: patch.rrule !== undefined ? patch.rrule : current.rrule,
+    dtstartLocal:
+      patch.dtstartLocal !== undefined
+        ? patch.dtstartLocal
+        : current.dtstartLocal,
+  };
+}
+
+/** Cross-field schedule invariants, shared by REST, CalDAV and the agent. */
+export function validateMergedSchedule(state: ScheduleState): string | null {
+  const hasUntil =
+    state.recurrenceUntilUtc != null || state.recurrenceUntilDate != null;
+  if (state.recurrenceCount != null && hasUntil) {
+    return "recurrence COUNT and UNTIL are mutually exclusive";
+  }
+  if (
+    state.recurrenceUntilUtc != null &&
+    state.recurrenceUntilDate != null
+  ) {
+    return "recurrenceUntilUtc and recurrenceUntilDate are mutually exclusive";
+  }
+  if (state.allDay && state.dueAt != null && state.dueDate == null) {
+    return "all-day tasks require dueDate (no UTC-midnight dueAt)";
+  }
+  if (state.rrule != null && state.dtstartLocal == null) {
+    return "recurring tasks require dtstartLocal";
+  }
+  return null;
+}
+
+export interface RecurrenceAdvanceInput {
+  rrule: string;
+  dtstartLocal: string;
+  timezone: string;
+  count: number | null;
+  untilUtc: string | null;
+  untilDate: string | null;
+  wkst: string | null;
+  clampPolicy: "skip" | "last-day";
+  allDay: boolean;
+  reminderTimeLocal: string | null;
+  remindOffsetMinutes: number | null;
+  remindAt: string | null;
+  recurrenceMode: "schedule" | "completion";
+  occurrenceKey: string;
+  completedAtIso: string;
+}
+
+export interface RecurrenceAdvancePlan {
+  ended: boolean;
+  nextAt: string | null;
+  nextLocal: string | null;
+  remindAt: string | null;
+  seq: number;
+}
+
+/**
+ * Resolve one occurrence key, ask the recurrence engine for the next one, and
+ * re-arm its reminder. Returns null when the key/rule cannot be resolved so
+ * callers can keep the task open for repair.
+ */
+export function planRecurrenceAdvance(
+  input: RecurrenceAdvanceInput,
+  fallbackSeq = 0,
+): RecurrenceAdvancePlan | null {
+  const recurrence: RecurrenceInput = {
+    rrule: input.rrule,
+    dtstartLocal: input.dtstartLocal,
+    timezone: input.timezone,
+    count: input.count,
+    untilUtc: input.untilUtc,
+    untilDate: input.untilDate,
+    wkst: input.wkst,
+    clampPolicy: input.clampPolicy,
+    allDay: input.allDay,
+    reminderTimeLocal: input.reminderTimeLocal,
+  };
+  let occurrenceInstant: string;
+  if (isUtcIso(input.occurrenceKey)) {
+    occurrenceInstant = input.occurrenceKey;
+  } else {
+    try {
+      const time = normalizeWallTime(input.reminderTimeLocal ?? "09:00:00");
+      occurrenceInstant = resolveWallTime(
+        `${input.occurrenceKey}T${time}`,
+        input.timezone,
+      ).instantIso;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const next = nextOccurrenceForMode(recurrence, {
+      mode: input.recurrenceMode,
+      occurrenceInstant,
+      completedAt: input.completedAtIso,
+    });
+    const rearm = rearmAfterAdvance({
+      next,
+      timezone: input.timezone,
+      reminderTimeLocal: input.reminderTimeLocal,
+      remindOffsetMinutes: input.remindOffsetMinutes,
+      hadReminderIntent: hasReminderIntent({
+        remindAt: input.remindAt,
+        remindOffsetMinutes: input.remindOffsetMinutes,
+        reminderTimeLocal: input.reminderTimeLocal,
+      }),
+    });
+    return {
+      ended: rearm.nextOccurrenceAt === null,
+      nextAt: rearm.nextOccurrenceAt,
+      nextLocal: rearm.nextOccurrenceLocal,
+      remindAt: rearm.remindAt,
+      seq: rearm.occurrenceSeq ?? fallbackSeq,
+    };
   } catch {
     return null;
   }

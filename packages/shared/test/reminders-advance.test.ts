@@ -244,3 +244,97 @@ describe("rearmAfterAdvance", () => {
     expect(rearm.nextOccurrenceLocal).toBe("2026-11-16");
   });
 });
+import { describe, expect, it } from "vitest";
+import {
+  mergeSchedulePatch,
+  planRecurrenceAdvance,
+  validateMergedSchedule,
+  type ScheduleState,
+} from "../src/reminders.js";
+
+const BASE: ScheduleState = {
+  recurrenceCount: null,
+  recurrenceUntilUtc: null,
+  recurrenceUntilDate: null,
+  allDay: false,
+  dueDate: null,
+  dueAt: "2026-11-02T09:00:00.000Z",
+  rrule: "FREQ=DAILY",
+  dtstartLocal: "2026-11-02T09:00:00",
+};
+
+describe("mergeSchedulePatch / validateMergedSchedule", () => {
+  it("preserves untouched fields and validates exclusivity", () => {
+    const merged = mergeSchedulePatch(BASE, { recurrenceCount: 3 });
+    expect(merged.dueAt).toBe(BASE.dueAt);
+    expect(merged.recurrenceCount).toBe(3);
+    expect(validateMergedSchedule(merged)).toBeNull();
+    expect(
+      validateMergedSchedule({
+        ...merged,
+        recurrenceUntilUtc: "2026-12-01T00:00:00.000Z",
+      }),
+    ).toMatch(/mutually exclusive/);
+  });
+
+  it("requires dtstartLocal for a rule and dueDate for all-day", () => {
+    expect(
+      validateMergedSchedule({ ...BASE, dtstartLocal: null }),
+    ).toMatch(/dtstartLocal/);
+    expect(
+      validateMergedSchedule({
+        ...BASE,
+        allDay: true,
+        dueAt: "2026-11-02T00:00:00.000Z",
+        dueDate: null,
+      }),
+    ).toMatch(/dueDate/);
+  });
+});
+
+describe("planRecurrenceAdvance", () => {
+  it("advances to the next occurrence and re-arms the reminder", () => {
+    const plan = planRecurrenceAdvance({
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+      count: null,
+      untilUtc: null,
+      untilDate: null,
+      wkst: null,
+      clampPolicy: "skip",
+      allDay: false,
+      reminderTimeLocal: null,
+      remindOffsetMinutes: -10,
+      remindAt: "2026-11-02T08:50:00.000Z",
+      recurrenceMode: "schedule",
+      occurrenceKey: "2026-11-02T09:00:00.000Z",
+      completedAtIso: "2026-11-02T09:05:00.000Z",
+    });
+    expect(plan?.nextAt).toBe("2026-11-03T09:00:00.000Z");
+    expect(plan?.remindAt).toBe("2026-11-03T08:50:00.000Z");
+    expect(plan?.seq).toBe(1);
+  });
+
+  it("returns null for an unresolvable occurrence key", () => {
+    expect(
+      planRecurrenceAdvance({
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "2026-11-02T09:00:00",
+        timezone: "UTC",
+        count: null,
+        untilUtc: null,
+        untilDate: null,
+        wkst: null,
+        clampPolicy: "skip",
+        allDay: true,
+        reminderTimeLocal: "09:00:00",
+        remindOffsetMinutes: 0,
+        remindAt: null,
+        recurrenceMode: "schedule",
+        occurrenceKey: "not-a-date",
+        completedAtIso: "2026-11-02T09:05:00.000Z",
+      }),
+    ).toBeNull();
+  });
+});

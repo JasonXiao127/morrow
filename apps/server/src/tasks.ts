@@ -35,11 +35,14 @@ import {
   isOccurrenceKey,
   listIdSchema,
   isUtcIso,
+  mergeSchedulePatch,
   newId,
   nextOccurrenceForMode,
   normalizeWallTime,
   nowIso,
+  planRecurrenceAdvance,
   rearmAfterAdvance,
+  validateMergedSchedule,
   recurrenceModeSchema,
   resolveWallTime,
   taskCreateSchema,
@@ -553,52 +556,26 @@ function advanceSeries(
   occurrenceKey: string,
   completedAtIso: string,
 ): AdvanceResult | null {
-  const input = toRecurrenceInput(t, userTz);
-  if (!input) return null;
-  const tz = t.timezone ?? userTz;
-  let occurrenceInstant: string;
-  if (isUtcIso(occurrenceKey)) {
-    occurrenceInstant = occurrenceKey;
-  } else {
-    try {
-      const time = normalizeWallTime(t.reminder_time_local ?? "09:00:00");
-      occurrenceInstant = resolveWallTime(`${occurrenceKey}T${time}`, tz).instantIso;
-    } catch {
-      return null;
-    }
-  }
-  try {
-    const mode: RecurrenceMode =
-      t.recurrence_mode === "completion" ? "completion" : "schedule";
-    const next = nextOccurrenceForMode(input, {
-      mode,
-      occurrenceInstant,
-      completedAt: completedAtIso,
-    });
-    // One helper for the armed columns: an early completion used to leave the
-    // old occurrence's remind_at behind, so the next occurrence's reminder
-    // fired a day early under its stored key and burned that key for good.
-    const rearm = rearmAfterAdvance({
-      next,
-      timezone: tz,
-      reminderTimeLocal: t.reminder_time_local,
-      remindOffsetMinutes: t.remind_offset_minutes,
-      hadReminderIntent: hasReminderIntent({
-        remindAt: t.remind_at,
-        remindOffsetMinutes: t.remind_offset_minutes,
-        reminderTimeLocal: t.reminder_time_local,
-      }),
-    });
-    return {
-      ended: rearm.nextOccurrenceAt === null,
-      nextAt: rearm.nextOccurrenceAt,
-      nextLocal: rearm.nextOccurrenceLocal,
-      remindAt: rearm.remindAt,
-      seq: rearm.occurrenceSeq ?? t.occurrence_seq,
-    };
-  } catch {
-    return null;
-  }
+  if (!toRecurrenceInput(t, userTz)) return null;
+  const plan = planRecurrenceAdvance({
+    rrule: t.rrule as string,
+    dtstartLocal: t.dtstart_local as string,
+    timezone: t.timezone ?? userTz,
+    count: t.recurrence_count,
+    untilUtc: t.recurrence_until_utc,
+    untilDate: t.recurrence_until_date,
+    wkst: t.wkst,
+    clampPolicy: t.clamp_policy === "last-day" ? "last-day" : "skip",
+    allDay: isAllDay(t),
+    reminderTimeLocal: t.reminder_time_local,
+    remindOffsetMinutes: t.remind_offset_minutes,
+    remindAt: t.remind_at,
+    recurrenceMode:
+      t.recurrence_mode === "completion" ? "completion" : "schedule",
+    occurrenceKey,
+    completedAtIso,
+  }, t.occurrence_seq);
+  return plan;
 }
 
 // ---------------------------------------------------------------------------
@@ -651,41 +628,58 @@ interface MergedTask {
 }
 
 function invariantError(m: MergedTask): string | null {
-  const hasUntil =
-    m.recurrence_until_utc != null || m.recurrence_until_date != null;
-  if (m.recurrence_count != null && hasUntil) {
-    return "recurrence COUNT and UNTIL are mutually exclusive";
-  }
-  if (m.recurrence_until_utc != null && m.recurrence_until_date != null) {
-    return "recurrenceUntilUtc and recurrenceUntilDate are mutually exclusive";
-  }
-  if (m.all_day && m.due_at != null && m.due_date == null) {
-    return "all-day tasks require dueDate (no UTC-midnight dueAt)";
-  }
-  if (m.rrule != null && m.dtstart_local == null) {
-    return "recurring tasks require dtstartLocal";
-  }
-  return null;
+  return validateMergedSchedule({
+    recurrenceCount: m.recurrence_count,
+    recurrenceUntilUtc: m.recurrence_until_utc,
+    recurrenceUntilDate: m.recurrence_until_date,
+    allDay: m.all_day,
+    dueDate: m.due_date,
+    dueAt: m.due_at,
+    rrule: m.rrule,
+    dtstartLocal: m.dtstart_local,
+  });
 }
 
 function mergedFromPatch(row: TaskRow, patch: TaskPatch): MergedTask {
+  const merged = mergeSchedulePatch(
+    {
+      recurrenceCount: row.recurrence_count,
+      recurrenceUntilUtc: row.recurrence_until_utc,
+      recurrenceUntilDate: row.recurrence_until_date,
+      allDay: isAllDay(row),
+      dueDate: row.due_date,
+      dueAt: row.due_at,
+      rrule: row.rrule,
+      dtstartLocal: row.dtstart_local,
+    },
+    {
+      ...(patch.recurrenceCount !== undefined
+        ? { recurrenceCount: patch.recurrenceCount }
+        : {}),
+      ...(patch.recurrenceUntilUtc !== undefined
+        ? { recurrenceUntilUtc: patch.recurrenceUntilUtc }
+        : {}),
+      ...(patch.recurrenceUntilDate !== undefined
+        ? { recurrenceUntilDate: patch.recurrenceUntilDate }
+        : {}),
+      ...(patch.allDay !== undefined ? { allDay: patch.allDay } : {}),
+      ...(patch.dueDate !== undefined ? { dueDate: patch.dueDate } : {}),
+      ...(patch.dueAt !== undefined ? { dueAt: patch.dueAt } : {}),
+      ...(patch.rrule !== undefined ? { rrule: patch.rrule } : {}),
+      ...(patch.dtstartLocal !== undefined
+        ? { dtstartLocal: patch.dtstartLocal }
+        : {}),
+    },
+  );
   return {
-    recurrence_count:
-      patch.recurrenceCount !== undefined ? patch.recurrenceCount : row.recurrence_count,
-    recurrence_until_utc:
-      patch.recurrenceUntilUtc !== undefined
-        ? patch.recurrenceUntilUtc
-        : row.recurrence_until_utc,
-    recurrence_until_date:
-      patch.recurrenceUntilDate !== undefined
-        ? patch.recurrenceUntilDate
-        : row.recurrence_until_date,
-    all_day: patch.allDay !== undefined ? patch.allDay : isAllDay(row),
-    due_date: patch.dueDate !== undefined ? patch.dueDate : row.due_date,
-    due_at: patch.dueAt !== undefined ? patch.dueAt : row.due_at,
-    rrule: patch.rrule !== undefined ? patch.rrule : row.rrule,
-    dtstart_local:
-      patch.dtstartLocal !== undefined ? patch.dtstartLocal : row.dtstart_local,
+    recurrence_count: merged.recurrenceCount,
+    recurrence_until_utc: merged.recurrenceUntilUtc,
+    recurrence_until_date: merged.recurrenceUntilDate,
+    all_day: merged.allDay,
+    due_date: merged.dueDate,
+    due_at: merged.dueAt,
+    rrule: merged.rrule,
+    dtstart_local: merged.dtstartLocal,
   };
 }
 
