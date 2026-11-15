@@ -12,7 +12,6 @@
  * replay through the `operations` table (`Idempotency-Key` header) and
  * through the client-supplied `id`.
  */
-import crypto from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
 import {
@@ -21,8 +20,6 @@ import {
   initialSortKey,
   newId,
   nowIso,
-  parseIfMatch,
-  problem,
 } from "@morrow/shared";
 import { canAccessList } from "./access.js";
 import {
@@ -30,20 +27,28 @@ import {
   cancelPendingDeliveriesForTaskIds,
 } from "./deliveries.js";
 import {
-  authenticateRequest,
   getUserByUsername,
   isStepUpFresh,
 } from "./auth.js";
+import { requireAuth } from "./authz.js";
 import {
   badRequest,
   conflict,
   forbidden,
   notFound,
-  preconditionRequired,
   sendProblem,
-  unauthorized,
 } from "./errors.js";
-import { publishLatestActivity } from "./sse.js";
+import {
+  checkIfMatch,
+  idempotencyKey,
+  payloadHashFor,
+  publishAfterCommit,
+  replayOrConflict,
+  sendCurrentProblem,
+  storeOperationTx,
+  writeActivityTx as writeActivityTxShared,
+  type ConflictCurrent,
+} from "./httpSupport.js";
 
 interface ListRow {
   id: string;
@@ -67,19 +72,7 @@ interface ListRow {
 // ---------------------------------------------------------------------------
 
 function authed(req: FastifyRequest, reply: FastifyReply) {
-  const auth = authenticateRequest(req);
-  if (!auth) {
-    unauthorized(req, reply);
-    return null;
-  }
-  return auth;
-}
-
-interface ConflictCurrent {
-  id: string;
-  rev: number;
-  updatedAt: string;
-  title: string;
+  return requireAuth(req, reply);
 }
 
 function conflictCurrent(l: ListRow): ConflictCurrent {
@@ -89,105 +82,6 @@ function conflictCurrent(l: ListRow): ConflictCurrent {
     updatedAt: l.updated_at,
     title: l.name,
   };
-}
-
-/** 409/412 carry the current compact representation + strong ETag (§5). */
-function sendCurrentProblem(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  status: 409 | 412,
-  code: string,
-  detail: string,
-  current: ConflictCurrent,
-): FastifyReply {
-  const traceId = (req.id ?? "") as string;
-  return reply
-    .code(status)
-    .header("content-type", "application/problem+json")
-    .header("cache-control", "no-store")
-    .header("ETag", etagForRev(current.rev))
-    .send({
-      ...problem(status, status === 409 ? "Conflict" : "Precondition Failed", {
-        detail,
-        code,
-        ...(traceId ? { traceId } : {}),
-      }),
-      current,
-    });
-}
-
-/** 428 when missing, 412 (+ current representation, ETag) when stale. */
-function checkIfMatch(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  current: ConflictCurrent,
-): boolean {
-  const raw = req.headers["if-match"];
-  if (raw === undefined) {
-    preconditionRequired(req, reply);
-    return false;
-  }
-  const want = parseIfMatch(raw);
-  if (want === null || want !== current.rev) {
-    sendCurrentProblem(
-      req,
-      reply,
-      412,
-      "stale_revision",
-      `Stale revision. Current rev is ${current.rev}.`,
-      current,
-    );
-    return false;
-  }
-  return true;
-}
-
-function idempotencyKey(req: FastifyRequest): string | null {
-  const v = req.headers["idempotency-key"];
-  if (typeof v !== "string" || v.trim() === "") return null;
-  if (v.length > 128) return null;
-  return v.trim();
-}
-
-function sha256Json(value: unknown): string {
-  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function lookupOperation(opId: string): string | null {
-  try {
-    const row = getDb()
-      .prepare("SELECT result_json FROM operations WHERE op_id = ?")
-      .get(opId) as { result_json: string } | undefined;
-    return row?.result_json ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/** Called inside the write transaction: rolls back with the mutation. */
-function storeOperationTx(opts: {
-  opId: string;
-  kind: string;
-  entityId: string | null;
-  baseRev: number | null;
-  payloadHash: string | null;
-  result: unknown;
-}): void {
-  getDb()
-    .prepare(
-      `INSERT OR IGNORE INTO operations
-         (op_id, kind, entity_id, base_rev, payload_hash, result_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      opts.opId,
-      opts.kind,
-      opts.entityId,
-      opts.baseRev,
-      opts.payloadHash,
-      JSON.stringify(opts.result),
-      nowIso(),
-    );
 }
 
 export interface InboxIdentityConflict {
@@ -313,36 +207,7 @@ export function writeActivityTx(opts: {
   after: unknown;
   summary: string;
 }): void {
-  getDb()
-    .prepare(
-      `INSERT INTO activity
-         (batch_id, op_id, actor, actor_id, action, entity_type,
-          entity_id, before_json, after_json, summary, created_at)
-       VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      opts.batchId,
-      opts.opId,
-      opts.actorId,
-      opts.action,
-      opts.entityType,
-      opts.entityId,
-      JSON.stringify(opts.before ?? null),
-      JSON.stringify(opts.after ?? null),
-      opts.summary,
-      nowIso(),
-    );
-}
-
-/** M2 SSE fan-out hook. No-op until the scheduler/activity feed lands. */
-function publishAfterCommit(event: {
-  type: string;
-  entityKind: string;
-  entityId: string;
-  rev: number;
-}): void {
-  publishLatestActivity(event.entityKind, event.entityId);
-  // M2 subscribes here and replays via Last-Event-ID; M1 stays poll/bootstrap.
+  writeActivityTxShared(opts);
 }
 
 function getList(userId: string, id: string): ListRow | null {
@@ -350,14 +215,6 @@ function getList(userId: string, id: string): ListRow | null {
     .prepare("SELECT * FROM lists WHERE id = ? AND user_id = ?")
     .get(id, userId) as ListRow | undefined;
   return row ?? null;
-}
-
-function replay(reply: FastifyReply, resultJson: string, rev: number) {
-  return reply
-    .code(200)
-    .header("ETag", etagForRev(rev))
-    .header("idempotent-replayed", "true")
-    .send(JSON.parse(resultJson));
 }
 
 // ---------------------------------------------------------------------------
@@ -441,17 +298,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     // Idempotency-Key replay (offline outbox retries after a dropped response).
     const key = idempotencyKey(req);
     const opId = key ? `list:create:${auth.user.id}:${key}` : null;
-    if (opId) {
-      const prior = lookupOperation(opId);
-      if (prior) {
-        try {
-          const parsed = JSON.parse(prior) as { rev?: number };
-          return replay(reply, prior, typeof parsed.rev === "number" ? parsed.rev : 1);
-        } catch {
-          // Corrupt cache entry: fall through and recreate.
-        }
-      }
-    }
+    const payloadHash = key ? payloadHashFor({ name, color, icon }) : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    if (replay) return replay;
 
     const now = nowIso();
     const id = rawId ?? newId();
@@ -520,7 +369,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           kind: "list-create",
           entityId: id,
           baseRev: null,
-          payloadHash: sha256Json({ name, color, icon }),
+          payloadHash,
           result: row,
         });
       }
@@ -551,23 +400,8 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const existing = getList(auth.user.id, id);
     if (!existing || existing.deleted_at !== null) return notFound(req, reply);
 
-    // Idempotent retry first: a dropped 200 replays without touching If-Match.
-    const key = idempotencyKey(req);
-    const opId = key ? `list:patch:${auth.user.id}:${id}:${key}` : null;
-    if (opId) {
-      const prior = lookupOperation(opId);
-      if (prior) {
-        try {
-          const parsed = JSON.parse(prior) as { rev?: number };
-          return replay(reply, prior, typeof parsed.rev === "number" ? parsed.rev : existing.rev);
-        } catch {
-          // fall through
-        }
-      }
-    }
-
-    if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
-
+    // Idempotency checks follow body validation: the payload hash must cover
+    // the normalized patch, and a replay must happen before If-Match.
     const body =
       req.body !== null && typeof req.body === "object"
         ? (req.body as Record<string, unknown>)
@@ -603,6 +437,16 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     if (Object.keys(patch).length === 0) {
       return badRequest(req, reply, "Empty list patch.");
     }
+
+    const key = idempotencyKey(req);
+    const opId = key ? `list:patch:${auth.user.id}:${id}:${key}` : null;
+    const payloadHash = key ? payloadHashFor(patch) : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      rev: existing.rev,
+    });
+    if (replay) return replay;
+
+    if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const now = nowIso();
     const batchId = newId();
@@ -640,7 +484,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           kind: "list-patch",
           entityId: id,
           baseRev: existing.rev,
-          payloadHash: sha256Json(patch),
+          payloadHash,
           result: after,
         });
       }
@@ -698,7 +542,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           .all(id) as Array<{ id: string }>
       ).map((task) => task.id);
       getDb()
-        .prepare("UPDATE tasks SET list_id = NULL, updated_at = ? WHERE list_id = ?")
+        .prepare("UPDATE tasks SET list_id = NULL, rev = rev + 1, updated_at = ? WHERE list_id = ?")
         .run(now, id);
       // Members lose access when the list is deleted; their queued reminders
       // must not be sent after the tasks fall back to the owner's Inbox.

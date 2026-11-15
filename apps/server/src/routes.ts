@@ -213,65 +213,12 @@ export function requireIfMatch(
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Idempotency-Key + operations table replay (§5)
-// ---------------------------------------------------------------------------
-
-function idempotencyKey(req: FastifyRequest): string | null {
-  const v = req.headers["idempotency-key"];
-  if (typeof v !== "string" || v.trim() === "") return null;
-  if (v.length > 128) return null;
-  return v.trim();
-}
-
-function sha256Json(value: unknown): string {
-  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-interface OperationRow {
-  op_id: string;
-  result_json: string;
-}
-
-function lookupOperation(opId: string): OperationRow | null {
-  try {
-    const row = getDb()
-      .prepare("SELECT op_id, result_json FROM operations WHERE op_id = ?")
-      .get(opId) as OperationRow | undefined;
-    return row ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function storeOperation(opts: {
-  opId: string;
-  kind: string;
-  entityId: string | null;
-  baseRev: number | null;
-  payloadHash: string | null;
-  result: unknown;
-}): void {
-  try {
-    getDb()
-      .prepare(
-        `INSERT OR IGNORE INTO operations
-           (op_id, kind, entity_id, base_rev, payload_hash, result_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        opts.opId,
-        opts.kind,
-        opts.entityId,
-        opts.baseRev,
-        opts.payloadHash,
-        JSON.stringify(opts.result),
-        nowIso(),
-      );
-  } catch {
-    // Idempotency persistence is best-effort; the mutation already committed.
-  }
-}
+import {
+  idempotencyKey,
+  payloadHashFor,
+  replayOrConflict,
+  storeOperationTx,
+} from "./httpSupport.js";
 
 // ---------------------------------------------------------------------------
 // Login rate limiting: per IP + per account (§8)
@@ -632,19 +579,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     // Idempotency-Key replay first (safe result only — no secrets stored),
     // so a retried setup after a dropped response replays 201, not 409.
     const opKey = idempotencyKey(req);
-    if (opKey) {
-      const prior = lookupOperation(`setup:${opKey}`);
-      if (prior) {
-        try {
-          return reply
-            .code(201)
-            .header("idempotent-replayed", "true")
-            .send(JSON.parse(prior.result_json));
-        } catch {
-          // fall through to normal handling
-        }
-      }
-    }
+    const opId = opKey ? `setup:${opKey}` : null;
+    const payloadHash = opKey
+      ? payloadHashFor({ tz: parsed.data.timezone ?? null })
+      : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      status: 201,
+      etag: false,
+    });
+    if (replay) return replay;
     // Atomic first-user guard: 409 after setup regardless of token validity
     // (avoids a setup-token oracle post-provisioning).
     if (countUsers() > 0) {
@@ -678,14 +621,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       setSessionCookie(reply, token);
       const result = { user: publicUser(user) };
       if (opKey) {
-        storeOperation({
-          opId: `setup:${opKey}`,
-          kind: "setup",
-          entityId: user.id,
-          baseRev: null,
-          payloadHash: sha256Json({ tz: parsed.data.timezone ?? null }),
-          result,
-        });
+        try {
+          storeOperationTx({
+            opId: `setup:${opKey}`,
+            kind: "setup",
+            entityId: user.id,
+            baseRev: null,
+            payloadHash,
+            result,
+          });
+        } catch {
+          // Idempotency persistence is best-effort; setup already committed.
+        }
       }
       return reply.code(201).send(result);
     } catch (err: unknown) {

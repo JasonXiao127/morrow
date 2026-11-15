@@ -2,6 +2,22 @@
 
 Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` concurrency, `Idempotency-Key` replay, `application/problem+json` errors, and an SSE envelope `{v:1,id,type,at,entity,data}` with `Last-Event-ID` replay; see also `/healthz` (liveness) and `/readyz` (DB, scheduler, OpenCode with Basic auth probe). `/readyz` answers `503 {status:"maintenance"}` while a live restore holds the maintenance gate.
 
+## Concurrency & idempotency
+
+- `If-Match: "rev-N"` is required on guarded mutations: missing → `428
+  precondition_required`; stale → `412 stale_revision` with the current
+  compact representation and a fresh `ETag`.
+- `Idempotency-Key` replays the stored result with `200` +
+  `idempotent-replayed: true`. Reusing a key with a **different** payload
+  returns `409 idempotency_conflict` instead of replaying stale data or
+  executing a second write.
+- Operation records are pruned after `OPERATION_RETENTION_DAYS = 7`, so the
+  replay window is seven days. A retry after that window is a new mutation.
+- `/complete` and `/skip` hash only caller-supplied inputs, so a retry that
+  omits `occurrenceKey` replays cleanly even after the recurring series
+  advanced. Offline clients should keep the original occurrence key and key
+  on a `412` retry; a `409` means the payload changed and needs a new key.
+
 ## Assistant (M4)
 
 - `GET /api/assistant/status` — optional sidecar status; `enabled`, `available`,

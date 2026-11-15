@@ -12,18 +12,16 @@ import {
   etagForRev,
   newId,
   nowIso,
-  parseIfMatch,
   uuidSchema,
 } from "@morrow/shared";
 import { canAccessTask } from "./access.js";
-import { authenticateRequest } from "./auth.js";
+import { requireAuth } from "./authz.js";
 import {
   badRequest,
   conflict,
   notFound,
-  preconditionRequired,
-  unauthorized,
 } from "./errors.js";
+import { checkIfMatch } from "./httpSupport.js";
 
 const MAX_TAGS_PER_TASK = 20;
 
@@ -58,12 +56,7 @@ interface TagRow {
 }
 
 function authed(req: FastifyRequest, reply: FastifyReply) {
-  const auth = authenticateRequest(req);
-  if (!auth) {
-    unauthorized(req, reply);
-    return null;
-  }
-  return auth;
+  return requireAuth(req, reply);
 }
 
 function getTag(userId: string, id: string): TagRow | null {
@@ -93,27 +86,12 @@ function requireTagIfMatch(
   reply: FastifyReply,
   tag: TagRow,
 ): boolean {
-  const raw = req.headers["if-match"];
-  if (raw === undefined) {
-    preconditionRequired(req, reply);
-    return false;
-  }
-  const want = parseIfMatch(raw);
-  if (want === null || want !== tag.rev) {
-    reply
-      .code(412)
-      .header("content-type", "application/problem+json")
-      .header("ETag", etagForRev(tag.rev))
-      .send({
-        type: "about:blank",
-        title: "Precondition Failed",
-        status: 412,
-        detail: `Stale revision. Current rev is ${tag.rev}.`,
-        code: "stale_revision",
-      });
-    return false;
-  }
-  return true;
+  return checkIfMatch(req, reply, {
+    id: tag.id,
+    rev: tag.rev,
+    updatedAt: tag.updated_at,
+    title: tag.name,
+  });
 }
 
 export async function registerTagRoutes(app: FastifyInstance): Promise<void> {

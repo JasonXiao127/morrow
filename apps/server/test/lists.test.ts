@@ -219,6 +219,9 @@ describe("PATCH / DELETE /api/lists/:id", () => {
     const got = await api("GET", `/api/tasks/${taskId}`);
     expect(got.statusCode).toBe(200);
     expect((got.json() as { list_id?: string | null }).list_id).toBeNull();
+    // Unlinking is a real task mutation; clients need a fresh ETag.
+    expect((got.json() as { rev?: number }).rev).toBe(2);
+    expect(revOf(got)).toBe('"rev-2"');
   });
 
   it("DELETE returns a typed 409 when unlinking would collide in the Inbox", async () => {

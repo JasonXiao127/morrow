@@ -14,12 +14,11 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
 import { newId, nowIso } from "@morrow/shared";
 import { canAccessTask } from "./access.js";
-import { authenticateRequest } from "./auth.js";
+import { requireAuth } from "./authz.js";
 import {
   badRequest,
   notFound,
   sendProblem,
-  unauthorized,
 } from "./errors.js";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -59,12 +58,7 @@ export function resolveAttachmentsDir(): string {
 }
 
 function authed(req: FastifyRequest, reply: FastifyReply) {
-  const auth = authenticateRequest(req);
-  if (!auth) {
-    unauthorized(req, reply);
-    return null;
-  }
-  return auth;
+  return requireAuth(req, reply);
 }
 
 function liveTask(userId: string, taskId: string): { id: string } | null {

@@ -21,7 +21,6 @@
  * catch-up and delivery enqueue stay M2; M1 cancels pending deliveries on
  * complete/snooze/skip/delete.
  */
-import crypto from "node:crypto";
 import { z } from "zod";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
@@ -40,8 +39,6 @@ import {
   nextOccurrenceForMode,
   normalizeWallTime,
   nowIso,
-  parseIfMatch,
-  problem,
   rearmAfterAdvance,
   recurrenceModeSchema,
   resolveWallTime,
@@ -58,17 +55,25 @@ import {
   type RecurrenceMode,
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL, canAccessList } from "./access.js";
-import { authenticateRequest } from "./auth.js";
+import { requireAuth } from "./authz.js";
 import { cancelPendingDeliveriesForTask } from "./deliveries.js";
-import { publishLatestActivity } from "./sse.js";
 import {
   badRequest,
   conflict,
   notFound,
-  preconditionRequired,
   sendProblem,
-  unauthorized,
 } from "./errors.js";
+import {
+  checkIfMatch,
+  idempotencyKey,
+  payloadHashFor,
+  publishAfterCommit,
+  replayOrConflict,
+  sendCurrentProblem,
+  storeOperationTx,
+  writeActivityTx,
+  type ConflictCurrent,
+} from "./httpSupport.js";
 
 export interface TaskRow {
   id: string;
@@ -128,19 +133,7 @@ interface CompletionRow {
 // ---------------------------------------------------------------------------
 
 function authed(req: FastifyRequest, reply: FastifyReply) {
-  const auth = authenticateRequest(req);
-  if (!auth) {
-    unauthorized(req, reply);
-    return null;
-  }
-  return auth;
-}
-
-interface ConflictCurrent {
-  id: string;
-  rev: number;
-  updatedAt: string;
-  title: string;
+  return requireAuth(req, reply);
 }
 
 function conflictCurrent(t: TaskRow): ConflictCurrent {
@@ -150,144 +143,6 @@ function conflictCurrent(t: TaskRow): ConflictCurrent {
     updatedAt: t.updated_at,
     title: t.title,
   };
-}
-
-/**
- * 409/412 responses carry the current compact representation + strong ETag so
- * the client conflict resolver can reload/overwrite without another fetch
- * (§5 concurrency).
- */
-function sendCurrentProblem(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  status: 409 | 412,
-  code: string,
-  detail: string,
-  current: ConflictCurrent,
-): FastifyReply {
-  const traceId = (req.id ?? "") as string;
-  return reply
-    .code(status)
-    .header("content-type", "application/problem+json")
-    .header("cache-control", "no-store")
-    .header("ETag", etagForRev(current.rev))
-    .send({
-      ...problem(status, status === 409 ? "Conflict" : "Precondition Failed", {
-        detail,
-        code,
-        ...(traceId ? { traceId } : {}),
-      }),
-      current,
-    });
-}
-
-function checkIfMatch(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  current: ConflictCurrent,
-): boolean {
-  const raw = req.headers["if-match"];
-  if (raw === undefined) {
-    preconditionRequired(req, reply);
-    return false;
-  }
-  const want = parseIfMatch(raw);
-  if (want === null || want !== current.rev) {
-    sendCurrentProblem(
-      req,
-      reply,
-      412,
-      "stale_revision",
-      `Stale revision. Current rev is ${current.rev}.`,
-      current,
-    );
-    return false;
-  }
-  return true;
-}
-
-function idempotencyKey(req: FastifyRequest): string | null {
-  const v = req.headers["idempotency-key"];
-  if (typeof v !== "string" || v.trim() === "") return null;
-  if (v.length > 128) return null;
-  return v.trim();
-}
-
-function sha256Json(value: unknown): string {
-  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-interface OperationCache {
-  result_json: string;
-  payload_hash: string | null;
-}
-
-function lookupOperation(opId: string): OperationCache | null {
-  try {
-    const row = getDb()
-      .prepare("SELECT result_json, payload_hash FROM operations WHERE op_id = ?")
-      .get(opId) as OperationCache | undefined;
-    return row ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function storeOperationTx(opts: {
-  opId: string;
-  kind: string;
-  entityId: string | null;
-  baseRev: number | null;
-  payloadHash: string | null;
-  result: unknown;
-}): void {
-  getDb()
-    .prepare(
-      `INSERT OR IGNORE INTO operations
-         (op_id, kind, entity_id, base_rev, payload_hash, result_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      opts.opId,
-      opts.kind,
-      opts.entityId,
-      opts.baseRev,
-      opts.payloadHash,
-      JSON.stringify(opts.result),
-      nowIso(),
-    );
-}
-
-function writeActivityTx(opts: {
-  batchId: string;
-  opId: string | null;
-  actorId: string;
-  action: string;
-  entityType: string;
-  entityId: string;
-  before: unknown;
-  after: unknown;
-  summary: string;
-}): void {
-  getDb()
-    .prepare(
-      `INSERT INTO activity
-         (batch_id, op_id, actor, actor_id, action, entity_type,
-          entity_id, before_json, after_json, summary, created_at)
-       VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      opts.batchId,
-      opts.opId,
-      opts.actorId,
-      opts.action,
-      opts.entityType,
-      opts.entityId,
-      JSON.stringify(opts.before ?? null),
-      JSON.stringify(opts.after ?? null),
-      opts.summary,
-      nowIso(),
-    );
 }
 
 /**
@@ -308,17 +163,6 @@ function cancelPendingDeliveriesTx(taskId: string): number {
     // Deliveries lifecycle is M2; cancellation is best-effort here.
     return 0;
   }
-}
-
-/** M2 SSE fan-out hook. No-op until the activity feed lands. */
-function publishAfterCommit(event: {
-  type: string;
-  entityKind: string;
-  entityId: string;
-  rev: number;
-}): void {
-  publishLatestActivity(event.entityKind, event.entityId);
-  // M2 subscribes here; M1 clients re-bootstrap or re-query the view.
 }
 
 function gone(req: FastifyRequest, reply: FastifyReply, what: string) {
@@ -901,26 +745,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     const key = idempotencyKey(req);
     const opId = key ? `task:create:${auth.user.id}:${key}` : null;
-    if (opId) {
-      const prior = lookupOperation(opId);
-      if (prior) {
-        try {
-          const parsedPrior = JSON.parse(prior.result_json) as { rev?: number };
-          return reply
-            .code(200)
-            .header(
-              "ETag",
-              etagForRev(
-                typeof parsedPrior.rev === "number" ? parsedPrior.rev : 1,
-              ),
-            )
-            .header("idempotent-replayed", "true")
-            .send(JSON.parse(prior.result_json));
-        } catch {
-          // fall through and recreate
-        }
-      }
-    }
+    const payloadHash = key ? payloadHashFor(data) : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    if (replay) return replay;
 
     const userTz = auth.user.timezone ?? "UTC";
     const now = nowIso();
@@ -1055,7 +882,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           kind: "task-create",
           entityId: id,
           baseRev: null,
-          payloadHash: sha256Json({ title: candidate.title, list: candidate.list_id }),
+          payloadHash,
           result: candidate,
         });
       }
@@ -1201,27 +1028,15 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     // Idempotent retry first (hash-gated): same key + same payload replays.
     const key = idempotencyKey(req);
     const opId = key ? `task:patch:${auth.user.id}:${id}:${key}` : null;
-    const payloadHash = key ? sha256Json(patch) : null;
-    if (opId && payloadHash) {
-      const prior = lookupOperation(opId);
-      if (prior && prior.payload_hash === payloadHash) {
-        try {
-          const body = JSON.parse(prior.result_json) as { rev?: number };
-          return reply
-            .code(200)
-            .header("ETag", etagForRev(typeof body.rev === "number" ? body.rev : existing.rev))
-            .header("idempotent-replayed", "true")
-            .send(JSON.parse(prior.result_json));
-        } catch {
-          // fall through
-        }
-      }
-    }
+    const payloadHash = key ? payloadHashFor(patch) : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      rev: existing.rev,
+    });
+    if (replay) return replay;
 
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const merged = mergedFromPatch(existing, patch);
-    // Empty-string rrule clears the rule.
     const invariant = invariantError(merged);
     if (invariant) return badRequest(req, reply, invariant, "invalid_task");
 
@@ -1605,6 +1420,23 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "Invalid source.", "invalid_task");
     }
 
+    const key = idempotencyKey(req);
+    const opId = key ? `task:complete:${auth.user.id}:${id}:${key}` : null;
+    // Hash only caller-supplied inputs, before deriving the occurrence key or
+    // a completion timestamp. A retry of `{}` on an already-advanced series
+    // must replay the original operation, not hash tomorrow's occurrence.
+    const payloadHash = key
+      ? payloadHashFor({
+          occurrenceKey: typeof rawOcc === "string" ? rawOcc : null,
+          completedAt: typeof rawAt === "string" ? rawAt : null,
+          source: typeof rawSource === "string" ? rawSource : null,
+        })
+      : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      rev: existing.rev,
+    });
+    if (replay) return replay;
+
     const userTz = auth.user.timezone ?? "UTC";
     const occurrenceKey =
       typeof rawOcc === "string" ? rawOcc : defaultOccurrenceKey(existing, userTz);
@@ -1620,24 +1452,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         .header("ETag", etagForRev(existing.rev))
         .header("idempotent-replayed", "true")
         .send(existing);
-    }
-    const key = idempotencyKey(req);
-    const opId = key ? `task:complete:${auth.user.id}:${id}:${key}` : null;
-    const payloadHash = key ? sha256Json({ occurrenceKey, completedAtIso, source }) : null;
-    if (opId && payloadHash) {
-      const prior = lookupOperation(opId);
-      if (prior && prior.payload_hash === payloadHash) {
-        try {
-          const bodyJson = JSON.parse(prior.result_json) as { rev?: number };
-          return reply
-            .code(200)
-            .header("ETag", etagForRev(typeof bodyJson.rev === "number" ? bodyJson.rev : existing.rev))
-            .header("idempotent-replayed", "true")
-            .send(JSON.parse(prior.result_json));
-        } catch {
-          // fall through
-        }
-      }
     }
 
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
@@ -1767,22 +1581,11 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     const key = idempotencyKey(req);
     const opId = key ? `task:snooze:${auth.user.id}:${id}:${key}` : null;
-    const payloadHash = key ? sha256Json({ until }) : null;
-    if (opId && payloadHash) {
-      const prior = lookupOperation(opId);
-      if (prior && prior.payload_hash === payloadHash) {
-        try {
-          const bodyJson = JSON.parse(prior.result_json) as { rev?: number };
-          return reply
-            .code(200)
-            .header("ETag", etagForRev(typeof bodyJson.rev === "number" ? bodyJson.rev : existing.rev))
-            .header("idempotent-replayed", "true")
-            .send(JSON.parse(prior.result_json));
-        } catch {
-          // fall through
-        }
-      }
-    }
+    const payloadHash = key ? payloadHashFor({ until }) : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      rev: existing.rev,
+    });
+    if (replay) return replay;
 
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
@@ -1845,6 +1648,18 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (rawOcc !== undefined && (typeof rawOcc !== "string" || !isOccurrenceKey(rawOcc))) {
       return badRequest(req, reply, "Invalid occurrenceKey.", "invalid_task");
     }
+    const key = idempotencyKey(req);
+    const opId = key ? `task:skip:${auth.user.id}:${id}:${key}` : null;
+    const payloadHash = key
+      ? payloadHashFor({
+          occurrenceKey: typeof rawOcc === "string" ? rawOcc : null,
+        })
+      : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      rev: existing.rev,
+    });
+    if (replay) return replay;
+
     const userTz = auth.user.timezone ?? "UTC";
     const occurrenceKey =
       typeof rawOcc === "string" ? rawOcc : defaultOccurrenceKey(existing, userTz);
@@ -1856,24 +1671,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         .header("ETag", etagForRev(existing.rev))
         .header("idempotent-replayed", "true")
         .send(existing);
-    }
-    const key = idempotencyKey(req);
-    const opId = key ? `task:skip:${auth.user.id}:${id}:${key}` : null;
-    const payloadHash = key ? sha256Json({ occurrenceKey }) : null;
-    if (opId && payloadHash) {
-      const prior = lookupOperation(opId);
-      if (prior && prior.payload_hash === payloadHash) {
-        try {
-          const bodyJson = JSON.parse(prior.result_json) as { rev?: number };
-          return reply
-            .code(200)
-            .header("ETag", etagForRev(typeof bodyJson.rev === "number" ? bodyJson.rev : existing.rev))
-            .header("idempotent-replayed", "true")
-            .send(JSON.parse(prior.result_json));
-        } catch {
-          // fall through
-        }
-      }
     }
 
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;

@@ -16,8 +16,8 @@ import {
   uuidSchema,
 } from "@morrow/shared";
 import { canAccessTask } from "./access.js";
-import { authenticateRequest } from "./auth.js";
-import { badRequest, notFound, unauthorized } from "./errors.js";
+import { requireAuth } from "./authz.js";
+import { badRequest, notFound } from "./errors.js";
 
 const MAX_SUBTASKS = 200;
 
@@ -50,12 +50,7 @@ interface SubtaskRow {
 }
 
 function authed(req: FastifyRequest, reply: FastifyReply) {
-  const auth = authenticateRequest(req);
-  if (!auth) {
-    unauthorized(req, reply);
-    return null;
-  }
-  return auth;
+  return requireAuth(req, reply);
 }
 
 function liveTask(userId: string, taskId: string): { id: string } | null {

@@ -6,9 +6,9 @@ import {
   isConflict,
   taskApi,
   type CreateTaskInput,
-  type Task,
 } from "@/api";
 import { getDb, type OutboxRecord } from "./idb";
+import { taskOccurrenceKey } from "./format";
 import { uuidv7 } from "./utils";
 import { reconcileWorkspaceState } from "./workspace-sync";
 
@@ -161,10 +161,6 @@ export async function clearOutboxConflict(opId: string): Promise<void> {
 
 function numericRev(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function occurrenceKeyFrom(task: Task): string | undefined {
-  return task.nextOccurrenceAt || task.dueAt || task.dueDate || undefined;
 }
 
 /**
@@ -408,7 +404,7 @@ export async function retryOutboxRecord(opId: string): Promise<ReplayResult> {
           ...record.payload,
           rev: task.rev,
           ...(record.kind === "complete" || record.kind === "skip"
-            ? { occurrenceKey: occurrenceKeyFrom(task) }
+            ? { occurrenceKey: taskOccurrenceKey(task) }
             : {}),
         },
         conflict: false,

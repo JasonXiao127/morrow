@@ -238,6 +238,45 @@ describe("concurrency (428/412 + ETag)", () => {
   });
 });
 
+describe("idempotency conflicts", () => {
+  it("rejects a create replay with a different payload under the same key", async () => {
+    const key = "create-conflict-1";
+    const first = await api("POST", "/api/tasks", {
+      payload: { title: "Same title", dueAt: isoIn(3_600_000) },
+      headers: { "idempotency-key": key },
+    });
+    expect(first.statusCode).toBe(201);
+    const second = await api("POST", "/api/tasks", {
+      // Same title/list but a different dueAt: a title+list hash would miss it.
+      payload: { title: "Same title", dueAt: isoIn(7_200_000) },
+      headers: { "idempotency-key": key },
+    });
+    expect(second.statusCode).toBe(409);
+    expect((second.json() as { code?: string }).code).toBe(
+      "idempotency_conflict",
+    );
+  });
+
+  it("rejects a patch replay with a different payload under the same key", async () => {
+    const id = newId();
+    await api("POST", "/api/tasks", { payload: { id, title: "Patch target" } });
+    const key = "patch-conflict-1";
+    const first = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { title: "First patch" },
+      headers: { "if-match": '"rev-1"', "idempotency-key": key },
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { title: "Second patch" },
+      headers: { "if-match": revOf(first)!, "idempotency-key": key },
+    });
+    expect(second.statusCode).toBe(409);
+    expect((second.json() as { code?: string }).code).toBe(
+      "idempotency_conflict",
+    );
+  });
+});
+
 describe("complete / snooze / skip", () => {
   it("complete requires If-Match and is idempotent per occurrenceKey", async () => {
     const id = newId();
@@ -321,6 +360,62 @@ describe("complete / snooze / skip", () => {
       .toISOString()
       .slice(0, 10);
     expect(body["next_occurrence_at"]).toBe(`${tomorrow}T09:00:00.000Z`);
+  });
+
+  it("replays a recurring complete retry that omits the occurrence key", async () => {
+    const id = newId();
+    const today = new Date().toISOString().slice(0, 10);
+    await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Retry the daily",
+        dueAt: `${today}T09:00:00.000Z`,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: `${today}T09:00:00`,
+        timezone: "UTC",
+      },
+    });
+    const first = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"', "idempotency-key": "complete-retry-1" },
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      // The series advanced on the first call; the original If-Match is stale
+      // but a same-key retry must replay before the precondition check.
+      headers: { "if-match": '"rev-1"', "idempotency-key": "complete-retry-1" },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.headers["idempotent-replayed"]).toBe("true");
+    expect(second.json()).toEqual(first.json());
+  });
+
+  it("replays a recurring skip retry that omits the occurrence key", async () => {
+    const id = newId();
+    const today = new Date().toISOString().slice(0, 10);
+    await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Retry the skip",
+        dueAt: `${today}T09:00:00.000Z`,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: `${today}T09:00:00`,
+        timezone: "UTC",
+      },
+    });
+    const first = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"', "idempotency-key": "skip-retry-1" },
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"', "idempotency-key": "skip-retry-1" },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.headers["idempotent-replayed"]).toBe("true");
+    expect(second.json()).toEqual(first.json());
   });
 
   it("does not rewind a recurring series when only reminder fields change", async () => {

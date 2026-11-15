@@ -427,6 +427,34 @@ describe("offline outbox", () => {
     expect(db.records.size).toBe(0);
   });
 
+  it("keeps an all-day completion on the wall date when retrying", async () => {
+    const queued = await enqueueOutbox({
+      kind: "complete",
+      entityId: "task-1",
+      payload: { rev: 1, occurrenceKey: "2026-07-01" },
+    });
+    await markOutboxAttempt(queued.opId, "stale", true);
+
+    apiMocks.get.mockResolvedValue(
+      makeTask({
+        id: "task-1",
+        rev: 9,
+        allDay: true,
+        dueDate: "2026-07-15",
+        nextOccurrenceAt: "2026-07-15T04:00:00.000Z",
+        nextOccurrenceLocal: "2026-07-15",
+      }),
+    );
+    apiMocks.apiFetch.mockResolvedValue({});
+
+    await retryOutboxRecord(queued.opId);
+
+    const call = apiMocks.apiFetch.mock.calls[0]?.[1] as {
+      body: Record<string, unknown>;
+    };
+    expect(call.body).toEqual({ occurrenceKey: "2026-07-15" });
+  });
+
   it("returns an empty result when retrying an unknown operation", async () => {
     const result = await retryOutboxRecord("missing-op");
     expect(result).toEqual({
