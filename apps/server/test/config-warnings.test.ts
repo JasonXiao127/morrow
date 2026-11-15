@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   deploymentUrlWarnings,
   isPublicOrigin,
+  sessionCookieWarnings,
 } from "../src/config.js";
 
 describe("deploymentUrlWarnings", () => {
@@ -98,5 +99,28 @@ describe("isPublicOrigin", () => {
     ]) {
       expect(isPublicOrigin(url), url).toBe(true);
     }
+  });
+});
+
+describe("sessionCookieWarnings", () => {
+  it("says nothing when secure cookies are off", () => {
+    expect(sessionCookieWarnings("http://192.168.1.10:3000", false)).toEqual([]);
+  });
+
+  it("says nothing for an https origin", () => {
+    expect(
+      sessionCookieWarnings("https://morrow.example.com", true),
+    ).toEqual([]);
+  });
+
+  it("says nothing for localhost, which browsers treat as secure", () => {
+    expect(sessionCookieWarnings("http://localhost:3000", true)).toEqual([]);
+    expect(sessionCookieWarnings("http://127.0.0.1:3000", true)).toEqual([]);
+  });
+
+  it("flags a plain-HTTP LAN origin with secure cookies on", () => {
+    const warnings = sessionCookieWarnings("http://192.168.1.10:3000", true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings.join(" ")).toContain("__Host-");
   });
 });

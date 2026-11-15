@@ -230,6 +230,34 @@ export function deploymentUrlWarnings(
 }
 
 /**
+ * A `Secure` cookie is stored on an https origin and on `localhost` (browsers
+ * treat it as a secure context), but not on a plain-HTTP LAN address. A
+ * production build defaulting to `NODE_ENV=production` turns secure cookies on
+ * regardless of scheme, so such a deployment issues a session the browser
+ * silently drops.
+ */
+export function sessionCookieWarnings(
+  appUrl: string,
+  isSecureCookies: boolean,
+): string[] {
+  if (!isSecureCookies) return [];
+  let url: URL;
+  try {
+    url = new URL(appUrl);
+  } catch {
+    return [];
+  }
+  if (url.protocol === "https:") return [];
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
+    return [];
+  }
+  return [
+    `APP_URL is ${url.origin} over plain HTTP while secure cookies are on. Browsers refuse to store the __Host- session cookie on a non-localhost origin, so sign-in will silently fail. Use an https origin or terminate TLS in front of the app.`,
+  ];
+}
+
+/**
  * True when APP_URL names an address that is not obviously local/private.
  * Used only to warn about an open first-run claim on a public address; it is
  * not an access control (a DNS name can resolve anywhere).

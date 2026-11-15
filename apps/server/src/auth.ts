@@ -132,6 +132,12 @@ export const DEV_SESSION_COOKIE = "reminders_session";
 /** Read the session token from either the __Host- or dev cookie. */
 export function readSessionToken(req: FastifyRequest): string | null {
   const cookies = (req.cookies as Record<string, string | undefined>) ?? {};
+  // `__Host-` is what makes a sibling subdomain unable to plant a Domain-scoped
+  // cookie. Honouring the unprefixed fallback in a secure deployment would give
+  // that protection back, so the fallback is dev-only.
+  if (loadConfig().isSecureCookies) {
+    return cookies[SESSION_COOKIE] ?? null;
+  }
   return cookies[SESSION_COOKIE] ?? cookies[DEV_SESSION_COOKIE] ?? null;
 }
 

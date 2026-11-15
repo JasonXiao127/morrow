@@ -37,6 +37,7 @@ import {
   deploymentUrlWarnings,
   isPublicOrigin,
   loadConfig,
+  sessionCookieWarnings,
 } from "./config.js";
 import { sendProblem } from "./errors.js";
 import { buildLoggerOptions } from "./logging.js";
@@ -97,6 +98,9 @@ export async function buildApp() {
     process.env["SITE_ADDRESS"],
     cfg.appUrl,
   )) {
+    app.log.warn(warning);
+  }
+  for (const warning of sessionCookieWarnings(cfg.appUrl, cfg.isSecureCookies)) {
     app.log.warn(warning);
   }
   app.log.info({ appUrl: cfg.appUrl }, "configured public origin");
