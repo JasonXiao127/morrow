@@ -333,8 +333,10 @@ export function TaskDetail({
     if (scheduleChanged) {
       Object.assign(patch, schedule);
       if (schedule.rrule) {
-        patch.nextOccurrenceAt = allDay ? null : schedule.dueAt ?? null;
-        patch.nextOccurrenceLocal = schedule.dtstartLocal ?? null;
+        // Let the server derive nextOccurrenceAt/nextOccurrenceLocal from
+        // dueAt/dueDate/rrule/dtstartLocal. Sending explicit values (especially
+        // `null` for an all-day series) sets hasExplicitNext and bypasses
+        // deriveReminder, leaving the series without a resolved boundary.
       } else {
         patch.nextOccurrenceAt = null;
         patch.nextOccurrenceLocal = null;

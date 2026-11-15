@@ -694,6 +694,57 @@ describe("all-day recurring grouping", () => {
     const upcomingIds = itemsOf<{ id: string }>(upcoming.json()).map((t) => t.id);
     expect(upcomingIds).toContain(id);
   });
+
+  it("derives the armed boundary when an all-day series is rescheduled", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "reschedule the all-day series",
+        allDay: true,
+        dueDate: shiftDay(-3),
+        rrule: "FREQ=DAILY",
+        dtstartLocal: shiftDay(-3),
+        timezone: "UTC",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const today = todayKey();
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { dueDate: today, dtstartLocal: today },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(patched.statusCode).toBe(200);
+    const body = patched.json() as {
+      next_occurrence_at?: string | null;
+      next_occurrence_local?: string | null;
+      occurrence_seq?: number;
+    };
+    expect(body.next_occurrence_at).not.toBeNull();
+    expect(body.next_occurrence_local?.slice(0, 10)).toBe(today);
+    expect(typeof body.occurrence_seq).toBe("number");
+  });
+
+  it("resolves a DST-gap wall time instead of storing an invalid local slot", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "gap series",
+        dueAt: "2026-03-08T07:30:00.000Z",
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "2026-03-08T02:30:00",
+        timezone: "America/New_York",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const body = created.json() as {
+      next_occurrence_at?: string | null;
+      next_occurrence_local?: string | null;
+    };
+    expect(body.next_occurrence_at).toBe("2026-03-08T07:30:00.000Z");
+    expect(body.next_occurrence_local).toBe("2026-03-08T03:30:00");
+  });
 });
 
 describe("views + pagination", () => {
