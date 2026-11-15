@@ -1579,9 +1579,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string })?.id ?? "";
     if (!id || id.length > 64) return notFound(req, reply);
     const db = getDb();
+    // Read access follows the task, not the creator: a shared-list member can
+    // read the delivery state of a task they are allowed to see, and a list
+    // owner can read one a member created.
+    if (!canAccessTask(auth.user.id, id)) return notFound(req, reply);
     const task = db
-      .prepare("SELECT * FROM tasks WHERE id = ? AND user_id = ?")
-      .get(id, auth.user.id) as Record<string, unknown> | undefined;
+      .prepare("SELECT * FROM tasks WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
     if (!task) return notFound(req, reply);
     const devices = (
       db
@@ -1650,9 +1654,40 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return conflict(req, reply, "not_deleted", "Item is not in trash.");
     }
     const now = nowIso();
-    db.prepare(
-      `UPDATE "${table}" SET deleted_at = NULL, rev = rev + 1, updated_at = ? WHERE id = ?`,
-    ).run(now, id);
+    // Restoring must not put a task back into a list the caller can no longer
+    // see. Drop it into the inbox instead of leaking it into someone else's
+    // collection.
+    const restoredListId =
+      table === "tasks" &&
+      before["list_id"] != null &&
+      !canAccessList(auth.user.id, String(before["list_id"]))
+        ? null
+        : before["list_id"];
+    try {
+      if (table === "tasks") {
+        db.prepare(
+          `UPDATE "tasks" SET deleted_at = NULL, list_id = ?, rev = rev + 1, updated_at = ?
+           WHERE id = ?`,
+        ).run(restoredListId, now, id);
+      } else {
+        db.prepare(
+          `UPDATE "lists" SET deleted_at = NULL, rev = rev + 1, updated_at = ?
+           WHERE id = ?`,
+        ).run(now, id);
+      }
+    } catch (err) {
+      // A restored CalDAV row can collide with a live one in the same
+      // collection (per-collection UID/href indexes).
+      if (/UNIQUE constraint failed/i.test(String(err))) {
+        return conflict(
+          req,
+          reply,
+          "collection_identity_conflict",
+          "Another live item in that collection already uses this CalDAV identity.",
+        );
+      }
+      throw err;
+    }
     const after = db
       .prepare(`SELECT * FROM "${table}" WHERE id = ?`)
       .get(id) as Record<string, unknown>;

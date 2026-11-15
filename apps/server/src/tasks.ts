@@ -1107,9 +1107,12 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       params.push(statusFilter);
     }
     if (q["tagId"] !== undefined && q["tagId"] !== "") {
+      // Only the caller's own live tags may filter their view. Without the
+      // ownership join a shared-list member could probe which shared tasks
+      // carry another account's private tag id.
       where +=
-        " AND id IN (SELECT task_id FROM task_tags WHERE tag_id = ?)";
-      params.push(q["tagId"]);
+        " AND t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.tag_id = ? AND tg.user_id = ? AND tg.deleted_at IS NULL)";
+      params.push(q["tagId"], auth.user.id);
     }
 
     const tz = auth.user.timezone ?? "UTC";

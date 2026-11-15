@@ -2420,6 +2420,7 @@ export interface DeliveryLedger {
 export function deliveryLedger(
   db: BetterDb,
   taskId: string,
+  userId: string,
 ): DeliveryLedger {
   let nextAt: string | null = null;
   let deviceCount = 0;
@@ -2433,12 +2434,14 @@ export function deliveryLedger(
       | { next_occurrence_at: string | null; remind_at: string | null }
       | undefined;
     nextAt = task?.next_occurrence_at ?? task?.remind_at ?? null;
+    // Device count is per viewer: a workspace-wide count leaks how many people
+    // are subscribed in other accounts.
     const devices = db
       .prepare(
         `SELECT COUNT(*) AS n FROM push_subscriptions
-         WHERE enabled = 1 AND deleted_at IS NULL`,
+         WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
       )
-      .get() as { n: number };
+      .get(userId) as { n: number };
     deviceCount = devices?.n ?? 0;
     const sent = db
       .prepare(
