@@ -31,6 +31,7 @@ import {
   clampPolicySchema,
   deriveReminder,
   etagForRev,
+  hasReminderIntent,
   initialSortKey,
   isOccurrenceKey,
   isUtcIso,
@@ -40,6 +41,7 @@ import {
   nowIso,
   parseIfMatch,
   problem,
+  rearmAfterAdvance,
   recurrenceModeSchema,
   resolveWallTime,
   taskCreateSchema,
@@ -673,6 +675,7 @@ interface AdvanceResult {
   ended: boolean;
   nextAt: string | null;
   nextLocal: string | null;
+  remindAt: string | null;
   seq: number;
 }
 
@@ -708,14 +711,26 @@ function advanceSeries(
       occurrenceInstant,
       completedAt: completedAtIso,
     });
-    if (!next) {
-      return { ended: true, nextAt: null, nextLocal: null, seq: t.occurrence_seq };
-    }
+    // One helper for the armed columns: an early completion used to leave the
+    // old occurrence's remind_at behind, so the next occurrence's reminder
+    // fired a day early under its stored key and burned that key for good.
+    const rearm = rearmAfterAdvance({
+      next,
+      timezone: tz,
+      reminderTimeLocal: t.reminder_time_local,
+      remindOffsetMinutes: t.remind_offset_minutes,
+      hadReminderIntent: hasReminderIntent({
+        remindAt: t.remind_at,
+        remindOffsetMinutes: t.remind_offset_minutes,
+        reminderTimeLocal: t.reminder_time_local,
+      }),
+    });
     return {
-      ended: false,
-      nextAt: next.allDay ? null : next.instantIso,
-      nextLocal: next.allDay ? next.local : next.wall,
-      seq: next.index,
+      ended: rearm.nextOccurrenceAt === null,
+      nextAt: rearm.nextOccurrenceAt,
+      nextLocal: rearm.nextOccurrenceLocal,
+      remindAt: rearm.remindAt,
+      seq: rearm.occurrenceSeq ?? t.occurrence_seq,
     };
   } catch {
     return null;
@@ -1634,14 +1649,14 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           .prepare(
             `UPDATE tasks SET
                next_occurrence_at = ?, next_occurrence_local = ?,
-               occurrence_seq = ?, completed_at = ?,
+               occurrence_seq = ?, completed_at = ?, remind_at = ?,
                snoozed_until = NULL,
                updated_by = 'user', rev = rev + 1, updated_at = ?
              WHERE id = ?`,
           )
           .run(
             advanced.nextAt, advanced.nextLocal, advanced.seq,
-            completedAtIso, now, id,
+            completedAtIso, advanced.remindAt, now, id,
           );
       } else {
         getDb()
@@ -1650,6 +1665,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
                status = 'done', completed_at = ?,
                ${advanced?.ended ? "series_ended_at = ?," : ""}
                next_occurrence_at = NULL, next_occurrence_local = NULL,
+               remind_at = NULL,
                snoozed_until = NULL,
                updated_by = 'user', rev = rev + 1, updated_at = ?
              WHERE id = ?`,
@@ -1869,18 +1885,18 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           .prepare(
             `UPDATE tasks SET
                next_occurrence_at = ?, next_occurrence_local = ?,
-               occurrence_seq = ?, snoozed_until = NULL,
+               occurrence_seq = ?, remind_at = ?, snoozed_until = NULL,
                updated_by = 'user', rev = rev + 1, updated_at = ?
              WHERE id = ?`,
           )
-          .run(advanced.nextAt, advanced.nextLocal, advanced.seq, now, id);
+          .run(advanced.nextAt, advanced.nextLocal, advanced.seq, advanced.remindAt, now, id);
       } else if (advanced?.ended) {
         getDb()
           .prepare(
             `UPDATE tasks SET
                status = 'done', completed_at = ?, series_ended_at = ?,
                next_occurrence_at = NULL, next_occurrence_local = NULL,
-               snoozed_until = NULL,
+               remind_at = NULL, snoozed_until = NULL,
                updated_by = 'user', rev = rev + 1, updated_at = ?
              WHERE id = ?`,
           )
@@ -1890,7 +1906,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         getDb()
           .prepare(
             `UPDATE tasks SET
-               status = 'cancelled', snoozed_until = NULL,
+               status = 'cancelled', remind_at = NULL, snoozed_until = NULL,
                updated_by = 'user', rev = rev + 1, updated_at = ?
              WHERE id = ?`,
           )

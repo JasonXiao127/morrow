@@ -382,6 +382,85 @@ describe("complete / snooze / skip", () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it("early completion re-arms the reminder for the next occurrence", async () => {
+    const id = newId();
+    const start = new Date(Date.now() + 86_400_000);
+    const dtstartLocal = `${start.toISOString().slice(0, 10)}T09:00:00`;
+
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Early complete",
+        rrule: "FREQ=DAILY",
+        dtstartLocal,
+        timezone: "UTC",
+        remindOffsetMinutes: -10,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const body = created.json() as {
+      next_occurrence_at: string;
+      remind_at: string;
+    };
+    const firstOccurrence = body.next_occurrence_at;
+    expect(body.remind_at).toBe(
+      new Date(Date.parse(firstOccurrence) - 600_000).toISOString(),
+    );
+
+    // Complete before the reminder fires. The old code left remind_at on the
+    // completed occurrence, so its reminder fired a day early under the next
+    // occurrence's key.
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: { occurrenceKey: firstOccurrence },
+      headers: { "if-match": revOf(created) as string },
+    });
+    expect(done.statusCode).toBe(200);
+    const after = done.json() as {
+      next_occurrence_at: string;
+      remind_at: string | null;
+    };
+    const secondOccurrence = after.next_occurrence_at;
+    expect(secondOccurrence).not.toBe(firstOccurrence);
+    expect(after.remind_at).toBe(
+      new Date(Date.parse(secondOccurrence) - 600_000).toISOString(),
+    );
+    expect(Date.parse(after.remind_at as string)).toBeGreaterThan(
+      Date.parse(firstOccurrence),
+    );
+  });
+
+  it("completing the last occurrence ends the series and clears reminders", async () => {
+    const id = newId();
+    const start = new Date(Date.now() + 86_400_000);
+    const dtstartLocal = `${start.toISOString().slice(0, 10)}T09:00:00`;
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "One left",
+        rrule: "FREQ=DAILY;COUNT=1",
+        dtstartLocal,
+        timezone: "UTC",
+        remindOffsetMinutes: -10,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const occurrence = (created.json() as { next_occurrence_at: string })
+      .next_occurrence_at;
+
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: { occurrenceKey: occurrence },
+      headers: { "if-match": revOf(created) as string },
+    });
+    const after = done.json() as {
+      status: string;
+      next_occurrence_at: string | null;
+      remind_at: string | null;
+    };
+    expect(after.status).toBe("done");
+    expect(after.next_occurrence_at).toBeNull();
+    expect(after.remind_at).toBeNull();
+  });
+
   it("snooze on a finished task → 409 task_not_open", async () => {
     const id = newId();
     await api("POST", "/api/tasks", { payload: { id, title: "Already done" } });

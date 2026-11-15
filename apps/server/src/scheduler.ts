@@ -1113,20 +1113,32 @@ function processRecurringTask(
   }
 
   const next = nextOccurrenceAfter(input, ctx.nowIso);
+  const rearm = rearmAfterAdvance({
+    next,
+    timezone: safeTimezone(task),
+    reminderTimeLocal: task.reminder_time_local,
+    remindOffsetMinutes: task.remind_offset_minutes,
+    hadReminderIntent: hasReminderIntent({
+      remindAt: task.remind_at,
+      remindOffsetMinutes: task.remind_offset_minutes,
+      reminderTimeLocal: task.reminder_time_local,
+    }),
+  });
   db.prepare(
     `UPDATE tasks
-     SET next_occurrence_at = ?, next_occurrence_local = ?,
+     SET next_occurrence_at = ?, next_occurrence_local = ?, remind_at = ?,
          occurrence_seq = occurrence_seq + ?,
          missed_count = missed_count + ?,
          series_ended_at = CASE WHEN ? IS NULL THEN ? ELSE series_ended_at END,
          rev = rev + 1, updated_at = ?
      WHERE id = ? AND deleted_at IS NULL`,
   ).run(
-    next?.instantIso ?? null,
-    next?.local ?? null,
+    rearm.nextOccurrenceAt,
+    rearm.nextOccurrenceLocal,
+    rearm.remindAt,
     due.length,
     result.missed,
-    next?.instantIso ?? null,
+    rearm.nextOccurrenceAt,
     ctx.nowIso,
     ctx.nowIso,
     task.id,
@@ -1338,11 +1350,17 @@ function processRecurringRemindAt(
     );
   }
 
-  db.prepare(
-    `UPDATE tasks
-     SET remind_at = NULL, rev = rev + 1, updated_at = ?
-     WHERE id = ? AND deleted_at IS NULL`,
-  ).run(ctx.nowIso, task.id);
+  // Keep the intent armed for a recurring series: the advance re-arms remind_at
+  // for the next occurrence, and clearing it here would silently drop the
+  // offset after the first fire. The delivery unique key already prevents a
+  // second push for this occurrence.
+  if (!task.rrule || !task.next_occurrence_at) {
+    db.prepare(
+      `UPDATE tasks
+       SET remind_at = NULL, rev = rev + 1, updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+    ).run(ctx.nowIso, task.id);
+  }
 
   return result;
 }
@@ -1356,18 +1374,6 @@ function mergeResults(
   target.digests += source.digests;
   target.activities.push(...source.activities);
   return target;
-}
-
-function clearRemindAt(
-  db: BetterDb,
-  task: TaskRow,
-  nowIso: string,
-): void {
-  db.prepare(
-    `UPDATE tasks
-     SET remind_at = NULL, rev = rev + 1, updated_at = ?
-     WHERE id = ? AND deleted_at IS NULL`,
-  ).run(nowIso, task.id);
 }
 
 /**
@@ -1510,12 +1516,6 @@ function processTask(
       // early.
       if (task.next_occurrence_at <= ctx.nowIso) {
         mergeResults(result, processRecurringTask(db, task, ctx));
-        // remind_at belongs to the occurrence that just fired; the recurrence
-        // path already enqueued its reminder/digest, so clear it rather than
-        // creating a second push for an older occurrence key.
-        if (task.remind_at && task.remind_at <= ctx.nowIso) {
-          clearRemindAt(db, task, ctx.nowIso);
-        }
       } else {
         mergeResults(result, processRecurringRemindAt(db, task, ctx));
       }

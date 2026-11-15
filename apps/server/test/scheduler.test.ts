@@ -71,6 +71,8 @@ interface TaskOverrides {
   nextOccurrenceAt?: string | null;
   nextOccurrenceLocal?: string | null;
   remindAt?: string | null;
+  remindOffsetMinutes?: number | null;
+  reminderTimeLocal?: string | null;
   recurrenceMode?: "schedule" | "completion";
   dueDate?: string | null;
   missedCount?: number;
@@ -86,10 +88,11 @@ function insertTask(
     .prepare(
       `INSERT INTO tasks
          (id, user_id, list_id, title, status, priority, all_day, timezone, due_date,
-          remind_at, dtstart_local, next_occurrence_at, next_occurrence_local,
+          remind_at, reminder_time_local, remind_offset_minutes, dtstart_local,
+          next_occurrence_at, next_occurrence_local,
           rrule, recurrence_mode, clamp_policy, missed_count, occurrence_seq,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skip', ?, 0, ?, ?)`,
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skip', ?, 0, ?, ?)`,
     )
     .run(
       id,
@@ -101,6 +104,8 @@ function insertTask(
       overrides.timezone === undefined ? "UTC" : overrides.timezone,
       overrides.dueDate ?? null,
       overrides.remindAt ?? null,
+      overrides.reminderTimeLocal ?? null,
+      overrides.remindOffsetMinutes ?? null,
       overrides.dtstartLocal ?? null,
       overrides.nextOccurrenceAt ?? null,
       overrides.nextOccurrenceLocal ?? null,
@@ -398,17 +403,53 @@ describe("scheduler enqueue", () => {
     expect(first.deliveriesInserted).toBe(1);
     let task = getTask(database, taskId);
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
-    expect(task["remind_at"]).toBeNull();
+    // Intent stays armed so the advance can re-arm the offset for the next
+    // occurrence. The delivery unique key, not a cleared remind_at, is what
+    // prevents a repeat push.
+    expect(task["remind_at"]).toBe("2026-11-02T12:00:00.000Z");
     expect(task["occurrence_seq"]).toBe(0);
 
+    // A repeat tick between the reminder and the boundary is inert: no delivery
+    // and no rev churn.
+    const revAfterFirst = task["rev"];
+    const repeat = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:15:00.000Z"),
+    });
+    expect(repeat.deliveriesInserted).toBe(0);
+    expect(getTask(database, taskId)["rev"]).toBe(revAfterFirst);
+
     // When the occurrence catches up, the same occurrence key means no second
-    // push, but the recurrence still advances.
+    // push, but the recurrence still advances and re-arms.
     const second = enqueueDueWork(database.sqlite, {
       now: new Date("2026-11-03T09:00:00.000Z"),
     });
     expect(second.deliveriesInserted).toBe(0);
     task = getTask(database, taskId);
     expect(task["next_occurrence_at"]).toBe("2026-11-04T09:00:00.000Z");
+  });
+
+  it("re-arms the reminder offset after a downtime catch-up", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Offset survives catch-up",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-01T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      remindAt: null,
+      remindOffsetMinutes: -10,
+    });
+
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+
+    const task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
+    // The -10 minute offset was silently lost before: clearRemindAt nulled it
+    // and nothing re-armed it for the next boundary.
+    expect(task["remind_at"]).toBe("2026-11-03T08:50:00.000Z");
   });
 
   it("completion mode never advances and never writes missed rows", () => {
