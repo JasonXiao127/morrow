@@ -205,6 +205,7 @@ describe("restore under load", () => {
     let blockedDavStatuses: Record<string, number> = {};
     let readyStatus = 0;
     let readyBody: Record<string, unknown> = {};
+    let dryRunStatus = 0;
     let duringGateTaskId = "";
 
     const result = await restoreDatabaseFromBackup(
@@ -254,6 +255,15 @@ describe("restore under load", () => {
           }
           blockedDavStatuses = statuses;
 
+          // A dry run only reads, so it must not bypass the gate: the live DB
+          // is closed during the swap.
+          dryRunStatus = (
+            await app.inject({
+              method: "POST",
+              url: "/api/backup/import?dryRun=1",
+            })
+          ).statusCode;
+
           const ready = await api("GET", "/readyz");
           readyStatus = ready.statusCode;
           readyBody = ready.json() as Record<string, unknown>;
@@ -271,6 +281,7 @@ describe("restore under load", () => {
       PUT: 503,
       DELETE: 503,
     });
+    expect(dryRunStatus).toBe(503);
     expect(readyStatus).toBe(503);
     expect(readyBody["status"]).toBe("maintenance");
     expect(result.maintenance.active).toBe(false);

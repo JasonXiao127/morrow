@@ -116,8 +116,20 @@ export interface RestoreDiff {
 
 function rowKey(table: BackupTableKey, row: Record<string, unknown>): string {
   if (table === "activity") return String(row["seq"] ?? "");
-  const id = row["id"];
-  return typeof id === "string" ? id : JSON.stringify(row);
+  switch (table) {
+    case "listMembers":
+      // Composite primary key; falling back to the row's JSON made every
+      // membership look unique even when its role changed.
+      return `${String(row["list_id"] ?? "")}:${String(row["user_id"] ?? "")}`;
+    case "taskTags":
+      return `${String(row["task_id"] ?? "")}:${String(row["tag_id"] ?? "")}`;
+    case "taskRecurrenceExceptions":
+      return `${String(row["task_id"] ?? "")}:${String(row["recurrence_id"] ?? "")}`;
+    default: {
+      const id = row["id"];
+      return typeof id === "string" ? id : JSON.stringify(row);
+    }
+  }
 }
 
 /** Key-sorted canonical form so column order never counts as a change. */
@@ -155,6 +167,7 @@ export function computeRestoreDiff(
     "taskTags",
     "subtasks",
     "taskCompletions",
+    "taskRecurrenceExceptions",
     "conversations",
     "activity",
   ] as const) {

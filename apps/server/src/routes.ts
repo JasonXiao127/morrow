@@ -55,6 +55,7 @@ import {
   verifyUploadBackupAsync,
   type BackupDb,
 } from "./backup.js";
+import { safeAttachmentPath } from "./attachments.js";
 import {
   assertRestoreConfirm,
   computeRestoreDiff,
@@ -478,9 +479,25 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     try {
       const s = getDb()
-        .prepare("SELECT lease_until FROM scheduler_state WHERE id = 1")
-        .get() as { lease_until: string | null } | undefined;
-      checks["scheduler"] = s ? "ok" : "empty";
+        .prepare("SELECT last_tick_at FROM scheduler_state WHERE id = 1")
+        .get() as { last_tick_at: string | null } | undefined;
+      if (!s) {
+        checks["scheduler"] = "empty";
+      } else {
+        // A row alone proves nothing: a scheduler that stopped ticking leaves
+        // one behind. Two missed 15s intervals is the tolerance.
+        // `null` is the boot window before the first tick, not a fault.
+        if (!s.last_tick_at) {
+          checks["scheduler"] = "idle";
+        } else {
+          const last = Date.parse(s.last_tick_at);
+          checks["scheduler"] = Number.isFinite(last)
+            ? Date.now() - last > 120_000
+              ? "stale"
+              : "ok"
+            : "stale";
+        }
+      }
     } catch {
       checks["scheduler"] = "fail";
     }
@@ -513,8 +530,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         checks["opencode"] = "unreachable";
       }
     }
-    // OpenCode is optional (AI-off is first-class): only DB gates readiness.
-    if (!dbOk) {
+    // OpenCode is optional (AI-off is first-class), but a scheduler that has
+    // stopped ticking means reminders are silently not being enqueued.
+    const schedulerBroken =
+      checks["scheduler"] === "stale" || checks["scheduler"] === "fail";
+    // Only the DB and scheduler gate readiness.
+    if (!dbOk || schedulerBroken) {
       return reply
         .code(503)
         .header("cache-control", "no-store")
@@ -1381,14 +1402,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           exportedAt: document.exportedAt,
           schemaVersion: document.schemaVersion,
           bytes: fileBytes.byteLength,
-          counts: {
-            lists: document.data.lists.length,
-            tasks: document.data.tasks.length,
-            taskCompletions: document.data.taskCompletions.length,
-            settings: Object.keys(document.data.settings).length,
-            conversations: document.data.conversations.length,
-            activity: document.data.activity.length,
-          },
+          // Report every collection the schema carries, so a dry run never
+          // under-reports what an apply would replace.
+          counts: Object.fromEntries(
+            Object.entries(document.data).map(([key, value]) => [
+              key,
+              Array.isArray(value)
+                ? value.length
+                : value && typeof value === "object"
+                  ? Object.keys(value).length
+                  : 0,
+            ]),
+          ),
           diff,
         });
       }
@@ -1742,6 +1767,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         "Only trashed items can be purged. Delete it first.",
       );
     }
+    // Attachment rows cascade with the task, but the bytes on disk do not.
+    // Read the paths first, then unlink after the commit: a failed delete must
+    // not lose the file while the row survives.
+    const attachmentPaths =
+      table === "tasks"
+        ? (db
+            .prepare("SELECT storage_path FROM attachments WHERE task_id = ?")
+            .all(id) as Array<{ storage_path: string }>).map(
+            (row) => row.storage_path,
+          )
+        : [];
     // List purge nulls out member tasks via FK `ON DELETE SET NULL`.
     // The audit row is written in the same transaction: undo relies on it to
     // prove the item was permanently deleted and must never be resurrected.
@@ -1759,6 +1795,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       });
     });
     tx();
+    // Attachment rows cascade with the task; the bytes do not. Unlink only
+    // after the commit so a failed delete never loses a file whose row
+    // survived.
+    for (const storagePath of attachmentPaths) {
+      const file = safeAttachmentPath(storagePath);
+      if (!file) continue;
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        // Already gone or unreadable; the row is deleted either way.
+      }
+    }
     return reply.send({ ok: true });
   }
 

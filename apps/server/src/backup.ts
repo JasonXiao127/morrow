@@ -1477,8 +1477,16 @@ export function readBackupRunFile(
   if (!entry) {
     throw new BackupVerificationError([`unknown backup run: ${id}`]);
   }
-  const dir = path.resolve(backupDir ?? resolveBackupDir());
-  const resolved = path.resolve(entry.path);
+  // Compare real paths: a symlinked BACKUP_DIR or backup file would otherwise
+  // pass the lexical containment check while pointing outside it.
+  let dir: string;
+  let resolved: string;
+  try {
+    dir = fs.realpathSync(path.resolve(backupDir ?? resolveBackupDir()));
+    resolved = fs.realpathSync(path.resolve(entry.path));
+  } catch {
+    throw new BackupVerificationError(["backup file is missing from disk"]);
+  }
   if (resolved !== dir && !resolved.startsWith(dir + path.sep)) {
     throw new BackupVerificationError(["backup run path escapes BACKUP_DIR"]);
   }
@@ -1768,6 +1776,11 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
   for (const row of data.subtasks ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  // CalDAV recurrence exceptions belong to a shared list's member: without
+  // their account stubbed, `foreign_key_check` fails on a fresh-DB restore.
+  for (const row of data.taskRecurrenceExceptions ?? []) {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
   if (ids.size === 0) return;

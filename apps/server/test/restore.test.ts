@@ -189,3 +189,85 @@ describe("restore drill: export -> wipe -> import round-trip", () => {
     }
   });
 });
+
+/**
+ * The preview diff keys rows by their real identity. Membership and tag links
+ * have composite primary keys, so keying them by `id` made every row look
+ * unique: a role change read as one deletion plus one addition, and the
+ * conflict check never ran. Recurrence exceptions were absent from the diff
+ * entirely.
+ */
+describe("computeRestoreDiff identities", () => {
+  function blank(): Parameters<typeof computeRestoreDiff>[0] {
+    return {
+      lists: [],
+      listMembers: [],
+      tags: [],
+      tasks: [],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [],
+      conversations: [],
+      activity: [],
+      settings: {},
+    } as unknown as Parameters<typeof computeRestoreDiff>[0];
+  }
+
+  it("treats a membership role change as an update on the composite key", () => {
+    const live = blank();
+    const incoming = blank();
+    live.listMembers = [
+      {
+        list_id: LIST_ID,
+        user_id: USER_ID,
+        role: "member",
+        updated_at: NOW,
+      },
+    ];
+    incoming.listMembers = [
+      {
+        list_id: LIST_ID,
+        user_id: USER_ID,
+        role: "owner",
+        updated_at: NOW,
+      },
+    ];
+
+    const diff = computeRestoreDiff(live, incoming);
+    expect(diff.tables.listMembers.added).toEqual([]);
+    expect(diff.tables.listMembers.deleted).toEqual([]);
+    expect(diff.tables.listMembers.updated).toEqual([`${LIST_ID}:${USER_ID}`]);
+  });
+
+  it("keys task tags by task and tag", () => {
+    const live = blank();
+    const incoming = blank();
+    live.taskTags = [{ task_id: TASK_ID, tag_id: "tag-1", created_at: NOW }];
+    incoming.taskTags = [{ task_id: TASK_ID, tag_id: "tag-2", created_at: NOW }];
+
+    const diff = computeRestoreDiff(live, incoming);
+    expect(diff.tables.taskTags.added).toEqual([`${TASK_ID}:tag-2`]);
+    expect(diff.tables.taskTags.deleted).toEqual([`${TASK_ID}:tag-1`]);
+  });
+
+  it("reports recurrence exceptions", () => {
+    const live = blank();
+    const incoming = blank();
+    incoming.taskRecurrenceExceptions = [
+      {
+        task_id: TASK_ID,
+        user_id: USER_ID,
+        recurrence_id: "2026-11-02",
+        status: "cancelled",
+        updated_at: NOW,
+      },
+    ];
+
+    const diff = computeRestoreDiff(live, incoming);
+    expect(diff.tables.taskRecurrenceExceptions.added).toEqual([
+      `${TASK_ID}:2026-11-02`,
+    ]);
+    expect(diff.totals.added).toBe(1);
+  });
+});

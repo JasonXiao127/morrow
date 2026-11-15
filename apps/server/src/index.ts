@@ -39,6 +39,7 @@ import {
   loadConfig,
   sessionCookieWarnings,
 } from "./config.js";
+import { resolveBackupMaxBytes } from "./backup.js";
 import { sendProblem } from "./errors.js";
 import { buildLoggerOptions } from "./logging.js";
 import {
@@ -74,10 +75,13 @@ const UNSAFE_METHODS = new Set([
 ]);
 
 function isRestoreRoute(req: { method: string; url: string }): boolean {
-  return (
-    req.method === "POST" &&
-    req.url.split("?")[0] === "/api/backup/import"
-  );
+  if (req.method !== "POST") return false;
+  const [pathname, query = ""] = req.url.split("?");
+  if (pathname !== "/api/backup/import") return false;
+  // A dry run only reads, so it must go through the maintenance gate like any
+  // other read: the live DB is closed while a restore is in flight.
+  const dryRun = new URLSearchParams(query).get("dryRun");
+  return !(dryRun === "1" || dryRun === "true");
 }
 
 export async function buildApp() {
@@ -158,7 +162,7 @@ export async function buildApp() {
       fieldNameSize: 100,
       fieldSize: 1024,
       fields: 10,
-      fileSize: 25 * 1024 * 1024,
+      fileSize: resolveBackupMaxBytes(),
       files: 2,
       headerPairs: 20,
     },
@@ -370,7 +374,12 @@ async function main(): Promise<void> {
     stopScheduler();
   });
   // M2-SCHEDULER-END
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    // A second SIGINT/SIGTERM during teardown must not close the app and the
+    // DB twice (better-sqlite3 throws on a closed handle).
+    if (shuttingDown) return;
+    shuttingDown = true;
     app.log.info({ signal }, "shutting down");
     try {
       await stopMcpServer();
