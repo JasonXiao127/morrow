@@ -684,7 +684,21 @@ export class AssistantService {
           typeof event.data["tool"] === "string"
             ? String(event.data["tool"]).slice(0, 100)
             : "";
-        if (callId && tool) this.toolNames.set(`${conversationId}:${callId}`, tool);
+        if (callId && tool) {
+          this.toolNames.set(`${conversationId}:${callId}`, tool);
+          // A broken stream can leave started entries without a matching
+          // finished event. Bound the map so a long-lived process cannot grow
+          // it without limit.
+          if (this.toolNames.size > 1_000) {
+            const overflow = this.toolNames.size - 1_000;
+            let removed = 0;
+            for (const key of this.toolNames.keys()) {
+              if (removed >= overflow) break;
+              this.toolNames.delete(key);
+              removed += 1;
+            }
+          }
+        }
         this.bus.publish(conversationId, event.type, event.data);
         return;
       }

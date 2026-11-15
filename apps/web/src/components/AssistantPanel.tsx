@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import {
   apiErrorMessage,
   assistantApi,
+  isApiError,
   streamAssistant,
   type AssistantEvent,
   type AssistantMessage,
@@ -357,8 +358,18 @@ export function AssistantPanel({ onClose }: { onClose?: () => void }) {
           if (stopped) return;
         } catch (error) {
           if (stopped) return;
+          if (
+            isApiError(error) &&
+            (error.status === 401 || error.status === 403 || error.status === 404)
+          ) {
+            setStreamError(
+              error.status === 401
+                ? "Session expired. Sign in again."
+                : "The assistant stream is unavailable.",
+            );
+            return;
+          }
           setStreamError("Reconnecting to the assistant…");
-          void error;
         }
         attempt += 1;
         await sleep(Math.min(8_000, 800 * 2 ** Math.min(4, attempt)));

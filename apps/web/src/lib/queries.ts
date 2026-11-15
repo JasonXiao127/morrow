@@ -1030,81 +1030,25 @@ export function useUpdateSettings() {
  * preserves conflicts instead of silently overwriting (plan §7).
  */
 export function useTaskActions() {
-  const queryClient = useQueryClient();
   const completeMutation = useCompleteTask();
   const snoozeMutation = useSnoozeTask();
   const skipMutation = useSkipTask();
 
   const complete = useCallback(
     (task: Task) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        const snapshot = snapshotTaskCaches(queryClient);
-        mapTaskInCaches(queryClient, task.id, (current) => ({
-          ...current,
-          status: current.rrule ? current.status : "done",
-          completedAt: new Date().toISOString(),
-        }));
-        void enqueueOutbox({
-          kind: "complete",
-          entityId: task.id,
-          payload: {
-            rev: task.rev,
-            occurrenceKey: taskOccurrenceKey(task),
-            taskTitle: task.title,
-          },
-        })
-          .then(() => {
-            announce(`Saved completion of ${task.title} on this device.`);
-            toast("Saved on this device", {
-              description: "Completion will sync when you reconnect.",
-            });
-          })
-          .catch((error: unknown) => {
-            restoreTaskCaches(queryClient, snapshot);
-            toast.error(apiErrorMessage(error));
-          });
-        return;
-      }
       completeMutation.mutate({
         task,
         occurrenceKey: taskOccurrenceKey(task),
       });
     },
-    [completeMutation, queryClient],
+    [completeMutation],
   );
 
   const snooze = useCallback(
     (task: Task, until: Date) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        const snapshot = snapshotTaskCaches(queryClient);
-        mapTaskInCaches(queryClient, task.id, (current) => ({
-          ...current,
-          snoozedUntil: until.toISOString(),
-        }));
-        void enqueueOutbox({
-          kind: "snooze",
-          entityId: task.id,
-          payload: {
-            rev: task.rev,
-            until: until.toISOString(),
-            taskTitle: task.title,
-          },
-        })
-          .then(() => {
-            announce(`Saved snooze of ${task.title} on this device.`);
-            toast("Saved on this device", {
-              description: "Snooze will sync when you reconnect.",
-            });
-          })
-          .catch((error: unknown) => {
-            restoreTaskCaches(queryClient, snapshot);
-            toast.error(apiErrorMessage(error));
-          });
-        return;
-      }
       snoozeMutation.mutate({ task, until: until.toISOString() });
     },
-    [queryClient, snoozeMutation],
+    [snoozeMutation],
   );
 
   const skip = useCallback(

@@ -168,6 +168,11 @@ export async function sendTestPush(): Promise<{
 
 let launchResyncDone = false;
 
+/** A new account on the same tab needs its own launch-time push repair. */
+export function resetPushLaunchState(): void {
+  launchResyncDone = false;
+}
+
 /**
  * Launch-time repair. iOS never fires `pushsubscriptionchange`; this is the
  * real recovery path when permission is granted but the endpoint is missing

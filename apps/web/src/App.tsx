@@ -239,13 +239,23 @@ export function App() {
         const relevant =
           kind === "task" ||
           kind === "list" ||
+          kind === "subtask" ||
+          kind === "attachment" ||
+          kind === "delivery" ||
           event.type.startsWith("task.") ||
-          event.type.startsWith("list.");
+          event.type.startsWith("list.") ||
+          event.type.startsWith("subtask.") ||
+          event.type.startsWith("attachment.") ||
+          event.type.startsWith("delivery.");
         if (!relevant) return;
         if (activityTimer.current !== null) return;
         activityTimer.current = window.setTimeout(() => {
           activityTimer.current = null;
           void invalidateTaskQueries(queryClient);
+          // These panels are not part of the task list query.
+          void queryClient.invalidateQueries({ queryKey: ["subtasks"] });
+          void queryClient.invalidateQueries({ queryKey: ["attachments"] });
+          void queryClient.invalidateQueries({ queryKey: ["tasks", "ledger"] });
         }, 400);
       },
     });

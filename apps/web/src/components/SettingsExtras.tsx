@@ -447,6 +447,20 @@ export function DigestPanel() {
     (digest.weekly?.time ?? "08:00").slice(0, 5),
   );
 
+  useEffect(() => {
+    setMorning(Boolean(digest.morning?.enabled));
+    setMorningTime((digest.morning?.time ?? "08:00").slice(0, 5));
+    setWeekly(Boolean(digest.weekly?.enabled));
+    setWeeklyDay(String(digest.weekly?.day ?? 1));
+    setWeeklyTime((digest.weekly?.time ?? "08:00").slice(0, 5));
+  }, [
+    digest.morning?.enabled,
+    digest.morning?.time,
+    digest.weekly?.enabled,
+    digest.weekly?.day,
+    digest.weekly?.time,
+  ]);
+
   const save = () => {
     updateSettings.mutate({
       digest: {
@@ -548,6 +562,13 @@ export function NtfyPanel() {
   const [topic, setTopic] = useState(ntfy.topic ?? "");
   const [priority, setPriority] = useState(String(ntfy.priority ?? 3));
   const [testing, setTesting] = useState(false);
+
+  useEffect(() => {
+    setEnabled(Boolean(ntfy.enabled));
+    setUrl(ntfy.url ?? "https://ntfy.sh");
+    setTopic(ntfy.topic ?? "");
+    setPriority(String(ntfy.priority ?? 3));
+  }, [ntfy.enabled, ntfy.url, ntfy.topic, ntfy.priority]);
 
   const save = () => {
     updateSettings.mutate({

@@ -2035,6 +2035,7 @@ export async function streamAssistant(
     },
   );
   if (!response.ok) {
+    if (response.status === 401) dispatchSessionExpired();
     throw new ApiError(response.status, null, "Assistant stream failed.");
   }
   if (!response.body) throw new Error("Assistant stream has no body.");
