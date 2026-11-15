@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import { authApi, ntfyApi, userApi, type Tag } from "@/api";
 import { apiErrorMessage } from "@/api";
 import { useAppData, useUpdateSettings } from "@/lib/queries";
+import { Panel } from "@/components/settings/SettingsPrimitives";
 import {
   useBackupImport,
   useCaptureTokenMutations,
@@ -29,26 +30,6 @@ import {
   useTags,
   useUpdateTag,
 } from "@/lib/product";
-
-function Panel({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="rounded-md border border-hairline bg-surface p-4 md:p-5">
-      <h3 className="text-13 font-semibold text-ink">{title}</h3>
-      {description ? (
-        <p className="mt-1 text-12 leading-relaxed text-muted">{description}</p>
-      ) : null}
-      <div className="mt-4">{children}</div>
-    </section>
-  );
-}
 
 function formatWhen(iso: string | null | undefined): string {
   if (!iso) return "—";
