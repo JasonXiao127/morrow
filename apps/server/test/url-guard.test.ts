@@ -1,0 +1,170 @@
+/**
+ * Outbound URL guard (B4).
+ *
+ * Shared by provider base URLs and the ntfy endpoint; both send an
+ * `Authorization` header to an owner-configured host. The ntfy path used to
+ * check only literal hostname prefixes, with no DNS resolution and no mapped
+ * IPv6 handling, so a name resolving to loopback or a cloud metadata endpoint
+ * was accepted.
+ */
+import { describe, expect, it } from "vitest";
+import {
+  UrlGuardError,
+  classifyHost,
+  guardResolvedUrl,
+  guardUrl,
+} from "../src/urlGuard.js";
+
+function code(fn: () => unknown): string | null {
+  try {
+    fn();
+    return null;
+  } catch (err) {
+    return err instanceof UrlGuardError ? err.code : "not-guard-error";
+  }
+}
+
+async function asyncCode(fn: () => Promise<unknown>): Promise<string | null> {
+  try {
+    await fn();
+    return null;
+  } catch (err) {
+    return err instanceof UrlGuardError ? err.code : "not-guard-error";
+  }
+}
+
+describe("classifyHost", () => {
+  it("recognises metadata endpoints", () => {
+    expect(classifyHost("169.254.169.254")).toBe("metadata");
+    expect(classifyHost("100.100.100.200")).toBe("metadata");
+    expect(classifyHost("metadata.google.internal")).toBe("metadata");
+    expect(classifyHost("metadata")).toBe("metadata");
+  });
+
+  it("decodes IPv4-mapped IPv6 forms", () => {
+    expect(classifyHost("::ffff:127.0.0.1")).toBe("loopback");
+    expect(classifyHost("[::ffff:7f00:1]")).toBe("loopback");
+    expect(classifyHost("[::ffff:a00:1]")).toBe("private");
+    expect(classifyHost("[::ffff:a9fe:a9fe]")).toBe("metadata");
+  });
+
+  it("covers IPv6 ranges the old ntfy prefix check missed", () => {
+    expect(classifyHost("::")).toBe("private");
+    expect(classifyHost("fd00:ec2::254")).toBe("metadata");
+    expect(classifyHost("fe90::1")).toBe("link_local");
+    expect(classifyHost("feb0::1")).toBe("link_local");
+    expect(classifyHost("ff02::1")).toBe("reserved");
+  });
+
+  it("treats CGNAT and single-label service names as private", () => {
+    expect(classifyHost("100.64.1.1")).toBe("private");
+    expect(classifyHost("100.127.255.254")).toBe("private");
+    expect(classifyHost("opencode")).toBe("private");
+    expect(classifyHost("app")).toBe("private");
+  });
+
+  it("leaves a public FQDN public", () => {
+    expect(classifyHost("ntfy.sh")).toBe("public");
+    expect(classifyHost("api.example.com")).toBe("public");
+  });
+});
+
+describe("guardUrl", () => {
+  it("rejects metadata even when private hosts are allowed", () => {
+    expect(
+      code(() =>
+        guardUrl("https://169.254.169.254/latest/meta-data", {
+          allowPrivate: true,
+        }),
+      ),
+    ).toBe("blocked_metadata_url");
+    expect(
+      code(() =>
+        guardUrl("https://metadata.google.internal/", { allowPrivate: true }),
+      ),
+    ).toBe("blocked_metadata_url");
+  });
+
+  it("rejects private hosts unless explicitly allowed", () => {
+    expect(code(() => guardUrl("https://127.0.0.1:2586"))).toBe(
+      "private_address",
+    );
+    expect(
+      code(() => guardUrl("https://127.0.0.1:2586", { allowPrivate: true })),
+    ).toBeNull();
+  });
+
+  it("requires https unless http is allowed", () => {
+    expect(code(() => guardUrl("http://ntfy.example.com"))).toBe(
+      "invalid_protocol",
+    );
+    expect(
+      code(() => guardUrl("http://ntfy.example.com", { allowHttp: true })),
+    ).toBeNull();
+  });
+
+  it("rejects credentials in the URL", () => {
+    expect(code(() => guardUrl("https://user:pass@ntfy.example.com"))).toBe(
+      "url_credentials",
+    );
+  });
+
+  it("rejects reserved targets even when private is allowed", () => {
+    expect(
+      code(() => guardUrl("https://224.0.0.1", { allowPrivate: true })),
+    ).toBe("blocked_url");
+  });
+});
+
+describe("guardResolvedUrl", () => {
+  it("rejects a public name that resolves to loopback", async () => {
+    expect(
+      await asyncCode(() =>
+        guardResolvedUrl("https://evil.example", {
+          resolveHost: async () => ["127.0.0.1"],
+        }),
+      ),
+    ).toBe("private_address");
+  });
+
+  it("rejects a name resolving to a metadata address even with private on", async () => {
+    expect(
+      await asyncCode(() =>
+        guardResolvedUrl("https://evil.example", {
+          allowPrivate: true,
+          resolveHost: async () => ["169.254.169.254"],
+        }),
+      ),
+    ).toBe("blocked_metadata_url");
+  });
+
+  it("rejects when any answer is private", async () => {
+    expect(
+      await asyncCode(() =>
+        guardResolvedUrl("https://mixed.example", {
+          resolveHost: async () => ["93.184.216.34", "10.0.0.5"],
+        }),
+      ),
+    ).toBe("private_address");
+  });
+
+  it("accepts a fully public answer", async () => {
+    await expect(
+      guardResolvedUrl("https://ntfy.sh", {
+        resolveHost: async () => ["93.184.216.34"],
+      }),
+    ).resolves.toBeInstanceOf(URL);
+  });
+
+  it("fails closed when DNS does not answer", async () => {
+    expect(
+      await asyncCode(() =>
+        guardResolvedUrl("https://nx.example", {
+          resolveHost: async () => {
+            throw new Error("ENOTFOUND");
+          },
+        }),
+      ),
+    ).toBe("dns_failed");
+  });
+});

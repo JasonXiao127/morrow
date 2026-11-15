@@ -59,11 +59,18 @@
  * shared `providers` directory. Never widen the key mode to 0644.
  */
 import { createHash, randomBytes } from "node:crypto";
-import dns from "node:dns/promises";
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import { nowIso } from "@morrow/shared";
+import {
+  classifyHost,
+  isPrivateClass,
+  UrlGuardError,
+  guardResolvedUrl,
+  type HostClass,
+} from "./urlGuard.js";
+
+export { classifyHost, type HostClass } from "./urlGuard.js";
 
 // ---------------------------------------------------------------------------
 // Constants and shared types
@@ -645,6 +652,15 @@ export function resolveProviderKeyInput(
   } = {},
 ): string {
   const trimmed = raw.trim();
+  // A reference embedded in a longer string (`prefix-{env:SECRET}`) would skip
+  // the allowlist if this ran only for a whole-string match, so validate first
+  // and substitute only when the entire value is one reference.
+  assertProviderReferencesAllowed(trimmed, {
+    providerId: options.providerId,
+    secretsDir: options.secretsDir,
+    allowedEnv: options.allowedEnv,
+    allowFile: options.allowFile,
+  });
   if (WHOLE_REFERENCE_RE.test(trimmed)) {
     return substituteProviderReferences(trimmed, {
       env,
@@ -728,83 +744,12 @@ export function substituteProviderReferences(
 // SSRF guard
 // ---------------------------------------------------------------------------
 
-export type HostClass =
-  | "public"
-  | "private"
-  | "loopback"
-  | "link_local"
-  | "metadata"
-  | "reserved";
-
 export interface ProviderUrlPolicy {
   allowPrivate?: boolean;
   /** Creation-time validation: skip DNS (the sidecar may resolve later). */
   skipDns?: boolean;
   resolveHost?: (host: string) => Promise<string[]>;
   env?: NodeJS.ProcessEnv;
-}
-
-function ipv4Class(ip: string): HostClass {
-  const parts = ip.split(".").map((part) => Number.parseInt(part, 10));
-  const [a = 0, b = 0] = parts;
-  if (ip === "169.254.169.254" || ip === "100.100.100.200") return "metadata";
-  if (a === 127) return "loopback";
-  if (a === 0 || a === 10) return "private";
-  if (a === 172 && b >= 16 && b <= 31) return "private";
-  if (a === 192 && b === 168) return "private";
-  if (a === 169 && b === 254) return "link_local";
-  if (a === 100 && b >= 64 && b <= 127) return "private"; // CGNAT
-  if (a >= 224) return "reserved";
-  return "public";
-}
-
-function embeddedIpv4FromIpv6(ip: string): string | null {
-  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
-  if (dotted) return dotted[1]!;
-  // URL parsers normalize `[::ffff:127.0.0.1]` to `[::ffff:7f00:1]`.
-  const mapped =
-    /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip) ??
-    /^::ffff:0:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip) ??
-    /^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
-  if (!mapped) return null;
-  const hi = Number.parseInt(mapped[1]!, 16);
-  const lo = Number.parseInt(mapped[2]!, 16);
-  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-}
-
-function ipv6Class(raw: string): HostClass {
-  const ip = raw.split("%")[0]!.toLowerCase();
-  if (ip === "::1") return "loopback";
-  if (ip === "::") return "private";
-  if (ip === "fd00:ec2::254") return "metadata";
-  const embedded = embeddedIpv4FromIpv6(ip);
-  if (embedded) return ipv4Class(embedded);
-  if (ip.startsWith("fc") || ip.startsWith("fd")) return "private";
-  if (/^fe[89ab]/.test(ip)) return "link_local";
-  if (ip.startsWith("ff")) return "reserved";
-  return "public";
-}
-
-export function classifyHost(hostname: string): HostClass {
-  let host = hostname.trim().toLowerCase();
-  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
-  if (host.endsWith(".")) host = host.slice(0, -1);
-  if (net.isIPv4(host)) return ipv4Class(host);
-  if (net.isIPv6(host)) return ipv6Class(host);
-  if (host === "metadata.google.internal" || host === "metadata") {
-    return "metadata";
-  }
-  if (host === "localhost" || host.endsWith(".localhost")) return "loopback";
-  if (host.endsWith(".local") || host.endsWith(".internal")) return "private";
-  // Docker Compose service names (`ollama`, `lmstudio`, `app`) are single
-  // labels. Treat them as private so the safety flag is required, while a
-  // public FQDN still has a dot.
-  if (!host.includes(".") && !host.includes(":")) return "private";
-  return "public";
-}
-
-function isPrivateClass(cls: HostClass): boolean {
-  return cls === "private" || cls === "loopback" || cls === "link_local";
 }
 
 /**
@@ -879,52 +824,19 @@ export async function assertProviderUrlAllowed(
   const url = validateProviderBaseUrl(raw, { ...options, allowPrivate, env });
   if (options.skipDns) return url;
 
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
-  let addresses: string[];
-  if (net.isIP(hostname)) {
-    addresses = [hostname];
-  } else {
-    const resolver =
-      options.resolveHost ??
-      (async (host: string) =>
-        (await dns.lookup(host, { all: true, verbatim: true })).map(
-          (entry) => entry.address,
-        ));
-    try {
-      addresses = await resolver(hostname);
-    } catch {
-      throw new ProviderError(
-        "dns_failed",
-        `Provider host ${hostname} could not be resolved.`,
-      );
+  try {
+    await guardResolvedUrl(url, {
+      allowPrivate,
+      // Providers allow plain http only for a private/local target, which
+      // validateProviderBaseUrl already enforced.
+      allowHttp: allowPrivate,
+      resolveHost: options.resolveHost,
+    });
+  } catch (err) {
+    if (err instanceof UrlGuardError) {
+      throw new ProviderError(err.code, `Provider ${err.message}`);
     }
-  }
-  if (addresses.length === 0) {
-    throw new ProviderError(
-      "dns_failed",
-      `Provider host ${hostname} did not resolve to an address.`,
-    );
-  }
-  for (const address of addresses) {
-    const cls = classifyHost(address);
-    if (cls === "metadata") {
-      throw new ProviderError(
-        "blocked_metadata_url",
-        "Cloud metadata endpoints are never allowed as provider base URLs.",
-      );
-    }
-    if (!allowPrivate && isPrivateClass(cls)) {
-      throw new ProviderError(
-        "private_address",
-        `Provider host ${hostname} resolves to a private address and is blocked.`,
-      );
-    }
-    if (cls === "reserved") {
-      throw new ProviderError(
-        "blocked_url",
-        "Reserved/multicast provider addresses are not allowed.",
-      );
-    }
+    throw err;
   }
   return url;
 }
@@ -2194,17 +2106,20 @@ export async function deleteProviderCredential(
   }
 
   let clearedModel: string | null = null;
-  const setting = db
-    .prepare("SELECT value FROM settings WHERE key = 'ai.model'")
-    .get() as { value: string } | undefined;
-  if (setting) {
+  // `ai.fallbackModel` can name the deleted provider's model independently of
+  // `ai.model`; leaving it behind makes the assistant retry a dead provider.
+  for (const key of ["ai.model", "ai.fallbackModel"]) {
+    const setting = db
+      .prepare("SELECT value FROM settings WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    if (!setting) continue;
     try {
       const parsed = JSON.parse(setting.value) as unknown;
       if (typeof parsed === "string" && providerOwnsModel(row.provider_id, parsed)) {
-        clearedModel = parsed;
+        if (key === "ai.model") clearedModel = parsed;
         db.prepare(
-          "UPDATE settings SET value = 'null', rev = rev + 1, updated_at = ? WHERE key = 'ai.model'",
-        ).run(now);
+          "UPDATE settings SET value = 'null', rev = rev + 1, updated_at = ? WHERE key = ?",
+        ).run(now, key);
       }
     } catch {
       // Malformed setting is left for the assistant settings route to repair.

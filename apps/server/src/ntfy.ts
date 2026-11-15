@@ -11,6 +11,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { UrlGuardError, guardResolvedUrl, guardUrl } from "./urlGuard.js";
 import type { BetterDb } from "@morrow/db";
 
 export interface NtfyConfig {
@@ -87,18 +88,16 @@ export function readNtfyConfig(
   return { enabled: true, url, topic, priority };
 }
 
-function privateHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
-  if (host === "localhost" || host === "::1" || host === "0.0.0.0") return true;
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) {
-    return true;
-  }
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
-  if (/^169\.254\./.test(host)) return true;
-  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
-    return true;
-  }
-  return false;
+/**
+ * ntfy is owner-configured and authenticated with `NTFY_TOKEN`, so the URL must
+ * pass the same SSRF guard as provider base URLs: literal hosts are checked on
+ * every read, and DNS is rechecked immediately before the request.
+ */
+function ntfyPolicy(): { allowHttp: boolean; allowPrivate: boolean } {
+  return {
+    allowHttp: process.env["NTFY_ALLOW_HTTP"] === "1",
+    allowPrivate: process.env["NTFY_ALLOW_PRIVATE"] === "1",
+  };
 }
 
 function ntfyUrl(config: NtfyConfig): URL {
@@ -108,14 +107,21 @@ function ntfyUrl(config: NtfyConfig): URL {
   } catch {
     throw new Error("ntfy URL is invalid");
   }
-  const allowHttp = process.env["NTFY_ALLOW_HTTP"] === "1";
-  if (base.protocol !== "https:" && !(allowHttp && base.protocol === "http:")) {
-    throw new Error("ntfy URL must be HTTPS (or set NTFY_ALLOW_HTTP=1)");
-  }
-  if (privateHost(base.hostname) && process.env["NTFY_ALLOW_PRIVATE"] !== "1") {
-    throw new Error(
-      "ntfy URL points at a private host; set NTFY_ALLOW_PRIVATE=1 for a trusted LAN instance",
-    );
+  const { allowHttp, allowPrivate } = ntfyPolicy();
+  try {
+    guardUrl(base, { allowHttp, allowPrivate });
+  } catch (err) {
+    if (err instanceof UrlGuardError && err.code === "invalid_protocol") {
+      throw new Error(
+        "ntfy URL must be HTTPS (or set NTFY_ALLOW_HTTP=1)",
+      );
+    }
+    if (err instanceof UrlGuardError && err.code === "private_address") {
+      throw new Error(
+        "ntfy URL points at a private host; set NTFY_ALLOW_PRIVATE=1 for a trusted LAN instance",
+      );
+    }
+    throw err;
   }
   return new URL(
     `${base.origin}${base.pathname.replace(/\/$/, "")}/${encodeURIComponent(config.topic)}`,
@@ -131,6 +137,11 @@ export async function sendNtfy(
   let url: URL;
   try {
     url = ntfyUrl(config);
+    // Recheck DNS immediately before the request: the URL was validated when it
+    // was saved, and a hostname can resolve somewhere else later. Metadata and
+    // reserved targets stay blocked even with NTFY_ALLOW_PRIVATE=1.
+    const { allowPrivate } = ntfyPolicy();
+    await guardResolvedUrl(url, { allowHttp: true, allowPrivate });
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "invalid ntfy URL" };
   }

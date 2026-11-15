@@ -576,6 +576,23 @@ describe("delete", () => {
     expect(readOverlay()["provider"]).toEqual({});
   });
 
+  it("also clears a fallback model owned by the deleted provider", async () => {
+    await addProvider();
+    const now = new Date().toISOString();
+    database.sqlite
+      .prepare(
+        "INSERT INTO settings (key, value, rev, updated_at) VALUES ('ai.fallbackModel', ?, 1, ?)",
+      )
+      .run(JSON.stringify("acme/model-a"), now);
+
+    await deleteProviderCredential(db, "acme", { paths, env });
+
+    const setting = database.sqlite
+      .prepare("SELECT value FROM settings WHERE key = 'ai.fallbackModel'")
+      .get() as { value: string };
+    expect(JSON.parse(setting.value)).toBeNull();
+  });
+
   it("updates label, models, enabled, and optionally the key", async () => {
     const row = await addProvider();
     const updated = await updateProviderCredential(
