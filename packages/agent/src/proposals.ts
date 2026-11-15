@@ -18,7 +18,7 @@ import {
   validateOperations,
 } from "./policy.js";
 import { parseOperations, TaskStore } from "./store.js";
-import { hashPayload } from "./util.js";
+import { activitySnapshot, hashPayload } from "./util.js";
 
 interface ActivityEnvelope {
   task: Record<string, unknown> | null;
@@ -105,16 +105,6 @@ function selectOperations(
   return operations.map((operation, index) => ({ operation, index }));
 }
 
-function envelope(
-  task: Record<string, unknown> | null,
-  completion: Record<string, unknown> | null,
-): ActivityEnvelope {
-  return {
-    task: task ? (task as Record<string, unknown>) : null,
-    completion,
-  };
-}
-
 export function applyProposal(
   store: TaskStore,
   proposalId: string,
@@ -199,7 +189,7 @@ export function applyProposal(
           entityType: "task",
           entityId: created.id,
           before,
-          after: envelope(row, null),
+          after: activitySnapshot(row, null),
           summary: `Created “${created.title}” via approved proposal`,
         });
         activityIds.push(seq);
@@ -220,8 +210,8 @@ export function applyProposal(
           action: "task.update",
           entityType: "task",
           entityId: taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, null),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, null),
           summary: `Updated ${title ? `“${title}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
@@ -241,8 +231,8 @@ export function applyProposal(
           action: "task.delete",
           entityType: "task",
           entityId: taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, null),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, null),
           summary: `Deleted ${title ? `“${title}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
@@ -263,8 +253,8 @@ export function applyProposal(
           action: "task.complete",
           entityType: "task",
           entityId: taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, result.completion),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, result.completion),
           summary: `Completed ${title ? `“${title}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
@@ -284,8 +274,8 @@ export function applyProposal(
           action: "task.snooze",
           entityType: "task",
           entityId: taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, null),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, null),
           summary: `Snoozed ${title ? `“${title}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
@@ -305,8 +295,8 @@ export function applyProposal(
           action: "task.skip",
           entityType: "task",
           entityId: taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, result.completion),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, result.completion),
           summary: `Skipped ${title ? `“${title}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
@@ -407,29 +397,48 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
       400,
     );
   }
-  for (const key of Object.keys(parsed)) {
-    if (!ENVELOPE_KEYS.has(key)) {
+  // Legacy envelopes wrapped the row: { task, completion }. Current writers
+  // store the flat task row, matching the REST path, with `completion` beside
+  // it. Both are accepted so rows written before the change stay undoable.
+  if (Object.prototype.hasOwnProperty.call(parsed, "task")) {
+    for (const key of Object.keys(parsed)) {
+      if (!ENVELOPE_KEYS.has(key)) {
+        throw new AgentError(
+          "invalid_snapshot",
+          `Activity snapshot contains an unexpected key: ${key.slice(0, 64)}.`,
+          400,
+        );
+      }
+    }
+    const task = parsed["task"];
+    const completion = parsed["completion"];
+    if (task !== undefined && task !== null && !isRecord(task)) {
       throw new AgentError(
         "invalid_snapshot",
-        `Activity snapshot contains an unexpected key: ${key.slice(0, 64)}.`,
+        "Activity snapshot task must be an object or null.",
         400,
       );
     }
+    if (
+      completion !== undefined &&
+      completion !== null &&
+      !isRecord(completion)
+    ) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "Activity snapshot completion must be an object or null.",
+        400,
+      );
+    }
+    return {
+      task: (task as Record<string, unknown> | null | undefined) ?? null,
+      completion:
+        (completion as Record<string, unknown> | null | undefined) ?? null,
+    };
   }
-  const task = parsed["task"];
-  const completion = parsed["completion"];
-  if (task !== undefined && task !== null && !isRecord(task)) {
-    throw new AgentError(
-      "invalid_snapshot",
-      "Activity snapshot task must be an object or null.",
-      400,
-    );
-  }
-  if (
-    completion !== undefined &&
-    completion !== null &&
-    !isRecord(completion)
-  ) {
+
+  const { completion, ...row } = parsed;
+  if (completion !== undefined && completion !== null && !isRecord(completion)) {
     throw new AgentError(
       "invalid_snapshot",
       "Activity snapshot completion must be an object or null.",
@@ -437,9 +446,8 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
     );
   }
   return {
-    task: (task as Record<string, unknown> | null | undefined) ?? null,
-    completion:
-      (completion as Record<string, unknown> | null | undefined) ?? null,
+    task: row as Record<string, unknown>,
+    completion: isRecord(completion) ? completion : null,
   };
 }
 
@@ -497,8 +505,8 @@ export function undoProposal(
               action: "undo.task.create",
               entityType: "task",
               entityId: createdId,
-              before: envelope(live, null),
-              after: envelope(store.getTaskRow(createdId), null),
+              before: activitySnapshot(live, null),
+              after: activitySnapshot(store.getTaskRow(createdId), null),
               summary: "Undid an approved creation",
             });
             undone += 1;
@@ -536,8 +544,8 @@ export function undoProposal(
         action: `undo.${action || "task.update"}`,
         entityType: "task",
         entityId,
-        before: envelope(currentRow, null),
-        after: envelope(before.task, null),
+        before: activitySnapshot(currentRow, null),
+        after: activitySnapshot(before.task, null),
         summary: `Undid ${action.replace("task.", "")} from approved proposal`,
       });
       undone += 1;
@@ -587,8 +595,8 @@ export function undoActivityBatch(
               action: "undo.task.create",
               entityType: "task",
               entityId: createdId,
-              before: envelope(live, null),
-              after: envelope(store.getTaskRow(createdId), null),
+              before: activitySnapshot(live, null),
+              after: activitySnapshot(store.getTaskRow(createdId), null),
               summary: "Undid an assistant creation",
             });
             undone += 1;
@@ -625,8 +633,8 @@ export function undoActivityBatch(
           action: `undo.${action || "task.update"}`,
           entityType: "task",
           entityId,
-          before: envelope(current, null),
-          after: envelope(before.task, null),
+          before: activitySnapshot(current, null),
+          after: activitySnapshot(before.task, null),
           summary: `Undid ${action.replace("task.", "")} from an assistant change`,
         });
         undone += 1;

@@ -1,6 +1,23 @@
 import crypto from "node:crypto";
 import type { AgentModelRef, TaskView } from "./types.js";
 
+/**
+ * Activity snapshot for a task write.
+ *
+ * Flat task columns, matching the REST write path, with a nested `completion`
+ * only when the mutation recorded one. The agent used to wrap every row in
+ * `{ task, completion }`, which the server's undo could not read: it rejected
+ * `task` as a non-undoable column, so `Cmd+Z` never worked on an assistant
+ * write.
+ */
+export function activitySnapshot(
+  row: Record<string, unknown> | null,
+  completion: Record<string, unknown> | null = null,
+): Record<string, unknown> | null {
+  if (!row) return null;
+  return completion ? { ...row, completion } : row;
+}
+
 /** Stable JSON for payload hashes (object keys sorted recursively). */
 export function canonicalJson(value: unknown): string {
   return JSON.stringify(sortValue(value));

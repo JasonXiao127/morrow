@@ -445,6 +445,20 @@ function assertAfterRevision(
 }
 
 /**
+ * Older agent writes wrapped the row in `{ task, completion }`. Unwrap so those
+ * rows stay undoable after the writers switched to flat snapshots.
+ */
+function unwrapTaskSnapshot(
+  row: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!row) return null;
+  const task = row["task"];
+  if (!isRecord(task)) return row;
+  const completion = row["completion"];
+  return isRecord(completion) ? { ...task, completion } : task;
+}
+
+/**
  * Restore one row from a before snapshot (delete/undo path). The row is
  * updated in place when it still exists, otherwise re-inserted. Identity and
  * clocks are never taken blindly: `rev` is bumped and `updated_at` is now.
@@ -624,8 +638,12 @@ export function undoActivity(
   const entityId = original.entity_id as string;
   const before = parseJsonLoose(original.before_json);
   const after = parseJsonLoose(original.after_json);
-  const beforeRow = isRecord(before) ? before : null;
-  const afterRow = isRecord(after) ? after : null;
+  let beforeRow = isRecord(before) ? before : null;
+  let afterRow = isRecord(after) ? after : null;
+  if (table === "tasks") {
+    beforeRow = unwrapTaskSnapshot(beforeRow);
+    afterRow = unwrapTaskSnapshot(afterRow);
+  }
   if (beforeRow === null && afterRow === null) {
     throw new ActivityError(
       400,
@@ -807,6 +825,21 @@ export function undoActivity(
         );
       }
       assertAfterRevision(current, afterRow);
+      // Restoring a task into a list that has since been deleted would produce
+      // a row nobody can see. Fail with a typed conflict instead.
+      const targetList = beforeRow["list_id"];
+      if (typeof targetList === "string" && targetList.length > 0) {
+        const liveList = db
+          .prepare("SELECT 1 AS ok FROM lists WHERE id = ? AND deleted_at IS NULL")
+          .get(targetList);
+        if (!liveList) {
+          throw new ActivityError(
+            409,
+            "undo_conflict",
+            "The task's list was deleted; restore the list before undoing this change.",
+          );
+        }
+      }
       const setCols = undoColumnsForSnapshot(
         table,
         beforeRow,

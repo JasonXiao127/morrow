@@ -171,3 +171,26 @@ describe("agent store schedule handling", () => {
     expect(skipped.after.remindAt).toBeNull();
   });
 });
+
+describe("sort key robustness", () => {
+  it("survives a malformed stored sort key", () => {
+    const database = seed();
+    const now = NOW;
+    // A client can send any `sortKey` string; a 15 character key would make
+    // sortKeyAfter throw and block every later create.
+    database.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, all_day,
+            recurrence_mode, clamp_policy, occurrence_seq, missed_count,
+            sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 'Bad key', 'open', 0, 0, 'schedule', 'skip', 0, 0,
+                 'V00000000000000', 1, ?, ?)`,
+      )
+      .run(newId(), USER_ID, LIST_ID, now, now);
+
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({ title: "Still creatable", listId: LIST_ID });
+    expect(created.id).toBeTruthy();
+  });
+});

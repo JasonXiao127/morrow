@@ -503,7 +503,14 @@ export class TaskStore {
       )
       .get(...access.args) as { k: string | null };
     if (!row?.k) return initialSortKey();
-    return sortKeyAfter(row.k);
+    try {
+      return sortKeyAfter(row.k);
+    } catch {
+      // A malformed key (client-supplied `sortKey`, a restored snapshot) must
+      // not break every later create. Fall back to a fresh midpoint; the
+      // affected rows keep their own order.
+      return initialSortKey();
+    }
   }
 
   createTask(input: TaskCreateInput): TaskView {

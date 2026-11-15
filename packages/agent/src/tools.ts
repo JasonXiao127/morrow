@@ -28,7 +28,7 @@ import {
 } from "./policy.js";
 import { createProposal } from "./proposals.js";
 import { TaskStore } from "./store.js";
-import { toTaskView, untrustedBlock } from "./util.js";
+import { activitySnapshot, toTaskView, untrustedBlock } from "./util.js";
 
 export const MCP_TOOL_NAMES = [
   "reminders_list",
@@ -290,13 +290,6 @@ function audit(
   });
 }
 
-function envelope(
-  task: Record<string, unknown> | null,
-  completion: Record<string, unknown> | null,
-): { task: Record<string, unknown> | null; completion: Record<string, unknown> | null } {
-  return { task, completion };
-}
-
 function emitWrite(
   ctx: McpToolContext,
   conversationId: string | null,
@@ -448,7 +441,7 @@ export async function callTool(
           entityType: "task",
           entityId: created.id,
           before: null,
-          after: envelope(row, null),
+          after: activitySnapshot(row, null),
           summary: `Created “${created.title}” via assistant`,
           batchId,
         });
@@ -488,8 +481,8 @@ export async function callTool(
           action: "task.update",
           entityType: "task",
           entityId: input.taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, null),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, null),
           summary: `Updated “${updated?.title ?? "task"}” via assistant`,
           batchId,
         });
@@ -530,8 +523,8 @@ export async function callTool(
           action: "task.complete",
           entityType: "task",
           entityId: input.taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, completed.completion),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, completed.completion),
           summary: `Completed “${completed.after.title}” via assistant`,
           batchId,
         });
@@ -572,8 +565,8 @@ export async function callTool(
           action: "task.snooze",
           entityType: "task",
           entityId: input.taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, null),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, null),
           summary: `Snoozed “${snoozed.after.title}” via assistant`,
           batchId,
         });
@@ -614,8 +607,8 @@ export async function callTool(
           action: "task.skip",
           entityType: "task",
           entityId: input.taskId,
-          before: envelope(beforeRow, null),
-          after: envelope(afterRow, skipped.completion),
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, skipped.completion),
           summary: `Skipped “${skipped.after.title}” via assistant`,
           batchId,
         });

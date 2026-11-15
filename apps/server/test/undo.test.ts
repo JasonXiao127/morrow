@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
+import { QuotaTracker, TaskStore, callTool, type McpToolContext } from "@morrow/agent";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 
@@ -399,7 +400,7 @@ describe("list delete undo", () => {
             recurrence_mode, clamp_policy, occurrence_seq, missed_count,
             sort_key, rev, created_at, updated_at)
          VALUES (?, ?, ?, 'Member-created task', 'open', 0, 0, 'schedule',
-                 'skip', 0, 0, 'V00000000000000', 1, ?, ?)`,
+                 'skip', 0, 0, 'V000000000000000', 1, ?, ?)`,
       )
       .run(memberTask, partnerId, listId, now, now);
 
@@ -474,5 +475,119 @@ describe("hard purge boundary", () => {
     expect(
       getDb().prepare("SELECT COUNT(*) AS n FROM tasks WHERE id = ?").get(id),
     ).toEqual({ n: 0 });
+  });
+});
+
+/**
+ * The assistant writes activity through `@morrow/agent`, which used to wrap the
+ * row in `{ task, completion }`. The server's undo could not read that shape:
+ * `task` was rejected as a non-undoable column, so `Cmd+Z` never worked on an
+ * assistant mutation. Both writers now emit flat rows, and the reader still
+ * accepts the legacy envelope.
+ */
+describe("assistant write undo", () => {
+  function agentContext(): McpToolContext {
+    return {
+      store: new TaskStore(getDb()),
+      quotas: new QuotaTracker(),
+      auth: { tokenId: "primary", scopes: ["read", "write", "propose"] },
+      sessionId: "opencode-session-cross",
+      actorId: "assistant",
+      now: new Date(),
+    };
+  }
+
+  async function seqFor(action: string, entityId: string): Promise<number> {
+    const row = getDb()
+      .prepare(
+        "SELECT seq FROM activity WHERE action = ? AND entity_id = ? ORDER BY seq DESC LIMIT 1",
+      )
+      .get(action, entityId) as { seq: number } | undefined;
+    expect(row).toBeTruthy();
+    return row!.seq;
+  }
+
+  it("undoes a task created through the MCP tool surface", async () => {
+    const created = await callTool(agentContext(), "reminders_create", {
+      title: "Created by the assistant",
+    });
+    expect(created.ok, JSON.stringify(created)).toBe(true);
+    const taskId = (created.data as { task: { id: string } }).task.id;
+
+    const res = await api("POST", `/api/activity/${await seqFor("task.create", taskId)}/undo`);
+    expect(res.statusCode).toBe(200);
+
+    const row = getDb()
+      .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+      .get(taskId) as { deleted_at: string | null };
+    expect(row.deleted_at).not.toBeNull();
+  });
+
+  it("undoes an update made through the MCP tool surface", async () => {
+    const ctx = agentContext();
+    const created = await callTool(ctx, "reminders_create", {
+      title: "Before the rename",
+    });
+    expect(created.ok, JSON.stringify(created)).toBe(true);
+    const task = (created.data as { task: { id: string; rev: number } }).task;
+
+    const updated = await callTool(ctx, "reminders_update", {
+      taskId: task.id,
+      patch: { title: "After the rename" },
+      baseRev: task.rev,
+    });
+    expect(updated.ok).toBe(true);
+
+    const res = await api("POST", `/api/activity/${await seqFor("task.update", task.id)}/undo`);
+    expect(res.statusCode).toBe(200);
+
+    const row = getDb()
+      .prepare("SELECT title FROM tasks WHERE id = ?")
+      .get(task.id) as { title: string };
+    expect(row.title).toBe("Before the rename");
+  });
+
+  it("still undoes a legacy { task, completion } envelope", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Legacy envelope" },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const before = getDb()
+      .prepare("SELECT * FROM tasks WHERE id = ?")
+      .get(id) as Record<string, unknown>;
+    getDb()
+      .prepare("UPDATE tasks SET title = ? WHERE id = ?")
+      .run("Renamed out of band", id);
+    const after = getDb()
+      .prepare("SELECT * FROM tasks WHERE id = ?")
+      .get(id) as Record<string, unknown>;
+
+    const now = new Date().toISOString();
+    const inserted = getDb()
+      .prepare(
+        `INSERT INTO activity
+           (batch_id, op_id, actor, actor_id, action, entity_type, entity_id,
+            before_json, after_json, summary, created_at)
+         VALUES (?, NULL, 'assistant', NULL, 'task.update', 'task', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        newId(),
+        id,
+        JSON.stringify({ task: before, completion: null }),
+        JSON.stringify({ task: after, completion: null }),
+        "Legacy wrapped update",
+        now,
+      );
+    const seq = Number(inserted.lastInsertRowid);
+
+    const res = await api("POST", `/api/activity/${seq}/undo`);
+    expect(res.statusCode).toBe(200);
+
+    const row = getDb()
+      .prepare("SELECT title FROM tasks WHERE id = ?")
+      .get(id) as { title: string };
+    expect(row.title).toBe("Legacy envelope");
   });
 });
