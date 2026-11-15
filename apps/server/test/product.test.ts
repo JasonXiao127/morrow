@@ -163,6 +163,34 @@ describe("tags and subtasks", () => {
     expect(removed.statusCode).toBe(200);
   });
 
+  it("rejects an attachment over the 10 MiB cap without buffering the backup limit", async () => {
+    const boundary = "----morrow-test-boundary-large";
+    const head = Buffer.from(
+      [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="file"; filename="large.bin"',
+        "Content-Type: application/octet-stream",
+        "",
+        "",
+      ].join("\r\n"),
+    );
+    const body = Buffer.alloc(11 * 1024 * 1024, 0x61);
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const rejected = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${taskId}/attachments`,
+      headers: {
+        cookie,
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+      },
+      payload: Buffer.concat([head, body, tail]),
+    });
+    expect(rejected.statusCode).toBe(413);
+    expect((rejected.json() as { code?: string }).code).toBe(
+      "attachment_too_large",
+    );
+  });
+
   it("adds, completes, and removes a subtask", async () => {
     const created = await api("POST", `/api/tasks/${taskId}/subtasks`, {
       payload: { title: "Draft outline" },

@@ -25,6 +25,14 @@ import {
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_TASK = 20;
 
+function isFileTooLarge(error: unknown): boolean {
+  const candidate = error as { code?: string; name?: string };
+  return (
+    candidate?.code === "FST_REQ_FILE_TOO_LARGE" ||
+    candidate?.name === "RequestFileTooLargeError"
+  );
+}
+
 export interface AttachmentRow {
   id: string;
   task_id: string;
@@ -214,32 +222,55 @@ export async function registerAttachmentRoutes(
             buffer: Buffer;
           }
         | null = null;
-      for await (const part of req.parts()) {
-        if (part.type !== "file") continue;
-        if (filePart) {
-          // Drain unexpected extra files rather than failing a partially
-          // uploaded request.
-          part.file.resume();
-          continue;
+      // Enforce the attachment cap before buffering: the global multipart
+      // limit is BACKUP_MAX_MB (up to 128 MiB), so without a per-request limit
+      // an attachment upload could sit in heap far beyond 10 MiB.
+      try {
+        for await (const part of req.parts({
+          limits: { fileSize: MAX_ATTACHMENT_BYTES },
+        })) {
+          if (part.type !== "file") continue;
+          if (filePart) {
+            // Drain unexpected extra files rather than failing a partially
+            // uploaded request.
+            part.file.resume();
+            continue;
+          }
+          let buffer: Buffer;
+          try {
+            buffer = await part.toBuffer();
+          } catch (error) {
+            if (isFileTooLarge(error)) {
+              return sendProblem(req, reply, 413, "Payload Too Large", {
+                detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
+                code: "attachment_too_large",
+              });
+            }
+            throw error;
+          }
+          if (
+            part.file.truncated ||
+            buffer.byteLength > MAX_ATTACHMENT_BYTES
+          ) {
+            return sendProblem(req, reply, 413, "Payload Too Large", {
+              detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
+              code: "attachment_too_large",
+            });
+          }
+          filePart = {
+            filename: safeFilename(part.filename ?? "attachment"),
+            mimeType: (part.mimetype || "application/octet-stream").slice(0, 200),
+            buffer,
+          };
         }
-        if (part.file.truncated) {
+      } catch (error) {
+        if (isFileTooLarge(error)) {
           return sendProblem(req, reply, 413, "Payload Too Large", {
             detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
             code: "attachment_too_large",
           });
         }
-        const buffer = await part.toBuffer();
-        if (buffer.byteLength > MAX_ATTACHMENT_BYTES) {
-          return sendProblem(req, reply, 413, "Payload Too Large", {
-            detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
-            code: "attachment_too_large",
-          });
-        }
-        filePart = {
-          filename: safeFilename(part.filename ?? "attachment"),
-          mimeType: (part.mimetype || "application/octet-stream").slice(0, 200),
-          buffer,
-        };
+        throw error;
       }
       if (!filePart) {
         return badRequest(req, reply, "No file was uploaded.", "missing_file");
