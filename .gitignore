@@ -35,3 +35,6 @@ secrets/
 # Local repomix dumps (/dump output)
 morrow-refactor-dump.md
 repomix-output.*
+
+dump-parts/
+morrow-refactor-dump.zip
