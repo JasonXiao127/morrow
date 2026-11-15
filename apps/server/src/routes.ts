@@ -63,6 +63,10 @@ import {
   RestoreError,
 } from "./restore.js";
 import {
+  protectedSettingKey,
+  validateSettingValue,
+} from "./settingsGuards.js";
+import {
   etagForRev,
   isValidTimeZone,
   loginRequestSchema,
@@ -1423,25 +1427,29 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         code: "invalid_settings",
       });
     }
-    // MCP-adjacent keys (mcp.tokens.v1, mcp.enabled, …) gate server-side
-    // privileged channels: touching them needs a fresh step-up, exactly like
-    // the dedicated /api/mcp admin routes. Plain preference keys stay
-    // auth-only so every theme toggle does not cost a password prompt.
-    const touchesMcp = Object.keys(body).some(
-      (key) => key === "mcp" || key.startsWith("mcp."),
-    );
-    if (touchesMcp && !isStepUpFresh(auth.session)) {
-      return forbidden(
-        req,
-        reply,
-        "step_up_required",
-        "Confirm your password first.",
-      );
-    }
+    // Assistant and MCP configuration are never writable here: they have
+    // dedicated, step-up-protected routes with their own validation. The key
+    // loop below rejects them by name, so there is no step-up path to keep.
     for (const [key, value] of Object.entries(body)) {
       if (key.length === 0 || key.length > 128) {
         return sendProblem(req, reply, 400, "Bad Request", {
           detail: `Invalid settings key: ${key.slice(0, 32)}.`,
+          code: "invalid_settings",
+        });
+      }
+      const protectedKey = protectedSettingKey(key);
+      if (protectedKey) {
+        return sendProblem(req, reply, 403, "Forbidden", {
+          detail: protectedKey.endpoint
+            ? `${protectedKey.reason} Use ${protectedKey.endpoint}.`
+            : protectedKey.reason,
+          code: "protected_setting",
+        });
+      }
+      const invalid = validateSettingValue(key, value);
+      if (invalid) {
+        return sendProblem(req, reply, 400, "Bad Request", {
+          detail: invalid,
           code: "invalid_settings",
         });
       }

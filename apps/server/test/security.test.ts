@@ -975,7 +975,7 @@ describe("SSE connection caps", () => {
 // ---------------------------------------------------------------------------
 
 describe("step-up gates", () => {
-  it("requires step-up for PATCH /api/settings touching mcp.* keys only", async () => {
+  it("rejects mcp.* keys from PATCH /api/settings and points at /api/mcp", async () => {
     const { app } = await freshApp();
     const cookie = await setupAndLogin(app);
 
@@ -986,7 +986,8 @@ describe("step-up gates", () => {
       payload: { "mcp.enabled": true },
     });
     expect(denied.statusCode).toBe(403);
-    expect(denied.json().code).toBe("step_up_required");
+    expect(denied.json().code).toBe("protected_setting");
+    expect(denied.json().detail).toContain("/api/mcp");
 
     // Plain preference keys stay auth-only (no password prompt per toggle).
     const plain = await app.inject({
@@ -997,14 +998,84 @@ describe("step-up gates", () => {
     });
     expect(plain.statusCode).toBe(200);
 
+    // A fresh step-up does not make the generic writer the right endpoint.
     await stepUp(app, cookie);
-    const allowed = await app.inject({
+    const stillDenied = await app.inject({
       method: "PATCH",
       url: "/api/settings",
       headers: { cookie },
       payload: { "mcp.enabled": true },
     });
-    expect(allowed.statusCode).toBe(200);
+    expect(stillDenied.statusCode).toBe(403);
+    expect(stillDenied.json().code).toBe("protected_setting");
+  });
+
+  it("rejects assistant and internal state keys from PATCH /api/settings", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+
+    for (const [payload, code] of [
+      [{ "ai.enabled": true }, "protected_setting"],
+      [{ "ai.model": "anything/model" }, "protected_setting"],
+      [{ "workspace.epoch": "x" }, "protected_setting"],
+      [{ "caldav.syncEpoch": 1 }, "protected_setting"],
+      [{ "digest.lastMorning": "2026-01-01" }, "protected_setting"],
+      [{ push_resubscribe_required: true }, "protected_setting"],
+    ] as const) {
+      const res = await app.inject({
+        method: "PATCH",
+        url: "/api/settings",
+        headers: { cookie },
+        payload,
+      });
+      expect(res.statusCode, JSON.stringify(payload)).toBe(403);
+      expect(res.json().code).toBe(code);
+    }
+  });
+
+  it("validates the preference payloads the Settings UI actually sends", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+
+    const good = await app.inject({
+      method: "PATCH",
+      url: "/api/settings",
+      headers: { cookie },
+      payload: {
+        timezone: "Europe/Berlin",
+        quietHours: { enabled: true, start: "22:00:00", end: "07:00:00" },
+        digest: {
+          morning: { enabled: true, time: "08:00" },
+          weekly: { enabled: true, day: 1, time: "08:00" },
+        },
+        ntfy: { enabled: false, url: "", topic: "", priority: 3 },
+      },
+    });
+    expect(good.statusCode).toBe(200);
+
+    const badZone = await app.inject({
+      method: "PATCH",
+      url: "/api/settings",
+      headers: { cookie },
+      payload: { timezone: "Mars/Olympus" },
+    });
+    expect(badZone.statusCode).toBe(400);
+
+    const badQuiet = await app.inject({
+      method: "PATCH",
+      url: "/api/settings",
+      headers: { cookie },
+      payload: { quietHours: { enabled: true, start: "10pm", end: "7am" } },
+    });
+    expect(badQuiet.statusCode).toBe(400);
+
+    const badNtfy = await app.inject({
+      method: "PATCH",
+      url: "/api/settings",
+      headers: { cookie },
+      payload: { ntfy: { enabled: true, url: "http://ntfy.example.com", topic: "t" } },
+    });
+    expect(badNtfy.statusCode).toBe(400);
   });
 
   it("requires step-up for POST /api/assistant/settings", async () => {
