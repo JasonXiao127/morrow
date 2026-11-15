@@ -59,13 +59,13 @@ import {
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL, canAccessList } from "./access.js";
 import { requireAuth } from "./authz.js";
-import { cancelPendingDeliveriesForTask } from "./deliveries.js";
 import {
   badRequest,
   conflict,
   notFound,
   sendProblem,
 } from "./errors.js";
+import { taskMutationService } from "./taskWrites.js";
 import {
   checkIfMatch,
   idempotencyKey,
@@ -74,7 +74,6 @@ import {
   replayOrConflict,
   sendCurrentProblem,
   storeOperationTx,
-  writeActivityTx,
   type ConflictCurrent,
 } from "./httpSupport.js";
 
@@ -148,25 +147,6 @@ function conflictCurrent(t: TaskRow): ConflictCurrent {
   };
 }
 
-/**
- * M2 owns enqueue; a state change cancels what is still pending/retrying so a
- * completed/snoozed/skipped/deleted task cannot fire a stale reminder.
- * Returns the number of rows removed for the activity summary.
- */
-function cancelPendingDeliveriesTx(taskId: string): number {
-  try {
-    const info = getDb()
-      .prepare(
-        `DELETE FROM deliveries
-          WHERE task_id = ? AND status IN ('pending', 'retry')`,
-      )
-      .run(taskId);
-    return Number(info.changes);
-  } catch {
-    // Deliveries lifecycle is M2; cancellation is best-effort here.
-    return 0;
-  }
-}
 
 function gone(req: FastifyRequest, reply: FastifyReply, what: string) {
   return sendProblem(req, reply, 410, "Gone", {
@@ -831,58 +811,34 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       if (problem) return badRequest(req, reply, problem, "invalid_recurrence");
     }
 
-    const batchId = newId();
-    const tx = getDb().transaction(() => {
-      getDb()
-        .prepare(
-          `INSERT INTO tasks (${TASK_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          candidate.id, candidate.user_id, candidate.list_id, candidate.title,
-          candidate.notes, candidate.ical_uid, candidate.caldav_href,
-          candidate.status, candidate.priority, candidate.due_at,
-          candidate.due_date, candidate.all_day, candidate.timezone,
-          candidate.remind_at, candidate.reminder_time_local,
-          candidate.remind_offset_minutes, candidate.snoozed_until,
-          candidate.dtstart_local, candidate.next_occurrence_at,
-          candidate.next_occurrence_local, candidate.occurrence_seq,
-          candidate.rrule, candidate.recurrence_until_utc,
-          candidate.recurrence_until_date, candidate.recurrence_count,
-          candidate.wkst, candidate.recurrence_mode, candidate.clamp_policy,
-          candidate.series_ended_at, candidate.missed_count,
-          candidate.completed_at, candidate.sort_key, candidate.created_by,
-          candidate.updated_by, candidate.rev, candidate.created_at,
-          candidate.updated_at, candidate.deleted_at,
-        );
-      writeActivityTx({
-        batchId,
-        opId: key,
-        actorId: auth.user.id,
-        action: "task.create",
-        entityType: "task",
-        entityId: id,
+    try {
+      const written = taskMutationService.persistTask({
+        mode: "create",
         before: null,
         after: candidate,
+        actor: "user",
+        actorId: auth.user.id,
+        action: "task.create",
+        eventType: "task.create",
         summary: `created task "${candidate.title}"`,
+        opId: key,
+        txWork: () => {
+          const storeIds = new Set<string>();
+          if (opId) storeIds.add(opId);
+          if (data.id) storeIds.add(`task:create:${auth.user.id}:${data.id}`);
+          for (const storeId of storeIds) {
+            storeOperationTx({
+              opId: storeId,
+              kind: "task-create",
+              entityId: id,
+              baseRev: null,
+              payloadHash,
+              result: candidate,
+            });
+          }
+        },
       });
-      const storeIds = new Set<string>();
-      if (opId) storeIds.add(opId);
-      if (data.id) storeIds.add(`task:create:${auth.user.id}:${data.id}`);
-      for (const storeId of storeIds) {
-        storeOperationTx({
-          opId: storeId,
-          kind: "task-create",
-          entityId: id,
-          baseRev: null,
-          payloadHash,
-          result: candidate,
-        });
-      }
-    });
-    try {
-      tx();
+      if (written.event) publishAfterCommit(written.event);
     } catch (err) {
       if (
         err instanceof Error &&
@@ -896,7 +852,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       }
       throw err;
     }
-    publishAfterCommit({ type: "task.create", entityKind: "task", entityId: id, rev: 1 });
     return reply.code(201).header("ETag", etagForRev(1)).send(candidate);
   });
 
@@ -1223,118 +1178,99 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       completedAt = patch.completedAt;
     }
 
-    const batchId = newId();
-    const tx = getDb().transaction(() => {
-      getDb()
-        .prepare(
-          `UPDATE tasks SET
-             title = ?, notes = ?, status = ?, priority = ?, list_id = ?,
-             due_at = ?, due_date = ?, all_day = ?, timezone = ?,
-             remind_at = ?, reminder_time_local = ?, remind_offset_minutes = ?,
-             snoozed_until = ?, dtstart_local = ?,
-             next_occurrence_at = ?, next_occurrence_local = ?,
-             occurrence_seq = ?, rrule = ?, recurrence_until_utc = ?,
-             recurrence_until_date = ?, recurrence_count = ?, wkst = ?,
-             recurrence_mode = ?, clamp_policy = ?, series_ended_at = ?,
-             missed_count = ?, completed_at = ?, sort_key = ?,
-             updated_by = 'user', rev = rev + 1, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          patch.title ?? existing.title,
-          patch.notes !== undefined ? patch.notes : existing.notes,
-          nextStatus,
-          patch.priority ?? existing.priority,
-          targetListId !== undefined ? targetListId : existing.list_id,
-          patch.dueAt !== undefined ? patch.dueAt : existing.due_at,
-          patch.dueDate !== undefined ? patch.dueDate : existing.due_date,
-          merged.all_day ? 1 : 0,
-          patch.timezone !== undefined ? patch.timezone : existing.timezone,
-          finalRemindAt,
-          patch.reminderTimeLocal !== undefined
-            ? patch.reminderTimeLocal
-            : existing.reminder_time_local,
-          patch.remindOffsetMinutes !== undefined
-            ? patch.remindOffsetMinutes
-            : existing.remind_offset_minutes,
-          patch.snoozedUntil !== undefined ? patch.snoozedUntil : existing.snoozed_until,
-          merged.dtstart_local,
-          finalNextAt,
-          finalNextLocal,
-          patch.occurrenceSeq ?? finalSeq,
-          merged.rrule,
-          merged.recurrence_until_utc,
-          merged.recurrence_until_date,
-          merged.recurrence_count,
-          patch.wkst !== undefined ? patch.wkst : existing.wkst,
-          patch.recurrenceMode ?? existing.recurrence_mode,
-          patch.clampPolicy ?? existing.clamp_policy,
-          patch.seriesEndedAt !== undefined
-            ? patch.seriesEndedAt
-            : existing.series_ended_at,
-          patch.missedCount ?? existing.missed_count,
-          completedAt,
-          patch.sortKey ?? existing.sort_key,
-          now,
-          id,
-        );
-      // A list move can revoke access for old members (shared -> private or
-      // private -> a different share). Drop their queued reminders before the
-      // next tick; current members' rows are preserved.
-      if (listChanged) {
-        cancelPendingDeliveriesForTask(getDb(), id, new Date(now));
-      }
-      // PATCH straight to done/cancelled keeps the ledger honest.
-      let cancelled = 0;
-      if (rescheduled) {
-        // Never leave a stale reminder at the old time; the fresh instant
-        // enqueues on the next scheduler tick.
-        cancelled += cancelPendingDeliveriesTx(id);
-      }
-      if (statusChanged && (nextStatus === "done" || nextStatus === "cancelled")) {
-        const occKey = defaultOccurrenceKey(existing, userTz);
-        try {
-          getDb()
-            .prepare(
-              `INSERT INTO task_completions
-                 (id, task_id, occurrence_key, status, completed_at, source, rev, created_at, deleted_at)
-               VALUES (?, ?, ?, ?, ?, 'user', 1, ?, NULL)`,
-            )
-            .run(newId(), id, occKey, nextStatus === "done" ? "completed" : "skipped", now, now);
-        } catch {
-          // Completion row already present (unique key): ledger is intact.
-        }
-        cancelled += cancelPendingDeliveriesTx(id);
-      }
-      const after = getTask(auth.user.id, id) as TaskRow;
-      writeActivityTx({
-        batchId,
-        opId: key,
-        actorId: auth.user.id,
-        action: "task.update",
-        entityType: "task",
-        entityId: id,
-        before: existing,
-        after,
-        summary:
-          `updated task "${after.title}"` +
-          (cancelled > 0 ? ` (cancelled ${cancelled} pending deliveries)` : ""),
-      });
-      if (opId && payloadHash) {
-        storeOperationTx({
-          opId,
-          kind: "task-patch",
-          entityId: id,
-          baseRev: existing.rev,
-          payloadHash,
-          result: after,
-        });
-      }
+    const after: TaskRow = {
+      ...existing,
+      title: patch.title ?? existing.title,
+      notes: patch.notes !== undefined ? patch.notes : existing.notes,
+      status: nextStatus,
+      priority: patch.priority ?? existing.priority,
+      list_id:
+        targetListId !== undefined ? targetListId : existing.list_id,
+      due_at: patch.dueAt !== undefined ? patch.dueAt : existing.due_at,
+      due_date:
+        patch.dueDate !== undefined ? patch.dueDate : existing.due_date,
+      all_day: merged.all_day ? 1 : 0,
+      timezone:
+        patch.timezone !== undefined ? patch.timezone : existing.timezone,
+      remind_at: finalRemindAt,
+      reminder_time_local:
+        patch.reminderTimeLocal !== undefined
+          ? patch.reminderTimeLocal
+          : existing.reminder_time_local,
+      remind_offset_minutes:
+        patch.remindOffsetMinutes !== undefined
+          ? patch.remindOffsetMinutes
+          : existing.remind_offset_minutes,
+      snoozed_until:
+        patch.snoozedUntil !== undefined
+          ? patch.snoozedUntil
+          : existing.snoozed_until,
+      dtstart_local: merged.dtstart_local,
+      next_occurrence_at: finalNextAt,
+      next_occurrence_local: finalNextLocal,
+      occurrence_seq: patch.occurrenceSeq ?? finalSeq,
+      rrule: merged.rrule,
+      recurrence_until_utc: merged.recurrence_until_utc,
+      recurrence_until_date: merged.recurrence_until_date,
+      recurrence_count: merged.recurrence_count,
+      wkst: patch.wkst !== undefined ? patch.wkst : existing.wkst,
+      recurrence_mode: patch.recurrenceMode ?? existing.recurrence_mode,
+      clamp_policy: patch.clampPolicy ?? existing.clamp_policy,
+      series_ended_at:
+        patch.seriesEndedAt !== undefined
+          ? patch.seriesEndedAt
+          : existing.series_ended_at,
+      missed_count: patch.missedCount ?? existing.missed_count,
+      completed_at: completedAt,
+      sort_key: patch.sortKey ?? existing.sort_key,
+      updated_by: "user",
+      rev: existing.rev + 1,
+      updated_at: now,
+    };
+    const written = taskMutationService.persistTask({
+      mode: "update",
+      before: existing,
+      after,
+      actor: "user",
+      actorId: auth.user.id,
+      action: "task.update",
+      eventType: "task.update",
+      summary: `updated task "${after.title}"`,
+      deliveryPolicy:
+        rescheduled ||
+        (statusChanged && (nextStatus === "done" || nextStatus === "cancelled"))
+          ? "all"
+          : listChanged
+            ? "lost-access"
+            : "none",
+      completion:
+        statusChanged && (nextStatus === "done" || nextStatus === "cancelled")
+          ? {
+              key: defaultOccurrenceKey(existing, userTz),
+              status: nextStatus === "done" ? "completed" : "skipped",
+              at: now,
+              source: "user",
+            }
+          : null,
+      opId: key,
+      txWork:
+        opId && payloadHash
+          ? () => {
+              storeOperationTx({
+                opId,
+                kind: "task-patch",
+                entityId: id,
+                baseRev: existing.rev,
+                payloadHash,
+                result: after,
+              });
+            }
+          : undefined,
     });
-    tx();
-    const after = getTask(auth.user.id, id) as TaskRow;
-    publishAfterCommit({ type: "task.update", entityKind: "task", entityId: id, rev: after.rev });
-    return reply.header("ETag", etagForRev(after.rev)).send(after);
+    if (written.event) publishAfterCommit(written.event);
+    return reply
+      .header("ETag", etagForRev(written.after.rev))
+      .send(written.after);
   });
 
   // ---- DELETE /api/tasks/:id ----------------------------------------------------------
@@ -1348,37 +1284,28 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const now = nowIso();
-    const batchId = newId();
-    const tx = getDb().transaction(() => {
-      getDb()
-        .prepare(
-          `UPDATE tasks
-              SET deleted_at = ?, updated_by = 'user', rev = rev + 1, updated_at = ?
-            WHERE id = ?`,
-        )
-        .run(now, now, id);
-      const cancelled = cancelPendingDeliveriesTx(id);
-      const after = getTask(auth.user.id, id) as TaskRow;
-      writeActivityTx({
-        batchId,
-        opId: null,
-        actorId: auth.user.id,
-        action: "task.delete",
-        entityType: "task",
-        entityId: id,
-        before: existing,
-        after,
-        summary:
-          `deleted task "${existing.title}"` +
-          (cancelled > 0 ? ` (cancelled ${cancelled} pending deliveries)` : ""),
-      });
+    const afterRow: TaskRow = {
+      ...existing,
+      deleted_at: now,
+      updated_at: now,
+      updated_by: "user",
+      rev: existing.rev + 1,
+    };
+    const written = taskMutationService.persistTask({
+      mode: "delete",
+      before: existing,
+      after: afterRow,
+      actor: "user",
+      actorId: auth.user.id,
+      action: "task.delete",
+      eventType: "task.delete",
+      summary: `deleted task "${existing.title}"`,
+      deliveryPolicy: "all",
     });
-    tx();
-    const after = getTask(auth.user.id, id) as TaskRow;
-    publishAfterCommit({ type: "task.delete", entityKind: "task", entityId: id, rev: after.rev });
+    if (written.event) publishAfterCommit(written.event);
     return reply
-      .header("ETag", etagForRev(after.rev))
-      .send({ ok: true, id, rev: after.rev });
+      .header("ETag", etagForRev(written.after.rev))
+      .send({ ok: true, id, rev: written.after.rev });
   });
 
   // ---- POST /api/tasks/:id/complete -------------------------------------------------------
@@ -1465,81 +1392,70 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       created_at: now,
       deleted_at: null,
     };
-    const tx = getDb().transaction(() => {
-      getDb()
-        .prepare(
-          `INSERT INTO task_completions
-             (id, task_id, occurrence_key, status, completed_at, source, rev, created_at, deleted_at)
-           VALUES (?, ?, ?, 'completed', ?, ?, 1, ?, NULL)`,
-        )
-        .run(completionId, id, occurrenceKey, completedAtIso, source, now);
-      if (advanced && !advanced.ended) {
-        getDb()
-          .prepare(
-            `UPDATE tasks SET
-               next_occurrence_at = ?, next_occurrence_local = ?,
-               occurrence_seq = ?, completed_at = ?, remind_at = ?,
-               snoozed_until = NULL,
-               updated_by = 'user', rev = rev + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            advanced.nextAt, advanced.nextLocal, advanced.seq,
-            completedAtIso, advanced.remindAt, now, id,
-          );
-      } else {
-        getDb()
-          .prepare(
-            `UPDATE tasks SET
-               status = 'done', completed_at = ?,
-               ${advanced?.ended ? "series_ended_at = ?," : ""}
-               next_occurrence_at = NULL, next_occurrence_local = NULL,
-               remind_at = NULL,
-               snoozed_until = NULL,
-               updated_by = 'user', rev = rev + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            ...(advanced?.ended ? [completedAtIso, now] : [completedAtIso]),
-            now,
-            id,
-          );
-      }
-      const cancelled = cancelPendingDeliveriesTx(id);
-      const after = getTask(auth.user.id, id) as TaskRow;
-      writeActivityTx({
-        batchId,
-        opId: key,
-        actorId: auth.user.id,
-        action: "task.complete",
-        entityType: "task",
-        entityId: id,
-        before: existing,
-        after: { ...after, completion: completionRow },
-        summary:
-          `completed "${existing.title}" @ ${occurrenceKey}` +
-          (cancelled > 0 ? ` (cancelled ${cancelled} pending deliveries)` : ""),
-      });
-      if (opId && payloadHash) {
-        storeOperationTx({
-          opId,
-          kind: "task-complete",
-          entityId: id,
-          baseRev: existing.rev,
-          payloadHash,
-          result: after,
-        });
-      }
+    const after: TaskRow =
+      advanced && !advanced.ended
+        ? {
+            ...existing,
+            next_occurrence_at: advanced.nextAt,
+            next_occurrence_local: advanced.nextLocal,
+            occurrence_seq: advanced.seq,
+            completed_at: completedAtIso,
+            remind_at: advanced.remindAt,
+            snoozed_until: null,
+            updated_by: "user",
+            rev: existing.rev + 1,
+            updated_at: now,
+          }
+        : {
+            ...existing,
+            status: "done",
+            completed_at: completedAtIso,
+            series_ended_at: advanced?.ended ? now : existing.series_ended_at,
+            next_occurrence_at: null,
+            next_occurrence_local: null,
+            remind_at: null,
+            snoozed_until: null,
+            updated_by: "user",
+            rev: existing.rev + 1,
+            updated_at: now,
+          };
+    const written = taskMutationService.persistTask({
+      mode: "update",
+      before: existing,
+      after,
+      activityAfter: { ...after, completion: completionRow },
+      actor: "user",
+      actorId: auth.user.id,
+      action: "task.complete",
+      eventType: "task.complete",
+      summary: `completed "${existing.title}" @ ${occurrenceKey}`,
+      deliveryPolicy: "all",
+      completion: {
+        id: completionRow.id,
+        key: occurrenceKey,
+        status: "completed",
+        at: completedAtIso,
+        source,
+      },
+      opId: key,
+      txWork:
+        opId && payloadHash
+          ? () => {
+              storeOperationTx({
+                opId,
+                kind: "task-complete",
+                entityId: id,
+                baseRev: existing.rev,
+                payloadHash,
+                result: after,
+              });
+            }
+          : undefined,
     });
-    tx();
-    const after = getTask(auth.user.id, id) as TaskRow;
-    publishAfterCommit({
-      type: "task.complete",
-      entityKind: "task",
-      entityId: id,
-      rev: after.rev,
-    });
-    return reply.header("ETag", etagForRev(after.rev)).send(after);
+    if (written.event) publishAfterCommit(written.event);
+    return reply
+      .header("ETag", etagForRev(written.after.rev))
+      .send(written.after);
   });
 
   // ---- POST /api/tasks/:id/snooze ----------------------------------------------------------
@@ -1584,45 +1500,42 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const now = nowIso();
-    const batchId = newId();
-    const tx = getDb().transaction(() => {
-      getDb()
-        .prepare(
-          `UPDATE tasks SET
-             snoozed_until = ?, updated_by = 'user', rev = rev + 1, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(until, now, id);
-      const cancelled = cancelPendingDeliveriesTx(id);
-      const after = getTask(auth.user.id, id) as TaskRow;
-      writeActivityTx({
-        batchId,
-        opId: key,
-        actorId: auth.user.id,
-        action: "task.snooze",
-        entityType: "task",
-        entityId: id,
-        before: existing,
-        after,
-        summary:
-          `snoozed "${existing.title}" until ${until}` +
-          (cancelled > 0 ? ` (cancelled ${cancelled} pending deliveries)` : ""),
-      });
-      if (opId && payloadHash) {
-        storeOperationTx({
-          opId,
-          kind: "task-snooze",
-          entityId: id,
-          baseRev: existing.rev,
-          payloadHash,
-          result: after,
-        });
-      }
+    const after: TaskRow = {
+      ...existing,
+      snoozed_until: until,
+      updated_by: "user",
+      rev: existing.rev + 1,
+      updated_at: now,
+    };
+    const written = taskMutationService.persistTask({
+      mode: "update",
+      before: existing,
+      after,
+      actor: "user",
+      actorId: auth.user.id,
+      action: "task.snooze",
+      eventType: "task.snooze",
+      summary: `snoozed "${existing.title}" until ${until}`,
+      deliveryPolicy: "all",
+      opId: key,
+      txWork:
+        opId && payloadHash
+          ? () => {
+              storeOperationTx({
+                opId,
+                kind: "task-snooze",
+                entityId: id,
+                baseRev: existing.rev,
+                payloadHash,
+                result: after,
+              });
+            }
+          : undefined,
     });
-    tx();
-    const after = getTask(auth.user.id, id) as TaskRow;
-    publishAfterCommit({ type: "task.snooze", entityKind: "task", entityId: id, rev: after.rev });
-    return reply.header("ETag", etagForRev(after.rev)).send(after);
+    if (written.event) publishAfterCommit(written.event);
+    return reply
+      .header("ETag", etagForRev(written.after.rev))
+      .send(written.after);
   });
 
   // ---- POST /api/tasks/:id/skip ---------------------------------------------------------------
@@ -1670,7 +1583,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const now = nowIso();
-    const batchId = newId();
     const advanced = advanceSeries(existing, userTz, occurrenceKey, now);
     const completionId = newId();
     const completionRow = {
@@ -1684,75 +1596,78 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       created_at: now,
       deleted_at: null,
     };
-    const tx = getDb().transaction(() => {
-      getDb()
-        .prepare(
-          `INSERT INTO task_completions
-             (id, task_id, occurrence_key, status, completed_at, source, rev, created_at, deleted_at)
-           VALUES (?, ?, ?, 'skipped', ?, 'user', 1, ?, NULL)`,
-        )
-        .run(completionId, id, occurrenceKey, now, now);
-      if (advanced && !advanced.ended) {
-        getDb()
-          .prepare(
-            `UPDATE tasks SET
-               next_occurrence_at = ?, next_occurrence_local = ?,
-               occurrence_seq = ?, remind_at = ?, snoozed_until = NULL,
-               updated_by = 'user', rev = rev + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(advanced.nextAt, advanced.nextLocal, advanced.seq, advanced.remindAt, now, id);
-      } else if (advanced?.ended) {
-        getDb()
-          .prepare(
-            `UPDATE tasks SET
-               status = 'done', completed_at = ?, series_ended_at = ?,
-               next_occurrence_at = NULL, next_occurrence_local = NULL,
-               remind_at = NULL, snoozed_until = NULL,
-               updated_by = 'user', rev = rev + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(now, now, now, id);
-      } else {
-        // One-shot skip: the task is not coming back, but it was not done.
-        getDb()
-          .prepare(
-            `UPDATE tasks SET
-               status = 'cancelled', remind_at = NULL, snoozed_until = NULL,
-               updated_by = 'user', rev = rev + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(now, id);
-      }
-      const cancelled = cancelPendingDeliveriesTx(id);
-      const after = getTask(auth.user.id, id) as TaskRow;
-      writeActivityTx({
-        batchId,
-        opId: key,
-        actorId: auth.user.id,
-        action: "task.skip",
-        entityType: "task",
-        entityId: id,
-        before: existing,
-        after: { ...after, completion: completionRow },
-        summary:
-          `skipped "${existing.title}" @ ${occurrenceKey}` +
-          (cancelled > 0 ? ` (cancelled ${cancelled} pending deliveries)` : ""),
-      });
-      if (opId && payloadHash) {
-        storeOperationTx({
-          opId,
-          kind: "task-skip",
-          entityId: id,
-          baseRev: existing.rev,
-          payloadHash,
-          result: after,
-        });
-      }
+    const after: TaskRow =
+      advanced && !advanced.ended
+        ? {
+            ...existing,
+            next_occurrence_at: advanced.nextAt,
+            next_occurrence_local: advanced.nextLocal,
+            occurrence_seq: advanced.seq,
+            remind_at: advanced.remindAt,
+            snoozed_until: null,
+            updated_by: "user",
+            rev: existing.rev + 1,
+            updated_at: now,
+          }
+        : advanced?.ended
+          ? {
+              ...existing,
+              status: "done",
+              completed_at: now,
+              series_ended_at: now,
+              next_occurrence_at: null,
+              next_occurrence_local: null,
+              remind_at: null,
+              snoozed_until: null,
+              updated_by: "user",
+              rev: existing.rev + 1,
+              updated_at: now,
+            }
+          : {
+              ...existing,
+              status: "cancelled",
+              remind_at: null,
+              snoozed_until: null,
+              updated_by: "user",
+              rev: existing.rev + 1,
+              updated_at: now,
+            };
+    const written = taskMutationService.persistTask({
+      mode: "update",
+      before: existing,
+      after,
+      activityAfter: { ...after, completion: completionRow },
+      actor: "user",
+      actorId: auth.user.id,
+      action: "task.skip",
+      eventType: "task.skip",
+      summary: `skipped "${existing.title}" @ ${occurrenceKey}`,
+      deliveryPolicy: "all",
+      completion: {
+        id: completionId,
+        key: occurrenceKey,
+        status: "skipped",
+        at: now,
+        source: "user",
+      },
+      opId: key,
+      txWork:
+        opId && payloadHash
+          ? () => {
+              storeOperationTx({
+                opId,
+                kind: "task-skip",
+                entityId: id,
+                baseRev: existing.rev,
+                payloadHash,
+                result: after,
+              });
+            }
+          : undefined,
     });
-    tx();
-    const after = getTask(auth.user.id, id) as TaskRow;
-    publishAfterCommit({ type: "task.skip", entityKind: "task", entityId: id, rev: after.rev });
-    return reply.header("ETag", etagForRev(after.rev)).send(after);
+    if (written.event) publishAfterCommit(written.event);
+    return reply
+      .header("ETag", etagForRev(written.after.rev))
+      .send(written.after);
   });
 }
