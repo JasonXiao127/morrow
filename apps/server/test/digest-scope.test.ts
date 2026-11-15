@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "@morrow/db";
-import { maybeSendDigests } from "../src/digests.js";
+import { maybeSendDigests, taskSummary } from "../src/digests.js";
 
 const OWNER_ID = "01900000-0000-7000-8000-000000000101";
 const MEMBER_ID = "01900000-0000-7000-8000-000000000102";
@@ -91,6 +91,41 @@ describe("digest account scoping", () => {
       expect(body).toContain("Owner digest task");
       expect(body).not.toContain("Member private digest task");
       expect(body).toContain("1 due today");
+    } finally {
+      database.close();
+    }
+  });
+});
+
+
+describe("digest week boundary", () => {
+  it("starts the week at local midnight in the owner's timezone", () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      addUser(database, OWNER_ID, "owner", "owner");
+      database.sqlite
+        .prepare("UPDATE users SET timezone = 'America/New_York' WHERE id = ?")
+        .run(OWNER_ID);
+      addTask(database, "task-week", OWNER_ID, "Week task");
+      const insert = database.sqlite.prepare(
+        `INSERT INTO task_completions
+           (id, task_id, occurrence_key, status, completed_at, source, rev, created_at)
+         VALUES (?, 'task-week', ?, 'completed', ?, 'user', 1, ?)`,
+      );
+      // Saturday 23:00 EST (Sunday 04:00Z) is before this week; Sunday 01:00
+      // EST (06:00Z) is inside it. The old UTC-midnight calculation counted
+      // both.
+      insert.run("c-before", "2026-11-07", "2026-11-08T04:00:00.000Z", "2026-11-08T04:00:00.000Z");
+      insert.run("c-inside", "2026-11-08", "2026-11-08T06:00:00.000Z", "2026-11-08T06:00:00.000Z");
+
+      const summary = taskSummary(
+        database.sqlite,
+        new Date("2026-11-08T09:00:00.000Z"),
+        "America/New_York",
+        OWNER_ID,
+      );
+      expect(summary.completedWeek).toBe(1);
+      expect(summary.missedWeek).toBe(0);
     } finally {
       database.close();
     }

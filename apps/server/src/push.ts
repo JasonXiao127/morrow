@@ -26,9 +26,16 @@
  */
 import crypto from "node:crypto";
 import { type BetterDb } from "@morrow/db";
-import { newId, toUtcIso } from "@morrow/shared";
+import {
+  endOfWallDateExclusive,
+  isValidTimeZone,
+  newId,
+  toUtcIso,
+  wallDateInZone,
+} from "@morrow/shared";
 import * as webpush from "web-push";
 import { readNtfyConfig, sendNtfy } from "./ntfy.js";
+import { TASK_ACCESS_SQL } from "./access.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
 import { readSecret } from "./config.js";
 import { guardResolvedUrl, guardUrl, UrlGuardError } from "./urlGuard.js";
@@ -499,6 +506,7 @@ interface DeliveryContext {
   };
   subscription: {
     id: string;
+    userId: string;
     endpoint: string;
     p256dh: string;
     auth: string;
@@ -520,6 +528,7 @@ function loadDeliveryContext(
               t.deleted_at AS task_deleted_at,
               s.endpoint AS sub_endpoint, s.p256dh AS sub_p256dh,
               s.auth AS sub_auth, s.enabled AS sub_enabled,
+              s.user_id AS sub_user_id,
               s.deleted_at AS sub_deleted_at
        FROM deliveries d
        JOIN tasks t ON t.id = d.task_id
@@ -546,6 +555,7 @@ function loadDeliveryContext(
       row["sub_endpoint"] && row["sub_p256dh"] && row["sub_auth"]
         ? {
             id: String(row["subscription_id"] ?? ""),
+            userId: String(row["sub_user_id"] ?? ""),
             endpoint: String(row["sub_endpoint"]),
             p256dh: String(row["sub_p256dh"]),
             auth: String(row["sub_auth"]),
@@ -656,9 +666,55 @@ function recordSubscriptionSuccess(
   }
 }
 
+/**
+ * Open due/overdue count for a recipient, computed once per user per send
+ * batch. A push badge is the app icon's unread count, not "one reminder"; the
+ * old constant overwrote every existing badge with 1.
+ */
+function badgeCountFor(
+  db: BetterDb,
+  userId: string,
+  now: Date,
+  cache?: Map<string, number>,
+): number {
+  if (!userId) return 1;
+  const cached = cache?.get(userId);
+  if (cached !== undefined) return cached;
+  let count = 1;
+  try {
+    const user = db
+      .prepare("SELECT timezone FROM users WHERE id = ? AND deleted_at IS NULL")
+      .get(userId) as { timezone: string | null } | undefined;
+    if (user) {
+      const tz = isValidTimeZone(user.timezone ?? "") ? user.timezone! : "UTC";
+      const today = wallDateInZone(now, tz);
+      const endOfToday = endOfWallDateExclusive(today, tz).instantIso;
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM tasks t
+            WHERE (${TASK_ACCESS_SQL})
+              AND t.deleted_at IS NULL AND t.status = 'open'
+              AND (
+                (t.all_day = 1 AND t.due_date IS NOT NULL AND t.due_date <= ?)
+                OR (t.all_day = 0
+                    AND COALESCE(t.next_occurrence_at, t.due_at) IS NOT NULL
+                    AND COALESCE(t.next_occurrence_at, t.due_at) < ?)
+              )`,
+        )
+        .get(userId, userId, userId, today, endOfToday) as { n: number };
+      count = Number(row.n) || 0;
+    }
+  } catch {
+    count = 1;
+  }
+  cache?.set(userId, count);
+  return count;
+}
+
 function payloadForContext(
   context: DeliveryContext,
   now: Date,
+  badgeCount = 1,
 ): PushNotificationPayload {
   const { delivery, task } = context;
   const reminderTopic = pushTopic(
@@ -694,7 +750,7 @@ function payloadForContext(
     taskRev: task.rev,
     deliveryId: delivery.id,
     tag: topic,
-    badgeCount: 1,
+    badgeCount,
     kind: "reminder",
   };
 }
@@ -810,6 +866,8 @@ export interface PushSendOptions {
   now?: Date;
   transport?: PushTransport;
   config?: PushConfig;
+  /** Per-recipient badge counts, shared across one send batch. */
+  badgeCache?: Map<string, number>;
   logger?: {
     warn: (obj: Record<string, unknown>, msg?: string) => void;
     info: (obj: Record<string, unknown>, msg?: string) => void;
@@ -873,7 +931,7 @@ export async function processDelivery(
       });
       return { id: claimed.id, status: "dead", error: "ntfy is not configured" };
     }
-    const payload = payloadForContext(context, now);
+    const payload = payloadForContext(context, now, 1);
     const appUrl = (process.env["APP_URL"] ?? "").replace(/\/$/, "");
     const click =
       appUrl && payload.url.startsWith("/")
@@ -999,7 +1057,10 @@ export async function processDelivery(
     };
   }
 
-  const payload = payloadForContext(context, now);
+  const badgeCount = context.subscription
+    ? badgeCountFor(db, context.subscription.userId, now, options.badgeCache)
+    : 1;
+  const payload = payloadForContext(context, now, badgeCount);
   const serialized = serializePushPayload(payload);
   const topic = payload.tag ?? pushTopic("delivery", claimed.id);
 
@@ -1091,7 +1152,7 @@ export async function sendClaimedDeliveries(
       if (index >= claimed.length) return;
       const delivery = claimed[index]!;
       try {
-        results.push(await processDelivery(db, delivery, options));
+        results.push(await processDelivery(db, delivery, sharedOptions));
       } catch (error) {
         results.push({
           id: delivery.id,
@@ -1106,6 +1167,10 @@ export async function sendClaimedDeliveries(
     }
   }
 
+  const sharedOptions: PushSendOptions = {
+    ...options,
+    badgeCache: options.badgeCache ?? new Map<string, number>(),
+  };
   await Promise.all(Array.from({ length: workers }, () => worker()));
   return results;
 }
@@ -1167,7 +1232,7 @@ export async function sendTestPush(
     taskId: null,
     deliveryId,
     tag: topic,
-    badgeCount: 1,
+    badgeCount: badgeCountFor(db, userId, now),
     kind: "test",
   });
 

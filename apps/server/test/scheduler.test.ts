@@ -1001,6 +1001,49 @@ describe("push delivery policy", () => {
     ).toBe(1);
   });
 
+  it("sends the recipient's open due count as the push badge", async () => {
+    const database = setup();
+    insertSubscription(database);
+    const now = new Date("2026-11-02T12:00:00.000Z");
+    insertTask(database, {
+      title: "Overdue all-day",
+      allDay: true,
+      dueDate: "2026-11-01",
+      remindAt: "2026-11-02T09:00:00.000Z",
+    });
+    insertTask(database, {
+      title: "Due today all-day",
+      allDay: true,
+      dueDate: "2026-11-02",
+      remindAt: "2026-11-02T10:00:00.000Z",
+    });
+    insertTask(database, {
+      title: "Future all-day",
+      allDay: true,
+      dueDate: "2026-11-05",
+    });
+    const taskId = insertTask(database, {
+      title: "Delivery target",
+      allDay: true,
+      dueDate: "2026-11-02",
+      remindAt: "2026-11-02T11:30:00.000Z",
+    });
+    insertDelivery(database, taskId);
+    const claimed = claimDeliveries(database.sqlite, { now });
+    let payload = "";
+    await processDelivery(database.sqlite, claimed[0]!, {
+      now,
+      config: PUSH_CONFIG,
+      transport: {
+        async send(request) {
+          payload = request.payload;
+          return { statusCode: 201 };
+        },
+      },
+    });
+    expect(JSON.parse(payload).badgeCount).toBe(3);
+  });
+
   it("marks stale claims as stale instead of overwriting sent", async () => {
     const database = setup();
     insertSubscription(database);

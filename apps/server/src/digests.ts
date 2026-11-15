@@ -12,6 +12,7 @@ import {
   isValidTimeZone,
   newId,
   nowIso,
+  startOfWallDate,
   wallDateTimeInZone,
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL } from "./access.js";
@@ -163,7 +164,7 @@ function effectiveDay(row: TaskBriefRow, tz: string): string | null {
   return row.due_date?.slice(0, 10) ?? null;
 }
 
-function taskSummary(db: BetterDb, now: Date, tz: string, userId: string) {
+export function taskSummary(db: BetterDb, now: Date, tz: string, userId: string) {
   const rows = db
     .prepare(
       `SELECT t.id, t.title, t.due_at, t.due_date, t.all_day,
@@ -191,8 +192,11 @@ function taskSummary(db: BetterDb, now: Date, tz: string, userId: string) {
       if (todayTitles.length < 3) todayTitles.push(row.title);
     } else if (day <= nextWeek) next7 += 1;
   }
-  const weekStartMs = now.getTime() - now.getUTCDay() * 86400000;
-  const weekStart = new Date(weekStartMs).toISOString();
+  const weekday = new Date(`${todayKey}T12:00:00Z`).getUTCDay();
+  const weekStart = startOfWallDate(
+    addWallDays(todayKey, -weekday),
+    tz,
+  ).instantIso;
   let completedWeek = 0;
   let missedWeek = 0;
   try {
