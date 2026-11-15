@@ -64,6 +64,7 @@ import {
   resolveWallTime,
   toUtcIso,
   wallDateTimeInZone,
+  wallDateInZone,
   type Occurrence,
   type RecurrenceInput,
 } from "@morrow/shared";
@@ -843,26 +844,83 @@ function selectDueTasks(
   nowIso: string,
   limit: number,
 ): TaskRow[] {
-  return db
-    .prepare(
-      `SELECT t.*, u.timezone AS user_timezone
+  const query = schedulerDueTasksQuery(nowIso, limit);
+  return db.prepare(query.sql).all(...query.params) as TaskRow[];
+}
+
+/**
+ * The exact due-scan SQL + bound parameters. Exported for tests that assert
+ * index coverage; both callers share it so a test cannot drift from the real
+ * query.
+ *
+ * Two guards keep the every-15s scan bounded:
+ * - the all-day fallback only considers wall dates inside the UTC+14 horizon,
+ *   so future all-day tasks cannot flood the LIMIT;
+ * - the legacy recurring arm is only for rows without a resolved
+ *   `next_occurrence_at`, and compares the wall column directly (not
+ *   `substr(...)`) so the partial index is usable.
+ * `NULL` sort keys go last: SQLite orders NULL first by default, which would
+ * otherwise let fired all-day reminders starve genuinely due timed tasks.
+ */
+export function schedulerDueTasksQuery(
+  nowIso: string,
+  limit: number,
+): { sql: string; params: Array<string | number> } {
+  const todayUtc = wallDateInZone(nowIso, "UTC");
+  // Inclusive wall-date horizon covers UTC+14 recipients (their local date is
+  // one day ahead of UTC). The legacy arm uses an exclusive ISO upper bound so
+  // `next_occurrence_local` remains a range scan.
+  const allDayHorizon = addWallDays(todayUtc, 2);
+  const legacyHorizonExclusive = addWallDays(todayUtc, 3);
+  const sql = `SELECT t.*, u.timezone AS user_timezone
        FROM tasks t
        JOIN users u ON u.id = t.user_id
        WHERE t.deleted_at IS NULL
          AND t.status = 'open'
          AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
-         AND (
-           (t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?)
-           OR (t.next_occurrence_at IS NOT NULL AND t.next_occurrence_at <= ?)
-           OR (t.remind_at IS NOT NULL AND t.remind_at <= ?)
-           OR (t.due_at IS NOT NULL AND t.due_at <= ?)
-           OR (t.all_day = 1 AND t.due_date IS NOT NULL)
-           OR (t.rrule IS NOT NULL AND t.next_occurrence_local IS NOT NULL)
+         AND t.id IN (
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND snoozed_until IS NOT NULL AND snoozed_until <= ?
+           UNION
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND next_occurrence_at IS NOT NULL AND next_occurrence_at <= ?
+           UNION
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND remind_at IS NOT NULL AND remind_at <= ?
+           UNION
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND due_at IS NOT NULL AND due_at <= ?
+           UNION
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND all_day = 1 AND due_date IS NOT NULL AND due_date <= ?
+           UNION
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND rrule IS NOT NULL AND next_occurrence_at IS NULL
+              AND next_occurrence_local IS NOT NULL
+              AND next_occurrence_local < ?
          )
-       ORDER BY COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) ASC
-       LIMIT ?`,
-    )
-    .all(nowIso, nowIso, nowIso, nowIso, nowIso, limit) as TaskRow[];
+       ORDER BY (COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) IS NULL) ASC,
+                COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) ASC
+       LIMIT ?`;
+  return {
+    sql,
+    params: [
+      nowIso,
+      nowIso,
+      nowIso,
+      nowIso,
+      nowIso,
+      allDayHorizon,
+      legacyHorizonExclusive,
+      limit,
+    ],
+  };
 }
 
 function nextAttemptFor(

@@ -182,6 +182,18 @@ export const tasks = sqliteTable(
     index("tasks_list_sort_idx").on(t.listId, t.sortKey),
     index("tasks_due_at_idx").on(t.dueAt),
     index("tasks_updated_at_idx").on(t.updatedAt),
+    // Scheduler due-scan coverage. The all-day/legacy-rrule fallbacks are
+    // wall-date columns, and the 15s `selectDueTasks` OR-query needs every
+    // branch to be indexable or SQLite falls back to a full table scan.
+    index("tasks_snoozed_until_idx")
+      .on(t.snoozedUntil)
+      .where(sql`${t.deletedAt} is null and ${t.status} = 'open' and ${t.snoozedUntil} is not null`),
+    index("tasks_due_date_idx")
+      .on(t.dueDate)
+      .where(sql`${t.deletedAt} is null and ${t.status} = 'open' and ${t.allDay} = 1 and ${t.dueDate} is not null`),
+    index("tasks_next_occurrence_local_idx")
+      .on(t.nextOccurrenceLocal)
+      .where(sql`${t.deletedAt} is null and ${t.status} = 'open' and ${t.rrule} is not null and ${t.nextOccurrenceAt} is null and ${t.nextOccurrenceLocal} is not null`),
     // UID and resource path are unique per CalDAV collection, not across the
     // whole account: list id for listed tasks, user id for unlisted/inbox
     // tasks. Partial indexes let a deleted task's identity be reused.

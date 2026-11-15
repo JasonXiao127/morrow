@@ -10,6 +10,7 @@ import {
   readQuietHours,
   runSchedulerTick,
   quietHoursEnd,
+  schedulerDueTasksQuery,
   type ClaimedDelivery,
 } from "../src/scheduler.js";
 import {
@@ -1053,5 +1054,94 @@ describe("push payload / endpoint guards", () => {
     expect(first).not.toBe(next);
     expect(first).toMatch(/^[A-Za-z0-9_-]{1,32}$/);
     expect(first.length).toBeLessThanOrEqual(32);
+  });
+});
+
+describe("scheduler due scan", () => {
+  const NOW = new Date("2026-11-02T12:00:00.000Z");
+
+  it("does not let future all-day tasks starve a due timed reminder", () => {
+    const database = setup();
+    insertSubscription(database);
+    for (let index = 0; index < 600; index += 1) {
+      insertTask(database, {
+        title: `Future all-day ${index}`,
+        allDay: true,
+        dueDate: "2027-12-31",
+      });
+    }
+    const timedId = insertTask(database, {
+      title: "Due now",
+      remindAt: "2026-11-02T11:59:00.000Z",
+    });
+
+    enqueueDueWork(database.sqlite, { now: NOW, taskLimit: 500 });
+
+    expect(
+      count(database, "deliveries", "WHERE task_id = ?", timedId),
+    ).toBeGreaterThan(0);
+  });
+
+  it("keeps NULL sort keys behind due timed tasks", () => {
+    const database = setup();
+    insertSubscription(database);
+    for (let index = 0; index < 600; index += 1) {
+      insertTask(database, {
+        title: `Horizon all-day ${index}`,
+        allDay: true,
+        dueDate: "2026-11-02",
+      });
+    }
+    const timedId = insertTask(database, {
+      title: "Due now",
+      remindAt: "2026-11-02T11:59:00.000Z",
+    });
+
+    enqueueDueWork(database.sqlite, { now: NOW, taskLimit: 500 });
+
+    expect(
+      count(database, "deliveries", "WHERE task_id = ?", timedId),
+    ).toBeGreaterThan(0);
+  });
+
+  it("uses the partial indexes for the all-day and legacy-rrule arms", () => {
+    const database = setup();
+    const allDayPlan = database.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id FROM tasks
+          WHERE deleted_at IS NULL AND status = 'open'
+            AND all_day = 1 AND due_date IS NOT NULL AND due_date <= ?`,
+      )
+      .all("2026-11-04") as Array<{ detail: string }>;
+    expect(allDayPlan.map((row) => row.detail).join("\n")).toContain(
+      "tasks_due_date_idx",
+    );
+
+    const legacyPlan = database.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id FROM tasks INDEXED BY tasks_next_occurrence_local_idx
+          WHERE deleted_at IS NULL AND status = 'open'
+            AND rrule IS NOT NULL AND next_occurrence_at IS NULL
+            AND next_occurrence_local IS NOT NULL
+            AND next_occurrence_local < ?`,
+      )
+      .all("2026-11-05") as Array<{ detail: string }>;
+    expect(legacyPlan.map((row) => row.detail).join("\n")).toContain(
+      "tasks_next_occurrence_local_idx",
+    );
+
+    const query = schedulerDueTasksQuery(NOW.toISOString(), 500);
+    const plan = database.sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
+      .all(...query.params) as Array<{ detail: string }>;
+    expect(plan.length).toBeGreaterThan(0);
+    expect(
+      plan
+        .map((row) => row.detail)
+        .join("\n")
+        .match(/tasks_(snoozed_until|next_occurrence|remind_at|due_at|due_date)_idx/),
+    ).not.toBeNull();
   });
 });
