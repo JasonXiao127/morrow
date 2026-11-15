@@ -281,3 +281,93 @@ describe("scheduler due-date fallback", () => {
     expect(revAfterSecond).toBe(revAfterFirst);
   });
 });
+
+/**
+ * The all-day contract spans two columns and a key-derivation function:
+ * `next_occurrence_at` carries the resolved instant for selection, while
+ * `next_occurrence_local` carries the wall date that becomes the occurrence key.
+ * A drift between them changes dedupe keys, and because
+ * `deliveries_dedupe_unique` is not partial, a mis-keyed delivery permanently
+ * occupies a slot.
+ */
+describe("all-day occurrence key stability", () => {
+  it("keeps the wall date as the key across advances", () => {
+    const db = setup();
+    const taskId = insertTask(db, {
+      title: "Daily all-day",
+      all_day: 1,
+      due_date: "2026-11-02",
+      rrule: "FREQ=DAILY",
+      dtstart_local: "2026-11-01",
+      next_occurrence_at: "2026-11-02T09:00:00.000Z",
+      next_occurrence_local: "2026-11-02",
+      remind_at: null,
+    });
+
+    enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+
+    const advanced = db.sqlite
+      .prepare(
+        "SELECT next_occurrence_at, next_occurrence_local FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      next_occurrence_at: string;
+      next_occurrence_local: string;
+    };
+    // Selection instant is real, the key stays a wall date.
+    expect(advanced.next_occurrence_at).toBe("2026-11-03T09:00:00.000Z");
+    expect(advanced.next_occurrence_local).toBe("2026-11-03");
+
+    const keys = (
+      db.sqlite
+        .prepare(
+          "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY created_at",
+        )
+        .all(taskId) as Array<{ occurrence_key: string }>
+    ).map((row) => row.occurrence_key);
+    expect(keys).toEqual(["2026-11-02"]);
+
+    // Repeating the same tick must not duplicate or re-key anything.
+    const repeat = enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+    expect(repeat.deliveriesInserted).toBe(0);
+
+    // The next boundary keys on its own date, not on the instant.
+    enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-03T12:00:00.000Z"),
+    });
+    const nextKeys = (
+      db.sqlite
+        .prepare(
+          "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY created_at",
+        )
+        .all(taskId) as Array<{ occurrence_key: string }>
+    ).map((row) => row.occurrence_key);
+    expect(nextKeys).toEqual(["2026-11-02", "2026-11-03"]);
+  });
+
+  it("keeps a resolved wall datetime for a timed series", () => {
+    const db = setup();
+    const taskId = insertTask(db, {
+      title: "Daily timed",
+      rrule: "FREQ=DAILY",
+      dtstart_local: "2026-11-01T09:00:00",
+      timezone: "UTC",
+      next_occurrence_at: "2026-11-02T09:00:00.000Z",
+      next_occurrence_local: "2026-11-02T09:00:00",
+      remind_at: null,
+    });
+
+    enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+
+    const advanced = db.sqlite
+      .prepare("SELECT next_occurrence_local FROM tasks WHERE id = ?")
+      .get(taskId) as { next_occurrence_local: string };
+    expect(advanced.next_occurrence_local).toBe("2026-11-03T09:00:00");
+  });
+});
