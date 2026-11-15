@@ -194,4 +194,13 @@ describe("inbound From allowlist matching", () => {
     expect(extractAddrSpec("not an address")).toBe("");
     expect(extractAddrSpec("<broken")).toBe("");
   });
+
+  it("rejects multi-address and trailing-address headers", () => {
+    expect(
+      extractAddrSpec("<allowed@example.test>, <attacker@example.test>"),
+    ).toBe("");
+    expect(
+      extractAddrSpec("Allowed <allowed@example.test> <attacker@example.test>"),
+    ).toBe("");
+  });
 });

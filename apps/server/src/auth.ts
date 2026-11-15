@@ -588,21 +588,3 @@ export async function verifyLoginPassword(
 // CLI password reset (§8)
 // ---------------------------------------------------------------------------
 
-/** Reset the single user's password; revoke all sessions. Returns users reset. */
-export async function resetPassword(newPassword: string): Promise<number> {
-  const db = getDb();
-  const users = db.prepare("SELECT * FROM users").all() as UserRow[];
-  if (users.length === 0) return 0;
-  const hashed = await hashPassword(newPassword);
-  const now = nowIso();
-  const tx = db.transaction(() => {
-    for (const u of users) {
-      db.prepare(
-        "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
-      ).run(hashed, now, u.id);
-      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(u.id);
-    }
-  });
-  tx();
-  return users.length;
-}

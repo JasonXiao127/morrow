@@ -209,6 +209,21 @@ describe("tags and subtasks", () => {
     const empty = await api("GET", `/api/tasks/${taskId}/subtasks`);
     expect((empty.json() as { subtasks: unknown[] }).subtasks).toHaveLength(0);
   });
+
+  it("returns 409 when recreating a tombstoned subtask id", async () => {
+    const id = newId();
+    const created = await api("POST", `/api/tasks/${taskId}/subtasks`, {
+      payload: { id, title: "Only once" },
+    });
+    expect(created.statusCode).toBe(201);
+    const removed = await api("DELETE", `/api/subtasks/${id}`);
+    expect(removed.statusCode).toBe(200);
+    const retry = await api("POST", `/api/tasks/${taskId}/subtasks`, {
+      payload: { id, title: "Again" },
+    });
+    expect(retry.statusCode).toBe(409);
+    expect((retry.json() as { code?: string }).code).toBe("tombstoned");
+  });
 });
 
 describe("capture tokens and email ingestion", () => {

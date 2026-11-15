@@ -358,10 +358,14 @@ function createCapturedTask(
  */
 export function extractAddrSpec(from: string): string {
   const trimmed = from.trim();
-  const angled = /<([^<>\s]+@[^<>\s]+)>/.exec(trimmed);
-  if (angled?.[1]) return angled[1];
-  const bare = /^[^<>\s]+@[^<>\s]+$/.exec(trimmed);
-  return bare ? trimmed : "";
+  // Fail closed: exactly one bare address, or one display-name + one address.
+  // An unanchored match accepted "<allowed@…>, <attacker@…>" by returning the
+  // first address, letting a multi-address header pass the allowlist.
+  const angled =
+    /^(?:[^<>,]*<\s*([^<>\s@]+@[^<>\s@]+)\s*>\s*|([^<>\s@]+@[^<>\s@]+))$/.exec(
+      trimmed,
+    );
+  return angled?.[1] ?? angled?.[2] ?? "";
 }
 
 export async function registerCaptureTokenRoutes(

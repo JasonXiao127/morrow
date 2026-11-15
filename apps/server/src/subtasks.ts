@@ -17,7 +17,7 @@ import {
 } from "@morrow/shared";
 import { canAccessTask } from "./access.js";
 import { requireAuth } from "./authz.js";
-import { badRequest, notFound } from "./errors.js";
+import { badRequest, notFound, sendProblem } from "./errors.js";
 
 const MAX_SUBTASKS = 200;
 
@@ -159,22 +159,40 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
     const sortKey = last
       ? sortKeyBetween(last.sort_key, null)
       : initialSortKey();
-    getDb()
-      .prepare(
-        `INSERT INTO subtasks
-           (id, task_id, user_id, title, done, sort_key, rev, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      )
-      .run(
-        id,
-        taskId,
-        auth.user.id,
-        parsed.data.title,
-        parsed.data.done ? 1 : 0,
-        sortKey,
-        now,
-        now,
-      );
+    try {
+      getDb()
+        .prepare(
+          `INSERT INTO subtasks
+             (id, task_id, user_id, title, done, sort_key, rev, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(
+          id,
+          taskId,
+          auth.user.id,
+          parsed.data.title,
+          parsed.data.done ? 1 : 0,
+          sortKey,
+          now,
+          now,
+        );
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        /UNIQUE constraint failed/.test(err.message)
+      ) {
+        const existing = getDb()
+          .prepare("SELECT deleted_at FROM subtasks WHERE id = ?")
+          .get(id) as { deleted_at: string | null } | undefined;
+        return sendProblem(req, reply, 409, "Conflict", {
+          detail: existing?.deleted_at
+            ? "That subtask ID was deleted; create with a new ID."
+            : "A subtask with that id already exists.",
+          code: existing?.deleted_at ? "tombstoned" : "subtask_exists",
+        });
+      }
+      throw err;
+    }
     const row = getSubtask(auth.user.id, id) as SubtaskRow;
     activity(
       auth.user.id,

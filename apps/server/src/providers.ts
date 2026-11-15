@@ -1896,26 +1896,40 @@ export async function createProviderCredential(
     : null;
   // Insert first: two concurrent creates cannot both own the same providerId,
   // and the loser must never unlink the winner's key file.
-  db.prepare(
-    `INSERT INTO provider_credentials
-       (id, provider_id, label, kind, base_url, models_json, npm_pkg, headers_json,
-        key_last4, key_fingerprint, enabled, last_test_at, last_test_ok, last_error,
-        rev, created_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, 1, ?, ?, NULL)`,
-  ).run(
-    id,
-    resolved.providerId,
-    resolved.label,
-    resolved.kind,
-    resolved.baseUrl,
-    modelsJson(resolved.models),
-    resolved.npm,
-    JSON.stringify(resolved.headers),
-    keyLast4,
-    keyFingerprint,
-    now,
-    now,
-  );
+  try {
+    db.prepare(
+      `INSERT INTO provider_credentials
+         (id, provider_id, label, kind, base_url, models_json, npm_pkg, headers_json,
+          key_last4, key_fingerprint, enabled, last_test_at, last_test_ok, last_error,
+          rev, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, 1, ?, ?, NULL)`,
+    ).run(
+      id,
+      resolved.providerId,
+      resolved.label,
+      resolved.kind,
+      resolved.baseUrl,
+      modelsJson(resolved.models),
+      resolved.npm,
+      JSON.stringify(resolved.headers),
+      keyLast4,
+      keyFingerprint,
+      now,
+      now,
+    );
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      /UNIQUE constraint failed/.test(error.message)
+    ) {
+      throw new ProviderError(
+        "provider_exists",
+        `A ${resolved.providerId} provider is already connected. Rotate its key or delete it first.`,
+        409,
+      );
+    }
+    throw error;
+  }
   if (keyValue) {
     try {
       writeProviderKey(resolved.providerId, keyValue, options.paths);
