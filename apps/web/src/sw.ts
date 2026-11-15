@@ -4,7 +4,7 @@
  *
  * - injectManifest precaches the hashed app shell; navigation falls back to
  *   index.html only for SPA routes.
- * - `/api/*`, `/events`, `/healthz` and `/readyz` are NetworkOnly. Authenticated
+ * - `/api/*`, `/healthz` and `/readyz` are NetworkOnly. Authenticated
  *   API GETs and 401s are never cached.
  * - Push payloads are deduped by `deliveryId` (at-least-once Web Push) and
  *   coalesced by `tag` (Topic, max 32 base64url chars on the server).
@@ -45,7 +45,7 @@ clientsClaim();
 
 registerRoute(
   ({ url }) =>
-    url.pathname === "/events" ||
+    url.pathname === "/api/events" ||
     url.pathname.startsWith("/api/") ||
     url.pathname === "/healthz" ||
     url.pathname === "/readyz",
@@ -56,7 +56,7 @@ registerRoute(
   new NavigationRoute(createHandlerBoundToURL("index.html"), {
     denylist: [
       /^\/api\//,
-      /^\/events/,
+      /^\/api\/events/,
       /^\/healthz$/,
       /^\/readyz$/,
       /^\/mcp/,

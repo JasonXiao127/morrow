@@ -129,11 +129,11 @@ resolved once at write time and stored in the key file. `{env:}`/`{file:}` in
 app resolves them only for probes, and the sidecar resolves them when it loads
 the overlay.
 
-Provider updates use `POST /api/providers` for create and
-`PATCH /api/providers/:id/rotate` to replace a key; there is no generic
-`PATCH /api/providers/:id` route. A disabled provider stays in the database but
-is omitted from the overlay. `PATCH /api/providers/:id/rotate` accepts exactly
-`{ "key": "..." }`.
+Provider updates use `POST /api/providers` for create, `PATCH /api/providers/:id`
+for label/baseUrl/models/headers/enabled (and an optional `key`), and
+`PATCH /api/providers/:id/rotate` to replace only the key. All three require a
+fresh step-up. A disabled provider stays in the database but is omitted from
+the overlay. `PATCH /api/providers/:id/rotate` accepts exactly `{ "key": "..." }`.
 
 `DELETE` is a soft delete (`deleted_at`, `enabled = 0`, `rev + 1`), removes the
 key file, and clears `ai.model` when the selected model is owned by that
@@ -290,16 +290,26 @@ mutation or app start retries, and `GET /api/providers` reports
   from members. Per-user preferences (`theme`, `quietHours`, `timezone`, …)
   remain readable; every settings write is owner-only. Account timezone is the
   exception: members change their own through `PATCH /api/me`.
-- During a live restore, every unsafe `/api` request except
-  `POST /api/backup/import` returns `503` problem+json with code
-  `maintenance` and `Retry-After: 5`. `GET /readyz` returns 503
-  `status: "maintenance"` for the duration.
+- `PATCH /api/settings` writes non-secret preferences only. Assistant and MCP
+  configuration, internal sync state, and reset advisories are rejected with
+  `403 protected_setting` and named endpoint: use `POST /api/assistant/settings`
+  or `/api/mcp`. `timezone`, `quietHours`, `digest` and `ntfy` are validated on
+  write, including the ntfy URL against the same SSRF guard the sender uses.
+- During a live restore, every unsafe `/api` request except a real
+  `POST /api/backup/import` returns `503` problem+json with code `maintenance`
+  and `Retry-After: 5`. An import dry run (`?dryRun=1`) is a read and is gated
+  too. `GET /readyz` returns 503 `status: "maintenance"` for the duration, and
+  503 with `checks.scheduler: "stale"` when the scheduler has not ticked for
+  more than 120 seconds (a missing `last_tick_at` is `idle`, not a fault).
 - `GET /api/activity` is owner-wide and member-self only; undo re-checks the
   direct activity seq. Add `order=desc` for newest-first history (the default
   is ascending for SSE replay); the `cursor` pages backward in that mode.
   `POST /api/activity/:id/undo` reverses one task/list action and writes an
   `*.undo` row; `GET /api/events` is the SSE stream.
-- `GET /api/tasks/:id/ledger` returns completion/missed history.
+- `GET /api/tasks/:id/ledger` returns the task's `next_occurrence_at`,
+  `next_occurrence_local`, the caller's enabled device count, and the most
+  recent delivery (`last_sent`, `last_status`). It is authorized by task access,
+  not by creator: a shared-list member can read it.
 - `GET /api/trash` lists soft-deleted tasks and lists;
   `POST /api/trash/tasks/:id/restore`, `DELETE /api/trash/tasks/:id`,
   `POST /api/trash/lists/:id/restore`, and `DELETE /api/trash/lists/:id`

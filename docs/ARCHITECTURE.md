@@ -63,7 +63,7 @@ offline, and backup work without the sidecar.
 ## Data flow
 
 Browser → TLS front door (Caddy / Tailscale Serve / external proxy) → App
-(`/api/*`, `/events`, static). Scheduler tick (lease):
+(`/api/*`, `/api/events`, static). Scheduler tick (lease):
 enqueue due (including `due_at`/`due_date` fallbacks) → claim (lease/token) →
 send (outside TX, mark `sent` only with claim token) → ledger activity. Backup
 tick (same lease, daily): `runBackupNow()` → JSON + retention + `/api/backup/runs`.

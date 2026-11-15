@@ -310,7 +310,7 @@ function safeSameOriginPath(value: unknown): string {
   if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) {
     return "/today";
   }
-  if (value.startsWith("/api/") || value === "/events" || value.startsWith("/events?")) {
+  if (value.startsWith("/api/") || value === "/api/events" || value.startsWith("/api/events?")) {
     return "/today";
   }
   return value.slice(0, 512);
