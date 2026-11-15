@@ -243,12 +243,22 @@ describe("capture tokens and email ingestion", () => {
     });
     expect(quick.statusCode).toBe(201);
     const body = quick.json() as {
-      task: { title: string; priority: number; list_id: string };
+      task: { id: string; title: string; priority: number; list_id: string };
       parsed: { title: string };
     };
     expect(body.task.title).toContain("Call Sam");
     expect(body.task.priority).toBe(3);
     expect(body.task.list_id).toBe(listId);
+    const capturedActivity = getDb()
+      .prepare(
+        `SELECT actor, action FROM activity
+          WHERE entity_id = ? AND action = 'task.create'`,
+      )
+      .get(body.task.id) as { actor: string; action: string } | undefined;
+    expect(capturedActivity).toEqual({
+      actor: "capture-token",
+      action: "task.create",
+    });
 
     const email = await app.inject({
       method: "POST",

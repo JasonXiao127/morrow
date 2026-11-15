@@ -20,6 +20,7 @@ import {
   uuidSchema,
 } from "@morrow/shared";
 import { authenticateRequest, sha256Hex } from "./auth.js";
+import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import { parseCapture } from "./captureParse.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
 
@@ -213,12 +214,20 @@ function createCapturedTask(
   if (capture.listName) {
     const list = getDb()
       .prepare(
-        `SELECT id, is_inbox FROM lists
-          WHERE user_id = ? AND deleted_at IS NULL
-            AND lower(name) = lower(?)
+        `SELECT l.id, l.is_inbox FROM lists l
+          WHERE l.deleted_at IS NULL
+            AND lower(l.name) = lower(?)
+            AND (
+              l.user_id = ?
+              OR EXISTS (
+                SELECT 1 FROM list_members lm
+                 WHERE lm.list_id = l.id AND lm.user_id = ?
+              )
+            )
+          ORDER BY (l.user_id = ?) DESC, l.created_at ASC
           LIMIT 1`,
       )
-      .get(user.id, capture.listName) as
+      .get(capture.listName, user.id, user.id, user.id) as
       | { id: string; is_inbox: number | boolean }
       | undefined;
     // The inbox is virtual: store `list_id = NULL` for it (D1).
@@ -255,7 +264,8 @@ function createCapturedTask(
     timezone: tz,
     remind_at: capture.remindAt ?? derived.remindAt,
     reminder_time_local: capture.reminderTimeLocal,
-    remind_offset_minutes: 0,
+    remind_offset_minutes:
+      capture.dueAt != null || capture.dueDate != null ? 0 : null,
     snoozed_until: null,
     dtstart_local: capture.dtstartLocal,
     next_occurrence_at: derived.nextOccurrenceAt,
@@ -346,9 +356,30 @@ function createCapturedTask(
         now,
       );
     }
+    writeActivityTx({
+      batchId: newId(),
+      opId,
+      actorId: user.id,
+      actor: "capture-token",
+      action: "task.create",
+      entityType: "task",
+      entityId: id,
+      before: null,
+      after: row,
+      summary: `created task "${row.title}" via quick capture`,
+    });
     return { task: row, parsed: capture, replayed: false };
   });
-  return tx();
+  const outcome = tx();
+  if (!outcome.replayed) {
+    publishAfterCommit({
+      type: "task.create",
+      entityKind: "task",
+      entityId: id,
+      rev: 1,
+    });
+  }
+  return outcome;
 }
 
 /**
