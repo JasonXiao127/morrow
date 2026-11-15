@@ -31,3 +31,7 @@ apps/server/data/
 .caddy/
 secrets/
 .morrow-harness/
+
+# Local repomix dumps (/dump output)
+morrow-refactor-dump.md
+repomix-output.*
