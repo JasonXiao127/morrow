@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { openDatabase } from "@morrow/db";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { openDatabase, type BetterDb } from "@morrow/db";
 import {
   recordActivity,
   type ActivityDb,
 } from "../src/activity.js";
 import type { BackupDb } from "../src/backup.js";
 import { runRetention } from "../src/retention.js";
+import { maybeRunRetention } from "../src/scheduler.js";
 import {
   SEED_NOW,
   SEED_TASK_ID,
@@ -172,6 +176,47 @@ describe("operational retention", () => {
       ).toEqual({ n: 1 });
     } finally {
       close();
+    }
+  });
+});
+
+describe("retention watermark", () => {
+  it("persists the daily prune across a database reopen", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-retention-"));
+    const file = path.join(dir, "morrow.db");
+    try {
+      const first = openDatabase({ path: file });
+      recordActivity(first.sqlite as unknown as ActivityDb, {
+        action: "task.create",
+        createdAt: OLD,
+      });
+      maybeRunRetention(first.sqlite as unknown as BetterDb, NOW, 90);
+      expect(
+        first.sqlite
+          .prepare("SELECT COUNT(*) AS n FROM activity")
+          .get() as { n: number },
+      ).toEqual({ n: 0 });
+      first.close();
+
+      const second = openDatabase({ path: file });
+      recordActivity(second.sqlite as unknown as ActivityDb, {
+        action: "task.create",
+        createdAt: OLD,
+      });
+      // One hour later, a reopened process must not prune again.
+      maybeRunRetention(
+        second.sqlite as unknown as BetterDb,
+        new Date(NOW.getTime() + 60 * 60 * 1000),
+        90,
+      );
+      expect(
+        second.sqlite
+          .prepare("SELECT COUNT(*) AS n FROM activity")
+          .get() as { n: number },
+      ).toEqual({ n: 1 });
+      second.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

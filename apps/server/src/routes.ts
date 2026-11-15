@@ -362,6 +362,9 @@ function readSettings(): Record<string, unknown> {
       .all() as Array<{ key: string; value: string }>;
     const out: Record<string, unknown> = {};
     for (const r of rows) {
+      // Scheduler bookkeeping is not user settings. Keeping it out here also
+      // keeps it out of /api/bootstrap, /api/settings, and JSON backups.
+      if (r.key.startsWith("internal.")) continue;
       try {
         out[r.key] = JSON.parse(r.value);
       } catch {

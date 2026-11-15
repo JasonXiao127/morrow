@@ -1185,7 +1185,7 @@ function processRecurringTask(
   db.prepare(
     `UPDATE tasks
      SET next_occurrence_at = ?, next_occurrence_local = ?, remind_at = ?,
-         occurrence_seq = occurrence_seq + ?,
+         occurrence_seq = COALESCE(?, occurrence_seq),
          missed_count = missed_count + ?,
          series_ended_at = CASE WHEN ? IS NULL THEN ? ELSE series_ended_at END,
          rev = rev + 1, updated_at = ?
@@ -1194,7 +1194,7 @@ function processRecurringTask(
     rearm.nextOccurrenceAt,
     rearm.nextOccurrenceLocal,
     rearm.remindAt,
-    due.length,
+    rearm.occurrenceSeq,
     result.missed,
     rearm.nextOccurrenceAt,
     ctx.nowIso,
@@ -2259,21 +2259,78 @@ async function runSchedulerTickInner(
 
 let lastRetentionAt = 0;
 const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const RETENTION_WATERMARK_KEY = "internal.retentionLastRunAt";
+
+/**
+ * Read the persisted daily-retention watermark. Falls back to the in-process
+ * value when the settings row is missing or unreadable, so an old database
+ * still rate-limits within one process.
+ */
+function readRetentionWatermark(db: BetterDb): number {
+  let stored = 0;
+  try {
+    const row = db
+      .prepare(
+        "SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL",
+      )
+      .get(RETENTION_WATERMARK_KEY) as { value: string } | undefined;
+    if (row) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        parsed = row.value;
+      }
+      const ms =
+        typeof parsed === "number" ? parsed : Date.parse(String(parsed));
+      if (Number.isFinite(ms)) stored = ms;
+    }
+  } catch {
+    // A missing settings table or a read-only DB must not break the tick.
+  }
+  return Math.max(stored, lastRetentionAt);
+}
+
+function writeRetentionWatermark(db: BetterDb, now: Date): void {
+  try {
+    db.prepare(
+      `INSERT INTO settings (key, value, rev, updated_at)
+       VALUES (?, ?, 1, ?)
+       ON CONFLICT(key) DO UPDATE
+         SET value = excluded.value,
+             rev = settings.rev + 1,
+             updated_at = excluded.updated_at`,
+    ).run(
+      RETENTION_WATERMARK_KEY,
+      JSON.stringify(now.toISOString()),
+      now.toISOString(),
+    );
+  } catch {
+    // Persistence is an optimization; a failed write still rate-limits
+    // in-process through lastRetentionAt.
+  }
+}
 
 /**
  * Daily operational retention. Activity is the fastest-growing table; the
  * other logs (deliveries, operations, agent messages, proposals, sessions)
  * are bounded too. Core reminder data is never pruned.
+ *
+ * The watermark lives in `settings` so a container restart does not trigger a
+ * redundant prune; `readSettings` filters `internal.*` so it never reaches the
+ * bootstrap/settings JSON or a backup.
  */
-function maybeRunRetention(
+export function maybeRunRetention(
   db: BetterDb,
   now: Date,
   activityRetentionDays: number,
   logger?: SchedulerLogger,
 ): void {
   if (!Number.isFinite(activityRetentionDays)) return;
-  if (now.getTime() - lastRetentionAt < RETENTION_INTERVAL_MS) return;
+  const lastRun = readRetentionWatermark(db);
+  if (now.getTime() - lastRun < RETENTION_INTERVAL_MS) return;
   lastRetentionAt = now.getTime();
+  writeRetentionWatermark(db, now);
   try {
     const counts = runRetention(db, { now, activityRetentionDays });
     const total = Object.values(counts).reduce(

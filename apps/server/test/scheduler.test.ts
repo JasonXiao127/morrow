@@ -264,6 +264,46 @@ describe("scheduler enqueue", () => {
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
   });
 
+  it("advances occurrence_seq to the next absolute index after skipped exceptions", () => {
+    const database = setup();
+    const taskId = insertTask(database, {
+      title: "Exception series",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-01T09:00:00",
+      nextOccurrenceAt: "2026-11-01T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-01T09:00:00",
+      timezone: "UTC",
+    });
+    const insertException = database.sqlite.prepare(
+      `INSERT INTO task_recurrence_exceptions
+         (id, task_id, user_id, recurrence_id, caldav_href, patch_json,
+          status, completed_at, ical_extra_json, rev, created_at,
+          updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, '{}', 'done', ?, NULL, 1, ?, ?, NULL)`,
+    );
+    for (const day of ["01", "02", "03"]) {
+      insertException.run(
+        `exc-${day}`,
+        taskId,
+        USER_ID,
+        `2026-11-${day}T09:00:00.000Z`,
+        `exc-${day}.ics`,
+        `2026-11-${day}T09:05:00.000Z`,
+        "2026-11-01T00:00:00.000Z",
+        "2026-11-01T00:00:00.000Z",
+      );
+    }
+
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T12:00:00.000Z"),
+    });
+
+    const task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-04T09:00:00.000Z");
+    expect(task["occurrence_seq"]).toBe(3);
+    expect(task["missed_count"]).toBe(0);
+  });
+
   it("keeps member-private reminders off the workspace ntfy topic", () => {
     const database = setup();
     database.sqlite
