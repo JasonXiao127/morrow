@@ -1029,7 +1029,7 @@ export function readBackupDataFromDb(db: BackupDb): BackupData {
   };
 
   const settingsRows = db
-    .prepare("SELECT key, value FROM settings")
+    .prepare("SELECT key, value FROM settings WHERE deleted_at IS NULL")
     .all() as Array<{ key: string; value: string }>;
   const rawSettings: Record<string, unknown> = {};
   // Sorted keys keep the canonical export bytes deterministic.

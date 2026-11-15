@@ -41,6 +41,7 @@ export interface CalDavTask {
   next_occurrence_at: string | null;
   next_occurrence_local: string | null;
   rrule: string | null;
+  recurrence_until_utc: string | null;
   recurrence_until_date: string | null;
   recurrence_count: number | null;
   completed_at: string | null;
@@ -404,9 +405,11 @@ export function taskToVtodo(task: CalDavTask, tags: CalDavTag[] = []): string {
     const extra = [
       rule,
       task.recurrence_count ? `COUNT=${task.recurrence_count}` : null,
-      task.recurrence_until_date
-        ? `UNTIL=${icsDate(task.recurrence_until_date.slice(0, 10))}`
-        : null,
+      task.recurrence_until_utc
+        ? `UNTIL=${icsUtc(task.recurrence_until_utc)}`
+        : task.recurrence_until_date
+          ? `UNTIL=${icsDate(task.recurrence_until_date.slice(0, 10))}`
+          : null,
     ]
       .filter(Boolean)
       .join(";");

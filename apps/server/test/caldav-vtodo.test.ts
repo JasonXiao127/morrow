@@ -38,6 +38,7 @@ const BASE: CalDavTask = {
   next_occurrence_at: null,
   next_occurrence_local: null,
   rrule: null,
+  recurrence_until_utc: null,
   recurrence_until_date: null,
   recurrence_count: null,
   completed_at: null,
@@ -179,6 +180,16 @@ describe("VTODO serializer golden fixtures", () => {
       remind_at: "2026-11-10T08:55:00.000Z",
     });
     expect(body).toContain("TRIGGER;VALUE=DATE-TIME:20261110T085500Z");
+  });
+
+  it("emits a UTC UNTIL when recurrence_until_utc is set", () => {
+    const body = taskToVtodo({
+      ...BASE,
+      rrule: "FREQ=DAILY",
+      dtstart_local: "2026-11-02T09:00:00",
+      recurrence_until_utc: "2026-11-10T00:00:00.000Z",
+    });
+    expect(body).toContain("UNTIL=20261110T000000Z");
   });
 
   it("keeps SEQUENCE monotonic with task rev", () => {

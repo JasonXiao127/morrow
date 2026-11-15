@@ -305,7 +305,9 @@ function currentCursor(): number {
 function readSettings(): Record<string, unknown> {
   try {
     const rows = getDb()
-      .prepare("SELECT key, value FROM settings")
+      .prepare(
+        "SELECT key, value FROM settings WHERE deleted_at IS NULL",
+      )
       .all() as Array<{ key: string; value: string }>;
     const out: Record<string, unknown> = {};
     for (const r of rows) {
@@ -1125,6 +1127,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   }
 
   function m3problem(req: FastifyRequest, reply: FastifyReply, err: unknown) {
+    if (
+      err instanceof Error &&
+      (err as { code?: string }).code === "FST_REQ_FILE_TOO_LARGE"
+    ) {
+      return sendProblem(req, reply, 413, "Payload Too Large", {
+        detail: "Backup exceeds the configured upload cap.",
+        code: "backup_too_large",
+      });
+    }
     if (err instanceof BackupVerificationError) {
       const tooBig = err.errors.some((e) => e.includes("exceeds"));
       return sendProblem(
@@ -1789,6 +1800,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (
       (req.method === "GET" || req.method === "HEAD") &&
       !req.url.startsWith("/api/") &&
+      !req.url.startsWith("/caldav") &&
       req.url !== "/healthz" &&
       req.url !== "/readyz"
     ) {

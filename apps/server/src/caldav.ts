@@ -76,6 +76,17 @@ import {
   type ParsedEntityTags,
   type ParsedVtodo,
 } from "./caldavVtodo.js";
+import {
+  componentFilters,
+  extractHrefs,
+  reportKind,
+  syncLevelFromBody,
+  syncTokenFromBody,
+  unsupportedFilterPrecondition,
+  xmlEmptyProperty,
+  xmlEscape,
+  xmlTextProperty,
+} from "./caldavXml.js";
 import { utcTimezone } from "./vtimezone.js";
 import {
   changesSinceCollection,
@@ -181,9 +192,11 @@ function taskToEvent(task: CalTask): string {
     const extra = [
       rule,
       task.recurrence_count ? `COUNT=${task.recurrence_count}` : null,
-      task.recurrence_until_date
-        ? `UNTIL=${icsDate(task.recurrence_until_date.slice(0, 10))}`
-        : null,
+      task.recurrence_until_utc
+        ? `UNTIL=${icsUtc(task.recurrence_until_utc)}`
+        : task.recurrence_until_date
+          ? `UNTIL=${icsDate(task.recurrence_until_date.slice(0, 10))}`
+          : null,
     ]
       .filter(Boolean)
       .join(";");
@@ -252,11 +265,23 @@ function tokenUser(raw: string | null): CalendarUser | null {
   try {
     const row = db
       .prepare(
-        `SELECT user_id FROM capture_tokens
+        `SELECT id, user_id, last_used_at FROM capture_tokens
           WHERE token_hash = ? AND kind = 'caldav' AND revoked_at IS NULL`,
       )
-      .get(sha256Hex(raw)) as { user_id: string } | undefined;
+      .get(sha256Hex(raw)) as
+      | { id: string; user_id: string; last_used_at: string | null }
+      | undefined;
     userId = row?.user_id ?? null;
+    // CalDAV clients poll frequently; update the audit timestamp at most once
+    // a minute so a sync loop does not turn into a write storm.
+    if (row) {
+      const cutoff = new Date(Date.now() - 60_000).toISOString();
+      if (!row.last_used_at || row.last_used_at < cutoff) {
+        db.prepare(
+          "UPDATE capture_tokens SET last_used_at = ? WHERE id = ?",
+        ).run(nowIso(), row.id);
+      }
+    }
   } catch {
     userId = null;
   }
@@ -344,7 +369,7 @@ const CALDAV_TASK_COLUMNS = `t.id, t.user_id, t.list_id, t.ical_uid,
   t.caldav_href, t.title, t.notes, t.status, t.priority, t.due_at,
   t.due_date, t.all_day, t.timezone, t.remind_at, t.reminder_time_local,
   t.remind_offset_minutes, t.dtstart_local, t.next_occurrence_at,
-  t.next_occurrence_local, t.rrule, t.recurrence_until_date,
+  t.next_occurrence_local, t.rrule, t.recurrence_until_utc, t.recurrence_until_date,
   t.recurrence_count, t.completed_at, t.rev, t.created_at, t.updated_at,
   (SELECT json_group_array(
             json_object('id', a.id, 'filename', a.filename,
@@ -466,21 +491,6 @@ function collectionByKey(
 
 function resourceHref(collection: CalDavCollection, task: Pick<CalTask, "id" | "caldav_href">): string {
   return `${collection.path}${encodeHrefPath(caldavHrefFor(task))}`;
-}
-
-function xmlTextProperty(body: string, name: string): string | null {
-  const match = new RegExp(
-    `<(?:[A-Za-z0-9_-]+:)?${name}\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z0-9_-]+:)?${name}>`,
-    "i",
-  ).exec(body);
-  return match ? xmlUnescape((match[1] as string).trim()) : null;
-}
-
-function xmlEmptyProperty(body: string, name: string): boolean {
-  return new RegExp(
-    `<(?:[A-Za-z0-9_-]+:)?${name}\\b[^>]*/\\s*>`,
-    "i",
-  ).test(body);
 }
 
 function listRowById(id: string): Record<string, unknown> | null {
@@ -1092,11 +1102,8 @@ function upsertTask(
     }
   }
 
-  const rrule = parsed.rrule
-    ? /^RRULE:/i.test(parsed.rrule)
-      ? parsed.rrule
-      : `RRULE:${parsed.rrule.replace(/^RRULE:/i, "")}`
-    : null;
+  const normalizedRule = normalizeCalDavRrule(parsed.rrule);
+  const rrule = normalizedRule.rrule;
   // Preserve a client DTSTART even for a one-off task (round-trip), and use
   // the 09:00 wall anchor required by the recurrence engine when recurring.
   let dtstartLocal: string | null = null;
@@ -1123,9 +1130,9 @@ function upsertTask(
         rrule,
         dtstartLocal,
         timezone: tz,
-        count: null,
-        untilUtc: null,
-        untilDate: null,
+        count: normalizedRule.count,
+        untilUtc: normalizedRule.untilUtc,
+        untilDate: normalizedRule.untilDate,
         wkst: null,
         clampPolicy: "skip",
         allDay,
@@ -1218,6 +1225,9 @@ function upsertTask(
     next_occurrence_local: derived.nextOccurrenceLocal,
     occurrence_seq: derived.occurrenceSeq,
     rrule,
+    recurrence_until_utc: normalizedRule.untilUtc,
+    recurrence_until_date: normalizedRule.untilDate,
+    recurrence_count: normalizedRule.count,
     completed_at: completedAt,
     rev: nextRev,
     updated_at: now,
@@ -1237,6 +1247,9 @@ function upsertTask(
            next_occurrence_at = @next_occurrence_at,
            next_occurrence_local = @next_occurrence_local,
            occurrence_seq = @occurrence_seq, rrule = @rrule,
+           recurrence_until_utc = @recurrence_until_utc,
+           recurrence_until_date = @recurrence_until_date,
+           recurrence_count = @recurrence_count,
            completed_at = @completed_at, updated_by = 'caldav',
            rev = @rev, updated_at = @updated_at
          WHERE id = @id`,
@@ -1259,7 +1272,8 @@ function upsertTask(
             @remind_at, @reminder_time_local, @remind_offset_minutes,
             NULL, @dtstart_local, @next_occurrence_at,
             @next_occurrence_local, @occurrence_seq, @rrule,
-            NULL, NULL, NULL, NULL, 'schedule', 'skip', NULL, 0,
+            @recurrence_until_utc, @recurrence_until_date, @recurrence_count,
+            NULL, 'schedule', 'skip', NULL, 0,
             @completed_at, @sort_key, 'caldav', 'caldav', @rev, @created_at,
             @updated_at, NULL)`,
       ).run({
@@ -1789,6 +1803,59 @@ function importedAsParsedVtodo(
   };
 }
 
+/**
+ * CalDAV RRULE text may embed COUNT/UNTIL. Morrow stores those as first-class
+ * columns so a later REST edit can enforce "COUNT and UNTIL are exclusive";
+ * leaving them in `tasks.rrule` made the next PATCH fail with duplicate COUNT.
+ */
+export function normalizeCalDavRrule(raw: string | null): {
+  rrule: string | null;
+  count: number | null;
+  untilUtc: string | null;
+  untilDate: string | null;
+} {
+  if (!raw) return { rrule: null, count: null, untilUtc: null, untilDate: null };
+  const body = raw.replace(/^RRULE:/i, "").trim();
+  const kept: string[] = [];
+  let count: number | null = null;
+  let untilUtc: string | null = null;
+  let untilDate: string | null = null;
+  for (const part of body.split(";")) {
+    const value = part.trim();
+    if (!value) continue;
+    const countMatch = /^COUNT=(\d+)$/i.exec(value);
+    if (countMatch) {
+      const parsed = Number.parseInt(countMatch[1] as string, 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) count = parsed;
+      continue;
+    }
+    const untilMatch = /^UNTIL=([^;]+)$/i.exec(value);
+    if (untilMatch) {
+      const until = (untilMatch[1] as string).trim().toUpperCase();
+      const instant = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(
+        until,
+      );
+      const date = /^(\d{4})(\d{2})(\d{2})$/.exec(until);
+      if (instant) {
+        untilUtc = `${instant[1]}-${instant[2]}-${instant[3]}T${instant[4]}:${instant[5]}:${instant[6]}.000Z`;
+      } else if (date) {
+        untilDate = `${date[1]}-${date[2]}-${date[3]}`;
+      } else {
+        // Unknown UNTIL shape: leave it for assertValidRecurrence to reject.
+        kept.push(value);
+      }
+      continue;
+    }
+    kept.push(value);
+  }
+  return {
+    rrule: kept.length > 0 ? kept.join(";") : null,
+    count,
+    untilUtc,
+    untilDate,
+  };
+}
+
 function safeTagNames(userId: string, taskId: string): string[] {
   return tagsForTask(userId, taskId).map((tag) => tag.name);
 }
@@ -1896,23 +1963,6 @@ function importIcsInto(
 // DAV XML
 // ---------------------------------------------------------------------------
 
-function xmlEscape(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
-function xmlUnescape(value: string): string {
-  return value
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&apos;", "'")
-    .replaceAll("&amp;", "&");
-}
-
 function responseBlock(href: string, props: string): string {
   return `<d:response><d:href>${xmlEscape(href)}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
 }
@@ -2019,27 +2069,6 @@ function collectionResourceBlock(
 // REPORT
 // ---------------------------------------------------------------------------
 
-function report(
-  root: string,
-  body: string,
-): { multiget: boolean; query: boolean; sync: boolean } {
-  const multiget = /<(?:[A-Za-z0-9_-]+:)?calendar-multiget\b/i.test(root);
-  const query = /<(?:[A-Za-z0-9_-]+:)?calendar-query\b/i.test(root);
-  const sync = /<(?:[A-Za-z0-9_-]+:)?sync-collection\b/i.test(root);
-  return { multiget, query, sync };
-}
-
-function extractHrefs(body: string): string[] {
-  const hrefs: string[] = [];
-  const re =
-    /<(?:[A-Za-z0-9_-]+:)?href[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?href>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(body)) !== null) {
-    hrefs.push(xmlUnescape(match[1] as string).trim());
-  }
-  return hrefs;
-}
-
 function hrefPath(raw: string): string {
   let value = raw.trim();
   if (/^https?:\/\//i.test(value)) {
@@ -2051,41 +2080,6 @@ function hrefPath(raw: string): string {
   }
   const cut = value.search(/[?#]/);
   return cut >= 0 ? value.slice(0, cut) : value;
-}
-
-function unsupportedFilterPrecondition(body: string): string | null {
-  if (/<(?:[A-Za-z0-9_-]+:)?(time-range|prop-filter|param-filter|text-match|is-not-defined)\b/i.test(body)) {
-    return "supported-filter";
-  }
-  return null;
-}
-
-function componentFilters(body: string): string[] {
-  const names: string[] = [];
-  const re =
-    /<(?:[A-Za-z0-9_-]+:)?comp-filter\b[^>]*\bname="([^"]+)"/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(body)) !== null) {
-    names.push((match[1] as string).trim().toUpperCase());
-  }
-  return names;
-}
-
-function syncTokenFromBody(body: string): string | null {
-  const match =
-    /<(?:[A-Za-z0-9_-]+:)?sync-token[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?sync-token>/i.exec(
-      body,
-    );
-  if (!match) return null;
-  return xmlUnescape((match[1] as string).trim());
-}
-
-function syncLevelFromBody(body: string): string | null {
-  const match =
-    /<(?:[A-Za-z0-9_-]+:)?sync-level[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?sync-level>/i.exec(
-      body,
-    );
-  return match ? (match[1] as string).trim().toLowerCase() : null;
 }
 
 function syncResourceBlock(
@@ -2240,10 +2234,7 @@ function handleReport(
   collection: CalDavCollection,
   body: string,
 ): FastifyReply {
-  const root = body.match(
-    /<(?:[A-Za-z0-9_-]+:)?(calendar-multiget|calendar-query|sync-collection)\b/i,
-  );
-  const kind = report(root?.[0] ?? "", body);
+  const kind = reportKind(body);
   if (!kind.multiget && !kind.query && !kind.sync) {
     return caldavError(reply, 403, "supported-report", "Unsupported REPORT.");
   }
@@ -2477,7 +2468,7 @@ function handleCollectionDelete(
   const tx = db.transaction(() => {
     // Mirror REST list delete: member tasks survive as Inbox tasks.
     db.prepare(
-      "UPDATE tasks SET list_id = NULL, updated_at = ? WHERE list_id = ?",
+      "UPDATE tasks SET list_id = NULL, rev = rev + 1, updated_at = ? WHERE list_id = ?",
     ).run(now, listId);
     cancelPendingDeliveriesForTaskIds(db, memberTaskIds, new Date(now));
     db.prepare(
