@@ -255,3 +255,14 @@ their start/end to a task due date; it never emits VEVENT for a task.
 - `scripts/caldav-smoke.mjs` — dependency-free HTTP pre-flight for a running
   instance (discovery, VTODO PUT/GET/conditional update, reports, sync token,
   delete). It does not replace the physical-client runbook.
+
+
+## Write parity
+
+CalDAV `PUT`, `DELETE`, and `MOVE` now go through the same task mutation
+service as REST: one `activity` row (`actor: caldav`), one post-commit SSE
+event, and the same delivery-cancellation policy. A reschedule/delete cancels
+all queued reminders; a move only skips recipients who lost access. A repeated
+`STATUS:COMPLETED` PUT is idempotent on the occurrence/completed timestamp and
+advances a recurring series once. A `TZID`-less update preserves the stored
+task timezone rather than replacing it with the viewer's zone.
