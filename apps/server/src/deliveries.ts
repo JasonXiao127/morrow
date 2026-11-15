@@ -125,9 +125,60 @@ export function cancelPendingDeliveriesForTaskIds(
   taskIds: readonly string[],
   now: Date = new Date(),
 ): number {
+  const ids = [...new Set(taskIds.filter((id) => id !== ""))];
+  if (ids.length === 0) return 0;
   let cancelled = 0;
-  for (const taskId of taskIds) {
-    cancelled += cancelPendingDeliveriesForTask(db, taskId, now);
+  const sqlFor = (placeholders: string): string => `UPDATE deliveries
+          SET status = 'skipped',
+              next_attempt_at = NULL,
+              claim_token = NULL,
+              lease_until = NULL,
+              last_error = 'recipient no longer has task access',
+              updated_at = ?,
+              rev = rev + 1
+        WHERE task_id IN (${placeholders})
+          AND status IN ('pending', 'retry')
+          AND channel = 'webpush'
+          AND subscription_id <> ''
+          AND NOT EXISTS (
+            SELECT 1
+              FROM tasks t
+              JOIN push_subscriptions s ON s.id = deliveries.subscription_id
+             WHERE t.id = deliveries.task_id
+               AND (
+                 s.user_id = t.user_id
+                 OR (t.list_id IS NOT NULL AND (
+                   EXISTS (
+                     SELECT 1 FROM lists lo
+                      WHERE lo.id = t.list_id AND lo.user_id = s.user_id
+                        AND lo.deleted_at IS NULL
+                   )
+                   OR EXISTS (
+                     SELECT 1
+                       FROM list_members lm
+                       JOIN lists l ON l.id = lm.list_id
+                      WHERE lm.list_id = t.list_id
+                        AND lm.user_id = s.user_id
+                        AND l.deleted_at IS NULL
+                   )
+                 ))
+               )
+          )`;
+  try {
+    // Chunk to stay well below SQLite's variable limit; the NOT EXISTS is
+    // correlated on (deliveries.task_id, deliveries.subscription_id), so a
+    // shared-list recipient is judged per row rather than for the whole batch.
+    for (let start = 0; start < ids.length; start += 200) {
+      const chunk = ids.slice(start, start + 200);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const info = db
+        .prepare(sqlFor(placeholders))
+        .run(toUtcIso(now), ...chunk);
+      cancelled += Number(info.changes);
+    }
+  } catch {
+    // Access reconciliation is best-effort; the send-time recheck still runs.
+    return cancelled;
   }
   return cancelled;
 }
