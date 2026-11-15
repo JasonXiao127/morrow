@@ -68,6 +68,12 @@ export interface OpenCodeRuntimeOptions {
   password: string;
   directory: string;
   pinnedVersion?: string;
+  /** Test seam: override the per-call ceilings. */
+  timeouts?: {
+    metadata?: number;
+    prompt?: number;
+    generate?: number;
+  };
 }
 
 export interface RuntimeEnv {
@@ -104,17 +110,37 @@ export function createRuntimeFromEnv(env: RuntimeEnv = process.env): AgentRuntim
   });
 }
 
+/**
+ * Every sidecar call needs a ceiling: a hung OpenCode process or an upstream
+ * provider stall otherwise pins the HTTP request, the run bookkeeping and the
+ * event loop with no way out. Metadata and session calls are quick; a text
+ * generation is allowed twice as long.
+ */
+const METADATA_TIMEOUT_MS = 10_000;
+const PROMPT_TIMEOUT_MS = 10_000;
+const GENERATE_TIMEOUT_MS = 20_000;
+
 export class OpenCodeAgentRuntime implements AgentRuntime {
   readonly kind = "opencode" as const;
   readonly pinnedVersion: string;
   private readonly client: ReturnType<typeof OpenCode.make>;
   private readonly directory: string;
   private readonly password: string;
+  private readonly timeouts: {
+    metadata: number;
+    prompt: number;
+    generate: number;
+  };
   private controller: AbortController | null = null;
 
   constructor(options: OpenCodeRuntimeOptions) {
     this.pinnedVersion = options.pinnedVersion ?? OPENCODE_PINNED_VERSION;
     this.directory = options.directory;
+    this.timeouts = {
+      metadata: options.timeouts?.metadata ?? METADATA_TIMEOUT_MS,
+      prompt: options.timeouts?.prompt ?? PROMPT_TIMEOUT_MS,
+      generate: options.timeouts?.generate ?? GENERATE_TIMEOUT_MS,
+    };
     this.password = options.password;
     this.client = OpenCode.make({
       baseUrl: options.baseUrl.replace(/\/+$/, ""),
@@ -134,9 +160,14 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
   }
 
   async listModels(): Promise<AgentModelSummary[]> {
-    const result = await this.client.model.list({
-      location: { directory: this.directory },
-    });
+    const result = await runWithTimeout(
+      () =>
+        this.client.model.list({
+          location: { directory: this.directory },
+        }),
+      this.timeouts.metadata,
+      "OpenCode did not answer in time.",
+    );
     return result.data
       .filter((model) => model.type === undefined || model.type === "chat")
       .map((model) => toModelSummary(model));
@@ -247,9 +278,14 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
   }): Promise<string> {
     if (input.existingSessionId) {
       try {
-        const existing = await this.client.session.get({
-          sessionID: input.existingSessionId,
-        });
+        const existing = await runWithTimeout(
+          () =>
+            this.client.session.get({
+              sessionID: input.existingSessionId as string,
+            }),
+          METADATA_TIMEOUT_MS,
+          "OpenCode did not answer in time.",
+        );
         if (existing?.id) return input.existingSessionId;
       } catch {
         // Fall through and create a replacement.
@@ -259,7 +295,9 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
     if (!selected) {
       throw new Error("No tool-capable model is connected.");
     }
-    const session = await this.client.session.create({
+    const session = await runWithTimeout(
+      () =>
+        this.client.session.create({
       agent: REMINDERS_AGENT_ID,
       title: input.title?.slice(0, 100) || "Morrow assistant",
       model: {
@@ -268,11 +306,14 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
         ...(selected.ref.variant ? { variant: selected.ref.variant } : {}),
       },
       location: { directory: this.directory },
-      permissions: [
-        { action: "*", resource: "*", effect: "deny" },
-        { action: "morrow_reminders_*", resource: "*", effect: "allow" },
-      ],
-    });
+          permissions: [
+            { action: "*", resource: "*", effect: "deny" },
+            { action: "morrow_reminders_*", resource: "*", effect: "allow" },
+          ],
+        }),
+      this.timeouts.metadata,
+      "OpenCode did not answer in time.",
+    );
     return session.id;
   }
 
@@ -280,11 +321,16 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
     sessionId: string,
     snapshot: Record<string, unknown>,
   ): Promise<void> {
-    await this.client.experimental.session.instructions.entry.put({
-      sessionID: sessionId,
-      key: "morrow.context",
-      value: snapshot as never,
-    });
+    await runWithTimeout(
+      () =>
+        this.client.experimental.session.instructions.entry.put({
+          sessionID: sessionId,
+          key: "morrow.context",
+          value: snapshot as never,
+        }),
+      this.timeouts.metadata,
+      "OpenCode did not answer in time.",
+    );
   }
 
   async prompt(
@@ -298,8 +344,10 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
     // are a separate namespace for bus events, so only forward an id the
     // sidecar accepts; otherwise let it mint one and return that.
     const id = runId?.startsWith("msg_") ? runId : undefined;
-    const result = await this.client.session.prompt({
-      sessionID: sessionId,
+    const result = await runWithTimeout(
+      () =>
+        this.client.session.prompt({
+          sessionID: sessionId,
       text,
       ...(id ? { id } : {}),
       ...(files && files.length > 0
@@ -311,8 +359,11 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
             })),
           }
         : {}),
-      delivery: "queue",
-    });
+          delivery: "queue",
+        }),
+      this.timeouts.prompt,
+      "OpenCode did not accept the prompt in time.",
+    );
     const messageId =
       result && typeof result === "object" && "id" in result
         ? String((result as { id: unknown }).id)
@@ -353,16 +404,30 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
   }
 
   async interrupt(sessionId: string): Promise<void> {
-    await this.client.session.interrupt({ sessionID: sessionId });
+    try {
+      await runWithTimeout(
+        () => this.client.session.interrupt({ sessionID: sessionId }),
+        this.timeouts.prompt,
+        "OpenCode did not answer in time.",
+      );
+    } catch {
+      // Interrupt is best effort: an offline sidecar must not make the caller
+      // fail while it is already unwinding a run.
+    }
   }
 
   async listMessages(sessionId: string, limit = 100): Promise<RuntimeMessage[]> {
-    const result = await this.client.message.list({
-      sessionID: sessionId,
-      limit: Math.min(200, Math.max(1, limit)),
-      // Latest page first, then restore chronological order for persistence.
-      order: "desc",
-    });
+    const result = await runWithTimeout(
+      () =>
+        this.client.message.list({
+          sessionID: sessionId,
+          limit: Math.min(200, Math.max(1, limit)),
+          // Latest page first, then restore chronological order for persistence.
+          order: "desc",
+        }),
+      this.timeouts.metadata,
+      "OpenCode did not answer in time.",
+    );
     const out: RuntimeMessage[] = [];
     for (const message of [...result.data].reverse()) {
       if (message.type === "user") {
@@ -396,8 +461,10 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
 
   async generateText(prompt: string, model?: string | null): Promise<string> {
     const parsed = model ? parseModelRef(model) : null;
-    const result = await this.client.experimental.generate.text({
-      prompt,
+    const result = await runWithTimeout(
+      () =>
+        this.client.experimental.generate.text({
+          prompt,
       ...(parsed
         ? {
             model: {
@@ -406,8 +473,11 @@ export class OpenCodeAgentRuntime implements AgentRuntime {
               ...(parsed.variant ? { variant: parsed.variant } : {}),
             },
           }
-        : {}),
-    });
+            : {}),
+        }),
+      this.timeouts.generate,
+      "OpenCode did not finish generating in time.",
+    );
     return typeof result.text === "string" ? result.text : "";
   }
 
@@ -513,8 +583,12 @@ async function runWithTimeout<T>(
 ): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
+    const work = fn();
+    // The loser of the race keeps running; swallow its later rejection so a
+    // timed-out request does not surface as an unhandled rejection.
+    void work.catch(() => {});
     return await Promise.race([
-      fn(),
+      work,
       new Promise<T>((_, reject) => {
         timer = setTimeout(() => {
           const error = new Error(message);
