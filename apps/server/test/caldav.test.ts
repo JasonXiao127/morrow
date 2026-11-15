@@ -2755,3 +2755,176 @@ describe("CalDAV attachments", () => {
     expect(outsider.body).not.toContain("private bytes");
   });
 });
+
+describe("CalDAV write parity", () => {
+  function pendingDelivery(taskId: string): string {
+    const id = newId();
+    const now = new Date().toISOString();
+    getDb()
+      .prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, subscription_id,
+            status, attempts, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 'reminder', 'webpush', '', 'pending', 0, 1, ?, ?)`,
+      )
+      .run(id, taskId, now, now, now);
+    return id;
+  }
+
+  function deliveryStatus(id: string): string | null {
+    const row = getDb()
+      .prepare("SELECT status FROM deliveries WHERE id = ?")
+      .get(id) as { status: string } | undefined;
+    return row?.status ?? null;
+  }
+
+  it("audits create/update/delete and cancels rescheduled reminders", async () => {
+    const uid = "audit-parity@example.test";
+    const put = await dav("PUT", "/calendars/inbox/audit-parity.ics", {
+      body: vtodo(uid, "Audit parity", ["DUE:20261110T090000Z"]),
+    });
+    expect(put.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    const created = getDb()
+      .prepare(
+        `SELECT actor, action FROM activity
+          WHERE entity_id = ? AND action = 'task.create'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId) as { actor: string; action: string };
+    expect(created).toEqual({ actor: "caldav", action: "task.create" });
+
+    const delivery = pendingDelivery(taskId);
+    const update = await dav("PUT", "/calendars/inbox/audit-parity.ics", {
+      body: vtodo(uid, "Audit parity", ["DUE:20261111T090000Z"]),
+    });
+    expect(update.statusCode).toBe(204);
+    // Reschedule deletes stale queued rows (REST PATCH does the same).
+    expect(deliveryStatus(delivery)).toBeNull();
+    const updated = getDb()
+      .prepare(
+        `SELECT actor, action FROM activity
+          WHERE entity_id = ? AND action = 'task.update'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId) as { actor: string; action: string };
+    expect(updated).toEqual({ actor: "caldav", action: "task.update" });
+
+    const secondDelivery = pendingDelivery(taskId);
+    const del = await dav("DELETE", "/calendars/inbox/audit-parity.ics", {
+      headers: { "if-match": String(update.headers["etag"]) },
+    });
+    expect(del.statusCode).toBe(204);
+    expect(deliveryStatus(secondDelivery)).toBeNull();
+    const deleted = getDb()
+      .prepare(
+        `SELECT actor, action FROM activity
+          WHERE entity_id = ? AND action = 'task.delete'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId) as { actor: string; action: string };
+    expect(deleted).toEqual({ actor: "caldav", action: "task.delete" });
+  });
+
+  it("preserves a stored timezone when the client omits TZID", async () => {
+    const uid = "tz-preserve@example.test";
+    const first = await dav("PUT", "/calendars/inbox/tz-preserve.ics", {
+      body: vtodo(uid, "Timezone", [
+        "DTSTART;TZID=America/New_York:20261110T090000",
+        "DUE;TZID=America/New_York:20261110T100000",
+      ]),
+    });
+    expect(first.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    expect(
+      (
+        getDb()
+          .prepare("SELECT timezone FROM tasks WHERE id = ?")
+          .get(taskId) as { timezone: string }
+      ).timezone,
+    ).toBe("America/New_York");
+
+    const second = await dav("PUT", "/calendars/inbox/tz-preserve.ics", {
+      body: vtodo(uid, "Timezone", [
+        "DTSTART:20261110T140000Z",
+        "DUE:20261110T150000Z",
+      ]),
+    });
+    expect(second.statusCode).toBe(204);
+    expect(
+      (
+        getDb()
+          .prepare("SELECT timezone FROM tasks WHERE id = ?")
+          .get(taskId) as { timezone: string }
+      ).timezone,
+    ).toBe("America/New_York");
+  });
+});
+
+describe("CalDAV recurring completion", () => {
+  it("advances a recurring series once and stays idempotent", async () => {
+    const uid = "caldav-complete@example.test";
+    const first = await dav("PUT", "/calendars/inbox/caldav-complete.ics", {
+      body: vtodo(uid, "Daily via CalDAV", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T090000Z",
+        "RRULE:FREQ=DAILY",
+      ]),
+    });
+    expect(first.statusCode).toBe(201);
+
+    const completed = await dav("PUT", "/calendars/inbox/caldav-complete.ics", {
+      body: vtodo(uid, "Daily via CalDAV", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T090000Z",
+        "RRULE:FREQ=DAILY",
+        "STATUS:COMPLETED",
+        "COMPLETED:20261110T090500Z",
+      ]),
+    });
+    expect(completed.statusCode).toBe(204);
+    const taskId = taskIdForUid(uid);
+    const row = getDb()
+      .prepare(
+        `SELECT status, next_occurrence_at, occurrence_seq, completed_at
+           FROM tasks WHERE id = ?`,
+      )
+      .get(taskId) as {
+      status: string;
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+      completed_at: string | null;
+    };
+    expect(row.status).toBe("open");
+    expect(row.next_occurrence_at).toBe("2026-11-11T09:00:00.000Z");
+    expect(row.occurrence_seq).toBe(1);
+    expect(row.completed_at).toBeNull();
+    expect(
+      (
+        getDb()
+          .prepare(
+            "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND status = 'completed'",
+          )
+          .get(taskId) as { n: number }
+      ).n,
+    ).toBe(1);
+
+    const repeat = await dav("PUT", "/calendars/inbox/caldav-complete.ics", {
+      body: vtodo(uid, "Daily via CalDAV", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T090000Z",
+        "RRULE:FREQ=DAILY",
+        "STATUS:COMPLETED",
+        "COMPLETED:20261110T090500Z",
+      ]),
+    });
+    expect(repeat.statusCode).toBe(204);
+    const after = getDb()
+      .prepare(
+        "SELECT next_occurrence_at, occurrence_seq FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as { next_occurrence_at: string; occurrence_seq: number };
+    expect(after.next_occurrence_at).toBe("2026-11-11T09:00:00.000Z");
+    expect(after.occurrence_seq).toBe(1);
+  });
+});

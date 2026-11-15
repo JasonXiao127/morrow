@@ -34,6 +34,7 @@ import {
   isValidTimeZone,
   newId,
   nowIso,
+  planRecurrenceAdvance,
   resolveWallTime,
   uuidSchema,
   wallDateTimeInZone,
@@ -54,7 +55,8 @@ import {
   parseIcsFile,
   type ImportedIcsObject,
 } from "./icsImport.js";
-import { findInboxIdentityConflicts, writeActivityTx } from "./lists.js";
+import { findInboxIdentityConflicts } from "./lists.js";
+import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import {
   CalDavIcsError,
   caldavHrefFor,
@@ -370,7 +372,9 @@ const CALDAV_TASK_COLUMNS = `t.id, t.user_id, t.list_id, t.ical_uid,
   t.due_date, t.all_day, t.timezone, t.remind_at, t.reminder_time_local,
   t.remind_offset_minutes, t.dtstart_local, t.next_occurrence_at,
   t.next_occurrence_local, t.rrule, t.recurrence_until_utc, t.recurrence_until_date,
-  t.recurrence_count, t.completed_at, t.rev, t.created_at, t.updated_at,
+  t.recurrence_count, t.occurrence_seq, t.wkst, t.recurrence_mode,
+  t.clamp_policy, t.series_ended_at, t.completed_at,
+  t.rev, t.created_at, t.updated_at,
   (SELECT json_group_array(
             json_object('id', a.id, 'filename', a.filename,
                         'mimeType', a.mime_type, 'bytes', a.bytes))
@@ -498,6 +502,21 @@ function listRowById(id: string): Record<string, unknown> | null {
     .prepare("SELECT * FROM lists WHERE id = ?")
     .get(id) as Record<string, unknown> | undefined;
   return row ?? null;
+}
+
+/** A reschedule/delete invalidates every queued reminder, not just lost access. */
+function deletePendingDeliveries(
+  db: ReturnType<typeof getDb>,
+  taskId: string,
+): void {
+  try {
+    db.prepare(
+      `DELETE FROM deliveries
+        WHERE task_id = ? AND status IN ('pending', 'retry')`,
+    ).run(taskId);
+  } catch {
+    // Delivery lifecycle is best-effort here; the scheduler rechecks access.
+  }
 }
 
 function writeListActivity(
@@ -1044,6 +1063,16 @@ function wallFor(instant: string, tz: string): string {
   }
 }
 
+interface CalDavTaskWriteResult {
+  task: CalTask;
+  event: {
+    type: string;
+    entityKind: "task";
+    entityId: string;
+    rev: number;
+  } | null;
+}
+
 function upsertTask(
   user: CalendarUser,
   collection: CalDavCollection,
@@ -1052,7 +1081,8 @@ function upsertTask(
   href: string,
   uid: string,
   reconcileExdates = true,
-): CalTask {
+  options: { audit?: boolean } = {},
+): CalDavTaskWriteResult {
   const db = getDb();
   // Preserve a real client TZID so the next representation keeps the same
   // wall-clock series. UTC/floating inputs retain the previous user-zone
@@ -1065,7 +1095,11 @@ function upsertTask(
   );
   const tz =
     clientZone ??
-    (isValidTimeZone(user.timezone) ? user.timezone : "UTC");
+    (existing?.timezone && isValidTimeZone(existing.timezone)
+      ? existing.timezone
+      : isValidTimeZone(user.timezone)
+        ? user.timezone
+        : "UTC");
   const now = nowIso();
   const id = existing?.id ?? idFromHref(href) ?? newId();
 
@@ -1180,18 +1214,101 @@ function upsertTask(
     ? absoluteAlarm.triggerAt
     : derived.remindAt;
 
-  const status =
+  let status =
     parsed.status === "COMPLETED"
       ? "done"
       : parsed.status === "CANCELLED"
         ? "cancelled"
         : "open";
-  const completedAt =
+  let completedAt =
     status === "done"
       ? (parsed.completed ??
         (existing?.status === "done" ? existing.completed_at : null) ??
         now)
       : null;
+  let seriesEndedAt = existing?.series_ended_at ?? null;
+  let nextAt = derived.nextOccurrenceAt;
+  let nextLocal = derived.nextOccurrenceLocal;
+  let occurrenceSeq = derived.occurrenceSeq;
+  let effectiveRemindAt = remindAt;
+  let completion: { key: string; at: string } | null = null;
+  if (status === "done" && existing?.rrule && existing.dtstart_local) {
+    const key = existing.all_day === 1
+      ? (existing.next_occurrence_local?.slice(0, 10) ?? existing.due_date)
+      : (existing.next_occurrence_at ?? existing.due_at);
+    if (key) {
+      const prior = db
+        .prepare(
+          `SELECT 1 AS done FROM task_completions
+            WHERE task_id = ? AND occurrence_key = ?
+              AND status IN ('completed','skipped') LIMIT 1`,
+        )
+        .get(existing.id, key);
+      // Clients resend the same completed VTODO; the completed timestamp is
+      // the stable idempotency signal after the series advanced.
+      const priorAt = completedAt
+        ? db
+            .prepare(
+              `SELECT 1 AS done FROM task_completions
+                WHERE task_id = ? AND completed_at = ? AND status = 'completed'
+                LIMIT 1`,
+            )
+            .get(existing.id, completedAt)
+        : undefined;
+      if (prior || priorAt) {
+        // A repeated completed PUT for the same occurrence must not advance
+        // the series again.
+        status = existing.status;
+        completedAt = existing.status === "done" ? existing.completed_at : null;
+        nextAt = existing.next_occurrence_at;
+        nextLocal = existing.next_occurrence_local;
+        occurrenceSeq = existing.occurrence_seq;
+        effectiveRemindAt = existing.remind_at;
+        seriesEndedAt = existing.series_ended_at;
+      } else {
+        const plan = planRecurrenceAdvance({
+          rrule: existing.rrule,
+          dtstartLocal: existing.dtstart_local,
+          timezone: existing.timezone ?? tz,
+          count: existing.recurrence_count,
+          untilUtc: existing.recurrence_until_utc,
+          untilDate: existing.recurrence_until_date,
+          wkst: existing.wkst,
+          clampPolicy:
+            existing.clamp_policy === "last-day" ? "last-day" : "skip",
+          allDay: existing.all_day === 1,
+          reminderTimeLocal: existing.reminder_time_local,
+          remindOffsetMinutes: existing.remind_offset_minutes,
+          remindAt: existing.remind_at,
+          recurrenceMode:
+            existing.recurrence_mode === "completion"
+              ? "completion"
+              : "schedule",
+          occurrenceKey: key,
+          completedAtIso: completedAt ?? now,
+        }, existing.occurrence_seq);
+        if (plan) {
+          completion = { key, at: completedAt ?? now };
+          if (plan.ended || !plan.nextAt) {
+            status = "done";
+            completedAt = completedAt ?? now;
+            seriesEndedAt = now;
+            nextAt = null;
+            nextLocal = null;
+            effectiveRemindAt = null;
+            occurrenceSeq = plan.seq;
+          } else {
+            status = "open";
+            completedAt = null;
+            nextAt = plan.nextAt;
+            nextLocal = plan.nextLocal;
+            effectiveRemindAt = plan.remindAt;
+            occurrenceSeq = plan.seq;
+          }
+        }
+      }
+    }
+  }
   const priority =
     parsed.priority !== null
       ? priorityFromIcal(parsed.priority)
@@ -1217,13 +1334,14 @@ function upsertTask(
     due_date: dueDate,
     all_day: allDay ? 1 : 0,
     timezone: tz,
-    remind_at: remindAt,
+    remind_at: effectiveRemindAt,
     reminder_time_local: reminderTimeLocal,
     remind_offset_minutes: absoluteAlarm ? null : offset,
     dtstart_local: dtstartLocal,
-    next_occurrence_at: derived.nextOccurrenceAt,
-    next_occurrence_local: derived.nextOccurrenceLocal,
-    occurrence_seq: derived.occurrenceSeq,
+    next_occurrence_at: nextAt,
+    next_occurrence_local: nextLocal,
+    occurrence_seq: occurrenceSeq,
+    series_ended_at: seriesEndedAt,
     rrule,
     recurrence_until_utc: normalizedRule.untilUtc,
     recurrence_until_date: normalizedRule.untilDate,
@@ -1233,6 +1351,7 @@ function upsertTask(
     updated_at: now,
   };
 
+  let afterRow: CalTask | undefined;
   const tx = db.transaction(() => {
     if (existing) {
       db.prepare(
@@ -1250,6 +1369,7 @@ function upsertTask(
            recurrence_until_utc = @recurrence_until_utc,
            recurrence_until_date = @recurrence_until_date,
            recurrence_count = @recurrence_count,
+           series_ended_at = @series_ended_at,
            completed_at = @completed_at, updated_by = 'caldav',
            rev = @rev, updated_at = @updated_at
          WHERE id = @id`,
@@ -1273,7 +1393,7 @@ function upsertTask(
             NULL, @dtstart_local, @next_occurrence_at,
             @next_occurrence_local, @occurrence_seq, @rrule,
             @recurrence_until_utc, @recurrence_until_date, @recurrence_count,
-            NULL, 'schedule', 'skip', NULL, 0,
+            NULL, 'schedule', 'skip', @series_ended_at, 0,
             @completed_at, @sort_key, 'caldav', 'caldav', @rev, @created_at,
             @updated_at, NULL)`,
       ).run({
@@ -1297,13 +1417,64 @@ function upsertTask(
     if (parsed.categories !== null) {
       applyCategories(user.id, id, parsed.categories, now);
     }
+    if (completion) {
+      db.prepare(
+        `INSERT OR IGNORE INTO task_completions
+           (id, task_id, occurrence_key, status, completed_at, source, rev, created_at, deleted_at)
+         VALUES (?, ?, ?, 'completed', ?, 'user', 1, ?, NULL)`,
+      ).run(newId(), id, completion.key, completion.at, now);
+    }
+    const after = db
+      .prepare(`SELECT ${CALDAV_TASK_COLUMNS} FROM tasks t WHERE t.id = ?`)
+      .get(id) as CalTask | undefined;
+    if (!after) return;
+    afterRow = after;
+    const scheduleChanged =
+      !existing ||
+      existing.due_at !== after.due_at ||
+      existing.due_date !== after.due_date ||
+      existing.all_day !== after.all_day ||
+      existing.timezone !== after.timezone ||
+      existing.remind_at !== after.remind_at ||
+      existing.reminder_time_local !== after.reminder_time_local ||
+      existing.remind_offset_minutes !== after.remind_offset_minutes ||
+      existing.rrule !== after.rrule ||
+      existing.dtstart_local !== after.dtstart_local ||
+      existing.next_occurrence_at !== after.next_occurrence_at;
+    if (scheduleChanged && existing) {
+      deletePendingDeliveries(db, id);
+    }
+    if (options.audit !== false) {
+      writeActivityTx({
+        batchId: newId(),
+        opId: null,
+        actorId: user.id,
+        actor: "caldav",
+        action: existing ? "task.update" : "task.create",
+        entityType: "task",
+        entityId: id,
+        before: existing,
+        after,
+        summary: existing
+          ? `updated task "${after.title}" via CalDAV`
+          : `created task "${after.title}" via CalDAV`,
+      });
+    }
   });
   tx();
-
-  const row = db
-    .prepare(`SELECT ${CALDAV_TASK_COLUMNS} FROM tasks t WHERE t.id = ?`)
-    .get(id) as CalTask | undefined;
-  return row as CalTask;
+  if (!afterRow) throw new Error("CalDAV task write did not persist");
+  return {
+    task: afterRow,
+    event:
+      options.audit === false
+        ? null
+        : {
+            type: existing ? "task.update" : "task.create",
+            entityKind: "task",
+            entityId: id,
+            rev: afterRow.rev,
+          },
+  };
 }
 
 function canonicalRecurrenceId(value: ParsedDateValue | null): string | null {
@@ -1912,7 +2083,7 @@ function importOneObject(
   const finalUid = uid ?? `${id}@morrow`;
   const parsed = importedAsParsedVtodo(object, finalUid);
   try {
-    const task = upsertTask(
+    const written = upsertTask(
       user,
       target.collection,
       parsed,
@@ -1920,12 +2091,13 @@ function importOneObject(
       href,
       finalUid,
       false,
+      { audit: false },
     );
     return {
       index: object.index,
       uid: finalUid,
       status: existing ? "updated" : "imported",
-      taskId: task.id,
+      taskId: written.task.id,
     };
   } catch (err) {
     return {
@@ -2636,14 +2808,41 @@ function handleMove(
 
   const now = nowIso();
   const listId = target.kind === "list" ? target.listId : null;
-  getDb()
-    .prepare(
+  const db = getDb();
+  let after: CalTask | undefined;
+  const move = db.transaction(() => {
+    db.prepare(
       `UPDATE tasks
           SET list_id = ?, caldav_href = ?, rev = rev + 1,
               updated_at = ?, updated_by = 'caldav'
         WHERE id = ?`,
-    )
-    .run(listId, destination.href, now, task.id);
+    ).run(listId, destination.href, now, task.id);
+    // The task moved between access scopes: skip only recipients who no
+    // longer have access, matching REST PATCH listId.
+    cancelPendingDeliveriesForTaskIds(db, [task.id], new Date(now));
+    after = db
+      .prepare(`SELECT ${CALDAV_TASK_COLUMNS} FROM tasks t WHERE t.id = ?`)
+      .get(task.id) as CalTask | undefined;
+    writeActivityTx({
+      batchId: newId(),
+      opId: null,
+      actorId: user.id,
+      actor: "caldav",
+      action: "task.update",
+      entityType: "task",
+      entityId: task.id,
+      before: task,
+      after: after ?? task,
+      summary: `moved task "${task.title}" via CalDAV`,
+    });
+  });
+  move();
+  publishAfterCommit({
+    type: "task.update",
+    entityKind: "task",
+    entityId: task.id,
+    rev: after?.rev ?? task.rev + 1,
+  });
   return reply.code(204).send();
 }
 
@@ -3188,7 +3387,16 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
 
         let task: CalTask;
         try {
-          task = upsertTask(user, collection, parsed, existing, href, uid);
+          const written = upsertTask(
+            user,
+            collection,
+            parsed,
+            existing,
+            href,
+            uid,
+          );
+          task = written.task;
+          if (written.event) publishAfterCommit(written.event);
         } catch (err) {
           if (err instanceof CalDavIcsError) {
             return caldavError(
@@ -3240,6 +3448,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
         if (!checkWritePreconditions(req, reply, existingEtag)) return reply;
         const now = nowIso();
         const db = getDb();
+        let after: CalTask | undefined;
         const remove = db.transaction(() => {
           if (resource?.exception) {
             db.prepare(
@@ -3250,14 +3459,48 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
             if (isExdateException(resource.exception)) {
               touchBaseForExdateChange(resource.exception.task_id, now);
             }
+            writeActivityTx({
+              batchId: newId(),
+              opId: null,
+              actorId: user.id,
+              actor: "caldav",
+              action: "task.update",
+              entityType: "task",
+              entityId: existing.id,
+              before: existing,
+              after: existing,
+              summary: `deleted a recurrence override for "${existing.title}" via CalDAV`,
+            });
           } else {
             db.prepare(
               `UPDATE tasks SET deleted_at = ?, rev = rev + 1, updated_at = ?
                 WHERE id = ?`,
             ).run(now, now, existing.id);
+            deletePendingDeliveries(db, existing.id);
+            writeActivityTx({
+              batchId: newId(),
+              opId: null,
+              actorId: user.id,
+              actor: "caldav",
+              action: "task.delete",
+              entityType: "task",
+              entityId: existing.id,
+              before: existing,
+              after: existing,
+              summary: `deleted task "${existing.title}" via CalDAV`,
+            });
           }
+          after = db
+            .prepare(`SELECT ${CALDAV_TASK_COLUMNS} FROM tasks t WHERE t.id = ?`)
+            .get(existing.id) as CalTask | undefined;
         });
         remove();
+        publishAfterCommit({
+          type: resource?.exception ? "task.update" : "task.delete",
+          entityKind: "task",
+          entityId: existing.id,
+          rev: after?.rev ?? existing.rev + 1,
+        });
         return reply.code(204).send();
       }
 

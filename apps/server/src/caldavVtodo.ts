@@ -44,6 +44,11 @@ export interface CalDavTask {
   recurrence_until_utc: string | null;
   recurrence_until_date: string | null;
   recurrence_count: number | null;
+  occurrence_seq: number;
+  wkst: string | null;
+  recurrence_mode: string;
+  clamp_policy: string;
+  series_ended_at: string | null;
   completed_at: string | null;
   /** JSON array of live attachments, populated by the CalDAV queries. */
   attachments_json?: string | null;
