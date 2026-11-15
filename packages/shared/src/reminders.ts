@@ -25,7 +25,11 @@ import {
   resolveWallTime,
   toUtcIso,
 } from "./time.js";
-import { generateOccurrences, type RecurrenceInput } from "./recurrence.js";
+import {
+  generateOccurrences,
+  type Occurrence,
+  type RecurrenceInput,
+} from "./recurrence.js";
 
 export interface ReminderDerivationInput {
   dueAt?: string | null;
@@ -221,6 +225,104 @@ export function deriveReminder(input: ReminderDerivationInput): DerivedReminder 
     nextOccurrenceLocal: null,
     occurrenceSeq: 0,
   };
+}
+
+/**
+ * Fields that decide whether a task wants reminders at all.
+ *
+ * There is no `reminders_enabled` column: a cleared `remind_at` means both
+ * "already delivered" and "turned off". The offset and wall time survive a
+ * cleared `remind_at`, so they keep intent alive across an advance. A row with
+ * none of the three genuinely has no reminder configured.
+ */
+export interface ReminderIntentFields {
+  remindAt?: string | null;
+  remindOffsetMinutes?: number | null;
+  reminderTimeLocal?: string | null;
+}
+
+/** True when a row carries reminder intent; see {@link ReminderIntentFields}. */
+export function hasReminderIntent(fields: ReminderIntentFields): boolean {
+  return (
+    Boolean(fields.remindAt) ||
+    fields.remindOffsetMinutes != null ||
+    fields.reminderTimeLocal != null
+  );
+}
+
+export interface AdvanceRearm {
+  nextOccurrenceAt: string | null;
+  nextOccurrenceLocal: string | null;
+  remindAt: string | null;
+  occurrenceSeq: number | null;
+}
+
+export interface AdvanceRearmInput {
+  /** The occurrence the series just advanced to, or null when it ended. */
+  next: Occurrence | null;
+  timezone?: string | null;
+  reminderTimeLocal?: string | null;
+  remindOffsetMinutes?: number | null;
+  /** `hasReminderIntent(row)` evaluated on the row before the advance. */
+  hadReminderIntent: boolean;
+}
+
+/**
+ * Recompute the armed columns after a series advances.
+ *
+ * Single source of truth for REST complete/skip, the scheduler's catch-up path
+ * and `TaskStore`. Callers previously disagreed: two wrote
+ * `next_occurrence_at = null` for all-day series while the scheduler wrote the
+ * resolved instant, and an early completion left `remind_at` pointing at the
+ * occurrence that had already gone.
+ */
+export function rearmAfterAdvance(input: AdvanceRearmInput): AdvanceRearm {
+  const { next } = input;
+  if (!next) {
+    return {
+      nextOccurrenceAt: null,
+      nextOccurrenceLocal: null,
+      remindAt: null,
+      occurrenceSeq: null,
+    };
+  }
+
+  return {
+    nextOccurrenceAt: next.instantIso,
+    // All-day keeps the wall date; timed keeps the resolved wall datetime so a
+    // DST gap (02:30 -> 03:30) does not shift the day key. Matches
+    // `deriveReminder`.
+    nextOccurrenceLocal: next.allDay ? next.local : next.wall,
+    remindAt: input.hadReminderIntent ? rearmRemindAt(next, input) : null,
+    occurrenceSeq: next.index,
+  };
+}
+
+function rearmRemindAt(
+  next: Occurrence,
+  input: AdvanceRearmInput,
+): string | null {
+  if (!next.allDay) {
+    return applyReminderOffset(next.instantIso, input.remindOffsetMinutes ?? 0);
+  }
+  // All-day reminders are a wall-clock preference (default 09:00 local), not an
+  // offset from the raw occurrence instant.
+  try {
+    const tz =
+      input.timezone && isValidTimeZone(input.timezone) ? input.timezone : "UTC";
+    const time = input.reminderTimeLocal
+      ? normalizeWallTime(input.reminderTimeLocal)
+      : DEFAULT_ALL_DAY_REMINDER_TIME;
+    const resolved = resolveAllDayReminder(next.local.slice(0, 10), time, tz);
+    return applyReminderOffset(
+      resolved.instantIso,
+      input.remindOffsetMinutes ?? 0,
+    );
+  } catch {
+    // A bad wall time or date must not abort the advance; the series keeps
+    // moving and the reminder stays unarmed.
+    return null;
+  }
 }
 
 /** Keys that require reminder recomputation on PATCH/update. */
