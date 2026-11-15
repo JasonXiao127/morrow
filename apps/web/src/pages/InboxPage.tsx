@@ -8,11 +8,13 @@ import { isOpenTask, plural, sortTasks, taskDayKey } from "@/lib/format";
 import { useAppData, useTaskListData } from "@/lib/queries";
 
 export function InboxPage() {
-  const { lists } = useAppData();
+  const { lists, user } = useAppData();
   const view = useTaskListData({ view: "inbox" });
   const { openCapture } = useShell();
   const unscheduled = view.tasks
-    .filter((task) => isOpenTask(task) && !taskDayKey(task))
+    .filter(
+      (task) => isOpenTask(task) && !taskDayKey(task, user?.timezone ?? undefined),
+    )
     .sort(sortTasks);
 
   return (

@@ -351,6 +351,19 @@ function createCapturedTask(
   return tx();
 }
 
+/**
+ * Pull the addr-spec out of a From header. A payload may send
+ * `Name <user@domain>`; comparing the raw header against the allowlist would
+ * reject a legitimate sender.
+ */
+export function extractAddrSpec(from: string): string {
+  const trimmed = from.trim();
+  const angled = /<([^<>\s]+@[^<>\s]+)>/.exec(trimmed);
+  if (angled?.[1]) return angled[1];
+  const bare = /^[^<>\s]+@[^<>\s]+$/.exec(trimmed);
+  return bare ? trimmed : "";
+}
+
 export async function registerCaptureTokenRoutes(
   app: FastifyInstance,
 ): Promise<void> {
@@ -537,7 +550,7 @@ export async function registerCaptureTokenRoutes(
         .map((entry) => entry.trim().toLowerCase())
         .filter(Boolean);
       if (allowed.length > 0) {
-        const from = parsed.data.from?.trim().toLowerCase() ?? "";
+        const from = extractAddrSpec(parsed.data.from ?? "").toLowerCase();
         // Fail closed: when the allowlist is configured, a payload without a
         // sender does not get a pass.
         if (!from || !allowed.includes(from)) {

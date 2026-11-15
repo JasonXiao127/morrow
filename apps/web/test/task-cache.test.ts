@@ -279,6 +279,22 @@ describe("task cache lookups and list matching", () => {
     expect(taskMatchesListKey(inboxTask, {})).toBe(true);
   });
 
+  it("keeps done tasks out of a view that excludes them", () => {
+    const today = dateKey(new Date());
+    const doneToday = makeTask({
+      id: "done-today",
+      allDay: true,
+      dueDate: today,
+      status: "done",
+    });
+    // The cache used to accept a completed task into the today view even
+    // though the query had asked for open tasks only.
+    expect(taskMatchesListKey(doneToday, { view: "today" })).toBe(false);
+    expect(
+      taskMatchesListKey(doneToday, { view: "today", includeDone: true }),
+    ).toBe(true);
+  });
+
   it("returns only usable activity ids", () => {
     expect(activityIdOf(makeTask({ activityId: "activity-1" }))).toBe(
       "activity-1",

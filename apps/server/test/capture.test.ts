@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb } from "@morrow/db";
+import { extractAddrSpec } from "../src/captureTokens.js";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 import { parseCapture } from "../src/captureParse.js";
@@ -176,5 +177,21 @@ describe("POST /api/capture/parse (contract)", () => {
     });
     expect(res.statusCode).toBe(400);
     expect((res.json() as { code?: string }).code).toBe("invalid_timezone");
+  });
+});
+
+describe("inbound From allowlist matching", () => {
+  it("extracts the addr-spec from a display-name header", () => {
+    expect(extractAddrSpec("Sam Jones <sam@example.test>")).toBe(
+      "sam@example.test",
+    );
+    expect(extractAddrSpec(" <sam@example.test> ")).toBe("sam@example.test");
+    expect(extractAddrSpec("sam@example.test")).toBe("sam@example.test");
+  });
+
+  it("fails closed on anything that is not an address", () => {
+    expect(extractAddrSpec("")).toBe("");
+    expect(extractAddrSpec("not an address")).toBe("");
+    expect(extractAddrSpec("<broken")).toBe("");
   });
 });

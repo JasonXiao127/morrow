@@ -839,10 +839,7 @@ function mergedFromPatch(row: TaskRow, patch: TaskPatch): MergedTask {
     all_day: patch.allDay !== undefined ? patch.allDay : isAllDay(row),
     due_date: patch.dueDate !== undefined ? patch.dueDate : row.due_date,
     due_at: patch.dueAt !== undefined ? patch.dueAt : row.due_at,
-    rrule:
-      patch.rrule !== undefined
-        ? (patch.rrule === "" ? null : patch.rrule)
-        : row.rrule,
+    rrule: patch.rrule !== undefined ? patch.rrule : row.rrule,
     dtstart_local:
       patch.dtstartLocal !== undefined ? patch.dtstartLocal : row.dtstart_local,
   };
@@ -1225,7 +1222,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     const merged = mergedFromPatch(existing, patch);
     // Empty-string rrule clears the rule.
-    if (patch.rrule === "") merged.rrule = null;
     const invariant = invariantError(merged);
     if (invariant) return badRequest(req, reply, invariant, "invalid_task");
 
@@ -1597,7 +1593,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (rawOcc !== undefined && (typeof rawOcc !== "string" || !isOccurrenceKey(rawOcc))) {
       return badRequest(req, reply, "Invalid occurrenceKey.", "invalid_task");
     }
-    if (rawAt !== undefined && !isUtcIso(rawAt as string)) {
+    if (rawAt !== undefined && (typeof rawAt !== "string" || !isUtcIso(rawAt))) {
       return badRequest(req, reply, "Invalid completedAt.", "invalid_task");
     }
     if (

@@ -29,7 +29,13 @@ import { announce } from "./announce";
 import { reportConflict } from "./conflict";
 import { enqueueOutbox } from "./outbox";
 import { bootstrapQueryOptions, invalidateTaskQueries, queryKeys, type TaskListKey } from "./query";
-import { isOpenTask, sortTasks, taskOccurrenceKey } from "./format";
+import {
+  isOpenTask,
+  sortTasks,
+  taskDayKey,
+  taskOccurrenceKey,
+  todayKeyInZone,
+} from "./format";
 import {
   getCachedTask,
   mapTaskInCaches,
@@ -184,7 +190,11 @@ function bootstrapTaskPage(
         (params.includeDone || isOpenTask(task)) &&
         (!params.listId || task.listId === params.listId) &&
         (!params.tagId || tagged.has(task.id)) &&
-        taskMatchesBootstrapView(task, params),
+        taskMatchesBootstrapView(
+          task,
+          params,
+          bootstrap.user?.timezone ?? undefined,
+        ),
     )
     .sort(sortTasks);
   return {
@@ -195,29 +205,23 @@ function bootstrapTaskPage(
   };
 }
 
-function taskMatchesBootstrapView(task: Task, params: TaskViewParams): boolean {
+function taskMatchesBootstrapView(
+  task: Task,
+  params: TaskViewParams,
+  timeZone?: string,
+): boolean {
   if (params.listId) return task.listId === params.listId;
   if (!params.view) return true;
-  const key = task.nextOccurrenceAt || task.dueAt || task.dueDate;
-  const day = task.allDay && task.dueDate
-    ? task.dueDate.slice(0, 10)
-    : key
-      ? localDay(key)
-      : null;
-  const today = localDay(new Date().toISOString());
+  // One day-key rule for every view: the same helper the list caches and the
+  // server use, resolved in the account timezone rather than the browser's.
+  const day = taskDayKey(task, timeZone);
+  const today = todayKeyInZone(timeZone);
   if (params.view === "today") return Boolean(day && day <= today);
   if (params.view === "upcoming") return Boolean(day && day > today);
   if (params.view === "inbox") {
     return !day && isOpenTask(task);
   }
   return true;
-}
-
-function localDay(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso.slice(0, 10);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 /** Single task, used by the inspector and the /tasks/:id page. */

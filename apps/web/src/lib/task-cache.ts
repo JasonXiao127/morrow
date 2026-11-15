@@ -1,6 +1,6 @@
 import type { InfiniteData, QueryClient, QueryKey } from "@tanstack/react-query";
 import type { BootstrapData, Task, TaskPage } from "@/api";
-import { taskDayKey, todayKeyInZone } from "./format";
+import { isOpenTask, taskDayKey, todayKeyInZone } from "./format";
 import { queryKeys, type TaskListKey } from "./query";
 
 /**
@@ -148,6 +148,8 @@ export function taskMatchesListKey(
   key: TaskListKey,
   timeZone?: string,
 ): boolean {
+  // A done task belongs in a view only when the query asked for done tasks.
+  if (!key.includeDone && !isOpenTask(task)) return false;
   if (key.listId) return task.listId === key.listId;
   const day = taskDayKey(task, timeZone);
   const today = todayKeyInZone(timeZone);

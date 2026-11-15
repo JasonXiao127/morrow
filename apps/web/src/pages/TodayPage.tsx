@@ -72,8 +72,11 @@ export function TodayPage() {
         }`;
 
   const planMyDay = () => {
-    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    plan.mutate({ timezone });
+    // Plan in the account's zone: the browser's may differ from the one the
+    // server resolves occurrences in.
+    plan.mutate({
+      timezone: zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    });
   };
 
   return (
