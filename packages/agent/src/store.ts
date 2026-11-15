@@ -9,17 +9,20 @@
 import type { BetterDb } from "@morrow/db";
 import {
   deriveReminder,
+  hasReminderIntent,
   initialSortKey,
   newId,
+  nextOccurrenceForMode,
   normalizeWallTime,
   nowIso,
+  rearmAfterAdvance,
   resolveWallTime,
   sortKeyAfter,
   wallDateInZone,
   startOfWallDate,
   endOfWallDateExclusive,
-  nextOccurrenceForMode,
   generateOccurrences,
+  applyReminderOffset,
   type RecurrenceInput,
 } from "@morrow/shared";
 import {
@@ -771,7 +774,27 @@ export class TaskStore {
         const hasExplicitNext =
           Object.prototype.hasOwnProperty.call(patch, "nextOccurrenceAt") ||
           Object.prototype.hasOwnProperty.call(patch, "nextOccurrenceLocal");
-        const finalRemind = Object.prototype.hasOwnProperty.call(patch, "remindAt")
+        const mergedRrule =
+          patch.rrule !== undefined
+            ? patch.rrule
+            : (current["rrule"] as string | null);
+        // Only a schedule-defining change may re-anchor a live series.
+        // deriveReminder deliberately returns the FIRST DTSTART occurrence, so
+        // without this guard a timezone- or offset-only edit rewinds the series
+        // to where it started.
+        const seriesAnchorChanged =
+          patch.dueAt !== undefined ||
+          patch.dueDate !== undefined ||
+          patch.allDay !== undefined ||
+          patch.rrule !== undefined ||
+          patch.dtstartLocal !== undefined ||
+          patch.recurrenceUntilUtc !== undefined ||
+          patch.recurrenceUntilDate !== undefined ||
+          patch.recurrenceCount !== undefined ||
+          patch.wkst !== undefined ||
+          patch.recurrenceMode !== undefined ||
+          patch.clampPolicy !== undefined;
+        let finalRemind = Object.prototype.hasOwnProperty.call(patch, "remindAt")
           ? (patch.remindAt ?? null)
           : derived.remindAt;
         let finalNextAt = derived.nextOccurrenceAt;
@@ -787,14 +810,52 @@ export class TaskStore {
               ? patch.nextOccurrenceLocal
               : (current["next_occurrence_local"] as string | null);
           finalSeq = Number(current["occurrence_seq"] ?? 0);
-        } else if (
-          !(patch.rrule !== undefined
-            ? patch.rrule
-            : (current["rrule"] as string | null))
-        ) {
+        } else if (!mergedRrule) {
           finalNextAt = null;
           finalNextLocal = null;
           finalSeq = 0;
+        }
+        if (!hasExplicitNext && mergedRrule && !seriesAnchorChanged) {
+          finalNextAt = current["next_occurrence_at"] as string | null;
+          finalNextLocal = current["next_occurrence_local"] as string | null;
+          finalSeq = Number(current["occurrence_seq"] ?? 0);
+          if (
+            patch.remindAt === undefined &&
+            hasReminderIntent({
+              remindAt: current["remind_at"] as string | null,
+              remindOffsetMinutes: current["remind_offset_minutes"] as
+                | number
+                | null,
+              reminderTimeLocal: current["reminder_time_local"] as string | null,
+            })
+          ) {
+            // Re-resolve the reminder against the stored occurrence, not the
+            // first one.
+            const mergedReminderTime =
+              patch.reminderTimeLocal !== undefined
+                ? patch.reminderTimeLocal
+                : (current["reminder_time_local"] as string | null);
+            const mergedOffset =
+              patch.remindOffsetMinutes !== undefined
+                ? patch.remindOffsetMinutes
+                : (current["remind_offset_minutes"] as number | null);
+            try {
+              if (mergedAllDay && finalNextLocal) {
+                const date = finalNextLocal.slice(0, 10);
+                const time = mergedReminderTime ?? "09:00:00";
+                const tz =
+                  patch.timezone !== undefined
+                    ? (patch.timezone ?? this.timezone())
+                    : ((current["timezone"] as string | null) ?? this.timezone());
+                const resolved = resolveWallTime(`${date}T${time}`, tz);
+                finalRemind = applyReminderOffset(resolved.instantIso, mergedOffset);
+              } else if (finalNextAt) {
+                finalRemind = applyReminderOffset(finalNextAt, mergedOffset);
+              }
+            } catch {
+              finalRemind = current["remind_at"] as string | null;
+            }
+          }
         }
         this.db
           .prepare(
@@ -1040,15 +1101,18 @@ export class TaskStore {
       if (reason === "complete") {
         this.db
           .prepare(
-            `UPDATE tasks SET status = 'done', completed_at = ?, rev = rev + 1,
+            `UPDATE tasks SET status = 'done', completed_at = ?, remind_at = NULL,
+               next_occurrence_at = NULL, next_occurrence_local = NULL,
+               rev = rev + 1,
                updated_at = ?, updated_by = 'agent' WHERE id = ?`,
           )
           .run(now, now, row.id);
       } else {
         this.db
           .prepare(
-            `UPDATE tasks SET status = 'cancelled', rev = rev + 1,
-               updated_at = ?, updated_by = 'agent' WHERE id = ?`,
+            `UPDATE tasks SET status = 'cancelled', remind_at = NULL,
+               next_occurrence_at = NULL, next_occurrence_local = NULL,
+               rev = rev + 1, updated_at = ?, updated_by = 'agent' WHERE id = ?`,
           )
           .run(now, row.id);
       }
@@ -1073,11 +1137,23 @@ export class TaskStore {
         occurrenceInstant,
         completedAt: now,
       });
-      if (!next) {
+      const rearm = rearmAfterAdvance({
+        next,
+        timezone: input.timezone,
+        reminderTimeLocal: row["reminder_time_local"] as string | null,
+        remindOffsetMinutes: row["remind_offset_minutes"] as number | null,
+        hadReminderIntent: hasReminderIntent({
+          remindAt: row["remind_at"] as string | null,
+          remindOffsetMinutes: row["remind_offset_minutes"] as number | null,
+          reminderTimeLocal: row["reminder_time_local"] as string | null,
+        }),
+      });
+      if (!rearm.nextOccurrenceAt) {
         this.db
           .prepare(
             `UPDATE tasks SET status = 'done', completed_at = ?, series_ended_at = ?,
                next_occurrence_at = NULL, next_occurrence_local = NULL,
+               remind_at = NULL,
                rev = rev + 1, updated_at = ?, updated_by = 'agent' WHERE id = ?`,
           )
           .run(now, now, now, row.id);
@@ -1086,13 +1162,14 @@ export class TaskStore {
       this.db
         .prepare(
           `UPDATE tasks SET next_occurrence_at = ?, next_occurrence_local = ?,
-             occurrence_seq = ?, completed_at = ?, rev = rev + 1,
+             remind_at = ?, occurrence_seq = ?, completed_at = ?, rev = rev + 1,
              updated_at = ?, updated_by = 'agent' WHERE id = ?`,
         )
         .run(
-          next.allDay ? null : next.instantIso,
-          next.local,
-          next.index,
+          rearm.nextOccurrenceAt,
+          rearm.nextOccurrenceLocal,
+          rearm.remindAt,
+          rearm.occurrenceSeq ?? Number(row["occurrence_seq"] ?? 0),
           now,
           now,
           row.id,

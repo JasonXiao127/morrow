@@ -1,0 +1,173 @@
+/**
+ * Store schedule invariants (A4).
+ *
+ * The agent store keeps its own copy of the task write path. It never received
+ * the `seriesAnchorChanged` guard, so a timezone- or offset-only edit rewound a
+ * live series to DTSTART, and its advance never re-armed `remind_at` or cleared
+ * it on a one-off.
+ */
+import { describe, expect, it } from "vitest";
+import { openDatabase, type MorrowDatabase } from "@morrow/db";
+import { newId } from "@morrow/shared";
+import { TaskStore } from "../src/index.js";
+
+const USER_ID = "01900000-0000-7000-8000-000000000001";
+const LIST_ID = "01900000-0000-7000-8000-000000000002";
+const NOW = "2026-11-02T12:00:00.000Z";
+
+function seed(): MorrowDatabase {
+  const database = openDatabase({ path: ":memory:" });
+  const db = database.sqlite;
+  db.prepare(
+    `INSERT INTO users (id, username, password_hash, timezone, rev, created_at, updated_at)
+     VALUES (?, 'owner', 'not-used', 'UTC', 1, ?, ?)`,
+  ).run(USER_ID, NOW, NOW);
+  db.prepare(
+    `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+     VALUES (?, ?, 'Inbox', 'V00000000000000', 1, 1, ?, ?)`,
+  ).run(LIST_ID, USER_ID, NOW, NOW);
+  return database;
+}
+
+/** A daily 09:00 series with a 10 minute reminder offset. */
+function createSeries(store: TaskStore, extra: Record<string, unknown> = {}) {
+  return store.createTask({
+    title: "Standup",
+    listId: LIST_ID,
+    rrule: "FREQ=DAILY",
+    dtstartLocal: "2026-11-01T09:00:00",
+    timezone: "UTC",
+    remindOffsetMinutes: -10,
+    ...extra,
+  });
+}
+
+describe("agent store schedule handling", () => {
+  it("re-arms the reminder when a series advances", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+
+    expect(created.nextOccurrenceAt).toBe("2026-11-01T09:00:00.000Z");
+    expect(created.remindAt).toBe("2026-11-01T08:50:00.000Z");
+
+    const done = store.completeTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+
+    expect(done.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    expect(done.after.remindAt).toBe("2026-11-02T08:50:00.000Z");
+  });
+
+  it("does not rewind a live series on a timezone-only edit", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    const done = store.completeTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+    expect(done.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+
+    const patched = store.updateTask(
+      created.id,
+      { timezone: "America/New_York" },
+      done.after.rev,
+    );
+
+    // The stored occurrence survives; deriveReminder would have returned the
+    // first DTSTART occurrence (2026-11-01).
+    expect(patched.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+  });
+
+  it("re-resolves the reminder for the stored occurrence on an offset edit", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    const done = store.completeTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+
+    const patched = store.updateTask(
+      created.id,
+      { remindOffsetMinutes: -30 },
+      done.after.rev,
+    );
+
+    expect(patched.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    expect(patched.after.remindAt).toBe("2026-11-02T08:30:00.000Z");
+  });
+
+  it("re-anchors when the rule itself changes", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    const done = store.completeTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+
+    const patched = store.updateTask(
+      created.id,
+      { dtstartLocal: "2026-12-01T09:00:00" },
+      done.after.rev,
+    );
+
+    expect(patched.after.nextOccurrenceAt).toBe("2026-12-01T09:00:00.000Z");
+  });
+
+  it("clears the armed columns when a one-off completes", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({
+      title: "One off",
+      listId: LIST_ID,
+      dueAt: "2026-11-02T09:00:00.000Z",
+    });
+    expect(created.remindAt).toBe("2026-11-02T09:00:00.000Z");
+
+    const done = store.completeTask(created.id, undefined, created.rev);
+
+    expect(done.after.status).toBe("done");
+    expect(done.after.remindAt).toBeNull();
+    expect(done.after.nextOccurrenceAt).toBeNull();
+  });
+
+  it("clears the armed columns when a series ends", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store, { recurrenceCount: 1 });
+
+    const done = store.completeTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+
+    expect(done.after.status).toBe("done");
+    expect(done.after.nextOccurrenceAt).toBeNull();
+    expect(done.after.remindAt).toBeNull();
+  });
+
+  it("skips a one-off without leaving a reminder armed", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({
+      title: "Cancel me",
+      id: newId(),
+      listId: LIST_ID,
+      dueAt: "2026-11-03T09:00:00.000Z",
+    });
+
+    const skipped = store.skipTask(created.id, undefined, created.rev);
+
+    expect(skipped.after.status).toBe("cancelled");
+    expect(skipped.after.remindAt).toBeNull();
+  });
+});
