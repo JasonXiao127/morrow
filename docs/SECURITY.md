@@ -494,6 +494,25 @@ sets the CSP `frame-ancestors 'none'`. COOP is `same-origin` on every response,
 but browsers only honour it on a potentially trustworthy origin (HTTPS, or
 `http://localhost`); on plain-http LAN it is inert and is not an auth control.
 
+## Secret precedence
+
+The server has one reader (`apps/server/src/config.ts:readSecret`). Generic
+secrets are **file-first**: `SECRETS_DIR/<name>` (0600) wins over the env value,
+then the env fallback. This covers `SETUP_TOKEN`, `VAPID_*`, `READYZ_TOKEN`,
+`BACKUP_HMAC_KEY`, `BACKUP_AGE_IDENTITY`, `NTFY_TOKEN`, and
+`REMINDERS_MCP_TOKEN`. A file inside `BACKUP_DIR` is refused.
+
+The OpenCode password is deliberately **env-first**:
+`MORROW_OPENCODE_PASSWORD` > `OPENCODE_PASSWORD` >
+`SECRETS_DIR/opencode_password`. Compose gives the same env value to the app and
+the sidecar, so a file-first preference could make the two disagree after a
+rotation. `/readyz` and `@morrow/agent` use the same order.
+
+Web Push custom-relay send-time DNS checks (`guardResolvedUrl`) narrow, but do
+not fully close, the check-then-connect rebinding window: `web-push` opens its
+own socket. Keep `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT` off unless the relay is
+trusted, and prefer the built-in provider allowlist.
+
 ## Secret rotation runbook
 
 All secrets live in 0600 files under `SECRETS_DIR` or, for the compose scaffold,
