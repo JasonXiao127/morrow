@@ -52,12 +52,14 @@ import {
   applyReminderOffset,
   DEFAULT_ALL_DAY_REMINDER_TIME,
   generateOccurrences,
+  hasReminderIntent,
   isUtcIso,
   isValidTimeZone,
   isWallDate,
   newId,
   nextOccurrenceAfter,
   normalizeWallTime,
+  rearmAfterAdvance,
   resolveAllDayReminder,
   resolveWallTime,
   toUtcIso,
@@ -850,16 +852,17 @@ function selectDueTasks(
          AND t.status = 'open'
          AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
          AND (
-           (t.next_occurrence_at IS NOT NULL AND t.next_occurrence_at <= ?)
+           (t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?)
+           OR (t.next_occurrence_at IS NOT NULL AND t.next_occurrence_at <= ?)
            OR (t.remind_at IS NOT NULL AND t.remind_at <= ?)
            OR (t.due_at IS NOT NULL AND t.due_at <= ?)
            OR (t.all_day = 1 AND t.due_date IS NOT NULL)
            OR (t.rrule IS NOT NULL AND t.next_occurrence_local IS NOT NULL)
          )
-       ORDER BY COALESCE(t.next_occurrence_at, t.remind_at, t.due_at) ASC
+       ORDER BY COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) ASC
        LIMIT ?`,
     )
-    .all(nowIso, nowIso, nowIso, nowIso, limit) as TaskRow[];
+    .all(nowIso, nowIso, nowIso, nowIso, nowIso, limit) as TaskRow[];
 }
 
 function nextAttemptFor(
@@ -1367,11 +1370,133 @@ function clearRemindAt(
   ).run(nowIso, task.id);
 }
 
+/**
+ * A snooze is a deliberate re-arm, not a silence.
+ *
+ * The user asks to be reminded again at `snoozed_until`, so it must produce its
+ * own delivery row. The original reminder key stays occupied even though
+ * snoozing cancels the pending delivery (`deliveries_dedupe_unique` is not a
+ * partial index), which is why this uses a distinct `snooze:<instant>` key.
+ *
+ * The update clears `snoozed_until` *before* enqueueing: `claimDueDeliveries`
+ * skips any delivery it claims while a snooze is still set.
+ */
+function processSnooze(
+  db: BetterDb,
+  task: TaskRow,
+  ctx: ProcessContext,
+): TaskProcessResult {
+  const result: TaskProcessResult = {
+    deliveries: 0,
+    missed: 0,
+    digests: 0,
+    activities: [],
+  };
+  const until = task.snoozed_until;
+  if (!until || until > ctx.nowIso) return result;
+
+  const input = task.rrule ? recurrenceInputFor(task) : null;
+  const staleBoundary =
+    task.next_occurrence_at !== null && task.next_occurrence_at <= ctx.nowIso;
+  // Schedule mode consumes a boundary that passed while the user was snoozed,
+  // so the next tick does not treat it as a fresh miss. Completion mode keeps
+  // the occurrence open: the user still has to finish it.
+  const advance =
+    Boolean(input) &&
+    task.recurrence_mode !== "completion" &&
+    staleBoundary;
+
+  let nextAt: string | null = null;
+  let nextLocal: string | null = null;
+  let nextSeq: number | null = null;
+  let ended = false;
+  let remindAt: string | null =
+    task.remind_at !== null && task.remind_at <= ctx.nowIso
+      ? null
+      : task.remind_at;
+
+  if (advance && input) {
+    const next = nextOccurrenceAfter(input, ctx.nowIso);
+    const rearm = rearmAfterAdvance({
+      next,
+      timezone: safeTimezone(task),
+      reminderTimeLocal: task.reminder_time_local,
+      remindOffsetMinutes: task.remind_offset_minutes,
+      hadReminderIntent: hasReminderIntent({
+        remindAt: task.remind_at,
+        remindOffsetMinutes: task.remind_offset_minutes,
+        reminderTimeLocal: task.reminder_time_local,
+      }),
+    });
+    nextAt = rearm.nextOccurrenceAt;
+    nextLocal = rearm.nextOccurrenceLocal;
+    nextSeq = rearm.occurrenceSeq;
+    remindAt = rearm.remindAt;
+    ended = rearm.nextOccurrenceAt === null;
+  }
+
+  db.prepare(
+    `UPDATE tasks
+     SET snoozed_until = NULL,
+         remind_at = ?,
+         next_occurrence_at = CASE WHEN ? THEN ? ELSE next_occurrence_at END,
+         next_occurrence_local = CASE WHEN ? THEN ? ELSE next_occurrence_local END,
+         occurrence_seq = CASE WHEN ? THEN ? ELSE occurrence_seq END,
+         series_ended_at = CASE WHEN ? THEN ? ELSE series_ended_at END,
+         rev = rev + 1, updated_at = ?
+     WHERE id = ? AND deleted_at IS NULL`,
+  ).run(
+    remindAt,
+    advance && !ended ? 1 : 0,
+    nextAt,
+    advance && !ended ? 1 : 0,
+    nextLocal,
+    advance && !ended ? 1 : 0,
+    nextSeq,
+    ended ? 1 : 0,
+    ctx.nowIso,
+    ctx.nowIso,
+    task.id,
+  );
+
+  const occurrenceKey = `snooze:${until}`;
+  const created = createDeliveries(db, task, occurrenceKey, "reminder", ctx);
+  result.deliveries += created.inserted;
+  if (created.inserted > 0) {
+    result.activities.push(
+      activity(
+        ctx.batchId,
+        ctx.owner,
+        "reminder.enqueued",
+        task,
+        ctx.nowIso,
+        {
+          occurrenceKey,
+          deliveryIds: created.ids,
+          source: "snooze",
+          snoozedUntil: until,
+          skippedNoDevices: created.skippedNoDevices,
+        },
+        created.skippedNoDevices
+          ? `Snooze due, no devices: "${task.title}"`
+          : `Snooze reminder queued: "${task.title}"`,
+      ),
+    );
+  }
+
+  return result;
+}
+
 function processTask(
   db: BetterDb,
   task: TaskRow,
   ctx: ProcessContext,
 ): TaskProcessResult {
+  // A due snooze outranks every other source on the row: it is the reminder the
+  // user explicitly asked for.
+  if (task.snoozed_until && task.snoozed_until <= ctx.nowIso) {
+    return processSnooze(db, task, ctx);
+  }
   if (task.rrule) {
     if (task.next_occurrence_at) {
       const result: TaskProcessResult = {

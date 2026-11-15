@@ -382,6 +382,23 @@ describe("complete / snooze / skip", () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it("snooze on a finished task → 409 task_not_open", async () => {
+    const id = newId();
+    await api("POST", "/api/tasks", { payload: { id, title: "Already done" } });
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+
+    const res = await api("POST", `/api/tasks/${id}/snooze`, {
+      payload: { until: isoIn(3_600_000) },
+      headers: { "if-match": revOf(done) },
+    });
+    expect(res.statusCode).toBe(409);
+    expect((res.json() as { code?: string }).code).toBe("task_not_open");
+  });
+
   it("skip requires If-Match and replays a one-shot cancellation", async () => {
     const id = newId();
     await api("POST", "/api/tasks", { payload: { id, title: "Skippable" } });

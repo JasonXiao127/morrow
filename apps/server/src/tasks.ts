@@ -59,6 +59,7 @@ import { authenticateRequest } from "./auth.js";
 import { cancelPendingDeliveriesForTask } from "./deliveries.js";
 import {
   badRequest,
+  conflict,
   notFound,
   preconditionRequired,
   sendProblem,
@@ -1704,6 +1705,16 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
     if (existing.deleted_at !== null) return gone(req, reply, "Task");
+    // Snoozing a finished task would cancel its pending work and bump rev for a
+    // reminder that can never fire.
+    if (existing.status !== "open") {
+      return conflict(
+        req,
+        reply,
+        "task_not_open",
+        "Only open tasks can be snoozed.",
+      );
+    }
 
     const body =
       req.body !== null && typeof req.body === "object"
