@@ -34,6 +34,7 @@ import {
   hasReminderIntent,
   initialSortKey,
   isOccurrenceKey,
+  listIdSchema,
   isUtcIso,
   newId,
   nextOccurrenceForMode,
@@ -347,6 +348,23 @@ function getCompletion(taskId: string, occurrenceKey: string): CompletionRow | n
 
 function liveList(userId: string, listId: string): boolean {
   return canAccessList(userId, listId);
+}
+
+/**
+ * The inbox is virtual. A client may name its row (the bootstrap seed, a CalDAV
+ * collection), but a task in the inbox is stored with `list_id = NULL` so views,
+ * backups and CalDAV all see one representation.
+ */
+function canonicalListId(listId: string | null | undefined): string | null {
+  if (listId === undefined || listId === null) return null;
+  try {
+    const row = getDb()
+      .prepare("SELECT is_inbox FROM lists WHERE id = ? AND deleted_at IS NULL")
+      .get(listId) as { is_inbox: number | boolean } | undefined;
+    return row && (row.is_inbox === 1 || row.is_inbox === true) ? null : listId;
+  } catch {
+    return listId;
+  }
 }
 
 /**
@@ -746,7 +764,7 @@ const taskPatchSchema = z.object({
   notes: z.string().max(100_000).nullable().optional(),
   status: taskStatusSchema.optional(),
   priority: z.number().int().min(0).max(4).optional(),
-  listId: uuidSchema.nullable().optional(),
+  listId: listIdSchema.nullable().optional(),
   dueAt: utcIsoSchema.nullable().optional(),
   dueDate: wallDateSchema.nullable().optional(),
   allDay: z.boolean().optional(),
@@ -941,7 +959,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const candidate: TaskRow = {
       id,
       user_id: auth.user.id,
-      list_id: data.listId ?? null,
+      list_id: canonicalListId(data.listId),
       title: data.title,
       notes: data.notes ?? null,
       // Persist the serializer fallbacks as real identities so the
@@ -1175,7 +1193,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "Invalid task patch.", "invalid_task");
     }
     const patch = parsed.data;
-    if (patch.listId !== undefined && patch.listId !== null && !liveList(auth.user.id, patch.listId)) {
+    const targetListId =
+      patch.listId !== undefined ? canonicalListId(patch.listId) : undefined;
+    if (targetListId !== undefined && targetListId !== null && !liveList(auth.user.id, targetListId)) {
       return badRequest(req, reply, "List not found.", "unknown_list");
     }
 
@@ -1365,8 +1385,8 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const nextStatus = patch.status ?? existing.status;
     const statusChanged = nextStatus !== existing.status;
     const listChanged =
-      patch.listId !== undefined &&
-      (patch.listId ?? null) !== existing.list_id;
+      targetListId !== undefined &&
+      (targetListId ?? null) !== existing.list_id;
     if (listChanged) {
       // A shared-list editor must not be able to re-home someone else's task
       // into a list that exposes it to different accounts. Moving a task is a
@@ -1377,7 +1397,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           code: "creator_only",
         });
       }
-      const conflict = targetIdentityConflict(existing, patch.listId ?? null);
+      const conflict = targetIdentityConflict(existing, targetListId ?? null);
       if (conflict) {
         return sendProblem(req, reply, 409, "Conflict", {
           detail: `Cannot move the task: its ${conflict.field} is already used in the target collection (${conflict.existingHref}).`,
@@ -1418,7 +1438,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           patch.notes !== undefined ? patch.notes : existing.notes,
           nextStatus,
           patch.priority ?? existing.priority,
-          patch.listId !== undefined ? patch.listId : existing.list_id,
+          targetListId !== undefined ? targetListId : existing.list_id,
           patch.dueAt !== undefined ? patch.dueAt : existing.due_at,
           patch.dueDate !== undefined ? patch.dueDate : existing.due_date,
           merged.all_day ? 1 : 0,

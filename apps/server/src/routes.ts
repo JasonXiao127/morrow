@@ -1089,8 +1089,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const id = newId();
       try {
         db.prepare(
-          `INSERT INTO lists (id, user_id, name, rev, created_at, updated_at)
-           VALUES (?, ?, 'Inbox', 1, ?, ?)`,
+          `INSERT INTO lists (id, user_id, name, is_inbox, rev, created_at, updated_at)
+           VALUES (?, ?, 'Inbox', 1, 1, ?, ?)`,
         ).run(id, auth.user.id, now, now);
         lists = db
           .prepare("SELECT * FROM lists WHERE id = ?")

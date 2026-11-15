@@ -74,10 +74,23 @@ async function inboxListId(cookie: string): Promise<string> {
   const body = res.json() as {
     lists?: Array<{ id: string; name: string; is_inbox?: boolean }>;
   };
-  // Name-based until D1 seeds the virtual inbox with is_inbox = 1.
-  const inbox = (body.lists ?? []).find((list) => list.name === "Inbox");
-  expect(inbox).toBeTruthy();
+  const inbox = (body.lists ?? []).find(
+    (list) => list.is_inbox === true || list.is_inbox === 1 as unknown as boolean,
+  );
+  expect(inbox, "bootstrap must seed the virtual inbox").toBeTruthy();
   return inbox!.id as string;
+}
+
+/** A real (non-inbox) list shared with the member. */
+async function sharedListId(cookie: string, name: string): Promise<string> {
+  const created = await api("POST", "/api/lists", {
+    payload: { id: newId(), name },
+    cookie,
+  });
+  expect(created.statusCode).toBe(201);
+  const id = (created.json() as { id: string }).id;
+  shareList(id);
+  return id;
 }
 
 beforeAll(async () => {
@@ -121,6 +134,11 @@ beforeAll(async () => {
   });
   expect(login.statusCode).toBe(200);
   memberCookie = cookieOf(login);
+
+  // Bootstrap seeds the inbox only while the account has no lists, so do it
+  // before any test creates one.
+  const bootstrap = await api("GET", "/api/bootstrap", { cookie: ownerCookie });
+  expect(bootstrap.statusCode).toBe(200);
 });
 
 afterAll(async () => {
@@ -140,8 +158,7 @@ afterAll(async () => {
 
 describe("delivery ledger access", () => {
   it("lets a shared-list member read the ledger of the owner's task", async () => {
-    const listId = await inboxListId(ownerCookie);
-    shareList(listId);
+    const listId = await sharedListId(ownerCookie, "Shared ledger");
 
     const id = newId();
     const created = await api("POST", "/api/tasks", {
@@ -174,8 +191,7 @@ describe("delivery ledger access", () => {
 
 describe("tag filter isolation", () => {
   it("does not expose another account's private tag", async () => {
-    const listId = await inboxListId(ownerCookie);
-    shareList(listId);
+    const listId = await sharedListId(ownerCookie, "Shared tags");
 
     const taskId = newId();
     await api("POST", "/api/tasks", {
@@ -221,8 +237,7 @@ describe("tag filter isolation", () => {
 
 describe("trash restore access", () => {
   it("returns a task to the inbox when the caller lost the list", async () => {
-    const listId = await inboxListId(ownerCookie);
-    shareList(listId);
+    const listId = await sharedListId(ownerCookie, "Shared trash");
 
     const id = newId();
     const created = await api("POST", "/api/tasks", {
@@ -246,5 +261,47 @@ describe("trash restore access", () => {
     expect(restored.statusCode).toBe(200);
     const task = (restored.json() as { task: { list_id: string | null } }).task;
     expect(task.list_id).toBeNull();
+  });
+});
+
+describe("virtual inbox", () => {
+  it("seeds exactly one inbox list and stores inbox tasks without a list id", async () => {
+    const inboxId = await inboxListId(ownerCookie);
+    const bootstrap = await api("GET", "/api/bootstrap", { cookie: ownerCookie });
+    const lists = (bootstrap.json() as {
+      lists?: Array<{ id: string; is_inbox?: unknown }>;
+    }).lists ?? [];
+    expect(
+      lists.filter((list) => Boolean(list.is_inbox)),
+    ).toHaveLength(1);
+
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Inbox task", listId: inboxId },
+      cookie: ownerCookie,
+    });
+    expect(created.statusCode).toBe(201);
+    expect((created.json() as { list_id?: string | null }).list_id).toBeNull();
+  });
+
+  it("accepts a CalDAV-style list id from the REST API", async () => {
+    // CalDAV MKCALENDAR accepts [A-Za-z0-9_-]{1,64}; the REST list schema is
+    // uuid-only, so seed the collection the way the CalDAV server would.
+    const listId = "work-2026";
+    const now = new Date().toISOString();
+    getDb()
+      .prepare(
+        `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Work', 'Uzzzzzzzzzzzzzzz', 0, 1, ?, ?)`,
+      )
+      .run(listId, ownerId, now, now);
+
+    const id = newId();
+    const task = await api("POST", "/api/tasks", {
+      payload: { id, title: "In a CalDAV list", listId },
+      cookie: ownerCookie,
+    });
+    expect(task.statusCode).toBe(201);
+    expect((task.json() as { list_id?: string | null }).list_id).toBe(listId);
   });
 });

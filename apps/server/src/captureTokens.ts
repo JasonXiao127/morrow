@@ -213,13 +213,17 @@ function createCapturedTask(
   if (capture.listName) {
     const list = getDb()
       .prepare(
-        `SELECT id FROM lists
+        `SELECT id, is_inbox FROM lists
           WHERE user_id = ? AND deleted_at IS NULL
             AND lower(name) = lower(?)
           LIMIT 1`,
       )
-      .get(user.id, capture.listName) as { id: string } | undefined;
-    listId = list?.id ?? null;
+      .get(user.id, capture.listName) as
+      | { id: string; is_inbox: number | boolean }
+      | undefined;
+    // The inbox is virtual: store `list_id = NULL` for it (D1).
+    const inbox = list?.is_inbox === 1 || list?.is_inbox === true;
+    listId = list && !inbox ? list.id : null;
   }
   const derived = deriveReminder({
     dueAt: capture.dueAt,

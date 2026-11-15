@@ -187,6 +187,15 @@ export const uuidSchema = z
   .string()
   .regex(UUID_V7_RE, "expected a lowercase UUIDv7");
 
+/**
+ * List ids are not always client UUIDs: a CalDAV `MKCALENDAR` accepts
+ * `[A-Za-z0-9_-]{1,64}`, so a REST task or move into such a collection must use
+ * the same rule. Ownership is still enforced by `canAccessList`, not by shape.
+ */
+export const listIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,64}$/, "expected a valid list id");
+
 export const utcIsoSchema = z
   .string()
   .refine(isUtcIso, "expected UTC ISO with fixed milliseconds (…sssZ)");
@@ -286,7 +295,7 @@ const taskWritableFields = {
   notes: z.string().max(100_000).nullable().optional(),
   status: taskStatusSchema.optional(),
   priority: z.number().int().min(0).max(4).optional(),
-  listId: uuidSchema.nullable().optional(),
+  listId: listIdSchema.nullable().optional(),
   dueAt: utcIsoSchema.nullable().optional(),
   dueDate: wallDateSchema.nullable().optional(),
   allDay: z.boolean().optional(),
@@ -384,7 +393,7 @@ export const taskUpdateSchema = z
 export const taskSchema = z.object({
   id: uuidSchema,
   userId: uuidSchema,
-  listId: uuidSchema.nullable(),
+  listId: listIdSchema.nullable(),
   title: z.string().min(1).max(1000),
   notes: z.string().max(100_000).nullable(),
   status: taskStatusSchema,
