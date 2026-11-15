@@ -9,9 +9,8 @@
  * NTFY_TOKEN and is never stored in SQLite, settings responses, or backups.
  * HTTPS is required unless NTFY_ALLOW_HTTP=1 (for a trusted LAN instance).
  */
-import fs from "node:fs";
-import path from "node:path";
 import { UrlGuardError, guardResolvedUrl, guardUrl } from "./urlGuard.js";
+import { readSecret } from "./config.js";
 import type { BetterDb } from "@morrow/db";
 
 export interface NtfyConfig {
@@ -30,23 +29,8 @@ export interface NtfyMessage {
   url?: string;
 }
 
-function secretDir(): string {
-  return (
-    process.env["SECRETS_DIR"] ?? path.join(process.cwd(), "data", "secrets")
-  );
-}
-
 export function readNtfyToken(): string | null {
-  const fromEnv = process.env["NTFY_TOKEN"]?.trim();
-  if (fromEnv) return fromEnv;
-  try {
-    const value = fs
-      .readFileSync(path.join(secretDir(), "ntfy_token"), "utf8")
-      .trim();
-    return value || null;
-  } catch {
-    return null;
-  }
+  return readSecret("NTFY_TOKEN", "ntfy_token");
 }
 
 function parseSetting(value: string): unknown {

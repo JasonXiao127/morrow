@@ -25,13 +25,13 @@
  *   `WHERE id=? AND claim_token=? AND status='sending'`.
  */
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { type BetterDb } from "@morrow/db";
 import { newId, toUtcIso } from "@morrow/shared";
 import * as webpush from "web-push";
 import { readNtfyConfig, sendNtfy } from "./ntfy.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
+import { readSecret } from "./config.js";
+import { guardResolvedUrl, guardUrl, UrlGuardError } from "./urlGuard.js";
 import type { ClaimedDelivery } from "./scheduler.js";
 
 export const PUSH_TIMEOUT_MS = 5_000;
@@ -95,20 +95,8 @@ export interface PushConfig {
 let configCache: PushConfig | null = null;
 let vapidConfigured = false;
 
-function readSecretFile(name: string): string | null {
-  try {
-    const dir = process.env["SECRETS_DIR"] ?? path.join(process.cwd(), "data", "secrets");
-    const value = fs.readFileSync(path.join(dir, name), "utf8").trim();
-    return value || null;
-  } catch {
-    return null;
-  }
-}
-
 function envSecret(name: string, fileName: string): string | null {
-  const fromEnv = process.env[name]?.trim();
-  if (fromEnv) return fromEnv;
-  return readSecretFile(fileName);
+  return readSecret(name, fileName);
 }
 
 function defaultSubject(): string {
@@ -178,58 +166,6 @@ function vapidDetails(config: PushConfig): {
 // Endpoint validation (SSRF)
 // ---------------------------------------------------------------------------
 
-function isPrivateIpv4(hostname: string): boolean {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!match) return false;
-  const octets = match.slice(1).map((part) => Number.parseInt(part, 10));
-  if (octets.some((part) => part < 0 || part > 255)) return true;
-  const [a = 0, b = 0] = octets;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a === 169 && b === 254) return true; // link-local / metadata
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0 && octets[2] === 0) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a === 198 && b === 51 && octets[2] === 100) return true;
-  if (a === 203 && b === 0 && octets[2] === 113) return true;
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-function isPrivateIpv6(hostname: string): boolean {
-  const raw = hostname.replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
-  if (!raw.includes(":")) return false;
-  if (raw === "::" || raw === "::1") return true;
-  if (raw.startsWith("fe8") || raw.startsWith("fe9") || raw.startsWith("fea") || raw.startsWith("feb")) {
-    return true; // fe80::/10 link-local
-  }
-  if (raw.startsWith("fc") || raw.startsWith("fd")) return true; // unique local
-  if (raw.startsWith("ff")) return true; // multicast
-  if (raw.startsWith("::ffff:")) {
-    // IPv4-mapped address. URL may render it as ::ffff:127.0.0.1 or as
-    // ::ffff:7f00:1. Convert both to four octets before the private check.
-    const tail = raw.slice("::ffff:".length);
-    if (tail.includes(".")) return isPrivateIpv4(tail);
-    const groups = tail.split(":");
-    if (groups.length === 2) {
-      const high = Number.parseInt(groups[0] ?? "", 16);
-      const low = Number.parseInt(groups[1] ?? "", 16);
-      if (Number.isFinite(high) && Number.isFinite(low)) {
-        const octets = [
-          (high >> 8) & 0xff,
-          high & 0xff,
-          (low >> 8) & 0xff,
-          low & 0xff,
-        ];
-        return isPrivateIpv4(octets.join("."));
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
 function endpointAllowlist(): string[] {
   const raw = process.env["PUSH_ENDPOINT_ALLOWLIST"]?.trim();
   if (!raw) return DEFAULT_ENDPOINT_ALLOWLIST;
@@ -247,40 +183,52 @@ function hostAllowed(hostname: string): boolean {
 }
 
 /**
+ * A custom/any-public relay is the only case where the host is not a known
+ * push provider. Re-resolve immediately before connecting so a rebinding host
+ * cannot point at an internal address after registration. The residual
+ * check-then-connect window is documented in docs/SECURITY.md.
+ */
+function needsSendTimeDnsGuard(): boolean {
+  return (
+    process.env["PUSH_ALLOW_ANY_PUBLIC_ENDPOINT"] === "1" ||
+    (process.env["PUSH_ENDPOINT_ALLOWLIST"]?.trim() ?? "") !== ""
+  );
+}
+
+/**
  * Validate a push subscription endpoint before any network action. Returns
  * the parsed URL; throws PushEndpointError with a safe client-facing reason.
  */
 export function validatePushEndpoint(endpoint: string): URL {
   let url: URL;
   try {
-    url = new URL(endpoint);
-  } catch {
-    throw new PushEndpointError("Push endpoint is not a valid URL.");
-  }
-  if (url.protocol !== "https:") {
-    throw new PushEndpointError("Push endpoint must use HTTPS.");
-  }
-  if (url.username || url.password) {
-    throw new PushEndpointError("Push endpoint must not contain credentials.");
-  }
-  if (url.port !== "" && url.port !== "443") {
-    throw new PushEndpointError("Push endpoint must use port 443.");
+    url = guardUrl(endpoint, {
+      allowPrivate: false,
+      allowHttp: false,
+      allowPort443Only: true,
+    });
+  } catch (error) {
+    if (error instanceof UrlGuardError) {
+      if (error.code === "invalid_protocol") {
+        throw new PushEndpointError("Push endpoint must use HTTPS.");
+      }
+      if (error.code === "url_credentials") {
+        throw new PushEndpointError(
+          "Push endpoint must not contain credentials.",
+        );
+      }
+      if (error.code === "blocked_url" && /port 443/.test(error.message)) {
+        throw new PushEndpointError("Push endpoint must use port 443.");
+      }
+      if (error.code === "invalid_url") {
+        throw new PushEndpointError("Push endpoint is not a valid URL.");
+      }
+      throw new PushEndpointError("Push endpoint host is not public.");
+    }
+    throw error;
   }
   const hostname = url.hostname.toLowerCase().replace(/\.$/, "");
   if (!hostname) throw new PushEndpointError("Push endpoint has no host.");
-  if (
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname.endsWith(".local") ||
-    hostname.endsWith(".internal") ||
-    hostname.endsWith(".home.arpa") ||
-    hostname.endsWith(".lan")
-  ) {
-    throw new PushEndpointError("Push endpoint host is not public.");
-  }
-  if (isPrivateIpv4(hostname) || isPrivateIpv6(url.hostname)) {
-    throw new PushEndpointError("Push endpoint host is not public.");
-  }
   if (!hostAllowed(hostname)) {
     throw new PushEndpointError(
       "Push endpoint host is not a recognised push provider.",
@@ -1014,6 +962,27 @@ export async function processDelivery(
     };
   }
 
+  if (needsSendTimeDnsGuard()) {
+    try {
+      await guardResolvedUrl(context.subscription.endpoint, {
+        allowPrivate: false,
+        allowHttp: false,
+        allowPort443Only: true,
+      });
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "endpoint DNS guard failed";
+      disableSubscription(db, context.subscription.id, reason, now);
+      updateDeliveryState(db, claimed, {
+        status: "dead",
+        nextAttemptAt: null,
+        error: "invalid push endpoint",
+        now,
+      });
+      return { id: claimed.id, status: "dead", error: reason };
+    }
+  }
+
   if (!config.enabled) {
     const retryAt = toUtcIso(new Date(now.getTime() + backoffMs(claimed.attempts)));
     updateDeliveryState(db, claimed, {
@@ -1213,6 +1182,28 @@ export async function sendTestPush(
         error instanceof Error ? error.message : "invalid endpoint",
       );
       continue;
+    }
+    if (needsSendTimeDnsGuard()) {
+      try {
+        await guardResolvedUrl(subscription.endpoint, {
+          allowPrivate: false,
+          allowHttp: false,
+          allowPort443Only: true,
+        });
+      } catch (error) {
+        disableSubscription(
+          db,
+          subscription.id,
+          error instanceof Error ? error.message : "endpoint DNS guard failed",
+          now,
+        );
+        result.disabled += 1;
+        result.failed += 1;
+        result.errors.push(
+          error instanceof Error ? error.message : "endpoint DNS guard failed",
+        );
+        continue;
+      }
     }
     try {
       const response = await withTimeout(

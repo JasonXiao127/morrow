@@ -33,6 +33,8 @@ export interface UrlGuardOptions {
   resolveHost?: (host: string) => Promise<string[]>;
   /** Creation-time validation for a host that may resolve later. */
   skipDns?: boolean;
+  /** Require the default HTTPS port (or an explicit 443). */
+  allowPort443Only?: boolean;
 }
 
 export class UrlGuardError extends Error {
@@ -164,6 +166,13 @@ export function guardUrl(raw: string | URL, options: UrlGuardOptions = {}): URL 
         "URL must use https:// (http:// requires an explicit opt-in).",
       );
     }
+  }
+  if (
+    options.allowPort443Only &&
+    url.port !== "" &&
+    url.port !== "443"
+  ) {
+    throw new UrlGuardError("blocked_url", "URL must use port 443.");
   }
   assertClassAllowed(classifyHost(url.hostname), options);
   return url;

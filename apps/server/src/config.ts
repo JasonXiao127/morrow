@@ -7,6 +7,28 @@
 import fs from "node:fs";
 import path from "node:path";
 
+export interface ReadSecretOptions {
+  secretsDir?: string;
+  /** Refuse a file inside this directory (e.g. BACKUP_DIR). */
+  disallowInsideDir?: string;
+  /** Additional env names, tried after `envKey` (or before it with preferEnv). */
+  extraEnvKeys?: string[];
+  /**
+   * OpenCode needs the opposite precedence from the file-first defaults:
+   * `MORROW_OPENCODE_PASSWORD` > `OPENCODE_PASSWORD` > the file, because the
+   * sidecar receives the env value through Compose.
+   */
+  preferEnv?: boolean;
+}
+
+function secretDir(options: ReadSecretOptions = {}): string {
+  return (
+    options.secretsDir ??
+    process.env["SECRETS_DIR"] ??
+    path.join(process.cwd(), "data", "secrets")
+  );
+}
+
 function readFileSecret(dir: string, name: string): string | null {
   try {
     const p = path.join(dir, name);
@@ -29,11 +51,47 @@ function readFileSecret(dir: string, name: string): string | null {
   }
 }
 
-function readSecret(envKey: string, fileName: string, secretsDir: string): string | null {
-  const fromFile = readFileSecret(secretsDir, fileName);
+function envSecret(keys: string[]): string | null {
+  for (const key of keys) {
+    const value = process.env[key];
+    if (value && value.trim() !== "") return value.trim();
+  }
+  return null;
+}
+
+/**
+ * Single secret reader for every module. File-first is the documented default
+ * (`SECRETS_DIR/<name>` with a 0600 warning, then env), except for OpenCode
+ * where the env value is canonical because Compose gives it to the sidecar.
+ */
+export function readSecret(
+  envKey: string,
+  fileName: string,
+  options: ReadSecretOptions = {},
+): string | null {
+  const dir = secretDir(options);
+  const envKeys = [envKey, ...(options.extraEnvKeys ?? [])];
+  const file = path.join(dir, fileName);
+  if (options.disallowInsideDir) {
+    const resolvedFile = path.resolve(file);
+    const resolvedDir = path.resolve(options.disallowInsideDir);
+    if (
+      resolvedFile === resolvedDir ||
+      resolvedFile.startsWith(`${resolvedDir}${path.sep}`)
+    ) {
+      throw new Error(
+        `refusing to load ${fileName} from inside ${options.disallowInsideDir} (keep secrets outside that directory)`,
+      );
+    }
+  }
+  if (options.preferEnv) {
+    const fromEnv = envSecret(envKeys);
+    if (fromEnv) return fromEnv;
+    return readFileSecret(dir, fileName);
+  }
+  const fromFile = readFileSecret(dir, fileName);
   if (fromFile) return fromFile;
-  const v = process.env[envKey];
-  return v && v.trim() !== "" ? v.trim() : null;
+  return envSecret(envKeys);
 }
 
 function parsePort(v: string | undefined, fallback: number): number {
@@ -115,18 +173,16 @@ export function loadConfig(): ServerConfig {
   const setupMode: "open" | "token" = rawSetupMode;
 
   const setupToken =
-    readSecret("SETUP_TOKEN", "setup_token", secretsDir) ?? null;
+    readSecret("SETUP_TOKEN", "setup_token", { secretsDir }) ?? null;
   if (setupMode === "token" && !setupToken) {
     throw new Error(
       "SETUP_MODE=token requires SETUP_TOKEN in .env or SECRETS_DIR/setup_token",
     );
   }
   const vapidPublicKey =
-    readSecret("VAPID_PUBLIC_KEY", "vapid_public_key", secretsDir) ??
-    process.env["VAPID_PUBLIC_KEY"] ??
-    null;
+    readSecret("VAPID_PUBLIC_KEY", "vapid_public_key", { secretsDir }) ?? null;
   const readyzToken =
-    readSecret("READYZ_TOKEN", "readyz_token", secretsDir) ?? null;
+    readSecret("READYZ_TOKEN", "readyz_token", { secretsDir }) ?? null;
   const opencodeUrl = process.env["OPENCODE_URL"] ?? null;
   const isSecureCookies =
     appUrl.startsWith("https://") || nodeEnv === "production";

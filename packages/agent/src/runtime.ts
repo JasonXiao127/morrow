@@ -78,6 +78,8 @@ export interface OpenCodeRuntimeOptions {
 
 export interface RuntimeEnv {
   OPENCODE_URL?: string;
+  /** Canonical password; wins over the legacy OPENCODE_PASSWORD. */
+  MORROW_OPENCODE_PASSWORD?: string;
   OPENCODE_PASSWORD?: string;
   SECRETS_DIR?: string;
   OPENCODE_WORKSPACE?: string;
@@ -99,6 +101,7 @@ export function createRuntimeFromEnv(env: RuntimeEnv = process.env): AgentRuntim
   const baseUrl = (env.OPENCODE_URL ?? "").trim();
   if (!baseUrl) return null;
   const password =
+    (env.MORROW_OPENCODE_PASSWORD ?? "").trim() ||
     (env.OPENCODE_PASSWORD ?? "").trim() ||
     readSecretFile(env, "opencode_password") ||
     "";

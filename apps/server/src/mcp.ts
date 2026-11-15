@@ -13,8 +13,6 @@
  * - Only reminders_* tools are registered. There is no delete tool.
  */
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import Fastify from "fastify";
 import { getDb, type BetterDb } from "@morrow/db";
@@ -33,6 +31,7 @@ import {
   type McpAuthContext,
 } from "@morrow/agent";
 import { isMaintenanceActive } from "./maintenance.js";
+import { readSecret } from "./config.js";
 
 const MCP_SETTINGS_KEY = "mcp.tokens.v1";
 const MCP_ENABLED_KEY = "mcp.enabled";
@@ -131,18 +130,7 @@ export function setMcpEnabled(db: BetterDb, enabled: boolean): void {
 }
 
 function readTokenFromEnv(): string | null {
-  const env = (process.env["REMINDERS_MCP_TOKEN"] ?? "").trim();
-  if (env) return env;
-  try {
-    const dir =
-      process.env["SECRETS_DIR"] ?? path.join(process.cwd(), "data", "secrets");
-    const value = fs
-      .readFileSync(path.join(dir, "reminders_mcp_token"), "utf8")
-      .trim();
-    return value || null;
-  } catch {
-    return null;
-  }
+  return readSecret("REMINDERS_MCP_TOKEN", "reminders_mcp_token");
 }
 
 /**

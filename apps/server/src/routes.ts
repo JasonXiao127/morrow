@@ -99,7 +99,7 @@ import {
   verifyPassword,
   verifyStepUp,
 } from "./auth.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, readSecret } from "./config.js";
 import {
   conflict,
   forbidden,
@@ -460,8 +460,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         try {
           // The sidecar requires Basic auth (OPENCODE_PASSWORD). Without it
           // the probe reports http-401 and looks broken; authenticate like
-          // the harness does (`curl -u opencode:$PASSWORD`).
-          const password = process.env["OPENCODE_PASSWORD"]?.trim() || "";
+          // the harness does (`curl -u opencode:$PASSWORD`). Match the
+          // canonical MORROW name and the file secret too.
+          const password =
+            readSecret("MORROW_OPENCODE_PASSWORD", "opencode_password", {
+              extraEnvKeys: ["OPENCODE_PASSWORD"],
+              preferEnv: true,
+            }) ?? "";
           const headers: Record<string, string> = {};
           if (password) {
             headers["authorization"] =

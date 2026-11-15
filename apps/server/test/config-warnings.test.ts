@@ -4,10 +4,14 @@
  * work) but boots with a warning instead of failing later as a "wrong
  * password" or "wrong setup token".
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   deploymentUrlWarnings,
   isPublicOrigin,
+  readSecret,
   sessionCookieWarnings,
 } from "../src/config.js";
 
@@ -122,5 +126,76 @@ describe("sessionCookieWarnings", () => {
     const warnings = sessionCookieWarnings("http://192.168.1.10:3000", true);
     expect(warnings).toHaveLength(1);
     expect(warnings.join(" ")).toContain("__Host-");
+  });
+});
+
+
+describe("readSecret precedence", () => {
+  const dirs: string[] = [];
+  const saved: Record<string, string | undefined> = {};
+
+  function tempDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-secret-"));
+    dirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    for (const key of Object.keys(saved)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+      delete saved[key];
+    }
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers a 0600 file over the env for generic secrets", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "test_secret"), "file-value\n", {
+      mode: 0o600,
+    });
+    process.env["MORROW_TEST_SECRET"] = "env-value";
+    expect(
+      readSecret("MORROW_TEST_SECRET", "test_secret", { secretsDir: dir }),
+    ).toBe("file-value");
+  });
+
+  it("prefers env for OpenCode, with MORROW before the legacy name", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "opencode_password"), "file-value\n", {
+      mode: 0o600,
+    });
+    process.env["OPENCODE_PASSWORD"] = "legacy-value";
+    process.env["MORROW_OPENCODE_PASSWORD"] = "canonical-value";
+    expect(
+      readSecret("MORROW_OPENCODE_PASSWORD", "opencode_password", {
+        secretsDir: dir,
+        extraEnvKeys: ["OPENCODE_PASSWORD"],
+        preferEnv: true,
+      }),
+    ).toBe("canonical-value");
+    delete process.env["MORROW_OPENCODE_PASSWORD"];
+    expect(
+      readSecret("MORROW_OPENCODE_PASSWORD", "opencode_password", {
+        secretsDir: dir,
+        extraEnvKeys: ["OPENCODE_PASSWORD"],
+        preferEnv: true,
+      }),
+    ).toBe("legacy-value");
+  });
+
+  it("refuses a secret file inside the backup directory", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "backup_hmac_key"), "secret", {
+      mode: 0o600,
+    });
+    expect(() =>
+      readSecret("BACKUP_HMAC_KEY", "backup_hmac_key", {
+        secretsDir: dir,
+        disallowInsideDir: dir,
+      }),
+    ).toThrow(/inside/);
   });
 });

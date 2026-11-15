@@ -156,6 +156,23 @@ describe("guardResolvedUrl", () => {
     ).resolves.toBeInstanceOf(URL);
   });
 
+  it("enforces the 443-only port policy when requested", () => {
+    expect(
+      code(() =>
+        guardUrl("https://fcm.googleapis.com:8443/fcm/send/x", {
+          allowPort443Only: true,
+        }),
+      ),
+    ).toBe("blocked_url");
+    expect(
+      code(() =>
+        guardUrl("https://fcm.googleapis.com:443/fcm/send/x", {
+          allowPort443Only: true,
+        }),
+      ),
+    ).toBeNull();
+  });
+
   it("fails closed when DNS does not answer", async () => {
     expect(
       await asyncCode(() =>

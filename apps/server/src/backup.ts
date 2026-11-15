@@ -800,6 +800,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
+import { readSecret } from "./config.js";
 
 /**
  * Structural better-sqlite3 surface. Tests pass isolated `openDatabase()`
@@ -915,27 +916,9 @@ export function findBackupSecretLeaks(
  * env. Returns null when unconfigured (exports are then SHA-256 only).
  */
 export function resolveHmacKey(): string | null {
-  const fromEnv = process.env["BACKUP_HMAC_KEY"];
-  if (fromEnv && fromEnv.trim() !== "") return fromEnv.trim();
-  try {
-    const file = path.join(resolveSecretsDir(), "backup_hmac_key");
-    if (!fs.existsSync(file)) return null;
-    const resolvedFile = path.resolve(file);
-    const resolvedBackupDir = resolveBackupDir();
-    if (
-      resolvedFile === resolvedBackupDir ||
-      resolvedFile.startsWith(resolvedBackupDir + path.sep)
-    ) {
-      throw new Error(
-        "refusing to load HMAC key from inside BACKUP_DIR (keep keys outside backups)",
-      );
-    }
-    const value = fs.readFileSync(file, "utf8").trim();
-    return value === "" ? null : value;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw err;
-  }
+  return readSecret("BACKUP_HMAC_KEY", "backup_hmac_key", {
+    disallowInsideDir: resolveBackupDir(),
+  });
 }
 
 /**
@@ -952,27 +935,9 @@ export function resolveAgeRecipient(explicit?: string | null): string | null {
 }
 
 export function resolveAgeIdentity(): string | null {
-  const fromEnv = process.env["BACKUP_AGE_IDENTITY"];
-  if (fromEnv && fromEnv.trim() !== "") return fromEnv.trim();
-  try {
-    const file = path.join(resolveSecretsDir(), "backup_age_identity");
-    if (!fs.existsSync(file)) return null;
-    const resolvedFile = path.resolve(file);
-    const resolvedBackupDir = resolveBackupDir();
-    if (
-      resolvedFile === resolvedBackupDir ||
-      resolvedFile.startsWith(resolvedBackupDir + path.sep)
-    ) {
-      throw new Error(
-        "refusing to load the age identity from inside BACKUP_DIR (keep keys outside backups)",
-      );
-    }
-    const value = fs.readFileSync(file, "utf8").trim();
-    return value === "" ? null : value;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw err;
-  }
+  return readSecret("BACKUP_AGE_IDENTITY", "backup_age_identity", {
+    disallowInsideDir: resolveBackupDir(),
+  });
 }
 
 /** `morrow-20261102T120000000Z-a1b2c3.json[.age]` — generated, never input. */
