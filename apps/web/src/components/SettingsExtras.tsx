@@ -993,6 +993,10 @@ export function BackupRestorePanel() {
         dryRun: false,
         confirm: "RESTORE",
       });
+      // Clear local caches/outbox deterministically before the redirect; the
+      // restore replaced the server DB, so a stale outbox must not replay.
+      const { endSession } = await import("@/lib/session");
+      await endSession({ expired: true });
       window.location.assign("/login");
     } catch (err) {
       setError(apiErrorMessage(err));

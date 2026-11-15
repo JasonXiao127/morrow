@@ -294,7 +294,9 @@ async function propagateRevision(
     const next = operations[index];
     if (!next || next.entityId !== entityId) continue;
     const stored = numericRev(next.payload["rev"]);
-    if (stored === undefined || stored >= rev) continue;
+    // An update queued behind an offline create has no rev yet: it must still
+    // inherit the server's, or the replay will 412.
+    if (stored !== undefined && stored >= rev) continue;
     next.payload = { ...next.payload, rev };
     await db.put("outbox", next);
   }
@@ -445,6 +447,16 @@ export async function retryOutboxRecord(opId: string): Promise<ReplayResult> {
 
 let launchReplay: Promise<ReplayResult> | null = null;
 let launchWorkspaceCheck: Promise<boolean> | null = null;
+
+/**
+ * Drop the launch guards. They are module-level promises, so signing out and
+ * back in within one tab would otherwise reuse the previous account's replay
+ * and skip the workspace reconciliation for the new session.
+ */
+export function resetLaunchOutboxState(): void {
+  launchReplay = null;
+  launchWorkspaceCheck = null;
+}
 
 export interface LaunchReplayResult extends ReplayResult {
   /** True when the outbox/query cache was cleared for a new workspace epoch. */

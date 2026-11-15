@@ -6,6 +6,8 @@ import {
   queryPersister,
   setQueryPersistenceEnabled,
 } from "./query-persistence";
+import { resetLaunchOutboxState } from "./outbox";
+import { unsubscribeFromPush } from "./push";
 import { purgeLocalData } from "./storage";
 import { clearUndo } from "./undo";
 
@@ -25,6 +27,12 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
     }
   }
   clearUndo();
+  resetLaunchOutboxState();
+  if (!options.expired) {
+    // Leave no live subscription behind: the next account on this browser
+    // would otherwise hit 409 subscription_owned.
+    await withTimeout(unsubscribeFromPush(), 2_000);
+  }
   await clearAppBadge();
   await purgeLocalData();
   queryClient.clear();
@@ -41,6 +49,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 /** Clear any pre-session cache after a successful setup/login. */
 export async function prepareFreshSession(): Promise<void> {
   setQueryPersistenceEnabled(false);
+  resetLaunchOutboxState();
   const cleanup = (async () => {
     try {
       await queryPersister.removeClient();

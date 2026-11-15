@@ -1184,7 +1184,32 @@ export function SettingsPage() {
     }
     try {
       await authApi.stepUp(snapshotPassword);
-      window.location.assign("/api/backup/export");
+      // Fetch instead of navigating: a failure must stay inside the app rather
+      // than replacing the SPA with a problem+json page.
+      const response = await fetch("/api/backup/export", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        const problem = (await response.json().catch(() => null)) as {
+          detail?: string;
+        } | null;
+        throw new Error(
+          problem?.detail ?? `Export failed (HTTP ${response.status}).`,
+        );
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filename =
+        /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? "morrow-backup.json";
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
     } catch (error) {
       toast.error(apiErrorMessage(error));
     }

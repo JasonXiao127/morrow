@@ -1111,6 +1111,8 @@ export interface ParsedCapture {
   remindAt?: string | null;
   reminderTimeLocal?: string | null;
   remindOffsetMinutes?: number | null;
+  /** `#p1`–`#p4` in the capture text. */
+  priority?: number | null;
   rrule?: string | null;
   dtstartLocal?: string | null;
   timezone?: string | null;
@@ -1151,6 +1153,7 @@ export const captureApi = {
         numeric(
           pick<unknown>(parsed, "remindOffsetMinutes", "remind_offset_minutes"),
         ) ?? null,
+      priority: numeric(pick<unknown>(parsed, "priority")) ?? null,
       rrule: pick<string>(parsed, "rrule") ?? null,
       dtstartLocal:
         pick<string>(parsed, "dtstartLocal", "dtstart_local") ?? null,
@@ -2078,11 +2081,12 @@ export async function streamAssistant(
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       for (;;) {
-        const boundary = buffer.indexOf("\n\n");
-        if (boundary < 0) break;
-        const block = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        for (const line of block.split("\n")) {
+        // SSE frames are separated by a blank line, which may be CRLF.
+        const match = /\r?\n\r?\n/.exec(buffer);
+        if (!match || match.index === undefined) break;
+        const block = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+        for (const line of block.split(/\r?\n/)) {
           if (line.startsWith(":")) continue;
           const colon = line.indexOf(":");
           const field = colon < 0 ? line : line.slice(0, colon);

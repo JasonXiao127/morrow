@@ -293,6 +293,8 @@ export function CaptureSheet({
       remindOffsetMinutes: useParsedSchedule
         ? parsed?.remindOffsetMinutes ?? null
         : null,
+      // `#p1`–`#p4` in the capture text must survive into the created task.
+      priority: useParsedSchedule ? parsed?.priority ?? null : null,
       ...schedule,
     };
 

@@ -270,9 +270,10 @@ export function App() {
         if (result.stoppedBy === "conflict") {
           announce("Some queued changes need a decision.");
         }
+        // `empty` needs no refresh: nothing was applied and nothing changed,
+        // so invalidating here only made every tab switch refetch bootstrap.
         if (
           result.replayed > 0 ||
-          result.stoppedBy === "empty" ||
           result.stoppedBy === "conflict" ||
           result.stoppedBy === "error"
         ) {
