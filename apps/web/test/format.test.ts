@@ -14,6 +14,7 @@ import {
   groupTasksByDay,
   isCancelledTask,
   isDoneTask,
+  isHighPriority,
   isOpenTask,
   isPendingSyncTask,
   isTaskAfterToday,
@@ -200,6 +201,22 @@ describe("task day selection", () => {
     });
     expect(isTaskOverdue(timed)).toBe(true);
     expect(isTaskOverdue(makeTask())).toBe(false);
+  });
+
+  it("uses the account timezone for the overdue day key", () => {
+    const now = new Date("2026-11-15T02:00:00.000Z");
+    const task = makeTask({ allDay: true, dueDate: "2026-11-14" });
+    // 21:00 on Nov 14 in New York, but already Nov 15 in UTC.
+    expect(isTaskOverdue(task, now, "America/New_York")).toBe(false);
+    expect(isTaskOverdue(task, now, "UTC")).toBe(true);
+  });
+
+  it("treats priorities 3 and 4 as high, but not 2", () => {
+    expect(isHighPriority(4)).toBe(true);
+    expect(isHighPriority(3)).toBe(true);
+    expect(isHighPriority("high")).toBe(true);
+    expect(isHighPriority(2)).toBe(false);
+    expect(isHighPriority(null)).toBe(false);
   });
 
   it("compares task days with a supplied now", () => {

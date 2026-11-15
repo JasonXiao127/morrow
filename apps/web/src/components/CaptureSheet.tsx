@@ -55,17 +55,22 @@ function tidyParsedTitle(value: string): string {
   return next;
 }
 
-function parsedDateLabel(parsed: ParsedCapture | null): string | null {
+function parsedDateLabel(
+  parsed: ParsedCapture | null,
+  timeZone?: string,
+): string | null {
   if (!parsed) return null;
   if (parsed.dueAt) {
     const date = new Date(parsed.dueAt);
     if (!Number.isNaN(date.getTime())) {
-      return `${formatShortDate(date)} · ${formatTime(date)}`;
+      return `${formatShortDate(date, timeZone)} · ${formatTime(date, timeZone)}`;
     }
   }
   if (parsed.dueDate) {
     const date = parseDateKey(parsed.dueDate.slice(0, 10));
-    return date ? `All day · ${formatShortDate(date)}` : parsed.dueDate;
+    return date
+      ? `All day · ${formatShortDate(date, timeZone)}`
+      : parsed.dueDate;
   }
   return null;
 }
@@ -203,7 +208,7 @@ export function CaptureSheet({
 
   const effectiveRecurrence = recurrence;
   const dateLabel = parsed && !manualSchedule
-    ? parsedDateLabel(parsed)
+    ? parsedDateLabel(parsed, accountTimezone)
     : dateValue
       ? allDay
         ? parseDateKey(dateValue.slice(0, 10))
@@ -293,8 +298,9 @@ export function CaptureSheet({
       remindOffsetMinutes: useParsedSchedule
         ? parsed?.remindOffsetMinutes ?? null
         : null,
-      // `#p1`–`#p4` in the capture text must survive into the created task.
-      priority: useParsedSchedule ? parsed?.priority ?? null : null,
+      // `#p1`–`#p4` in the capture text must survive into the created task,
+      // even when the user edits the date/repeat by hand.
+      priority: parsed?.priority ?? null,
       ...schedule,
     };
 

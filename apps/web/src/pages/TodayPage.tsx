@@ -63,7 +63,9 @@ export function TodayPage() {
     .sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""));
 
   const total = overdue.length + dueToday.length;
-  const overdueCount = open.filter(isTaskOverdue).length;
+  const overdueCount = open.filter((task) =>
+    isTaskOverdue(task, now, zone),
+  ).length;
   const summary =
     total === 0
       ? "No reminders due. Enjoy the clear list."

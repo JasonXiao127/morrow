@@ -17,6 +17,7 @@ import type { Task, TaskList } from "@/api";
 import {
   formatTime,
   isDoneTask,
+  isHighPriority,
   isPendingSyncTask,
   isTaskOverdue,
   isTaskSnoozed,
@@ -27,7 +28,7 @@ import {
   taskList,
   taskTimeLabel,
 } from "@/lib/format";
-import { useDeleteTask, useTaskActions } from "@/lib/queries";
+import { useDeleteTask, useTaskActions, useAppData } from "@/lib/queries";
 import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
 import { cn } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
@@ -47,16 +48,16 @@ export function TaskRow({
   const navigate = useNavigate();
   const { complete, snooze, skip, completing, snoozing } = useTaskActions();
   const deleteTask = useDeleteTask();
+  const { user } = useAppData();
   const { selectedTaskId, selectTask } = useShell();
   const done = isDoneTask(task);
-  const overdue = isTaskOverdue(task);
+  const overdue = isTaskOverdue(task, new Date(), user?.timezone ?? undefined);
   const snoozed = isTaskSnoozed(task);
   const list = taskList(task, lists);
   const selected = selectedTaskId === task.id;
   const time = taskTimeLabel(task);
   const recurrence = recurrenceLabel(task.rrule);
-  const highPriority =
-    task.priority === "high" || task.priority === 3 || task.priority === 2;
+  const highPriority = isHighPriority(task.priority);
   const pendingSync = isPendingSyncTask(task);
   const [swipeX, setSwipeX] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);

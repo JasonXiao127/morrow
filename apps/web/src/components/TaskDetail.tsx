@@ -85,7 +85,7 @@ export function TaskDetail({
   const accountTimezone =
     user?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
   const done = isDoneTask(task);
-  const overdue = isTaskOverdue(task);
+  const overdue = isTaskOverdue(task, new Date(), accountTimezone);
   const snoozed = isTaskSnoozed(task);
   const pendingSync = isPendingSyncTask(task);
   const list = taskList(task, lists);

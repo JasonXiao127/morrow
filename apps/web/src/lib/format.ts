@@ -242,15 +242,26 @@ export function startOfDay(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
-export function isTaskOverdue(task: Task): boolean {
+export function isHighPriority(priority: Task["priority"]): boolean {
+  return (
+    priority === "high" ||
+    (typeof priority === "number" && priority >= 3)
+  );
+}
+
+export function isTaskOverdue(
+  task: Task,
+  now = new Date(),
+  timeZone?: string,
+): boolean {
   if (!isOpenTask(task)) return false;
   if (isTaskSnoozed(task)) return false;
-  const key = taskDayKey(task);
-  const today = todayKey();
+  const key = taskDayKey(task, timeZone);
+  const today = todayKeyInZone(timeZone, now);
   if (key && key < today) return true;
   if (key === today && !task.allDay) {
     const instant = taskInstant(task);
-    return Boolean(instant && instant.getTime() < Date.now());
+    return Boolean(instant && instant.getTime() < now.getTime());
   }
   return false;
 }
@@ -339,8 +350,17 @@ export function formatLongDate(date: Date, timeZone?: string): string {
   }
 }
 
-export function formatShortDate(date: Date): string {
-  return monthDayFormatter.format(date);
+export function formatShortDate(date: Date, timeZone?: string): string {
+  if (!timeZone) return monthDayFormatter.format(date);
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      month: "short",
+      day: "numeric",
+    }).format(date);
+  } catch {
+    return monthDayFormatter.format(date);
+  }
 }
 
 export function formatMonthYear(date: Date, timeZone?: string): string {
@@ -356,8 +376,17 @@ export function formatMonthYear(date: Date, timeZone?: string): string {
   }
 }
 
-export function formatTime(date: Date): string {
-  return timeFormatter.format(date);
+export function formatTime(date: Date, timeZone?: string): string {
+  if (!timeZone) return timeFormatter.format(date);
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return timeFormatter.format(date);
+  }
 }
 
 export function formatGroupDate(
