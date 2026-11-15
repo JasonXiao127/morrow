@@ -227,13 +227,25 @@ export class TaskStore {
   readonly db: BetterDb;
   private readonly userId: string | undefined;
 
-  constructor(db: BetterDb, userId?: string) {
+  private readonly actor: "agent" | "user";
+
+  constructor(
+    db: BetterDb,
+    userId?: string,
+    options: { actor?: "agent" | "user" } = {},
+  ) {
     this.db = db;
     this.userId = userId;
+    this.actor = options.actor ?? "agent";
   }
 
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  /** A view of the same store whose writes are attributed to a different actor. */
+  withActor(actor: "agent" | "user"): TaskStore {
+    return new TaskStore(this.db, this.userId ?? undefined, { actor });
   }
 
   getUser(): UserRow {
@@ -372,6 +384,59 @@ export class TaskStore {
       )
       .get(id, userId, userId) as ListRow | undefined;
     return row ?? null;
+  }
+
+  private canonicalListId(listId: string | null | undefined): string | null {
+    if (listId === undefined || listId === null) return null;
+    const list = this.getList(listId);
+    if (!list) return listId;
+    return list["is_inbox"] === 1 || list["is_inbox"] === true ? null : listId;
+  }
+
+  /**
+   * A live UID/href already in the target collection would violate the
+   * per-collection unique indexes. Surface a typed 409 instead of an opaque
+   * SQLite 500 (parity with the REST/CalDAV move paths).
+   */
+  private targetIdentityConflict(
+    row: TaskRow,
+    targetListId: string | null,
+  ): { field: "ical_uid" | "caldav_href"; existingHref: string } | null {
+    const userId = String(row["user_id"]);
+    const scope =
+      targetListId === null
+        ? `t.user_id = ? AND (t.list_id IS NULL OR t.list_id = (
+             SELECT il.id FROM lists il
+              WHERE il.user_id = t.user_id AND il.is_inbox = 1
+                AND il.deleted_at IS NULL LIMIT 1
+           ))`
+        : "t.list_id = ?";
+    const scopeParam = targetListId ?? userId;
+    const match = this.db
+      .prepare(
+        `SELECT COALESCE(t.caldav_href, t.id || '.ics') AS href,
+                (? IS NOT NULL AND t.ical_uid = ?) AS uid_match
+           FROM tasks t
+          WHERE t.id <> ? AND t.deleted_at IS NULL AND ${scope}
+            AND ((? IS NOT NULL AND t.ical_uid = ?)
+              OR (? IS NOT NULL AND t.caldav_href = ?))
+          LIMIT 1`,
+      )
+      .get(
+        row["ical_uid"] as string | null,
+        row["ical_uid"] as string | null,
+        String(row["id"]),
+        scopeParam,
+        row["ical_uid"] as string | null,
+        row["ical_uid"] as string | null,
+        row["caldav_href"] as string | null,
+        row["caldav_href"] as string | null,
+      ) as { href: string; uid_match: number } | undefined;
+    if (!match) return null;
+    return {
+      field: match.uid_match ? "ical_uid" : "caldav_href",
+      existingHref: match.href,
+    };
   }
 
   listTasks(filters: TaskFilters = {}): TaskView[] {
@@ -519,7 +584,8 @@ export class TaskStore {
     if (this.taskIdExists(id)) {
       throw new AgentError("duplicate_id", `Task ${id} already exists.`, 409);
     }
-    if (input.listId && !this.getList(input.listId)) {
+    const listId = this.canonicalListId(input.listId ?? null);
+    if (listId && !this.getList(listId)) {
       throw new AgentError("unknown_list", "The target list does not exist.", 400);
     }
     this.validateTaskFields({
@@ -557,7 +623,7 @@ export class TaskStore {
     const values: Record<string, unknown> = {
       id,
       user_id: userId,
-      list_id: input.listId ?? null,
+      list_id: listId,
       title: input.title,
       notes: input.notes ?? null,
       // Match the REST/CalDAV fallback identity explicitly so uniqueness is
@@ -591,8 +657,8 @@ export class TaskStore {
       missed_count: 0,
       completed_at: null,
       sort_key: this.nextSortKey(),
-      created_by: "agent",
-      updated_by: "agent",
+      created_by: this.actor,
+      updated_by: this.actor,
       rev: 1,
       created_at: now,
       updated_at: now,
@@ -643,8 +709,33 @@ export class TaskStore {
         412,
       );
     }
-    if (patch.listId && !this.getList(patch.listId)) {
+    const targetListId =
+      patch.listId !== undefined
+        ? this.canonicalListId(patch.listId)
+        : undefined;
+    if (targetListId && !this.getList(targetListId)) {
       throw new AgentError("unknown_list", "The target list does not exist.", 400);
+    }
+    const listChanged =
+      targetListId !== undefined &&
+      (targetListId ?? null) !== (row["list_id"] ?? null);
+    if (listChanged) {
+      if (String(row["user_id"]) !== this.getUser().id) {
+        throw new AgentError(
+          "creator_only",
+          "Only the task creator can move a shared-list task.",
+          403,
+        );
+      }
+      const conflict = this.targetIdentityConflict(row, targetListId ?? null);
+      if (conflict) {
+        throw new AgentError(
+          "collection_identity_conflict",
+          `Cannot move the task: its ${conflict.field} is already used in the target collection (${conflict.existingHref}).`,
+          409,
+        );
+      }
+      patch.listId = targetListId ?? null;
     }
     this.validateTaskFields({
       allDay:
@@ -687,7 +778,7 @@ export class TaskStore {
     }
     // Always bump rev even when only reminder fields change.
     const now = nowIso();
-    sets.push("rev = rev + 1", "updated_at = ?", "updated_by = 'agent'");
+    sets.push("rev = rev + 1", "updated_at = ?", `updated_by = '${this.actor}'`);
     args.push(now, id);
     this.db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...args);
 
@@ -871,7 +962,8 @@ export class TaskStore {
           .run(finalRemind, finalNextAt, finalNextLocal, finalSeq, nowIso(), id);
       }
     }
-    this.cancelPendingDeliveries(id);
+    if (scheduleTouched) this.cancelPendingDeliveries(id);
+    else if (listChanged) this.cancelLostAccessDeliveries(id);
     const after = this.getTaskRow(id);
     if (!after) throw new AgentError("write_failed", "Task was not persisted.", 500);
     return { before: toTaskView(row), after: toTaskView(after) };
@@ -899,6 +991,22 @@ export class TaskStore {
     until: string,
     expectedRev?: number,
   ): { before: TaskView; after: TaskView } {
+    const row = this.getTaskRow(id);
+    this.assertWritable(row, id, expectedRev);
+    if (row!.status !== "open") {
+      throw new AgentError(
+        "task_not_open",
+        "Only an open task can be snoozed.",
+        409,
+      );
+    }
+    if (!Number.isFinite(Date.parse(until)) || Date.parse(until) <= Date.now()) {
+      throw new AgentError(
+        "invalid_until",
+        "Snooze until must be a future UTC instant.",
+        400,
+      );
+    }
     const result = this.updateTask(id, { snoozedUntil: until }, expectedRev);
     this.cancelPendingDeliveries(id);
     return result;
@@ -1061,6 +1169,54 @@ export class TaskStore {
     );
   }
 
+  /**
+   * On a list move, keep recipients who still have access and skip only the
+   * ones who lost it. The old implementation deleted every pending row, so a
+   * move to a list the same people can read silently dropped their reminder.
+   */
+  private cancelLostAccessDeliveries(taskId: string): void {
+    try {
+      this.db
+        .prepare(
+          `UPDATE deliveries
+              SET status = 'skipped', next_attempt_at = NULL,
+                  claim_token = NULL, lease_until = NULL,
+                  last_error = 'recipient no longer has task access',
+                  updated_at = ?, rev = rev + 1
+            WHERE task_id = ?
+              AND status IN ('pending', 'retry')
+              AND channel = 'webpush'
+              AND subscription_id <> ''
+              AND NOT EXISTS (
+                SELECT 1 FROM tasks t
+                  JOIN push_subscriptions s
+                    ON s.id = deliveries.subscription_id
+                 WHERE t.id = deliveries.task_id
+                   AND (
+                     s.user_id = t.user_id
+                     OR (t.list_id IS NOT NULL AND (
+                       EXISTS (
+                         SELECT 1 FROM lists lo
+                          WHERE lo.id = t.list_id AND lo.user_id = s.user_id
+                            AND lo.deleted_at IS NULL
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM list_members lm
+                           JOIN lists l ON l.id = lm.list_id
+                          WHERE lm.list_id = t.list_id
+                            AND lm.user_id = s.user_id
+                            AND l.deleted_at IS NULL
+                       )
+                     ))
+                   )
+              )`,
+        )
+        .run(nowIso(), taskId);
+    } catch {
+      // Delivery lifecycle is best-effort from the agent boundary.
+    }
+  }
+
   private cancelPendingDeliveries(taskId: string): void {
     try {
       this.db
@@ -1111,7 +1267,7 @@ export class TaskStore {
             `UPDATE tasks SET status = 'done', completed_at = ?, remind_at = NULL,
                next_occurrence_at = NULL, next_occurrence_local = NULL,
                rev = rev + 1,
-               updated_at = ?, updated_by = 'agent' WHERE id = ?`,
+               updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
           )
           .run(now, now, row.id);
       } else {
@@ -1119,7 +1275,7 @@ export class TaskStore {
           .prepare(
             `UPDATE tasks SET status = 'cancelled', remind_at = NULL,
                next_occurrence_at = NULL, next_occurrence_local = NULL,
-               rev = rev + 1, updated_at = ?, updated_by = 'agent' WHERE id = ?`,
+               rev = rev + 1, updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
           )
           .run(now, row.id);
       }
@@ -1161,7 +1317,7 @@ export class TaskStore {
             `UPDATE tasks SET status = 'done', completed_at = ?, series_ended_at = ?,
                next_occurrence_at = NULL, next_occurrence_local = NULL,
                remind_at = NULL,
-               rev = rev + 1, updated_at = ?, updated_by = 'agent' WHERE id = ?`,
+               rev = rev + 1, updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
           )
           .run(now, now, now, row.id);
         return;
@@ -1170,7 +1326,7 @@ export class TaskStore {
         .prepare(
           `UPDATE tasks SET next_occurrence_at = ?, next_occurrence_local = ?,
              remind_at = ?, occurrence_seq = ?, completed_at = ?, rev = rev + 1,
-             updated_at = ?, updated_by = 'agent' WHERE id = ?`,
+             updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
         )
         .run(
           rearm.nextOccurrenceAt,
@@ -1205,7 +1361,7 @@ export class TaskStore {
     const now = nowIso();
     this.db
       .prepare(
-        "UPDATE tasks SET deleted_at = ?, rev = rev + 1, updated_at = ?, updated_by = 'agent' WHERE id = ?",
+        `UPDATE tasks SET deleted_at = ?, rev = rev + 1, updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
       )
       .run(now, now, id);
     this.cancelPendingDeliveries(id);

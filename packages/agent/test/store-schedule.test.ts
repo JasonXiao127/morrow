@@ -172,6 +172,45 @@ describe("agent store schedule handling", () => {
   });
 });
 
+describe("agent store write parity", () => {
+  it("rejects snoozing a task that is no longer open", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({ title: "Close me", listId: LIST_ID });
+    store.completeTask(created.id, undefined, created.rev);
+    expect(() =>
+      store.snoozeTask(
+        created.id,
+        new Date(Date.now() + 3_600_000).toISOString(),
+      ),
+    ).toThrowError(/open task/);
+  });
+
+  it("rejects a snooze time in the past", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({ title: "Snooze me", listId: LIST_ID });
+    expect(() =>
+      store.snoozeTask(created.id, "2020-01-01T00:00:00.000Z", created.rev),
+    ).toThrowError(/future/);
+  });
+
+  it("attributes user-approved proposal writes to the user", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({ title: "Apply me", listId: LIST_ID });
+    store.withActor("user").updateTask(
+      created.id,
+      { title: "Applied" },
+      created.rev,
+    );
+    const row = database.sqlite
+      .prepare("SELECT updated_by FROM tasks WHERE id = ?")
+      .get(created.id) as { updated_by: string };
+    expect(row.updated_by).toBe("user");
+  });
+});
+
 describe("sort key robustness", () => {
   it("survives a malformed stored sort key", () => {
     const database = seed();

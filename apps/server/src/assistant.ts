@@ -897,7 +897,7 @@ export class AssistantService {
     },
   ): ApplyProposalResult {
     const user = this.store.getUser();
-    const result = applyProposalOperation(this.store, id, {
+    const result = applyProposalOperation(this.store.withActor("user"), id, {
       ...options,
       actorId: user.id,
     });
