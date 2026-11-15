@@ -320,6 +320,13 @@ function allowedHostnames(): string[] {
 
 function hitHttpBucket(key: string, max: number): boolean {
   const now = Date.now();
+  // The map is process-lifetime; sweep expired windows so a rotating key (or a
+  // one-off bad actor) cannot grow it without bound.
+  if (httpBuckets.size > 500) {
+    for (const [bucketKey, bucket] of httpBuckets) {
+      if (bucket.resetAt <= now) httpBuckets.delete(bucketKey);
+    }
+  }
   const existing = httpBuckets.get(key);
   if (!existing || existing.resetAt <= now) {
     httpBuckets.set(key, { count: 1, resetAt: now + 60_000 });

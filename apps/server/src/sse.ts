@@ -206,6 +206,28 @@ export function publishActivity(rows: ActivityEventRow[]): void {
   }
 }
 
+/**
+ * Post-commit hook for REST writes: publish the newest activity row for the
+ * entity that just changed. The row is written inside the mutation's
+ * transaction, so this must be called after it commits.
+ */
+export function publishLatestActivity(
+  entityType: string,
+  entityId: string,
+): void {
+  try {
+    const row = getDb()
+      .prepare(
+        `SELECT * FROM activity WHERE entity_type = ? AND entity_id = ?
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(entityType, entityId) as ActivityEventRow | undefined;
+    if (row) publishActivity([row]);
+  } catch {
+    // Best effort: the shared poller still catches the row.
+  }
+}
+
 export function connectedSseClients(): number {
   return clients.size;
 }
@@ -344,6 +366,53 @@ function maxActivitySeq(): number {
   }
 }
 
+/**
+ * One poller for every open stream.
+ *
+ * Each connection used to run its own 1s query, so N tabs meant N queries per
+ * second against SQLite. The shared tick asks once from the lowest client
+ * cursor and fans the rows out, keeping per-client visibility filtering.
+ */
+let poller: ReturnType<typeof setInterval> | null = null;
+
+function pollOnce(): void {
+  if (clients.size === 0) return;
+  let cursor = Number.POSITIVE_INFINITY;
+  for (const client of clients) {
+    if (client.lastSeq < cursor) cursor = client.lastSeq;
+  }
+  if (!Number.isFinite(cursor)) return;
+  let rows: ActivityEventRow[];
+  try {
+    rows = loadActivityRows(cursor, REPLAY_BATCH);
+  } catch {
+    return;
+  }
+  if (rows.length === 0) return;
+  for (const client of clients) {
+    for (const row of rows) {
+      if (row.seq <= client.lastSeq) continue;
+      if (client.userId && !activityVisibleTo(row, client.userId)) {
+        client.lastSeq = row.seq;
+        continue;
+      }
+      client.send(row);
+    }
+  }
+}
+
+function ensurePoller(): void {
+  if (poller) return;
+  poller = setInterval(pollOnce, POLL_MS);
+  poller.unref?.();
+}
+
+function stopPollerIfIdle(): void {
+  if (!poller || clients.size > 0) return;
+  clearInterval(poller);
+  poller = null;
+}
+
 export async function sseHandler(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -370,31 +439,42 @@ export async function sseHandler(
   reply.hijack();
   const res = reply.raw;
 
-  res.writeHead(200, {
-    "content-type": "text/event-stream; charset=utf-8",
-    "cache-control": "no-cache, no-transform",
-    connection: "keep-alive",
-    "x-accel-buffering": "no",
-    // Caddy/compression must not buffer this stream. `identity` is a harmless
-    // belt-and-braces hint if an upstream proxy honours it.
-    "content-encoding": "identity",
-  });
+  // A throw between acquiring the slot and registering the close handler used
+  // to leak the slot for the life of the process.
   try {
-    res.flushHeaders?.();
-  } catch {
-    // ignore
-  }
-  try {
-    req.raw.socket?.setNoDelay(true);
-    req.raw.socket?.setTimeout(0);
-  } catch {
-    // Best-effort socket tuning.
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+      // Caddy/compression must not buffer this stream. `identity` is a harmless
+      // belt-and-braces hint if an upstream proxy honours it.
+      "content-encoding": "identity",
+    });
+    try {
+      res.flushHeaders?.();
+    } catch {
+      // ignore
+    }
+    try {
+      req.raw.socket?.setNoDelay(true);
+      req.raw.socket?.setTimeout(0);
+    } catch {
+      // Best-effort socket tuning.
+    }
+  } catch (error) {
+    releaseSseSlot(slotUser);
+    try {
+      res.end();
+    } catch {
+      // already closed
+    }
+    throw error;
   }
 
   let closed = false;
   let lastSeq = 0;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
-  let poll: ReturnType<typeof setInterval> | null = null;
 
   const client: SseClient = {
     lastSeq: 0,
@@ -417,8 +497,8 @@ export async function sseHandler(
     if (closed) return;
     closed = true;
     if (heartbeat) clearInterval(heartbeat);
-    if (poll) clearInterval(poll);
     clients.delete(client);
+    stopPollerIfIdle();
     releaseSseSlot(slotUser);
     try {
       res.end();
@@ -484,33 +564,8 @@ export async function sseHandler(
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
 
-  // Immediate bus publish covers the common path; the poll closes the gap for
-  // activity written without the bus and after a transient publish failure.
-  poll = setInterval(() => {
-    if (closed) return;
-    let rows: ActivityEventRow[];
-    try {
-      rows = loadActivityRows(lastSeq, REPLAY_BATCH);
-    } catch {
-      return;
-    }
-    for (const row of rows) {
-      if (closed) break;
-      if (row.seq <= lastSeq) continue;
-      if (client.userId && !activityVisibleTo(row, client.userId)) {
-        lastSeq = row.seq;
-        client.lastSeq = row.seq;
-        continue;
-      }
-      try {
-        writeRaw(res, formatActivity(row));
-        lastSeq = row.seq;
-        client.lastSeq = row.seq;
-      } catch {
-        close();
-        return;
-      }
-    }
-  }, POLL_MS);
-  poll.unref?.();
+  // Immediate bus publish covers the common path; the shared poll closes the
+  // gap for activity written without the bus and after a transient publish
+  // failure.
+  ensurePoller();
 }

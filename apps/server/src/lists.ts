@@ -43,6 +43,7 @@ import {
   sendProblem,
   unauthorized,
 } from "./errors.js";
+import { publishLatestActivity } from "./sse.js";
 
 interface ListRow {
   id: string;
@@ -334,12 +335,13 @@ export function writeActivityTx(opts: {
 }
 
 /** M2 SSE fan-out hook. No-op until the scheduler/activity feed lands. */
-function publishAfterCommit(_event: {
+function publishAfterCommit(event: {
   type: string;
   entityKind: string;
   entityId: string;
   rev: number;
 }): void {
+  publishLatestActivity(event.entityKind, event.entityId);
   // M2 subscribes here and replays via Last-Event-ID; M1 stays poll/bootstrap.
 }
 

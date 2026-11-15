@@ -60,6 +60,7 @@ import {
 import { TASK_ACCESS_SQL, canAccessList } from "./access.js";
 import { authenticateRequest } from "./auth.js";
 import { cancelPendingDeliveriesForTask } from "./deliveries.js";
+import { publishLatestActivity } from "./sse.js";
 import {
   badRequest,
   conflict,
@@ -310,12 +311,13 @@ function cancelPendingDeliveriesTx(taskId: string): number {
 }
 
 /** M2 SSE fan-out hook. No-op until the activity feed lands. */
-function publishAfterCommit(_event: {
+function publishAfterCommit(event: {
   type: string;
   entityKind: string;
   entityId: string;
   rev: number;
 }): void {
+  publishLatestActivity(event.entityKind, event.entityId);
   // M2 subscribes here; M1 clients re-bootstrap or re-query the view.
 }
 
