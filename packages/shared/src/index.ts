@@ -294,7 +294,9 @@ const taskWritableFields = {
   title: z.string().trim().min(1).max(1000),
   notes: z.string().max(100_000).nullable().optional(),
   status: taskStatusSchema.optional(),
-  priority: z.number().int().min(0).max(4).optional(),
+  // Older clients and the capture sheet send null for "no priority"; treat it
+  // the same as an omitted field. The write path coalesces to 0.
+  priority: z.number().int().min(0).max(4).nullable().optional(),
   listId: listIdSchema.nullable().optional(),
   dueAt: utcIsoSchema.nullable().optional(),
   dueDate: wallDateSchema.nullable().optional(),

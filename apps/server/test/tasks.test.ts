@@ -239,6 +239,14 @@ describe("concurrency (428/412 + ETag)", () => {
 });
 
 describe("idempotency conflicts", () => {
+  it("accepts a null priority from the capture sheet as no priority", async () => {
+    const res = await api("POST", "/api/tasks", {
+      payload: { title: "Null priority", priority: null },
+    });
+    expect(res.statusCode).toBe(201);
+    expect((res.json() as { priority?: number }).priority).toBe(0);
+  });
+
   it("rejects a create replay with a different payload under the same key", async () => {
     const key = "create-conflict-1";
     const first = await api("POST", "/api/tasks", {

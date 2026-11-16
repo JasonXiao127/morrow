@@ -299,8 +299,9 @@ export function CaptureSheet({
         ? parsed?.remindOffsetMinutes ?? null
         : null,
       // `#p1`–`#p4` in the capture text must survive into the created task,
-      // even when the user edits the date/repeat by hand.
-      priority: parsed?.priority ?? null,
+      // even when the user edits the date/repeat by hand. Omit the field when
+      // the sentence has no priority instead of sending null.
+      priority: parsed?.priority ?? undefined,
       ...schedule,
     };
 
