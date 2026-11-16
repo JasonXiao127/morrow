@@ -261,6 +261,21 @@ describe("trash restore access", () => {
     expect(restored.statusCode).toBe(200);
     const task = (restored.json() as { task: { list_id: string | null } }).task;
     expect(task.list_id).toBeNull();
+
+    const activity = await api("GET", "/api/activity?order=desc&limit=50", {
+      cookie: memberCookie,
+    });
+    const rows = (activity.json() as {
+      activities: Array<{
+        entityId: string;
+        action: string;
+        batchId: string | null;
+      }>;
+    }).activities;
+    const restoreRow = rows.find(
+      (row) => row.entityId === id && row.action === "task.restore",
+    );
+    expect(restoreRow?.batchId).toBeTruthy();
   });
 });
 

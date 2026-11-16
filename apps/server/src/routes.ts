@@ -1691,6 +1691,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       .prepare(`SELECT * FROM "${table}" WHERE id = ?`)
       .get(id) as Record<string, unknown>;
     m3audit({
+      batchId: newId(),
+      opId: null,
       actor: "user",
       actorId: auth.user.id,
       action: table === "tasks" ? "task.restore" : "list.restore",
