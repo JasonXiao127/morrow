@@ -29,6 +29,7 @@ import {
   setupStatusQueryOptions,
 } from "@/lib/query";
 import { replayOutboxBeforeBootstrap } from "@/lib/outbox";
+import { waitForQueryCacheRestore } from "@/lib/query-persistence";
 import { applyServiceWorkerUpdate, onServiceWorkerUpdate } from "@/lib/pwa";
 import { endSession } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
@@ -150,6 +151,11 @@ const appRoute = createRoute({
   component: App,
   pendingComponent: ShellSkeleton,
   beforeLoad: async ({ context }) => {
+    // Persisted bootstrap lives in IndexedDB and is restored by a provider
+    // effect. Wait for that restore before `ensureQueryData` can decide the
+    // query is empty and fetch (which is guaranteed to fail on a cold offline
+    // launch).
+    await waitForQueryCacheRestore();
     // Replay unacked offline operations BEFORE bootstrap can replace the
     // cached snapshot (plan §7). A failure here must not block login; the
     // outbox banner keeps the queued work visible.

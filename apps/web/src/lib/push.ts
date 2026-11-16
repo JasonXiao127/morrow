@@ -26,7 +26,8 @@ export interface PushStatus {
   loading: boolean;
   busy: boolean;
   error: string | null;
-  refresh: () => Promise<void>;
+  /** Resolves with the freshly observed subscription state (not a stale render value). */
+  refresh: () => Promise<boolean>;
   requestPermission: () => Promise<NotificationPermission | "unsupported">;
   subscribe: () => Promise<PushSubscription | null>;
   unsubscribe: () => Promise<boolean>;
@@ -207,13 +208,13 @@ export function usePushStatus(): PushStatus {
   const [ios] = useState(isIosDevice);
   const [secureContext] = useState(pushSecureContext);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<boolean> => {
     if (!pushSupported()) {
       setSupported(false);
       setPermission("unsupported");
       setSubscribed(false);
       setLoading(false);
-      return;
+      return false;
     }
 
     setSupported(true);
@@ -221,9 +222,12 @@ export function usePushStatus(): PushStatus {
     try {
       const registration = await activeRegistration();
       const subscription = await registration?.pushManager.getSubscription();
-      setSubscribed(Boolean(subscription));
+      const registered = Boolean(subscription);
+      setSubscribed(registered);
+      return registered;
     } catch {
       setSubscribed(false);
+      return false;
     } finally {
       setLoading(false);
     }

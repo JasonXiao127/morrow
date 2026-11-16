@@ -55,7 +55,7 @@ export function TaskRow({
   const snoozed = isTaskSnoozed(task);
   const list = taskList(task, lists);
   const selected = selectedTaskId === task.id;
-  const time = taskTimeLabel(task);
+  const time = taskTimeLabel(task, user?.timezone ?? undefined);
   const recurrence = recurrenceLabel(task.rrule);
   const highPriority = isHighPriority(task.priority);
   const pendingSync = isPendingSyncTask(task);
@@ -224,7 +224,8 @@ export function TaskRow({
                 {snoozed ? (
                   <span className="inline-flex items-center gap-1 text-12 text-warning">
                     <Clock3 className="h-3 w-3" aria-hidden="true" />
-                    Snoozed {snoozeUntilLabel(task)}
+                    Snoozed{" "}
+                    {snoozeUntilLabel(task, user?.timezone ?? undefined)}
                   </span>
                 ) : null}
                 {overdue && !done ? (

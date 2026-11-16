@@ -1365,6 +1365,25 @@ export async function sendDirectPush(
   for (const subscription of subscriptions) {
     try {
       validatePushEndpoint(subscription.endpoint);
+      if (needsSendTimeDnsGuard()) {
+        try {
+          await guardResolvedUrl(subscription.endpoint, {
+            allowPrivate: false,
+            allowHttp: false,
+            allowPort443Only: true,
+          });
+        } catch (error) {
+          disableSubscription(
+            db,
+            subscription.id,
+            error instanceof Error ? error.message : "endpoint DNS guard failed",
+            now,
+          );
+          result.failed += 1;
+          result.disabled += 1;
+          continue;
+        }
+      }
       const response = await withTimeout(
         transport.send({
           subscription: {

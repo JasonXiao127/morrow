@@ -355,4 +355,63 @@ describe("delivery cancellation on access changes", () => {
     expect(calls).toContain(OWNER_ENDPOINT);
     expect(calls).not.toContain(MEMBER_ENDPOINT);
   });
+
+  it("stops a member's own task after the shared list is unshared", async () => {
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Revoked creator deliveries" },
+    });
+    expect(list.statusCode).toBe(201);
+    const revokedListId = (list.json() as { id: string }).id;
+    const share = await api("POST", `/api/lists/${revokedListId}/share`, {
+      payload: { username: "member" },
+    });
+    expect(share.statusCode).toBe(201);
+
+    const created = await api("POST", "/api/tasks", {
+      cookie: memberCookie,
+      payload: {
+        id: newId(),
+        title: "Member-created revoked delivery",
+        listId: revokedListId,
+        dueAt: new Date(NOW.getTime() - 60_000).toISOString(),
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = (created.json() as { id: string }).id;
+    enqueueDueWork(getDb(), { now: NOW });
+    expect(deliveryRows(taskId)).toHaveLength(2);
+
+    const stepUp = await api("POST", "/api/auth/password", {
+      payload: { password: OWNER_PASSWORD },
+    });
+    expect(stepUp.statusCode).toBe(200);
+    const unshare = await api(
+      "DELETE",
+      `/api/lists/${revokedListId}/share/${memberId}`,
+    );
+    expect(unshare.statusCode).toBe(200);
+
+    const after = deliveryRows(taskId);
+    expect(
+      after.find(
+        (row) => row.subscription_id === "01900000-0000-7000-8000-0000000000a2",
+      )?.status,
+    ).toBe("skipped");
+    expect(
+      after.find(
+        (row) => row.subscription_id === "01900000-0000-7000-8000-0000000000a1",
+      )?.status,
+    ).toBe("pending");
+
+    const { transport, calls } = recordingTransport();
+    await runSchedulerTick(getDb(), {
+      now: NOW,
+      skipLease: true,
+      send: true,
+      digests: false,
+      pushOptions: { now: NOW, config: PUSH_CONFIG, transport },
+    });
+    expect(calls).toContain(OWNER_ENDPOINT);
+    expect(calls).not.toContain(MEMBER_ENDPOINT);
+  });
 });

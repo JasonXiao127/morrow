@@ -264,6 +264,44 @@ describe("scheduler enqueue", () => {
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
   });
 
+  it("suppresses a pre-due reminder for a completed recurring exception", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Pre-due exception series",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      remindAt: "2026-11-02T08:30:00.000Z",
+      remindOffsetMinutes: -30,
+      timezone: "UTC",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO task_recurrence_exceptions
+           (id, task_id, user_id, recurrence_id, caldav_href, patch_json,
+            status, completed_at, ical_extra_json, rev, created_at,
+            updated_at, deleted_at)
+         VALUES ('exc-predue', ?, ?, '2026-11-02T09:00:00.000Z', 'exc.ics', '{}',
+                 'done', '2026-11-02T08:35:00.000Z', NULL, 1, ?, ?, NULL)`,
+      )
+      .run(
+        taskId,
+        USER_ID,
+        "2026-11-02T08:35:00.000Z",
+        "2026-11-02T08:35:00.000Z",
+      );
+
+    // The offset reminder fires before next_occurrence_at; the old code went
+    // straight to createDeliveries and pushed for the completed occurrence.
+    const result = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T08:35:00.000Z"),
+    });
+    expect(result.deliveriesInserted).toBe(0);
+    expect(count(database, "deliveries")).toBe(0);
+  });
+
   it("advances occurrence_seq to the next absolute index after skipped exceptions", () => {
     const database = setup();
     const taskId = insertTask(database, {

@@ -126,11 +126,11 @@ export function isTaskSnoozed(task: Task, now = Date.now()): boolean {
   return Number.isFinite(until) && until > now;
 }
 
-export function snoozeUntilLabel(task: Task): string | null {
+export function snoozeUntilLabel(task: Task, timeZone?: string): string | null {
   if (!task.snoozedUntil) return null;
   const until = new Date(task.snoozedUntil);
   if (Number.isNaN(until.getTime())) return null;
-  return shortDateTimeFormatter.format(until);
+  return formatShortDateTime(until, timeZone);
 }
 
 
@@ -176,10 +176,10 @@ export function taskHasTime(task: Task): boolean {
   return Boolean(!task.allDay && (task.nextOccurrenceAt || task.dueAt));
 }
 
-export function taskTimeLabel(task: Task): string | null {
+export function taskTimeLabel(task: Task, timeZone?: string): string | null {
   if (task.allDay) return "All day";
   const instant = taskInstant(task);
-  return instant ? timeFormatter.format(instant) : null;
+  return instant ? formatTime(instant, timeZone) : null;
 }
 
 export function dateKey(date: Date): string {
@@ -389,6 +389,25 @@ export function formatTime(date: Date, timeZone?: string): string {
   }
 }
 
+export function formatShortDateTime(
+  date: Date,
+  timeZone?: string,
+): string {
+  if (!timeZone) return shortDateTimeFormatter.format(date);
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return shortDateTimeFormatter.format(date);
+  }
+}
+
 export function formatGroupDate(
   key: string,
   now = new Date(),
@@ -408,18 +427,31 @@ export function formatGroupDate(
   return weekdayDateFormatter.format(date);
 }
 
-export function formatTaskDate(task: Task): string {
+export function formatTaskDate(task: Task, timeZone?: string): string {
   const instant = taskInstant(task);
   if (!instant) return "No date";
-  const date = formatShortDate(instant);
+  const date = formatShortDate(instant, timeZone);
   if (task.allDay) return `All day · ${date}`;
-  return `${date} · ${formatTime(instant)}`;
+  return `${date} · ${formatTime(instant, timeZone)}`;
 }
 
-export function formatTimestamp(iso: string | null | undefined): string {
+export function formatTimestamp(
+  iso: string | null | undefined,
+  timeZone?: string,
+): string {
   if (!iso) return "—";
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? "—" : fullTimestampFormatter.format(date);
+  if (Number.isNaN(date.getTime())) return "—";
+  if (!timeZone) return fullTimestampFormatter.format(date);
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(date);
+  } catch {
+    return fullTimestampFormatter.format(date);
+  }
 }
 
 export function formatRelativeTime(timestamp: number, now = Date.now()): string {

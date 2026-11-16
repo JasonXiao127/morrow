@@ -420,7 +420,7 @@ export function CommandPalette({
                     <span className="min-w-0 flex-1">
                       <span className="block truncate">{task.title}</span>
                       <span className="block truncate text-12 text-faint">
-                        {formatTaskDate(task)}
+                        {formatTaskDate(task, user?.timezone ?? undefined)}
                       </span>
                     </span>
                     {list ? (

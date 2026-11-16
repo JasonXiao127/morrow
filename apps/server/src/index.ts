@@ -207,13 +207,13 @@ export async function buildApp() {
   // so restore.ts can drain them before closing the singleton handle.
   const trackedWrites = new WeakSet<object>();
   app.addHook("onRequest", async (req, reply) => {
-    if (isRestoreRoute(req)) return;
     const path = req.url.split("?")[0] ?? "";
     const healthProbe = path === "/healthz" || path === "/readyz";
     if (isMaintenanceActive() && !healthProbe) {
-      // Reads are gated too: a GET must not reopen the DB singleton between
-      // closeDb() and the atomic rename. /healthz and /readyz stay live so
-      // probes and the maintenance status stay observable.
+      // Reads and a second concurrent restore are gated too: a GET must not
+      // reopen the DB singleton between closeDb() and the atomic rename, and
+      // a second import must get a clean retryable 503 instead of a 500 from
+      // a closed handle. /healthz and /readyz stay live for probes.
       reply.header("retry-after", String(MAINTENANCE_RETRY_AFTER_SECONDS));
       return sendProblem(req, reply, 503, "Service Unavailable", {
         detail:
@@ -221,7 +221,9 @@ export async function buildApp() {
         code: "maintenance",
       });
     }
-    if (!UNSAFE_METHODS.has(req.method)) return;
+    // The active restore request itself must not become a tracked write, or it
+    // would deadlock waiting for in-flight writes to drain (including itself).
+    if (isRestoreRoute(req) || !UNSAFE_METHODS.has(req.method)) return;
     enterWrite();
     trackedWrites.add(req);
     const release = (): void => {

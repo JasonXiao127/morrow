@@ -38,7 +38,7 @@ export function deliveryRecipientLostAccess(
            JOIN push_subscriptions s ON s.id = ?
           WHERE t.id = ?
             AND (
-              s.user_id = t.user_id
+              (t.list_id IS NULL AND s.user_id = t.user_id)
               OR (t.list_id IS NOT NULL AND (
                 EXISTS (
                   SELECT 1 FROM lists lo
@@ -93,7 +93,7 @@ export function cancelPendingDeliveriesForTask(
               SELECT s.id
                 FROM tasks t
                 JOIN push_subscriptions s
-                  ON s.user_id = t.user_id
+                  ON (t.list_id IS NULL AND s.user_id = t.user_id)
                   OR (t.list_id IS NOT NULL AND (
                     EXISTS (
                       SELECT 1 FROM lists lo
@@ -146,7 +146,7 @@ export function cancelPendingDeliveriesForTaskIds(
               JOIN push_subscriptions s ON s.id = deliveries.subscription_id
              WHERE t.id = deliveries.task_id
                AND (
-                 s.user_id = t.user_id
+                 (t.list_id IS NULL AND s.user_id = t.user_id)
                  OR (t.list_id IS NOT NULL AND (
                    EXISTS (
                      SELECT 1 FROM lists lo

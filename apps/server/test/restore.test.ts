@@ -147,6 +147,54 @@ describe("restore drill: export -> wipe -> import round-trip", () => {
     }
   });
 
+  it("remaps a cross-instance backup owner onto the live workspace owner", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-restore-"));
+    const source = memDb();
+    try {
+      seedSecretsDb(source.db);
+      const { bytes } = await exportBackup(source.db, {
+        backupDir: dir,
+        exportedAt: NOW,
+      });
+
+      const liveOwnerId = "01900000-0000-7000-8000-0000000000ff";
+      const target = memDb();
+      try {
+        target.db
+          .prepare(
+            `INSERT INTO users (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+             VALUES (?, 'owner', 'PW-HASH-LIVE', 'owner', 'UTC', 1, ?, ?)`,
+          )
+          .run(liveOwnerId, NOW, NOW);
+
+        await importBackup(bytes, { dryRun: false, db: target.db });
+
+        const list = target.db
+          .prepare("SELECT user_id FROM lists WHERE id = ?")
+          .get(LIST_ID) as { user_id: string };
+        const task = target.db
+          .prepare("SELECT user_id FROM tasks WHERE id = ?")
+          .get(TASK_ID) as { user_id: string };
+        expect(list.user_id).toBe(liveOwnerId);
+        expect(task.user_id).toBe(liveOwnerId);
+        // The source owner must not become an unusable member stub alongside
+        // the live owner.
+        expect(
+          target.db.prepare("SELECT id FROM users WHERE id = ?").get(USER_ID),
+        ).toBeUndefined();
+        const users = target.db
+          .prepare("SELECT id FROM users ORDER BY id")
+          .all() as Array<{ id: string }>;
+        expect(users.map((row) => row.id)).toEqual([liveOwnerId]);
+      } finally {
+        target.close();
+      }
+    } finally {
+      source.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("restore into a temp DB passes integrity_check + foreign_key_check", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-restore-"));
     const tmpDbPath = path.join(dir, "temp-restore.db");

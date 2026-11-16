@@ -40,9 +40,11 @@ import {
   useUpdateTask,
 } from "@/lib/queries";
 import {
+  customReminderOffset,
   inMinutes,
   RECURRENCE_OPTIONS,
   recurrenceValue,
+  reminderSelectValue,
   scheduleFields,
   scheduleForTask,
   snoozeLabel,
@@ -127,17 +129,10 @@ export function TaskDetail({
     task.recurrenceCount != null ? String(task.recurrenceCount) : "10",
   );
   const [remindOffset, setRemindOffset] = useState<string>(() =>
-    task.remindAt == null
-      ? "none"
-      : task.remindOffsetMinutes == null
-        ? "0"
-        : String(task.remindOffsetMinutes),
+    reminderSelectValue(task),
   );
   const [customOffset, setCustomOffset] = useState<string>(() =>
-    task.remindOffsetMinutes != null &&
-    !["0", "-10", "-60", "-1440"].includes(String(task.remindOffsetMinutes))
-      ? String(task.remindOffsetMinutes)
-      : "",
+    customReminderOffset(task),
   );
   const [reminderTime, setReminderTime] = useState<string>(
     (task.reminderTimeLocal ?? "09:00:00").slice(0, 5),
@@ -173,21 +168,8 @@ export function TaskDetail({
     setRepeatCount(
       task.recurrenceCount != null ? String(task.recurrenceCount) : "10",
     );
-    setRemindOffset(
-      task.remindAt == null
-        ? "none"
-        : task.remindOffsetMinutes == null
-          ? "0"
-          : String(task.remindOffsetMinutes),
-    );
-    setCustomOffset(
-      task.remindOffsetMinutes != null &&
-        !["0", "-10", "-60", "-1440"].includes(
-          String(task.remindOffsetMinutes),
-        )
-        ? String(task.remindOffsetMinutes)
-        : "",
-    );
+    setRemindOffset(reminderSelectValue(task));
+    setCustomOffset(customReminderOffset(task));
     setReminderTime((task.reminderTimeLocal ?? "09:00:00").slice(0, 5));
   }, [accountTimezone, editing, task]);
 
@@ -274,12 +256,7 @@ export function TaskDetail({
     // occurrence (or clear an advanced next occurrence).
     const base = scheduleForTask(editingTask ?? task, accountTimezone);
     const baseTask = editingTask ?? task;
-    const baseReminderValue =
-      baseTask.remindAt == null
-        ? "none"
-        : baseTask.remindOffsetMinutes == null
-          ? "0"
-          : String(baseTask.remindOffsetMinutes);
+    const baseReminderValue = reminderSelectValue(baseTask);
     const baseReminderTime = (
       baseTask.reminderTimeLocal ??
       "09:00:00"
@@ -481,7 +458,7 @@ export function TaskDetail({
               <span aria-hidden="true"> · </span>
               <span className={overdue && !done ? "text-danger" : undefined}>
                 {overdue && !done ? "Overdue · " : ""}
-                {formatTaskDate(task)}
+                {formatTaskDate(task, accountTimezone)}
               </span>
             </p>
           </div>
@@ -776,7 +753,9 @@ export function TaskDetail({
                 <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
                 When
               </dt>
-              <dd className="min-w-0 text-ink-soft">{formatTaskDate(task)}</dd>
+              <dd className="min-w-0 text-ink-soft">
+                {formatTaskDate(task, accountTimezone)}
+              </dd>
             </div>
             <div className="flex gap-3 px-3 py-3">
               <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
@@ -819,11 +798,11 @@ export function TaskDetail({
               </dt>
               <dd className="min-w-0 text-ink-soft">
                 {task.remindAt ? (
-                  formatTimestamp(task.remindAt)
+                  formatTimestamp(task.remindAt, accountTimezone)
                 ) : snoozed ? (
-                  `Snoozed until ${snoozeUntilLabel(task)}`
+                  `Snoozed until ${snoozeUntilLabel(task, accountTimezone)}`
                 ) : task.nextOccurrenceAt ? (
-                  `Next ${formatTimestamp(task.nextOccurrenceAt)}`
+                  `Next ${formatTimestamp(task.nextOccurrenceAt, accountTimezone)}`
                 ) : (
                   <span className="text-muted">No reminder set</span>
                 )}
@@ -836,7 +815,7 @@ export function TaskDetail({
                   Completed
                 </dt>
                 <dd className="min-w-0 text-ink-soft">
-                  {formatTimestamp(task.completedAt)}
+                  {formatTimestamp(task.completedAt, accountTimezone)}
                 </dd>
               </div>
             ) : null}

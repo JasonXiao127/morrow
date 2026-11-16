@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import type { ConflictReport } from "@/lib/conflict";
 import { formatTaskDate } from "@/lib/format";
+import { useAppData } from "@/lib/queries";
 import { DialogFrame } from "./DialogFrame";
 
 /**
@@ -18,6 +19,7 @@ export function ConflictDialog({
   report: ConflictReport | null;
   onClose: () => void;
 }) {
+  const { user } = useAppData();
   const [busy, setBusy] = useState<"reload" | "overwrite" | null>(null);
 
   const run = async (kind: "reload" | "overwrite") => {
@@ -66,7 +68,10 @@ export function ConflictDialog({
               {report.currentTask.title}
             </p>
             <p className="mt-0.5 text-12 text-muted">
-              {formatTaskDate(report.currentTask)}
+              {formatTaskDate(
+                report.currentTask,
+                user?.timezone ?? undefined,
+              )}
               {typeof report.currentTask.rev === "number"
                 ? ` · revision ${report.currentTask.rev}`
                 : ""}

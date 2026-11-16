@@ -6,6 +6,7 @@ import {
   formatTimestamp,
   isTaskSnoozed,
 } from "@/lib/format";
+import { useAppData } from "@/lib/queries";
 
 /**
  * Delivery ledger one-liner (plan §9).
@@ -17,6 +18,8 @@ import {
  * say so plainly.
  */
 export function DeliveryLedger({ task }: { task: Task }) {
+  const { user } = useAppData();
+  const timezone = user?.timezone ?? undefined;
   const query = useQuery({
     queryKey: ["tasks", "ledger", task.id],
     queryFn: () => ledgerApi.get(task.id),
@@ -64,9 +67,9 @@ export function DeliveryLedger({ task }: { task: Task }) {
 
   const ledger = query.data;
   const nextLabel = task.remindAt
-    ? formatTimestamp(task.remindAt)
+    ? formatTimestamp(task.remindAt, timezone)
     : task.nextOccurrenceAt
-      ? formatTimestamp(task.nextOccurrenceAt)
+      ? formatTimestamp(task.nextOccurrenceAt, timezone)
       : (task.nextOccurrenceLocal ?? ledger.nextOccurrenceLocal ?? null)
         ? `Next ${task.nextOccurrenceLocal ?? ledger.nextOccurrenceLocal}`
         : null;
@@ -121,7 +124,9 @@ export function DeliveryLedger({ task }: { task: Task }) {
           <div className="flex gap-2">
             <dt className="w-24 shrink-0 text-faint">Last sent</dt>
             <dd className="mono">
-              {ledger.lastSent ? formatTimestamp(ledger.lastSent) : "—"}
+              {ledger.lastSent
+                ? formatTimestamp(ledger.lastSent, timezone)
+                : "—"}
             </dd>
           </div>
         </dl>

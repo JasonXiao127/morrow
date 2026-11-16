@@ -1853,23 +1853,27 @@ export interface ProviderTestResult {
   [key: string]: unknown;
 }
 
+/** Model lists arrive as strings or `{ id, name }` objects; never stringify objects. */
+function extractModelIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((model) => {
+      if (typeof model === "string") return model;
+      if (model && typeof model === "object") {
+        const entry = model as Record<string, unknown>;
+        const id = entry["id"] ?? entry["modelId"] ?? entry["name"];
+        return typeof id === "string" ? id : "";
+      }
+      return "";
+    })
+    .filter(Boolean);
+}
+
 function normalizeProvider(raw: unknown): ProviderRecord {
   const row = unwrapRecord(raw);
   const modelsRaw =
     row["models"] ?? row["modelIds"] ?? row["model_ids"] ?? [];
-  const models = Array.isArray(modelsRaw)
-    ? modelsRaw
-        .map((model) => {
-          if (typeof model === "string") return model;
-          if (model && typeof model === "object") {
-            const entry = model as Record<string, unknown>;
-            const id = entry["id"] ?? entry["modelId"] ?? entry["name"];
-            return typeof id === "string" ? id : "";
-          }
-          return "";
-        })
-        .filter(Boolean)
-    : [];
+  const models = extractModelIds(modelsRaw);
   const enabled =
     row["enabled"] === undefined ? true : boolean(row["enabled"]);
   return {
@@ -1975,7 +1979,7 @@ export const providersApi = {
       ...test,
       ok,
       models: Array.isArray(modelsRaw)
-        ? (modelsRaw as unknown[]).map((model) => String(model))
+        ? extractModelIds(modelsRaw)
         : undefined,
       error:
         (test["error"] as string | null | undefined) ??
@@ -1998,11 +2002,7 @@ export const providersApi = {
         ? (row["discovery"] as Record<string, unknown>)
         : row;
     const list = discovery["models"] ?? row["models"] ?? row["data"] ?? [];
-    return {
-      models: Array.isArray(list)
-        ? (list as unknown[]).map((model) => String(model)).filter(Boolean)
-        : [],
-    };
+    return { models: extractModelIds(list) };
   },
 };
 

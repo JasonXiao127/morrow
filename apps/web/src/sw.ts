@@ -47,6 +47,10 @@ registerRoute(
   ({ url }) =>
     url.pathname === "/api/events" ||
     url.pathname.startsWith("/api/") ||
+    url.pathname === "/caldav" ||
+    url.pathname.startsWith("/caldav/") ||
+    url.pathname === "/.well-known" ||
+    url.pathname.startsWith("/.well-known/") ||
     url.pathname === "/healthz" ||
     url.pathname === "/readyz",
   new NetworkOnly(),
@@ -57,6 +61,8 @@ registerRoute(
     denylist: [
       /^\/api\//,
       /^\/api\/events/,
+      /^\/caldav(?:\/|$)/,
+      /^\/\.well-known(?:\/|$)/,
       /^\/healthz$/,
       /^\/readyz$/,
       /^\/mcp/,

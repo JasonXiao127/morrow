@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { localDateTimeToIso } from "../src/lib/schedule.js";
+import {
+  formatTaskDate,
+  formatTimestamp,
+  taskTimeLabel,
+} from "../src/lib/format.js";
+import {
+  customReminderOffset,
+  localDateTimeToIso,
+  reminderSelectValue,
+} from "../src/lib/schedule.js";
 import {
   detectedTimezone,
   localTimeFor,
@@ -75,5 +84,33 @@ describe("timezone helpers", () => {
     expect(localDateTimeToIso("2026-11-01T02:30")).toBe(
       "2026-11-01T07:30:00.000Z",
     );
+  });
+
+  it("labels task times in the account timezone, not the browser zone", () => {
+    const dueAt = "2026-11-02T23:00:00.000Z";
+    const task = { allDay: false, dueAt } as never;
+    expect(taskTimeLabel(task, "UTC")).toBe("11:00 PM");
+    expect(formatTaskDate(task, "UTC")).toContain("Nov 2");
+    expect(formatTaskDate(task, "Asia/Tokyo")).toContain("Nov 3");
+    expect(formatTimestamp(dueAt, "UTC")).toContain("11:00 PM");
+    expect(formatTimestamp(dueAt, "Asia/Tokyo")).toContain("Nov 3");
+  });
+
+  it("selects Custom for a non-preset reminder offset", () => {
+    expect(
+      reminderSelectValue({ remindAt: "2026-11-02T08:30:00.000Z", remindOffsetMinutes: -30 }),
+    ).toBe("custom");
+    expect(
+      customReminderOffset({
+        remindAt: "2026-11-02T08:30:00.000Z",
+        remindOffsetMinutes: -30,
+      }),
+    ).toBe("-30");
+    expect(
+      reminderSelectValue({ remindAt: "2026-11-02T09:00:00.000Z", remindOffsetMinutes: -60 }),
+    ).toBe("-60");
+    expect(
+      reminderSelectValue({ remindAt: null, remindOffsetMinutes: null }),
+    ).toBe("none");
   });
 });

@@ -50,16 +50,16 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: "opencode",
     label: "OpenCode",
-    baseUrl: "https://opencode.ai/api",
+    baseUrl: "https://opencode.ai/inference/openai/v1",
     needsKey: true,
-    hint: "OpenCode Zen key.",
+    hint: "OpenCode Zen inference key.",
   },
   {
     id: "opencode-go",
     label: "OpenCode Go",
-    baseUrl: "http://localhost:4096/v1",
+    baseUrl: "https://opencode.ai/inference/go/openai/v1",
     needsKey: true,
-    hint: "Self-hosted sidecar. Adjust the host if it lives elsewhere.",
+    hint: "OpenCode Go inference key.",
   },
   {
     id: "openrouter",
@@ -100,8 +100,8 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     id: "custom",
     label: "Custom",
     baseUrl: "",
-    needsKey: true,
-    hint: "Any OpenAI-compatible endpoint.",
+    needsKey: false,
+    hint: "Any OpenAI-compatible endpoint. Keys are optional.",
   },
 ];
 

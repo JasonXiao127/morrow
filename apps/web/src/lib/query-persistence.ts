@@ -16,6 +16,35 @@ const CACHE_KEY = "morrow.query-cache.v1";
 const PERSISTED_KEYS = new Set(["bootstrap"]);
 
 let persistenceEnabled = true;
+let cacheRestored = false;
+let notifyCacheRestored: (() => void) | null = null;
+const cacheRestoredPromise = new Promise<void>((resolve) => {
+  notifyCacheRestored = resolve;
+});
+
+/**
+ * `PersistQueryClientProvider` restores IndexedDB in a post-render effect, but
+ * TanStack Router's `beforeLoad` can run first. Signal completion so a cold
+ * offline launch reads the persisted bootstrap instead of racing a doomed
+ * network fetch with an empty query cache.
+ */
+export function markQueryCacheRestored(): void {
+  cacheRestored = true;
+  notifyCacheRestored?.();
+  notifyCacheRestored = null;
+}
+
+export async function waitForQueryCacheRestore(
+  timeoutMs = 3_000,
+): Promise<void> {
+  if (cacheRestored) return;
+  await Promise.race([
+    cacheRestoredPromise,
+    new Promise<void>((resolve) => {
+      globalThis.setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+}
 
 /** Stop the persister while a logout/session purge deletes the database. */
 export function setQueryPersistenceEnabled(enabled: boolean): void {

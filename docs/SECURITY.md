@@ -392,13 +392,16 @@ scheduler/assistant/MCP, clears scheduler leases/`sending` deliveries, revokes
 all sessions, invalidates capture/CalDAV/MCP credentials, proposals and
 `operations`, closes SSE streams so stale cursors cannot replay, and sets
 `login_reset_required`/`push_resubscribe_required`. While the gate is active
-every unsafe `/api` request except `POST /api/backup/import` gets a retryable
+every other `/api` request, including a second import, gets a retryable
 `503 maintenance` + `Retry-After`, and `/readyz` reports `maintenance` rather
 than green. Backup files are written 0600 with fsync; download paths are
 contained under `BACKUP_DIR` with a safe filename pattern, never raw ledger
-paths. Users are preserved on a normal restore (they are not in the payload); a
-fresh-DB restore creates unusable stub users and requires the CLI
-`reset-password`. MCP restarts without re-importing `REMINDERS_MCP_TOKEN`, so
+paths. Users are preserved on a normal restore (they are not in the payload).
+If the backup's primary owner id differs from the live workspace owner, that
+owner's lists/tasks/activity are remapped onto the live owner before members
+are stubbed, so a cross-instance restore does not strand data under an
+unusable stub. A fresh-DB restore (no live owner) creates unusable stub users
+and requires the CLI `reset-password`. MCP restarts without re-importing `REMINDERS_MCP_TOKEN`, so
 the pre-restore bearer cannot become valid again; rotate a fresh token after
 login.
 

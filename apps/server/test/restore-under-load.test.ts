@@ -206,6 +206,7 @@ describe("restore under load", () => {
     let readyStatus = 0;
     let readyBody: Record<string, unknown> = {};
     let dryRunStatus = 0;
+    let concurrentRestoreStatus = 0;
     let duringGateTaskId = "";
 
     const result = await restoreDatabaseFromBackup(
@@ -264,6 +265,16 @@ describe("restore under load", () => {
             })
           ).statusCode;
 
+          // A second live import used to bypass the gate and hit the closed
+          // DB handle (500). It must be refused with the same retryable 503.
+          concurrentRestoreStatus = (
+            await app.inject({
+              method: "POST",
+              url: "/api/backup/import",
+              payload: { confirm: "RESTORE" },
+            })
+          ).statusCode;
+
           const ready = await api("GET", "/readyz");
           readyStatus = ready.statusCode;
           readyBody = ready.json() as Record<string, unknown>;
@@ -282,6 +293,7 @@ describe("restore under load", () => {
       DELETE: 503,
     });
     expect(dryRunStatus).toBe(503);
+    expect(concurrentRestoreStatus).toBe(503);
     expect(readyStatus).toBe(503);
     expect(readyBody["status"]).toBe("maintenance");
     expect(result.maintenance.active).toBe(false);

@@ -39,7 +39,7 @@ import {
   uuidSchema,
   wallDateTimeInZone,
 } from "@morrow/shared";
-import { canAccessList, canAccessTask } from "./access.js";
+import { TASK_ACCESS_SQL, canAccessList, canAccessTask } from "./access.js";
 import { sha256Hex } from "./auth.js";
 import { requireAuth } from "./authz.js";
 import {
@@ -551,7 +551,10 @@ function collectionScope(collection: CalDavCollection): {
   params: unknown[];
 } {
   if (collection.kind === "all") {
-    return { where: "t.user_id = ?", params: [collection.viewerId] };
+    return {
+      where: TASK_ACCESS_SQL,
+      params: [collection.viewerId, collection.viewerId, collection.viewerId],
+    };
   }
   if (collection.kind === "inbox") {
     return {
@@ -587,11 +590,11 @@ function tasksOwnedByUser(
     .prepare(
       `SELECT ${CALDAV_TASK_COLUMNS}
          FROM tasks t
-        WHERE t.user_id = ? AND t.deleted_at IS NULL
+        WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL
           ${includeCancelled ? "" : "AND t.status != 'cancelled'"}
         ORDER BY t.updated_at DESC, t.id DESC`,
     )
-    .all(userId) as CalTask[];
+    .all(userId, userId, userId) as CalTask[];
 }
 
 function taskForCollectionHref(
@@ -2476,6 +2479,12 @@ function handleMkcalendar(
     return reply.code(400).send();
   }
   if (key === LEGACY_COLLECTION || key === INBOX_COLLECTION) {
+    return reply.code(405).send();
+  }
+  // REST-created lists use UUID ids. Reserve UUID-shaped MKCALENDAR names so a
+  // member cannot probe whether another account owns a given id: foreign and
+  // non-existent UUIDs now get the same 405 instead of 405 vs 201.
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) {
     return reply.code(405).send();
   }
   if (listRowById(key)) return reply.code(405).send();

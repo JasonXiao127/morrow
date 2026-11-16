@@ -320,3 +320,119 @@ describe("virtual inbox", () => {
     expect((task.json() as { list_id?: string | null }).list_id).toBe(listId);
   });
 });
+
+/**
+ * A removed member created a task inside the owner's shared list. The task row
+ * keeps `user_id = member`, but access must follow the list: after the unshare
+ * the member loses REST, ledger, bootstrap and CalDAV access, while the list
+ * owner keeps it.
+ */
+describe("MKCALENDAR collection-name opacity", () => {
+  it("does not reveal a foreign UUID list id through 405 vs 201", async () => {
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Owner private UUID list" },
+      cookie: ownerCookie,
+    });
+    expect(list.statusCode).toBe(201);
+    const ownerListId = (list.json() as { id: string }).id;
+
+    const tokenRes = await api("POST", "/api/capture/tokens", {
+      payload: { name: "member dav", kind: "caldav" },
+      cookie: memberCookie,
+    });
+    expect(tokenRes.statusCode).toBe(201);
+    const token = (tokenRes.json() as { token: string }).token;
+    const mk = (key: string) =>
+      app.inject({
+        method: "MKCALENDAR" as "POST",
+        url: `/caldav/calendars/${key}/`,
+        headers: {
+          // CalDAV clients use the `owner` Basic username for any account's
+          // token; the token itself selects the account.
+          authorization: `Basic ${Buffer.from(`owner:${token}`).toString("base64")}`,
+        },
+      });
+
+    const foreign = await mk(ownerListId);
+    expect(foreign.statusCode).toBe(405);
+    const missingId = newId();
+    const missing = await mk(missingId);
+    expect(missing.statusCode).toBe(405);
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM lists WHERE id = ?")
+        .get(missingId),
+    ).toBeUndefined();
+  });
+});
+
+describe("post-revocation creator access", () => {
+  it("scopes a shared-list task to the list, not its creator", async () => {
+    const listId = await sharedListId(ownerCookie, "Revoked creator list");
+    const id = newId();
+    const title = "Member-created shared task";
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title, listId },
+      cookie: memberCookie,
+    });
+    expect(created.statusCode).toBe(201);
+
+    const tokenRes = await api("POST", "/api/capture/tokens", {
+      payload: { name: "member caldav", kind: "caldav" },
+      cookie: memberCookie,
+    });
+    expect(tokenRes.statusCode).toBe(201);
+    const token = (tokenRes.json() as { token: string }).token;
+
+    const before = await api("GET", `/api/tasks/${id}`, { cookie: memberCookie });
+    expect(before.statusCode).toBe(200);
+
+    unshareList(listId);
+
+    const after = await api("GET", `/api/tasks/${id}`, { cookie: memberCookie });
+    expect(after.statusCode).toBe(404);
+
+    const list = await api("GET", "/api/tasks?view=all", {
+      cookie: memberCookie,
+    });
+    expect(list.statusCode).toBe(200);
+    expect(
+      ((list.json() as { items?: Array<{ id: string }> }).items ?? []).map(
+        (row) => row.id,
+      ),
+    ).not.toContain(id);
+
+    const ledger = await api("GET", `/api/tasks/${id}/ledger`, {
+      cookie: memberCookie,
+    });
+    expect(ledger.statusCode).toBe(404);
+
+    const bootstrap = await api("GET", "/api/bootstrap", {
+      cookie: memberCookie,
+    });
+    expect(bootstrap.statusCode).toBe(200);
+    expect(
+      ((bootstrap.json() as { tasks?: Array<{ id: string }> }).tasks ?? []).map(
+        (row) => row.id,
+      ),
+    ).not.toContain(id);
+
+    const feed = await api(
+      "GET",
+      `/api/tasks.ics?token=${encodeURIComponent(token)}`,
+      { cookie: "" },
+    );
+    expect(feed.statusCode).toBe(200);
+    expect(feed.body).not.toContain(title);
+
+    // The list owner still sees the task and can still read its ledger.
+    const ownerTask = await api("GET", `/api/tasks/${id}`, {
+      cookie: ownerCookie,
+    });
+    expect(ownerTask.statusCode).toBe(200);
+    const ownerLedger = await api("GET", `/api/tasks/${id}/ledger`, {
+      cookie: ownerCookie,
+    });
+    expect(ownerLedger.statusCode).toBe(200);
+  });
+});

@@ -134,6 +134,25 @@ describe("agent task scope follows REST list access", () => {
     });
   });
 
+  it("revokes a removed member's creator access to a shared-list task", () => {
+    database.sqlite
+      .prepare("DELETE FROM list_members WHERE list_id = ? AND user_id = ?")
+      .run(OWNER_LIST, MEMBER);
+    const member = new TaskStore(database.sqlite, MEMBER);
+    expect(member.getTask("member-in-owner-list")).toBeNull();
+    expect(
+      member
+        .listTasks({ status: "all", limit: 200 })
+        .map((task) => task.id),
+    ).not.toContain("member-in-owner-list");
+
+    // The list owner still sees the member-created task.
+    const owner = new TaskStore(database.sqlite, OWNER);
+    expect(owner.getTask("member-in-owner-list")?.title).toBe(
+      "Member in owner list",
+    );
+  });
+
   it("rejects an undo snapshot that restores into an inaccessible list", () => {
     const store = new TaskStore(database.sqlite, OWNER);
     expect(() =>

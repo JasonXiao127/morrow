@@ -311,10 +311,10 @@ mutation or app start retries, and `GET /api/providers` reports
   `403 protected_setting` and named endpoint: use `POST /api/assistant/settings`
   or `/api/mcp`. `timezone`, `quietHours`, `digest` and `ntfy` are validated on
   write, including the ntfy URL against the same SSRF guard the sender uses.
-- During a live restore, every unsafe `/api` request except a real
-  `POST /api/backup/import` returns `503` problem+json with code `maintenance`
-  and `Retry-After: 5`. An import dry run (`?dryRun=1`) is a read and is gated
-  too. `GET /readyz` returns 503 `status: "maintenance"` for the duration, and
+- During a live restore, every other `/api` request (including a second
+  `POST /api/backup/import` and an import dry run, `?dryRun=1`) returns `503`
+  problem+json with code `maintenance` and `Retry-After: 5`. `GET /readyz`
+  returns 503 `status: "maintenance"` for the duration, and
   503 with `checks.scheduler: "stale"` when the scheduler has not ticked for
   more than 120 seconds (a missing `last_tick_at` is `idle`, not a fault).
 - `GET /api/activity` is owner-wide and member-self only; undo re-checks the

@@ -1714,6 +1714,109 @@ function pragmaRows(db: BackupDb, name: string): unknown[] {
   return [];
 }
 
+const BACKUP_USER_REFERENCE_COLUMNS = [
+  "user_id",
+  "created_by",
+  "updated_by",
+  "actor_id",
+] as const;
+
+function backupReferencedUserIds(data: BackupData): Set<string> {
+  const ids = new Set<string>();
+  for (const rows of [
+    data.lists,
+    data.listMembers ?? [],
+    data.tags ?? [],
+    data.tasks,
+    data.subtasks ?? [],
+    data.taskRecurrenceExceptions ?? [],
+    data.conversations,
+    data.activity,
+  ]) {
+    for (const row of rows) {
+      for (const column of BACKUP_USER_REFERENCE_COLUMNS) {
+        const value = row[column];
+        if (typeof value === "string" && value !== "") ids.add(value);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Remap the backup's primary owner onto the live workspace owner.
+ *
+ * Backups carry data rows but not the `users` table. Restoring a backup from a
+ * different instance into an existing workspace used to preserve the target
+ * owner while inserting the source owner as an unusable `restored-…` member:
+ * every restored list/task stayed owned by that stub and disappeared from the
+ * signed-in owner's views. The source owner's rows are remapped here before
+ * stubbing any remaining members, so a fresh-host restore keeps working while
+ * a same-workspace restore stays untouched.
+ */
+export function remapBackupPrimaryOwner(
+  db: BackupDb,
+  data: BackupData,
+): BackupData {
+  const liveOwner = db
+    .prepare(
+      "SELECT id FROM users WHERE role = 'owner' AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .get() as { id: string } | undefined;
+  if (!liveOwner) return data;
+
+  const referenced = backupReferencedUserIds(data);
+  if (referenced.size === 0 || referenced.has(liveOwner.id)) return data;
+
+  const ownerOf = (row: BackupRow): string | null =>
+    typeof row["user_id"] === "string" ? row["user_id"] : null;
+  const earliest = (
+    rows: readonly BackupRow[],
+  ): string | null => {
+    let best: BackupRow | null = null;
+    for (const row of rows) {
+      if (!ownerOf(row)) continue;
+      if (
+        !best ||
+        String(row["created_at"] ?? "") < String(best["created_at"] ?? "")
+      ) {
+        best = row;
+      }
+    }
+    return best ? ownerOf(best) : null;
+  };
+  const sourceOwnerId =
+    ownerOf(
+      data.lists.find(
+        (row) => row["is_inbox"] === 1 || row["is_inbox"] === true,
+      ) ?? {},
+    ) ??
+    earliest(data.lists) ??
+    earliest(data.conversations);
+  if (!sourceOwnerId || !referenced.has(sourceOwnerId)) return data;
+
+  const remapRow = (row: BackupRow): BackupRow => {
+    const next = { ...row };
+    for (const column of BACKUP_USER_REFERENCE_COLUMNS) {
+      if (next[column] === sourceOwnerId) next[column] = liveOwner.id;
+    }
+    return next;
+  };
+  return {
+    ...data,
+    lists: data.lists.map(remapRow),
+    listMembers: (data.listMembers ?? []).map(remapRow),
+    tags: (data.tags ?? []).map(remapRow),
+    tasks: data.tasks.map(remapRow),
+    subtasks: (data.subtasks ?? []).map(remapRow),
+    taskRecurrenceExceptions: (data.taskRecurrenceExceptions ?? []).map(
+      remapRow,
+    ),
+    conversations: data.conversations.map(remapRow),
+    activity: data.activity.map(remapRow),
+  };
+}
+
 /**
  * Users are excluded from backups (password hashes must never export), but
  * lists/tasks/conversations reference `users.id`. Collect every referenced
@@ -1782,7 +1885,7 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
  * only. integrity_check + foreign_key_check run INSIDE the transaction.
  */
 export function applyBackupDocument(db: BackupDb, document: BackupDocument): void {
-  const data = sanitizeBackupData(document.data);
+  const data = remapBackupPrimaryOwner(db, sanitizeBackupData(document.data));
   const tx = db.transaction(() => {
     // Users are excluded from the payload; stub the referenced ones first so
     // the inserts below satisfy `users.id` foreign keys (fresh restores).

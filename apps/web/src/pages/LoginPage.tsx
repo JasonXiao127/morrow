@@ -10,10 +10,18 @@ import { AuthLayout } from "./AuthLayout";
 
 function nextPathFromLocation(): string {
   const candidate = new URLSearchParams(window.location.search).get("next");
-  if (candidate && candidate.startsWith("/") && !candidate.startsWith("//")) {
-    return candidate;
+  if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//")) {
+    return "/today";
   }
-  return "/today";
+  // `/\evil.example` is treated as a protocol-relative URL by some browsers.
+  if (candidate.startsWith("/\\")) return "/today";
+  try {
+    const resolved = new URL(candidate, window.location.origin);
+    if (resolved.origin !== window.location.origin) return "/today";
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+  } catch {
+    return "/today";
+  }
 }
 
 export function LoginPage() {

@@ -54,13 +54,15 @@ export function canAccessTask(
 /**
  * SQL predicate fragment for task tables aliased as `t`.
  *
- * Access is creator, list owner, or explicit list member. The list-owner arm
- * matters for tasks a member created in someone else's shared list: the owner
- * must still see them, receive their reminders, and include them in briefs.
- * Callers pass the viewer id three times.
+ * Access is list-scoped for list tasks, creator-only for private tasks. The
+ * list-owner arm still lets an owner see and be reminded about a task a member
+ * created in their shared list. The creator arm is deliberately restricted to
+ * list-less tasks: after a member is removed from a shared list, their old
+ * task rows must not keep granting read/write/push/CalDAV access. Callers pass
+ * the viewer id three times.
  */
 export const TASK_ACCESS_SQL =
-  "(t.user_id = ? OR (t.list_id IS NOT NULL AND (EXISTS (SELECT 1 FROM lists l WHERE l.id = t.list_id AND l.user_id = ?) OR EXISTS (SELECT 1 FROM list_members lm WHERE lm.list_id = t.list_id AND lm.user_id = ?))))";
+  "((t.list_id IS NULL AND t.user_id = ?) OR (t.list_id IS NOT NULL AND (EXISTS (SELECT 1 FROM lists l WHERE l.id = t.list_id AND l.user_id = ? AND l.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM list_members lm JOIN lists l ON l.id = lm.list_id WHERE lm.list_id = t.list_id AND lm.user_id = ? AND l.deleted_at IS NULL))))";
 
 /** Lists visible to a user (owned first, then shared). */
 export function visibleListIds(userId: string): string[] {

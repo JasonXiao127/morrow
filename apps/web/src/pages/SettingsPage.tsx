@@ -1180,8 +1180,8 @@ export function SettingsPage() {
     }
     const result = await push.requestPermission();
     if (result === "granted") {
-      await push.refresh();
-      if (push.subscribed) {
+      const subscribedNow = await push.refresh();
+      if (subscribedNow) {
         toast("Notifications allowed", {
           description: "This device is registered. Send a test ping to confirm.",
         });

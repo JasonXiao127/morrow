@@ -50,6 +50,7 @@ import {
   isSecretLikeKey,
   listBackupRuns,
   readBackupRunFile,
+  remapBackupPrimaryOwner,
   runBackupNow,
   stripSecretSettings,
   verifyUploadBackupAsync,
@@ -1021,7 +1022,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         .prepare(
           `SELECT t.* FROM tasks t
             WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL
-            ORDER BY t.created_at ASC LIMIT 5000`,
+            ORDER BY CASE WHEN t.status = 'open' THEN 0 ELSE 1 END ASC,
+                     t.created_at DESC
+            LIMIT 5000`,
         )
         .all(auth.user.id, auth.user.id, auth.user.id) as Array<
           Record<string, unknown>
@@ -1361,7 +1364,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       }
       if (dryRun) {
         const live = readLiveBackupData();
-        const diff = computeRestoreDiff(live, document.data);
+        // Preview the same owner remap the apply path uses, otherwise a
+        // cross-instance restore looks like "delete everything + add new IDs".
+        const incoming = remapBackupPrimaryOwner(
+          getDb() as unknown as BackupDb,
+          document.data,
+        );
+        const diff = computeRestoreDiff(live, incoming);
         return reply.send({
           dryRun: true,
           sha256: document.sha256,

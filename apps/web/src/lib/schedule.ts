@@ -39,6 +39,30 @@ export function recurrenceLabelForValue(value: string, rrule?: string | null): s
   return RECURRENCE_OPTIONS.find((option) => option.id === value)?.label ?? "Doesn’t repeat";
 }
 
+const REMINDER_PRESETS = new Set(["0", "-10", "-60", "-1440"]);
+
+/**
+ * Map a stored reminder offset onto the TaskDetail `<select>` value. Custom
+ * offsets (for example -30 from CalDAV or the API) must select "custom" so the
+ * minutes stay visible and editable instead of leaving the control blank.
+ */
+export function reminderSelectValue(
+  task: Pick<Task, "remindAt" | "remindOffsetMinutes">,
+): string {
+  if (task.remindAt == null && task.remindOffsetMinutes == null) return "none";
+  if (task.remindOffsetMinutes == null) return "0";
+  const value = String(task.remindOffsetMinutes);
+  return REMINDER_PRESETS.has(value) ? value : "custom";
+}
+
+export function customReminderOffset(
+  task: Pick<Task, "remindAt" | "remindOffsetMinutes">,
+): string {
+  return reminderSelectValue(task) === "custom"
+    ? String(task.remindOffsetMinutes)
+    : "";
+}
+
 export function rruleForValue(value: string, custom?: string | null): string | null {
   if (value === "custom") return custom?.trim() || null;
   return RECURRENCE_OPTIONS.find((option) => option.id === value)?.rrule ?? null;

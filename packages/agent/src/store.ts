@@ -8,6 +8,7 @@
  */
 import type { BetterDb } from "@morrow/db";
 import {
+  assertValidRecurrence,
   deriveReminder,
   hasReminderIntent,
   initialSortKey,
@@ -18,12 +19,14 @@ import {
   rearmAfterAdvance,
   resolveWallTime,
   sortKeyAfter,
+  validateMergedSchedule,
   wallDateInZone,
   startOfWallDate,
   endOfWallDateExclusive,
   generateOccurrences,
   applyReminderOffset,
   type RecurrenceInput,
+  type ScheduleState,
 } from "@morrow/shared";
 import {
   AgentError,
@@ -284,7 +287,7 @@ export class TaskStore {
   private accessClause(alias = "t"): { sql: string; args: string[] } {
     const userId = this.getUser().id;
     return {
-      sql: `(${alias}.user_id = ? OR (${alias}.list_id IS NOT NULL AND (EXISTS (SELECT 1 FROM lists l WHERE l.id = ${alias}.list_id AND l.user_id = ?) OR EXISTS (SELECT 1 FROM list_members lm WHERE lm.list_id = ${alias}.list_id AND lm.user_id = ?))))`,
+      sql: `((${alias}.list_id IS NULL AND ${alias}.user_id = ?) OR (${alias}.list_id IS NOT NULL AND (EXISTS (SELECT 1 FROM lists l WHERE l.id = ${alias}.list_id AND l.user_id = ? AND l.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM list_members lm JOIN lists l ON l.id = lm.list_id WHERE lm.list_id = ${alias}.list_id AND lm.user_id = ? AND l.deleted_at IS NULL))))`,
       args: [userId, userId, userId],
     };
   }
@@ -737,26 +740,83 @@ export class TaskStore {
       }
       patch.listId = targetListId ?? null;
     }
-    this.validateTaskFields({
+    const mergedSchedule: ScheduleState = {
+      recurrenceCount:
+        patch.recurrenceCount !== undefined
+          ? patch.recurrenceCount
+          : ((row["recurrence_count"] as number | null) ?? null),
+      recurrenceUntilUtc:
+        patch.recurrenceUntilUtc !== undefined
+          ? patch.recurrenceUntilUtc
+          : ((row["recurrence_until_utc"] as string | null) ?? null),
+      recurrenceUntilDate:
+        patch.recurrenceUntilDate !== undefined
+          ? patch.recurrenceUntilDate
+          : ((row["recurrence_until_date"] as string | null) ?? null),
       allDay:
         patch.allDay !== undefined
           ? patch.allDay
           : row["all_day"] === 1 || row["all_day"] === true,
-      dueAt:
-        patch.dueAt !== undefined ? patch.dueAt : (row["due_at"] as string | null),
       dueDate:
         patch.dueDate !== undefined
           ? patch.dueDate
-          : (row["due_date"] as string | null),
+          : ((row["due_date"] as string | null) ?? null),
+      dueAt:
+        patch.dueAt !== undefined
+          ? patch.dueAt
+          : ((row["due_at"] as string | null) ?? null),
       rrule:
         patch.rrule !== undefined
           ? patch.rrule
-          : (row["rrule"] as string | null),
+          : ((row["rrule"] as string | null) ?? null),
       dtstartLocal:
         patch.dtstartLocal !== undefined
           ? patch.dtstartLocal
-          : (row["dtstart_local"] as string | null),
-    });
+          : ((row["dtstart_local"] as string | null) ?? null),
+    };
+    this.validateTaskFields(mergedSchedule);
+    // Parity with PATCH /api/tasks/:id: reject COUNT+UNTIL and invalid RRULEs
+    // before the UPDATE instead of persisting a broken series or surfacing a
+    // raw CHECK constraint as a 500.
+    const scheduleError = validateMergedSchedule(mergedSchedule);
+    if (scheduleError) {
+      throw new AgentError("invalid_task", scheduleError, 400);
+    }
+    if (mergedSchedule.rrule && mergedSchedule.dtstartLocal) {
+      const timezone =
+        (patch.timezone !== undefined
+          ? patch.timezone
+          : (row["timezone"] as string | null)) ?? this.timezone();
+      try {
+        assertValidRecurrence({
+          rrule: mergedSchedule.rrule,
+          dtstartLocal: mergedSchedule.dtstartLocal,
+          timezone,
+          count: mergedSchedule.recurrenceCount,
+          untilUtc: mergedSchedule.recurrenceUntilUtc,
+          untilDate: mergedSchedule.recurrenceUntilDate,
+          wkst:
+            patch.wkst !== undefined
+              ? patch.wkst
+              : ((row["wkst"] as string | null) ?? null),
+          clampPolicy:
+            (patch.clampPolicy ?? row["clamp_policy"]) === "last-day"
+              ? "last-day"
+              : "skip",
+          allDay: mergedSchedule.allDay,
+          reminderTimeLocal:
+            patch.reminderTimeLocal !== undefined
+              ? patch.reminderTimeLocal
+              : ((row["reminder_time_local"] as string | null) ?? null),
+        });
+      } catch (error) {
+        throw new AgentError(
+          "invalid_recurrence",
+          error instanceof Error ? error.message : "Invalid recurrence rule.",
+          400,
+        );
+      }
+    }
     const sets: string[] = [];
     const args: unknown[] = [];
     for (const [key, column] of Object.entries(UPDATE_COLUMN_MAP) as Array<

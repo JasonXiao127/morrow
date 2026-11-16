@@ -319,7 +319,7 @@ export function CaptureSheet({
     parsed?.rrule,
   );
   const reminderLabel = parsed?.remindAt
-    ? formatTimestamp(parsed.remindAt)
+    ? formatTimestamp(parsed.remindAt, accountTimezone)
     : null;
 
   return (

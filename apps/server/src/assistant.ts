@@ -609,13 +609,17 @@ export class AssistantService {
       });
     } finally {
       const active = this.activeRuns.get(conversationId);
-      if (active?.runId === runId) this.activeRuns.delete(conversationId);
-      this.drafts.delete(conversationId);
-      // A failed or timed-out run never receives the matching
-      // `assistant.tool.finished`, so its entries would leak for the life of
-      // the process and mislabel a later tool call.
-      for (const key of this.toolNames.keys()) {
-        if (key.startsWith(`${conversationId}:`)) this.toolNames.delete(key);
+      if (active?.runId === runId) {
+        this.activeRuns.delete(conversationId);
+        this.drafts.delete(conversationId);
+        // A failed or timed-out run never receives the matching
+        // `assistant.tool.finished`, so its entries would leak for the life of
+        // the process and mislabel a later tool call. Only sweep when this is
+        // still the active run: a stopped run settling after a new prompt must
+        // not erase the new run's draft or tool labels.
+        for (const key of this.toolNames.keys()) {
+          if (key.startsWith(`${conversationId}:`)) this.toolNames.delete(key);
+        }
       }
     }
   }

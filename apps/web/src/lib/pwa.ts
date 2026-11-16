@@ -67,13 +67,16 @@ export function registerServiceWorker(): void {
   // If a WindowClient cannot navigate itself, the SW asks the page to route.
   navigator.serviceWorker.addEventListener("message", (event) => {
     const data = event.data as { type?: string; url?: string } | null;
-    if (
-      data?.type === "MORROW_NAVIGATE" &&
-      typeof data.url === "string" &&
-      data.url.startsWith("/") &&
-      !data.url.startsWith("//")
-    ) {
-      window.location.assign(data.url);
+    if (data?.type !== "MORROW_NAVIGATE" || typeof data.url !== "string") return;
+    const candidate = data.url;
+    if (!candidate.startsWith("/") || candidate.startsWith("//")) return;
+    if (candidate.startsWith("/\\")) return;
+    try {
+      const resolved = new URL(candidate, window.location.origin);
+      if (resolved.origin !== window.location.origin) return;
+      window.location.assign(`${resolved.pathname}${resolved.search}${resolved.hash}`);
+    } catch {
+      // Malformed navigation targets are ignored, never assigned.
     }
   });
 

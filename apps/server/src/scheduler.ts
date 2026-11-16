@@ -1379,6 +1379,22 @@ function processRecurringRemindAt(
   const occurrenceKey = task.next_occurrence_at
     ? storedOccurrenceKey(task)
     : oneOffOccurrenceKey(task, task.remind_at);
+  // A pre-due reminder fires before `next_occurrence_at` reaches the
+  // scheduler's recurring path. Honour the same EXDATE/overridden
+  // RECURRENCE-ID suppression here, or a cancelled/completed occurrence still
+  // gets a push at the offset time.
+  const exception = exceptionForOccurrence(db, task.id, occurrenceKey);
+  if (exception && (exception.status === "done" || exception.status === "cancelled")) {
+    recordExceptionResolution(
+      db,
+      task,
+      occurrenceKey,
+      exception.status === "done" ? "completed" : "cancelled",
+      exception.completedAt ?? ctx.nowIso,
+      ctx.nowIso,
+    );
+    return result;
+  }
   const created = createDeliveries(
     db,
     task,

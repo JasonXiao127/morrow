@@ -186,6 +186,45 @@ describe("agent store write parity", () => {
     ).toThrowError(/open task/);
   });
 
+  it("rejects COUNT and UNTIL together before writing", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    expect(() =>
+      store.updateTask(
+        created.id,
+        {
+          recurrenceCount: 3,
+          recurrenceUntilDate: "2026-12-01",
+        },
+        created.rev,
+      ),
+    ).toThrowError(/mutually exclusive/);
+    const row = database.sqlite
+      .prepare("SELECT recurrence_count, recurrence_until_date FROM tasks WHERE id = ?")
+      .get(created.id) as {
+      recurrence_count: number | null;
+      recurrence_until_date: string | null;
+    };
+    expect(row).toEqual({
+      recurrence_count: null,
+      recurrence_until_date: null,
+    });
+  });
+
+  it("rejects an invalid RRULE before writing", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    expect(() =>
+      store.updateTask(created.id, { rrule: "FREQ=NOPE" }, created.rev),
+    ).toThrowError(/invalid|frequency|FREQ/i);
+    const row = database.sqlite
+      .prepare("SELECT rrule FROM tasks WHERE id = ?")
+      .get(created.id) as { rrule: string };
+    expect(row.rrule).toBe("FREQ=DAILY");
+  });
+
   it("rejects a snooze time in the past", () => {
     const database = seed();
     const store = new TaskStore(database.sqlite);
