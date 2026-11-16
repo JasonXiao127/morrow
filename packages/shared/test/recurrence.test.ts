@@ -396,6 +396,20 @@ describe("generation options and validation", () => {
         timezone: "Not/AZone",
       }),
     ).toThrow(/timezone/);
+    expect(() =>
+      assertValidRecurrence({
+        rrule: "FREQ=DAILY;INTERVAL=0",
+        dtstartLocal: "2026-01-01T09:00:00",
+        timezone: NY,
+      }),
+    ).toThrow(/INTERVAL/);
+    expect(() =>
+      assertValidRecurrence({
+        rrule: "FREQ=DAILY;INTERVAL=1.5",
+        dtstartLocal: "2026-01-01T09:00:00",
+        timezone: NY,
+      }),
+    ).toThrow(/INTERVAL/);
   });
 
   it("resolving the fold directly confirms first-occurrence semantics", () => {

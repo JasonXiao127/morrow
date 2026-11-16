@@ -236,6 +236,14 @@ function parseRuleText(text: string): {
   if (options.freq === undefined || options.freq === null) {
     throw new RangeError("rrule must include FREQ");
   }
+  if (
+    options.interval !== undefined &&
+    (!Number.isInteger(options.interval) || options.interval < 1)
+  ) {
+    // rrule accepts INTERVAL=0 and then produces no occurrences, which would
+    // persist an armed series that can never advance.
+    throw new RangeError("INTERVAL must be a positive integer");
+  }
   return { options, count, until };
 }
 

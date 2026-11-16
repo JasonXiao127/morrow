@@ -247,6 +247,20 @@ describe("idempotency conflicts", () => {
     expect((res.json() as { priority?: number }).priority).toBe(0);
   });
 
+  it("rejects a zero recurrence interval", async () => {
+    const res = await api("POST", "/api/tasks", {
+      payload: {
+        title: "Zero interval",
+        dtstartLocal: todayKey(),
+        rrule: "RRULE:FREQ=DAILY;INTERVAL=0",
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect((res.json() as { code?: string }).code).toBe(
+      "invalid_recurrence",
+    );
+  });
+
   it("rejects a create replay with a different payload under the same key", async () => {
     const key = "create-conflict-1";
     const first = await api("POST", "/api/tasks", {
