@@ -37,6 +37,53 @@ test("mobile 390px: tabs + FAB + keyboard path", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "mobile", "mobile tab bar is md:hidden on desktop");
   await ensureAuth(page);
 
+  // Settings must not create a horizontal page scroll on a phone.
+  await page.goto("/settings");
+  const settingsOverflow = await page.locator("#main").evaluate((element) => ({
+    clientWidth: element.clientWidth,
+    scrollWidth: element.scrollWidth,
+  }));
+  expect(settingsOverflow.scrollWidth).toBeLessThanOrEqual(
+    settingsOverflow.clientWidth + 1,
+  );
+
+  // A task row action must remain clear of the fixed capture FAB. The FAB is
+  // hidden on the full task page so it cannot cover the sticky action bar.
+  const taskId = "01900000-0000-7000-8000-00000000a1b2";
+  await page.evaluate(async (id) => {
+    await fetch("/api/tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id,
+        title: "Mobile QA action target",
+        dueAt: new Date().toISOString(),
+      }),
+    });
+  }, taskId);
+  await page.goto("/today");
+  const rowAction = page.getByRole("button", {
+    name: "Actions for Mobile QA action target",
+  });
+  const fab = page.getByRole("button", { name: /add a reminder/i });
+  await expect(rowAction).toBeVisible();
+  const [actionBox, fabBox] = await Promise.all([
+    rowAction.boundingBox(),
+    fab.boundingBox(),
+  ]);
+  expect(actionBox).not.toBeNull();
+  expect(fabBox).not.toBeNull();
+  const overlaps =
+    actionBox!.x < fabBox!.x + fabBox!.width &&
+    actionBox!.x + actionBox!.width > fabBox!.x &&
+    actionBox!.y < fabBox!.y + fabBox!.height &&
+    actionBox!.y + actionBox!.height > fabBox!.y;
+  expect(overlaps).toBe(false);
+
+  await page.goto(`/tasks/${taskId}`);
+  await expect(page.getByRole("button", { name: /add a reminder/i })).toHaveCount(0);
+  await page.goto("/today");
+
   // Bottom tabs (Today/Upcoming/Lists/Settings) + capture FAB.
   const primaryNav = page.getByRole("navigation", { name: "Primary" });
   await expect(primaryNav.getByRole("link", { name: "Today" })).toBeVisible();

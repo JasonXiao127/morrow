@@ -120,13 +120,13 @@ export function ListPage() {
   if (!list) {
     if (bootstrapQuery.isPending) {
       return (
-        <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+        <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
           <TaskListSkeleton rows={3} />
         </div>
       );
     }
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+      <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader
           eyebrow="List"
           title="List not found"
@@ -181,7 +181,7 @@ export function ListPage() {
 
   return (
     <div
-      className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8"
+      className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8"
       data-list-color={listColorSlug(list.color)}
     >
       <PageHeader

@@ -15,7 +15,7 @@ export function AssistantPage() {
 
   if (!isOwner) {
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+      <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader
           eyebrow={<span className="label-caps">Owner only</span>}
           title="Assistant"
@@ -31,7 +31,7 @@ export function AssistantPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+    <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
         eyebrow={<span className="label-caps">Optional</span>}
         title="Assistant"

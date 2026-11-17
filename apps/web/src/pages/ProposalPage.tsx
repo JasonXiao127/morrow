@@ -47,7 +47,7 @@ export function ProposalPage() {
 
   if (!isOwner) {
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+      <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader
           eyebrow={<span className="label-caps">Owner only</span>}
           title="Proposal"
@@ -65,7 +65,7 @@ export function ProposalPage() {
 
   if (query.isPending) {
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+      <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <TaskListSkeleton rows={3} />
       </div>
     );
@@ -79,7 +79,7 @@ export function ProposalPage() {
       (query.error.status === 404 || query.error.status === 410);
     if (unauthorized) {
       return (
-        <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+        <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
           <PageHeader
             eyebrow="Proposal"
             title="Sign in to review"
@@ -95,7 +95,7 @@ export function ProposalPage() {
     }
     if (missing || !query.isError) {
       return (
-        <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+        <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
           <PageHeader
             eyebrow="Proposal"
             title="Proposal not found"
@@ -118,7 +118,7 @@ export function ProposalPage() {
       );
     }
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+      <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader
           eyebrow="Proposal"
           title="Proposal didn’t load"
@@ -140,7 +140,7 @@ export function ProposalPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+    <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
         eyebrow={
           <span className="label-caps">

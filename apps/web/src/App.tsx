@@ -508,7 +508,7 @@ export function App() {
               </aside>
             ) : null}
 
-            <CaptureFab />
+            {pathname.startsWith("/tasks/") ? null : <CaptureFab />}
           </div>
 
           <MobileTabs />

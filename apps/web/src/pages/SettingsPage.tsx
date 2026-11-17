@@ -230,7 +230,9 @@ function ProviderSection() {
       ) : providers.length === 0 ? (
         <div className="rounded-md border border-hairline bg-canvas px-3 py-3 text-12 leading-relaxed text-muted">
           <p>
-            No providers yet. The assistant stays off — everything else works.
+            No Morrow-managed providers yet. If the OpenCode sidecar already
+            has a model configured, the assistant can still run; everything
+            else works regardless.
             Capture it, sort it later.
           </p>
           <p className="mt-1">
@@ -1278,7 +1280,7 @@ export function SettingsPage() {
   ];
 
   return (
-    <div className="mx-auto w-full max-w-5xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+    <div className="mx-auto w-full max-w-5xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
         eyebrow={<span className="label-caps">Morrow · v0.3</span>}
         title="Settings"
@@ -1286,7 +1288,10 @@ export function SettingsPage() {
       />
 
       <div className="mt-6 grid gap-7 md:grid-cols-[190px_minmax(0,1fr)]">
-        <nav aria-label="Settings sections" className="md:sticky md:top-6 md:self-start">
+        <nav
+          aria-label="Settings sections"
+          className="min-w-0 md:sticky md:top-6 md:self-start"
+        >
           <ul className="flex gap-1 overflow-x-auto pb-1 md:flex-col md:overflow-visible md:pb-0">
             {visibleSections.map((item) => {
               const active = section === item.id;
@@ -1363,7 +1368,7 @@ export function SettingsPage() {
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <select
                       id="account-timezone"
-                      className="select min-w-0 flex-1"
+                      className="select w-full min-w-0 flex-1"
                       value={accountTimezone}
                       onChange={(event) =>
                         setAccountTimezone(event.target.value)
@@ -1434,7 +1439,7 @@ export function SettingsPage() {
                     </label>
                     <select
                       id="settings-timezone"
-                      className="select"
+                      className="select w-full"
                       value={timezone}
                       onChange={(event) => setTimezone(event.target.value)}
                     >

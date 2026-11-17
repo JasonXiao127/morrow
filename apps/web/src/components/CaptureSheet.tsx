@@ -13,6 +13,7 @@ import {
   captureApi,
   isMissingRoute,
   type ParsedCapture,
+  type TaskList,
 } from "@/api";
 import {
   formatShortDate,
@@ -53,6 +54,27 @@ function tidyParsedTitle(value: string): string {
     next = cleaned;
   }
   return next;
+}
+
+/**
+ * The parser returns a list *name* (`@Errands`), while the create payload needs
+ * a list id. Resolve it against the visible lists, case-insensitively. If no
+ * live list matches, leave it in the Inbox and surface that honestly instead of
+ * silently dropping the marker.
+ */
+function resolveCaptureListId(
+  parsed: ParsedCapture | null,
+  lists: TaskList[],
+): string {
+  if (!parsed) return "";
+  if (parsed.listId) return parsed.listId;
+  const name = parsed.listName?.trim().toLowerCase();
+  if (!name) return "";
+  return (
+    lists.find(
+      (list) => listDisplayName(list).trim().toLowerCase() === name,
+    )?.id ?? ""
+  );
 }
 
 function parsedDateLabel(
@@ -171,7 +193,7 @@ export function CaptureSheet({
             setCustomRrule(schedule.customRrule);
           }
           if (!manualList && !initialListId) {
-            setListId(result.listId ?? "");
+            setListId(resolveCaptureListId(result, lists));
           }
         } catch (parseError) {
           if (controller.signal.aborted) return;
@@ -199,6 +221,7 @@ export function CaptureSheet({
   }, [
     accountTimezone,
     initialListId,
+    lists,
     manualList,
     manualSchedule,
     online,
@@ -221,6 +244,8 @@ export function CaptureSheet({
     const parsedTitle = parsed?.title ? tidyParsedTitle(parsed.title) : "";
     return parsedTitle || title.trim();
   }, [ignoreParsedTitle, parsed?.title, title]);
+  const parsedListId = resolveCaptureListId(parsed, lists);
+  const parsedList = lists.find((list) => list.id === parsedListId);
 
   const markScheduleManual = () => {
     setManualSchedule(true);
@@ -234,7 +259,7 @@ export function CaptureSheet({
     setDateValue(schedule.allDay ? schedule.dateLocal : schedule.dateTimeLocal);
     setRecurrence(schedule.recurrence);
     setCustomRrule(schedule.customRrule);
-    if (!manualList) setListId(parsed.listId ?? "");
+    if (!manualList) setListId(resolveCaptureListId(parsed, lists));
   };
 
   const submit = async () => {
@@ -289,7 +314,7 @@ export function CaptureSheet({
     const input = {
       id: uuidv7(),
       title: savedTitle || typed,
-      listId: listId || parsed?.listId || null,
+      listId: listId || resolveCaptureListId(parsed, lists) || null,
       timezone,
       remindAt: useParsedSchedule ? parsed?.remindAt ?? null : null,
       reminderTimeLocal: useParsedSchedule
@@ -556,13 +581,19 @@ export function CaptureSheet({
             ) : null}
           </div>
 
-          {parsed?.listId &&
+          {parsedList &&
           !manualList &&
           !initialListId &&
-          parsed.listId === listId ? (
+          parsedList.id === listId ? (
             <p className="mt-3 inline-flex items-center gap-1.5 text-12 text-muted">
               <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              Matched to {lists.find((list) => list.id === parsed.listId)?.name ?? "a list"}
+              Matched to {listDisplayName(parsedList)}
+            </p>
+          ) : null}
+          {parsed?.listName && !parsedList && !manualList && !initialListId ? (
+            <p className="mt-3 inline-flex items-center gap-1.5 text-12 text-warning">
+              <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
+              No list named @{parsed.listName}; saving to Inbox.
             </p>
           ) : null}
 

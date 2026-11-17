@@ -254,7 +254,7 @@ export function TaskRow({
             <DropdownMenu.Trigger asChild>
               <button
                 type="button"
-                className="icon-btn my-auto h-11 w-11 opacity-60 group-hover:opacity-100 data-[state=open]:opacity-100"
+                className="icon-btn my-auto mr-16 h-11 w-11 opacity-60 group-hover:opacity-100 data-[state=open]:opacity-100 md:mr-0"
                 aria-label={`Actions for ${task.title}`}
               >
                 <MoreHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />

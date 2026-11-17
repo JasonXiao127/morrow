@@ -24,7 +24,7 @@ export function UpcomingPage() {
   const groups = groupTasksByDay(upcoming, zone);
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
+    <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
         eyebrow={
           <span className="serif text-17 text-muted">

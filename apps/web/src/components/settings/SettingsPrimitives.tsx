@@ -60,7 +60,7 @@ export function Row({
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-hairline py-2.5 text-13 last:border-b-0">
-      <span className="w-40 shrink-0 text-muted">{label}</span>
+      <span className="w-full shrink-0 text-muted sm:w-40">{label}</span>
       <span className="min-w-0 flex-1 text-ink-soft">{value}</span>
       {status}
     </div>
@@ -83,7 +83,7 @@ export function StatusPill({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-sm border px-2 py-1 text-12",
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sm border px-2 py-1 text-12",
         tones[tone],
       )}
     >
