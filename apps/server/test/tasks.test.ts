@@ -405,6 +405,41 @@ describe("complete / snooze / skip", () => {
     expect(body["next_occurrence_at"]).toBe(`${tomorrow}T09:00:00.000Z`);
   });
 
+  it("does not resurrect a future occurrence on a finished series", async () => {
+    const id = newId();
+    const today = new Date().toISOString().slice(0, 10);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "One and done",
+        dueAt: `${today}T13:00:00.000Z`,
+        rrule: "FREQ=DAILY;COUNT=1",
+        dtstartLocal: `${today}T13:00:00`,
+        timezone: "UTC",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    const finished = done.json() as Record<string, unknown>;
+    expect(finished["status"]).toBe("done");
+    expect(finished["next_occurrence_at"]).toBeNull();
+
+    const again = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": revOf(done) },
+    });
+    expect(again.statusCode).toBe(200);
+    const replay = again.json() as Record<string, unknown>;
+    expect(replay["status"]).toBe("done");
+    expect(replay["series_ended_at"]).not.toBeNull();
+    expect(replay["next_occurrence_at"]).toBeNull();
+    expect(replay["rev"]).toBe(finished["rev"]);
+  });
+
   it("replays a recurring complete retry that omits the occurrence key", async () => {
     const id = newId();
     const today = new Date().toISOString().slice(0, 10);

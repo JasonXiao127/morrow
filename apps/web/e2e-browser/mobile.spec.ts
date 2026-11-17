@@ -46,6 +46,16 @@ test("mobile 390px: tabs + FAB + keyboard path", async ({ page }, testInfo) => {
   expect(settingsOverflow.scrollWidth).toBeLessThanOrEqual(
     settingsOverflow.clientWidth + 1,
   );
+  // Settings has full-width controls; a floating capture button would cover
+  // their right edge, so the shell hides it on that route.
+  await expect(
+    page.getByRole("button", { name: /add a reminder/i }),
+  ).toHaveCount(0);
+
+  // The skip link is a real target, not a 42px strip.
+  const skipBox = await page.locator("a.skip-link").boundingBox();
+  expect(skipBox).not.toBeNull();
+  expect(skipBox!.height).toBeGreaterThanOrEqual(44);
 
   // A task row action must remain clear of the fixed capture FAB. The FAB is
   // hidden on the full task page so it cannot cover the sticky action bar.

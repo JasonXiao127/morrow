@@ -508,7 +508,9 @@ export function App() {
               </aside>
             ) : null}
 
-            {pathname.startsWith("/tasks/") ? null : <CaptureFab />}
+            {pathname.startsWith("/tasks/") || pathname === "/settings" ? null : (
+              <CaptureFab />
+            )}
           </div>
 
           <MobileTabs />

@@ -1365,6 +1365,17 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       typeof rawAt === "string" && isUtcIso(rawAt) ? rawAt : nowIso();
     const source = typeof rawSource === "string" ? rawSource : "user";
 
+    // A finished task or series is terminal. Completing it again — often a
+    // stale client retry that derives a new occurrence key — must not
+    // resurrect a future occurrence on a done record.
+    if (existing.status === "done") {
+      return reply
+        .code(200)
+        .header("ETag", etagForRev(existing.rev))
+        .header("idempotent-replayed", "true")
+        .send(existing);
+    }
+
     // Natural idempotency: the same occurrence completes exactly once.
     const priorCompletion = getCompletion(id, occurrenceKey);
     if (priorCompletion) {

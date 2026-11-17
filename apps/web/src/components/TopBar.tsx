@@ -41,7 +41,7 @@ function SyncStatus() {
           await refetch();
         })();
       }}
-      className="hidden min-h-11 items-center gap-2 rounded-md px-2 text-12 text-muted hover:bg-selection sm:flex"
+      className="hidden min-h-11 min-w-11 items-center justify-center gap-2 rounded-md px-2 text-12 text-muted hover:bg-selection sm:flex"
       title={label}
       aria-label={`${label}. Refresh now.`}
     >

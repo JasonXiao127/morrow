@@ -497,6 +497,9 @@ hr {
     top: 8px;
     left: 8px;
     z-index: 100;
+    display: inline-flex;
+    min-height: 44px;
+    align-items: center;
     transform: translateY(-160%);
     border: 1px solid var(--accent);
     border-radius: 8px;
