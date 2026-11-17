@@ -261,6 +261,27 @@ describe("idempotency conflicts", () => {
     );
   });
 
+  it("rejects an invalid BYDAY token instead of arming an empty series", async () => {
+    for (const rrule of [
+      "RRULE:FREQ=WEEKLY;BYDAY=XX",
+      "RRULE:FREQ=WEEKLY;BYDAY=MO,XX",
+      "RRULE:FREQ=MONTHLY;BYDAY=1XX",
+    ]) {
+      const res = await api("POST", "/api/tasks", {
+        payload: {
+          title: "Invalid weekday",
+          dtstartLocal: todayKey(),
+          rrule,
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      const body = res.json() as { code?: string; detail?: string };
+      expect(body.code).toBe("invalid_recurrence");
+      expect(body.detail).toMatch(/BYDAY/);
+      expect(body.detail).not.toMatch(/Cannot read properties/);
+    }
+  });
+
   it("rejects a create replay with a different payload under the same key", async () => {
     const key = "create-conflict-1";
     const first = await api("POST", "/api/tasks", {

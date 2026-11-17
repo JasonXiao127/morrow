@@ -412,6 +412,43 @@ describe("generation options and validation", () => {
     ).toThrow(/INTERVAL/);
   });
 
+  it("rejects recurrence parts the parser tolerates but cannot schedule", () => {
+    const rule = (rrule: string): RecurrenceInput => ({
+      rrule,
+      dtstartLocal: "2026-11-20T09:00:00",
+      timezone: NY,
+    });
+    for (const rrule of [
+      "FREQ=WEEKLY;BYDAY=XX",
+      "FREQ=WEEKLY;BYDAY=MO,XX",
+      "FREQ=MONTHLY;BYDAY=1XX",
+      "FREQ=WEEKLY;BYDAY=0MO",
+      "FREQ=WEEKLY;BYDAY=54MO",
+    ]) {
+      expect(() => assertValidRecurrence(rule(rrule)), rrule).toThrow(/BYDAY/);
+    }
+    expect(() =>
+      assertValidRecurrence(rule("FREQ=MONTHLY;BYMONTHDAY=0")),
+    ).toThrow(/BYMONTHDAY/);
+    expect(() =>
+      assertValidRecurrence(rule("FREQ=YEARLY;BYMONTH=13")),
+    ).toThrow(/BYMONTH/);
+    expect(() =>
+      assertValidRecurrence(rule("FREQ=WEEKLY;BYHOUR=24")),
+    ).toThrow(/BYHOUR/);
+    expect(() =>
+      assertValidRecurrence(rule("FREQ=WEEKLY;WKST=XX")),
+    ).toThrow(/WKST/);
+
+    // Ordinals and weekday lists that RRULE actually defines stay valid.
+    expect(() =>
+      assertValidRecurrence(rule("FREQ=MONTHLY;BYDAY=1MO,-1SU")),
+    ).not.toThrow();
+    expect(() =>
+      assertValidRecurrence(rule("FREQ=WEEKLY;BYDAY=MO,WE,FR")),
+    ).not.toThrow();
+  });
+
   it("resolving the fold directly confirms first-occurrence semantics", () => {
     const r = resolveWallTime("2026-11-01T01:30:00", NY);
     expect(r.instantIso).toBe("2026-11-01T05:30:00.000Z");

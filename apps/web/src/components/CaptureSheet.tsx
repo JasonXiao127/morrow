@@ -16,6 +16,7 @@ import {
   type TaskList,
 } from "@/api";
 import {
+  formatDateKey,
   formatShortDate,
   formatTime,
   formatTimestamp,
@@ -89,10 +90,8 @@ function parsedDateLabel(
     }
   }
   if (parsed.dueDate) {
-    const date = parseDateKey(parsed.dueDate.slice(0, 10));
-    return date
-      ? `All day · ${formatShortDate(date, timeZone)}`
-      : parsed.dueDate;
+    const key = parsed.dueDate.slice(0, 10);
+    return `All day · ${formatDateKey(key)}`;
   }
   return null;
 }
@@ -136,6 +135,7 @@ export function CaptureSheet({
   const [manualSchedule, setManualSchedule] = useState(false);
   const [manualList, setManualList] = useState(Boolean(initialListId));
   const [error, setError] = useState<string | null>(null);
+  const submitInFlight = useRef(false);
 
   const dateRef = useRef<HTMLInputElement>(null);
   const repeatRef = useRef<HTMLSelectElement>(null);
@@ -235,7 +235,7 @@ export function CaptureSheet({
     : dateValue
       ? allDay
         ? parseDateKey(dateValue.slice(0, 10))
-          ? `All day · ${formatShortDate(parseDateKey(dateValue.slice(0, 10))!)}`
+          ? `All day · ${formatDateKey(dateValue.slice(0, 10))}`
           : dateValue
         : `${formatShortDate(new Date(dateValue))} · ${formatTime(new Date(dateValue))}`
       : null;
@@ -263,6 +263,10 @@ export function CaptureSheet({
   };
 
   const submit = async () => {
+    // A double-click, Enter plus click, or a keyboard repeat can submit before
+    // the mutation's pending state renders. Guard synchronously so one form
+    // submission can only create one task.
+    if (submitInFlight.current) return;
     const typed = title.trim();
     if (!typed) {
       setError("Give the reminder a title.");
@@ -331,11 +335,14 @@ export function CaptureSheet({
     };
 
     setError(null);
+    submitInFlight.current = true;
     try {
       await createTask.mutateAsync(input);
       onOpenChange(false);
     } catch (submitError) {
       setError(apiErrorMessage(submitError));
+    } finally {
+      submitInFlight.current = false;
     }
   };
 

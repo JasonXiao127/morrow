@@ -137,6 +137,115 @@ function requireCount(value: number | string): number {
   return count;
 }
 
+const WEEKDAY_TOKEN = /^([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)$/i;
+const WEEKDAY_NAMES = new Set(["MO", "TU", "WE", "TH", "FR", "SA", "SU"]);
+
+/**
+ * rrule accepts an unknown BYDAY token and stores `null`, and an ordinal
+ * prefix on an unknown token throws a raw TypeError. Either way an armed
+ * series is persisted without a next occurrence. Validate the token before
+ * the parser sees it so the API returns a real domain error.
+ */
+function validateBydayToken(value: string): void {
+  const tokens = value.split(",").map((token) => token.trim());
+  if (tokens.length === 0 || tokens.some((token) => token === "")) {
+    throw new RangeError(
+      "BYDAY must use weekday tokens such as MO,TU,WE,TH,FR,SA,SU",
+    );
+  }
+  for (const token of tokens) {
+    const match = WEEKDAY_TOKEN.exec(token);
+    if (!match) {
+      throw new RangeError(
+        "BYDAY must use weekday tokens such as MO,TU,WE,TH,FR,SA,SU",
+      );
+    }
+    const ordinal = match[1];
+    if (ordinal !== undefined) {
+      const n = Number(ordinal);
+      if (!Number.isInteger(n) || n === 0 || Math.abs(n) > 53) {
+        throw new RangeError("BYDAY ordinal must be between -53 and 53");
+      }
+    }
+  }
+}
+
+function validateNumericOption(
+  value: unknown,
+  label: string,
+  min: number,
+  max: number,
+  allowZero: boolean,
+): void {
+  if (value === undefined || value === null) return;
+  const values = Array.isArray(value) ? value : [value];
+  for (const entry of values) {
+    if (
+      typeof entry !== "number" ||
+      !Number.isInteger(entry) ||
+      entry < min ||
+      entry > max ||
+      (!allowZero && entry === 0)
+    ) {
+      const range = allowZero
+        ? `${min} and ${max}`
+        : `${min} and ${max}, and not 0`;
+      throw new RangeError(`${label} must be between ${range}`);
+    }
+  }
+}
+
+/**
+ * Post-parse guard for anything the library tolerated but cannot schedule.
+ * The raw token checks catch the common cases with a precise message; this
+ * catches unusual spellings and future parser changes.
+ */
+function validateParsedOptions(options: Partial<Options>): void {
+  const byweekday = options.byweekday as unknown;
+  if (byweekday !== undefined && byweekday !== null) {
+    const entries = Array.isArray(byweekday) ? byweekday : [byweekday];
+    if (entries.length === 0) {
+      throw new RangeError(
+        "BYDAY must use weekday tokens such as MO,TU,WE,TH,FR,SA,SU",
+      );
+    }
+    for (const entry of entries) {
+      const record = entry as { weekday?: unknown; n?: unknown } | null;
+      const weekday =
+        typeof entry === "number" ? entry : (record?.weekday ?? null);
+      if (
+        typeof weekday !== "number" ||
+        !Number.isInteger(weekday) ||
+        weekday < 0 ||
+        weekday > 6
+      ) {
+        throw new RangeError(
+          "BYDAY must use weekday tokens such as MO,TU,WE,TH,FR,SA,SU",
+        );
+      }
+      const ordinal = record?.n;
+      if (
+        ordinal !== undefined &&
+        (typeof ordinal !== "number" ||
+          !Number.isInteger(ordinal) ||
+          ordinal === 0 ||
+          Math.abs(ordinal) > 53)
+      ) {
+        throw new RangeError("BYDAY ordinal must be between -53 and 53");
+      }
+    }
+  }
+  validateNumericOption(options.bymonth, "BYMONTH", 1, 12, true);
+  validateNumericOption(options.bymonthday, "BYMONTHDAY", -31, 31, false);
+  validateNumericOption(options.byyearday, "BYYEARDAY", -366, 366, false);
+  validateNumericOption(options.byweekno, "BYWEEKNO", -53, 53, false);
+  validateNumericOption(options.byhour, "BYHOUR", 0, 23, true);
+  validateNumericOption(options.byminute, "BYMINUTE", 0, 59, true);
+  validateNumericOption(options.bysecond, "BYSECOND", 0, 59, true);
+  validateNumericOption(options.bysetpos, "BYSETPOS", -366, 366, false);
+  validateNumericOption(options.wkst, "WKST", 0, 6, true);
+}
+
 function parseUntilToken(raw: string): ParsedUntil {
   const token = raw.trim();
   let m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(token);
@@ -217,6 +326,12 @@ function parseRuleText(text: string): {
       if (until !== null) throw new RangeError("duplicate UNTIL");
       until = parseUntilToken(value);
     } else {
+      if (key === "BYDAY") validateBydayToken(value);
+      if (key === "WKST" && !WEEKDAY_NAMES.has(value.toUpperCase())) {
+        throw new RangeError(
+          "WKST must use a weekday token such as MO,TU,WE,TH,FR,SA,SU",
+        );
+      }
       kept.push(`${key}=${value}`);
     }
   }
@@ -236,6 +351,7 @@ function parseRuleText(text: string): {
   if (options.freq === undefined || options.freq === null) {
     throw new RangeError("rrule must include FREQ");
   }
+  validateParsedOptions(options);
   if (
     options.interval !== undefined &&
     (!Number.isInteger(options.interval) || options.interval < 1)

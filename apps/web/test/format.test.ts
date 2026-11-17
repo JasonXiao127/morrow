@@ -368,6 +368,21 @@ describe("display formatting", () => {
     expect(formatTaskDate(makeTask())).toBe("No date");
   });
 
+  it("keeps an all-day wall date stable across account timezones", () => {
+    const expected = `All day · ${shortDate(new Date(2026, 10, 16))}`;
+    const allDay = makeTask({ allDay: true, dueDate: "2026-11-16" });
+    expect(formatTaskDate(allDay, "America/New_York")).toBe(expected);
+    expect(formatTaskDate(allDay, "Asia/Tokyo")).toBe(expected);
+    expect(formatTaskDate(allDay, "UTC")).toBe(expected);
+
+    const recurring = makeTask({
+      allDay: true,
+      dueDate: "2026-11-02",
+      nextOccurrenceLocal: "2026-11-16T00:00:00",
+    });
+    expect(formatTaskDate(recurring, "America/New_York")).toBe(expected);
+  });
+
   it("formats timestamps and relative ages", () => {
     const iso = "2026-07-15T13:30:00.000Z";
     const date = new Date(iso);

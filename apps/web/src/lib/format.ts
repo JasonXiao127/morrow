@@ -44,6 +44,12 @@ const monthDayFormatter = new Intl.DateTimeFormat(undefined, {
   month: "long",
 });
 
+const wallDateFormatter = new Intl.DateTimeFormat(undefined, {
+  timeZone: "UTC",
+  day: "numeric",
+  month: "long",
+});
+
 const monthYearFormatter = new Intl.DateTimeFormat(undefined, {
   month: "long",
   year: "numeric",
@@ -428,11 +434,32 @@ export function formatGroupDate(
 }
 
 export function formatTaskDate(task: Task, timeZone?: string): string {
+  if (task.allDay) {
+    // An all-day task carries a wall date, not an instant. Formatting a
+    // browser-local midnight in the account zone shifts it a day for any
+    // browser east of that zone (and the reverse west of it). Render the
+    // wall date directly instead.
+    const key = taskDayKey(task, timeZone);
+    const label = key ? formatDateKey(key) : null;
+    return label ? `All day · ${label}` : "All day";
+  }
   const instant = taskInstant(task);
   if (!instant) return "No date";
   const date = formatShortDate(instant, timeZone);
-  if (task.allDay) return `All day · ${date}`;
   return `${date} · ${formatTime(instant, timeZone)}`;
+}
+
+/**
+ * Format a `YYYY-MM-DD` wall date without consulting the browser or account
+ * timezone. Used for all-day tasks, whose date must never shift.
+ */
+export function formatDateKey(key: string): string {
+  const parsed = parseDateKey(key);
+  if (!parsed) return key;
+  const noonUtc = new Date(
+    Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12),
+  );
+  return wallDateFormatter.format(noonUtc);
 }
 
 export function formatTimestamp(

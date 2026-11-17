@@ -217,7 +217,7 @@ export function SubtaskSection({ task }: { task: Task }) {
             </span>
             <button
               type="button"
-              className="icon-btn h-8 w-8 text-faint opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              className="icon-btn h-8 w-8 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
               aria-label={`Delete ${subtask.title}`}
               onClick={() => remove.mutate(subtask)}
             >
@@ -323,7 +323,7 @@ export function AttachmentSection({ task }: { task: Task }) {
               </a>
               <button
                 type="button"
-                className="icon-btn h-8 w-8 text-faint opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                className="icon-btn h-8 w-8 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                 aria-label={`Delete ${attachment.filename}`}
                 onClick={() => remove.mutate(attachment)}
               >
