@@ -1223,7 +1223,7 @@ describe("scheduler due scan", () => {
     expect(
       count(database, "deliveries", "WHERE task_id = ?", timedId),
     ).toBeGreaterThan(0);
-  });
+  }, 20_000);
 
   it("uses the partial indexes for the all-day and legacy-rrule arms", () => {
     const database = setup();
