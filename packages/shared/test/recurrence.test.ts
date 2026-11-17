@@ -449,6 +449,23 @@ describe("generation options and validation", () => {
     ).not.toThrow();
   });
 
+  it("keeps a huge COUNT cheap when only the first occurrence is needed", () => {
+    const started = performance.now();
+    const occurrences = generateOccurrences(
+      {
+        rrule: "FREQ=DAILY;COUNT=100001",
+        dtstartLocal: "2026-01-01T09:00:00",
+        timezone: NY,
+      },
+      { limit: 1 },
+    );
+    expect(occurrences).toHaveLength(1);
+    expect(occurrences[0]?.local).toBe("2026-01-01T09:00:00");
+    // Before bounding the scan by the requested limit this took ~10s; the
+    // ceiling only guards against reintroducing an unbounded COUNT walk.
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
   it("resolving the fold directly confirms first-occurrence semantics", () => {
     const r = resolveWallTime("2026-11-01T01:30:00", NY);
     expect(r.instantIso).toBe("2026-11-01T05:30:00.000Z");

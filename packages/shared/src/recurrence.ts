@@ -789,9 +789,10 @@ export function generateOccurrences(
   const afterMs = options.after
     ? toInstant(options.after).epochMilliseconds
     : null;
-  const stopAt = options.after
-    ? limit
-    : Math.max(limit, parsed.count ?? 0);
+  // `limit` is the output bound. Collecting up to COUNT as well makes a valid
+  // but huge COUNT (the API accepts any positive integer) scan the full 50k
+  // safety cap just to return the first occurrence.
+  const stopAt = limit;
 
   let baseLimit: number;
   if (afterMs === null) {

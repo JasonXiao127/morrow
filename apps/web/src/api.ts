@@ -1512,7 +1512,15 @@ export function isMissingRoute(error: unknown): boolean {
 
 export function apiErrorMessage(error: unknown): string {
   if (isApiError(error)) {
-    if (error.status === 401) return "That password didn't match.";
+    if (error.status === 401) {
+      if (
+        error.code === "invalid_credentials" ||
+        error.code === "step_up_failed"
+      ) {
+        return "That password didn't match.";
+      }
+      return "Your session ended. Sign in again.";
+    }
     if (error.status === 403) {
       if (error.code === "csrf") {
         return (

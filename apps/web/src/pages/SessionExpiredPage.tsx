@@ -24,8 +24,9 @@ export function SessionExpiredPage() {
             You’re signed out.
           </h1>
           <p className="mt-3 text-15 leading-relaxed text-muted">
-            Nothing was lost. Local caches and the offline outbox were cleared
-            for safety. Sign in to pick up where you left off.
+            Anything already synced is safe. Local caches and the offline
+            outbox were cleared for safety, so unsynced edits will need to be
+            entered again. Sign in to pick up where you left off.
           </p>
           <div className="mt-7 flex flex-wrap gap-2">
             <Link to="/login" className="btn btn-primary">

@@ -70,17 +70,21 @@ export function DialogFrame({
     }
     const target = openerRef.current;
     openerRef.current = null;
-    if (!target || !target.isConnected) return;
     // Radix Presence unmounts the portal after this effect runs, so focus
     // may still be inside the closing dialog here. Decide after two frames,
     // once removal (and the browser's drop to <body>) has happened — but
-    // never steal focus the user already moved elsewhere.
+    // never steal focus the user already moved elsewhere. If the opener was
+    // an unmounted menu item, fall back to the main landmark rather than
+    // leaving focus on <body>.
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
-        if (!target.isConnected) return;
         const active = document.activeElement;
         if (active !== document.body && active !== null) return;
-        target.focus({ preventScroll: true });
+        if (target?.isConnected) {
+          target.focus({ preventScroll: true });
+          return;
+        }
+        document.getElementById("main")?.focus({ preventScroll: true });
       });
     });
   }, [open ]);

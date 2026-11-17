@@ -9,11 +9,43 @@ import { isOpenTask, plural, sortTasks } from "@/lib/format";
 import { useAppData, useTaskListData } from "@/lib/queries";
 
 export function TagPage({ tagId }: { tagId: string }) {
-  const { tags, lists } = useAppData();
+  const { tags, lists, query: bootstrapQuery } = useAppData();
   const { openCapture } = useShell();
   const tag = tags.find((entry) => entry.id === tagId);
   const view = useTaskListData({ tagId });
   const open = view.tasks.filter(isOpenTask).sort(sortTasks);
+
+  if (!tag) {
+    if (bootstrapQuery.isPending) {
+      return (
+        <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
+          <TaskListSkeleton rows={3} />
+        </div>
+      );
+    }
+    return (
+      <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
+        <PageHeader
+          eyebrow="Tag"
+          title="Tag not found"
+          description="It may have been renamed or removed on another device."
+          actions={
+            <Link to="/today" className="btn btn-secondary">
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              Today
+            </Link>
+          }
+        />
+        <div className="mt-8">
+          <EmptyState
+            icon={<Tags className="h-5 w-5" aria-hidden="true" />}
+            title="This tag isn’t here."
+            description="Tags follow the tasks that use them. Open a task to add or change one."
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
