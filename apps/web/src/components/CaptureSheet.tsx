@@ -160,11 +160,16 @@ export function CaptureSheet({
 
   useEffect(() => {
     if (!open) return;
+    // A calendar day (or another surface) can seed a date as the sheet opens.
+    // Effects from the same render still see the previous `manualSchedule`
+    // value, so treat the seed itself as manual for this pass; otherwise the
+    // empty-title branch below clears the date before it is ever shown.
+    const hasSeededDate = Boolean(initialDate);
     const trimmed = title.trim();
     if (trimmed.length < 2 || !online) {
       setParsed(null);
       setParsing(false);
-      if (!manualSchedule) {
+      if (!manualSchedule && !hasSeededDate) {
         setAllDay(false);
         setDateValue("");
         setRecurrence("none");
@@ -185,7 +190,7 @@ export function CaptureSheet({
           if (controller.signal.aborted) return;
           setParsed(result);
           setParserAvailable(true);
-          if (!manualSchedule) {
+          if (!manualSchedule && !hasSeededDate) {
             const schedule = captureScheduleFromParsed(result, accountTimezone);
             setAllDay(schedule.allDay);
             setDateValue(schedule.allDay ? schedule.dateLocal : schedule.dateTimeLocal);
@@ -201,7 +206,7 @@ export function CaptureSheet({
             setParserAvailable(false);
           }
           setParsed(null);
-          if (!manualSchedule) {
+          if (!manualSchedule && !hasSeededDate) {
             // Never leave a stale suggestion from the previous text in place.
             setAllDay(false);
             setDateValue("");
@@ -220,6 +225,7 @@ export function CaptureSheet({
     };
   }, [
     accountTimezone,
+    initialDate,
     initialListId,
     lists,
     manualList,

@@ -78,6 +78,23 @@ test("product: tag, subtask, attachment, calendar, integrations", async ({ page 
   await expect(page.getByRole("heading", { level: 1, name: "Calendar" })).toBeVisible();
   await expect(page.getByText(title).first()).toBeVisible();
 
+  // Clicking a calendar day must seed the capture sheet on its first open
+  // after a fresh load (the sheet's parser-clear effect used to wipe it).
+  const seedDate = await page.evaluate(() => {
+    const date = new Date();
+    date.setDate(date.getDate() + 2);
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${date.getFullYear()}-${month}-${day}`;
+  });
+  await page
+    .getByRole("button", { name: new RegExp(`^${seedDate},`) })
+    .click();
+  const captureWhen = page.locator("#capture-when");
+  await expect(captureWhen).toBeVisible();
+  await expect(captureWhen).toHaveValue(seedDate);
+  await page.getByRole("button", { name: /close capture/i }).click();
+
   await page.goto("/settings?section=integrations");
   await expect(page.getByRole("heading", { name: "Integrations" })).toBeVisible();
   await expect(
