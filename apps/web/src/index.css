@@ -575,6 +575,21 @@ hr {
     font-family: var(--font-code);
     font-size: 0.85em;
   }
+  /* A long fenced line must scroll inside the code box, not widen the pane. */
+  .prose-morrow pre {
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    background: var(--canvas);
+    padding: 0.6rem 0.75rem;
+  }
+  .prose-morrow pre code {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    white-space: pre;
+  }
   .prose-morrow blockquote {
     border-left: 2px solid var(--accent);
     padding-left: 0.75rem;

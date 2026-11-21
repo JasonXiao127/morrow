@@ -179,6 +179,31 @@ export function sortKeyBefore(first: string | null | undefined): string {
   return sortKeyBetween(null, first);
 }
 
+/**
+ * Evenly spaced keys for `count` existing rows, in order.
+ *
+ * Appending with `sortKeyBetween(last, null)` halves the remaining gap each
+ * time; after ~95 appends the gap is gone and the insert throws. The subtask
+ * cap is 200, so an append-only list must rebalance before that point. The
+ * spread leaves room for ~95 more appends.
+ */
+export function rebalanceSortKeys(count: number): string[] {
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new RangeError("rebalance count must be a non-negative integer");
+  }
+  if (count === 0) return [];
+  const span = SORT_MAX + 1n;
+  const step = span / BigInt(count);
+  if (step < 1n) {
+    throw new RangeError("too many rows to rebalance into the key space");
+  }
+  const keys: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    keys.push(encodeSortKey(BigInt(i) * step + step / 2n));
+  }
+  return keys;
+}
+
 // ---------------------------------------------------------------------------
 // Shared zod primitives
 // ---------------------------------------------------------------------------

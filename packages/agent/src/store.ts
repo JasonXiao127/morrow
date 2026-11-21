@@ -152,6 +152,7 @@ const TASK_UNDO_WRITABLE_COLUMNS = new Set([
   "notes",
   "ical_uid",
   "caldav_href",
+  "ical_sequence",
   "status",
   "priority",
   "due_at",

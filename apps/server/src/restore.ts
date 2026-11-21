@@ -184,12 +184,25 @@ export function computeRestoreDiff(
       const current = liveById.get(id);
       if (!current) {
         diff.added.push(id);
-      } else if (canonRow(current) !== canonRow(row)) {
-        diff.updated.push(id);
-        const liveAt = updatedAtOf(current);
-        const incomingAt = updatedAtOf(row);
-        if (liveAt && incomingAt && liveAt > incomingAt) {
-          conflicts.push({ table, id, liveUpdatedAt: liveAt, incomingUpdatedAt: incomingAt });
+      } else {
+        // Compare only the columns the backup actually carries. An older
+        // backup predates newer columns (e.g. ical_sequence); treating every
+        // row as "updated" just because the live row has an extra column
+        // would overstate a restore preview.
+        const projected: Record<string, unknown> = {};
+        for (const key of Object.keys(row)) projected[key] = current[key];
+        if (canonRow(projected) !== canonRow(row)) {
+          diff.updated.push(id);
+          const liveAt = updatedAtOf(current);
+          const incomingAt = updatedAtOf(row);
+          if (liveAt && incomingAt && liveAt > incomingAt) {
+            conflicts.push({
+              table,
+              id,
+              liveUpdatedAt: liveAt,
+              incomingUpdatedAt: incomingAt,
+            });
+          }
         }
       }
     }

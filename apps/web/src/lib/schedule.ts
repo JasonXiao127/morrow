@@ -1,5 +1,5 @@
 import type { ParsedCapture, Task, UpdateTaskInput } from "@/api";
-import { dateKey, parseDateKey } from "./format";
+import { dateKey, parseDateKey, todayKeyInZone } from "./format";
 
 export interface RecurrenceOption {
   id: string;
@@ -20,18 +20,53 @@ export const RECURRENCE_OPTIONS: RecurrenceOption[] = [
 export function recurrenceValue(rrule: string | null | undefined): string {
   if (!rrule) return "none";
   const normalized = rrule.toUpperCase().replace(/\s+/g, "");
+  // Exact match only. A prefix match (FREQ=WEEKLY for BYDAY=MO,WE,FR) used to
+  // collapse a custom rule to a preset and silently drop BYDAY/COUNT/UNTIL on
+  // the next save. Anything with extra parts stays "custom" verbatim.
   const exact = RECURRENCE_OPTIONS.find(
     (option) => option.rrule?.toUpperCase().replace(/\s+/g, "") === normalized,
   );
-  if (exact) return exact.id;
-  if (/FREQ=DAILY/.test(normalized)) return "daily";
-  if (/FREQ=WEEKLY/.test(normalized) && /BYDAY=MO,TU,WE,TH,FR/.test(normalized)) {
-    return "weekdays";
-  }
-  if (/FREQ=WEEKLY/.test(normalized)) return "weekly";
-  if (/FREQ=MONTHLY/.test(normalized)) return "monthly";
-  if (/FREQ=YEARLY/.test(normalized)) return "yearly";
-  return "custom";
+  return exact?.id ?? "custom";
+}
+
+export interface RruleBounds {
+  count: number | null;
+  /** Raw UNTIL token (date or UTC date-time), if present. */
+  until: string | null;
+}
+
+/** Read inline COUNT/UNTIL so the Ends control can own them explicitly. */
+export function extractRruleBounds(
+  rrule: string | null | undefined,
+): RruleBounds {
+  if (!rrule) return { count: null, until: null };
+  const count = /(?:^|;)COUNT=(\d+)(?:;|$)/i.exec(rrule);
+  const until = /(?:^|;)UNTIL=([^;]+)(?:;|$)/i.exec(rrule);
+  const parsedCount = count ? Number.parseInt(count[1] as string, 10) : null;
+  return {
+    count:
+      parsedCount !== null && Number.isSafeInteger(parsedCount)
+        ? parsedCount
+        : null,
+    until: until?.[1] ?? null,
+  };
+}
+
+/** Remove inline COUNT/UNTIL, preserving the rest of the rule (e.g. BYDAY). */
+export function stripRruleBounds(rrule: string | null | undefined): string {
+  if (!rrule) return "";
+  return rrule
+    .replace(/(^|;)COUNT=\d+(?=;|$)/gi, "$1")
+    .replace(/(^|;)UNTIL=[^;]+(?=;|$)/gi, "$1")
+    .replace(/^;+|;+$/g, "")
+    .replace(/;;+/g, ";");
+}
+
+/** `YYYY-MM-DD` from an iCalendar UNTIL token, for `input[type=date]`. */
+export function rruleUntilDate(until: string | null | undefined): string {
+  if (!until) return "";
+  const match = /^(\d{4})(\d{2})(\d{2})/.exec(until.trim());
+  return match ? `${match[1]}-${match[2]}-${match[3]}` : "";
 }
 
 export function recurrenceLabelForValue(value: string, rrule?: string | null): string {
@@ -251,7 +286,19 @@ export function todayDateInput(now = new Date()): string {
   return dateKey(now);
 }
 
-export function tomorrowAtNine(now = new Date()): Date {
+export function tomorrowAtNine(
+  now = new Date(),
+  timezone?: string,
+): Date {
+  const zone =
+    timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  try {
+    const tomorrow = addDaysToDateKey(todayKeyInZone(zone, now), 1);
+    const iso = wallDateTimeInZoneToIso(`${tomorrow}T09:00`, zone);
+    if (iso) return new Date(iso);
+  } catch {
+    // Fall through to the browser-local calculation.
+  }
   const date = new Date(now);
   date.setDate(date.getDate() + 1);
   date.setHours(9, 0, 0, 0);
@@ -322,6 +369,9 @@ export interface CaptureSchedule {
   allDay: boolean;
   recurrence: string;
   customRrule: string;
+  repeatEndMode?: "none" | "date" | "count";
+  repeatUntilDate?: string;
+  repeatCount?: string;
 }
 
 function dateTimePart(parsed: ParsedCapture, timezone?: string): string {
@@ -357,14 +407,40 @@ export function scheduleForTask(
   task: Task,
   timezone?: string,
 ): CaptureSchedule {
-  const recurrence = recurrenceValue(task.rrule);
+  const bounds = extractRruleBounds(task.rrule);
+  const baseRule = stripRruleBounds(task.rrule);
+  const recurrence = recurrenceValue(baseRule);
+  const repeatEndMode: "none" | "date" | "count" =
+    bounds.count != null
+      ? "count"
+      : bounds.until != null
+        ? "date"
+        : task.recurrenceCount != null
+          ? "count"
+          : task.recurrenceUntilDate
+            ? "date"
+            : "none";
+  const common = {
+    recurrence,
+    customRrule: recurrence === "custom" ? baseRule : "",
+    repeatEndMode,
+    repeatUntilDate:
+      bounds.until != null
+        ? rruleUntilDate(bounds.until)
+        : (task.recurrenceUntilDate ?? "").slice(0, 10),
+    repeatCount:
+      bounds.count != null
+        ? String(bounds.count)
+        : task.recurrenceCount != null
+          ? String(task.recurrenceCount)
+          : "10",
+  };
   if (task.allDay) {
     return {
       dateTimeLocal: "",
       dateLocal: toDateInput(task.nextOccurrenceLocal ?? task.dueDate),
       allDay: true,
-      recurrence,
-      customRrule: recurrence === "custom" ? task.rrule ?? "" : "",
+      ...common,
     };
   }
   const instant = task.nextOccurrenceAt ?? task.dueAt;
@@ -374,16 +450,16 @@ export function scheduleForTask(
       : toDateTimeLocal(instant),
     dateLocal: "",
     allDay: false,
-    recurrence,
-    customRrule: recurrence === "custom" ? task.rrule ?? "" : "",
+    ...common,
   };
 }
 
-export function snoozeLabel(until: Date): string {
+export function snoozeLabel(until: Date, timezone?: string): string {
   const formatter = new Intl.DateTimeFormat(undefined, {
     weekday: "short",
     hour: "numeric",
     minute: "2-digit",
+    ...(timezone ? { timeZone: timezone } : {}),
   });
   return formatter.format(until);
 }

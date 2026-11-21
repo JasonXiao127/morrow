@@ -936,6 +936,12 @@ export function CalendarIntegrationPanel() {
   );
 }
 
+interface RestorePreviewDiff {
+  totals?: { added?: number; updated?: number; deleted?: number };
+  settings?: { added?: string[]; removed?: string[]; changed?: string[] };
+  conflicts?: Array<{ table?: string; id?: string }>;
+}
+
 export function BackupRestorePanel() {
   const importBackup = useBackupImport();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -944,8 +950,9 @@ export function BackupRestorePanel() {
   const [confirm, setConfirm] = useState("");
   const [preview, setPreview] = useState<{
     counts: Record<string, number>;
-    diff?: unknown;
+    diff?: RestorePreviewDiff;
   } | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const requireFile = (): File | null => {
@@ -960,6 +967,7 @@ export function BackupRestorePanel() {
     const chosen = requireFile();
     if (!chosen) return;
     setError(null);
+    setAcknowledged(false);
     if (!password) {
       setError("Enter your Morrow password to preview a restore.");
       return;
@@ -970,12 +978,14 @@ export function BackupRestorePanel() {
         file: chosen,
         dryRun: true,
       });
-      setPreview({ counts: result.counts, diff: result.diff });
+      setPreview({
+        counts: result.counts,
+        diff: result.diff as RestorePreviewDiff | undefined,
+      });
     } catch (err) {
       setError(apiErrorMessage(err));
     }
   };
-
   const restore = async () => {
     const chosen = requireFile();
     if (!chosen) return;
@@ -1019,6 +1029,7 @@ export function BackupRestorePanel() {
           onChange={(event) => {
             setFile(event.target.files?.[0] ?? null);
             setPreview(null);
+            setAcknowledged(false);
             setConfirm("");
             event.target.value = "";
           }}
@@ -1066,6 +1077,47 @@ export function BackupRestorePanel() {
             {preview.counts.taskCompletions ?? 0} completions ·{" "}
             {preview.counts.settings ?? 0} settings
           </p>
+          {(() => {
+            const diff = preview.diff;
+            if (!diff) return null;
+            const deleted = diff.totals?.deleted ?? 0;
+            const updated = diff.totals?.updated ?? 0;
+            const added = diff.totals?.added ?? 0;
+            const removed = diff.settings?.removed ?? [];
+            const conflicts = diff.conflicts ?? [];
+            const plural = (count: number, one: string): string =>
+              `${count} ${count === 1 ? one : `${one}s`}`;
+            return (
+              <div
+                role="alert"
+                className="mt-2 rounded-md border border-danger/40 bg-danger/5 p-2 text-danger"
+              >
+                <p>
+                  {plural(deleted, "existing record")} will be deleted;{" "}
+                  {plural(updated, "record")} updated; {plural(added, "record")}{" "}
+                  added.
+                </p>
+                {removed.length > 0 ? (
+                  <p>{plural(removed.length, "setting")} will be removed.</p>
+                ) : null}
+                {conflicts.length > 0 ? (
+                  <p>
+                    {plural(conflicts.length, "newer record")} will be
+                    overwritten.
+                  </p>
+                ) : null}
+              </div>
+            );
+          })()}
+          <label className="mt-2 flex items-start gap-2 text-12 text-ink-soft">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={acknowledged}
+              onChange={(event) => setAcknowledged(event.target.checked)}
+            />
+            <span>I understand this replaces the current workspace data.</span>
+          </label>
         </div>
       ) : null}
 
@@ -1089,7 +1141,13 @@ export function BackupRestorePanel() {
           type="button"
           className="btn btn-danger"
           onClick={() => void restore()}
-          disabled={importBackup.isPending || !file || confirm !== "RESTORE"}
+          disabled={
+            importBackup.isPending ||
+            !file ||
+            confirm !== "RESTORE" ||
+            !preview ||
+            !acknowledged
+          }
         >
           <Power className="h-4 w-4" aria-hidden="true" />
           Restore and sign out

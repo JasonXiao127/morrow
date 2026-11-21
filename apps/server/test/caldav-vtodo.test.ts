@@ -23,6 +23,7 @@ const BASE: CalDavTask = {
   id: "01900000-0000-7000-8000-000000000101",
   ical_uid: "fixture-minimal@example.test",
   caldav_href: "fixture-minimal.ics",
+  ical_sequence: 1,
   title: "Minimal task",
   notes: null,
   status: "open",
@@ -77,6 +78,7 @@ const fixtures: Array<{
       title: "Call the dentist",
       due_at: "2026-11-10T09:30:00.000Z",
       rev: 2,
+      ical_sequence: 2,
     },
   },
   {
@@ -93,6 +95,7 @@ const fixtures: Array<{
       all_day: 1,
       priority: 4,
       rev: 3,
+      ical_sequence: 3,
       updated_at: "2026-11-09T18:45:00.000Z",
     },
   },
@@ -143,6 +146,7 @@ const fixtures: Array<{
       due_at: "2026-11-10T09:30:00.000Z",
       remind_offset_minutes: -30,
       rev: 2,
+      ical_sequence: 2,
     },
   },
 ];
@@ -192,9 +196,14 @@ describe("VTODO serializer golden fixtures", () => {
     expect(body).toContain("UNTIL=20261110T000000Z");
   });
 
-  it("keeps SEQUENCE monotonic with task rev", () => {
-    expect(taskToVtodo({ ...BASE, rev: 1 })).toContain("SEQUENCE:1");
-    expect(taskToVtodo({ ...BASE, rev: 7 })).toContain("SEQUENCE:7");
+  it("keeps SEQUENCE independent from the server rev", () => {
+    expect(taskToVtodo({ ...BASE, ical_sequence: 0 })).toContain("SEQUENCE:0");
+    expect(taskToVtodo({ ...BASE, ical_sequence: 7, rev: 3 })).toContain(
+      "SEQUENCE:7",
+    );
+    expect(taskToVtodo({ ...BASE, ical_sequence: 2, rev: 9 })).toContain(
+      "SEQUENCE:2",
+    );
   });
 
   it("maps priorities on a documented 0-9 scale", () => {

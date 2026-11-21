@@ -84,11 +84,35 @@ export function checkIfMatch(
 /** Alias used by older M1 route modules. */
 export const requireIfMatch = checkIfMatch;
 
-export function idempotencyKey(req: FastifyRequest): string | null {
-  const v = req.headers["idempotency-key"];
-  if (typeof v !== "string" || v.trim() === "") return null;
-  if (v.length > 128) return null;
-  return v.trim();
+/**
+ * Read and validate `Idempotency-Key`.
+ *
+ * A key longer than 128 characters used to be silently ignored, which turned a
+ * retry into a duplicate write. Fail closed instead: the caller sends a 400
+ * with `invalid_idempotency_key` and writes nothing. Missing/blank headers are
+ * still "no key" and are accepted.
+ */
+export type IdempotencyKeyCheck =
+  | { ok: true; key: string | null }
+  | { ok: false };
+
+export function checkIdempotencyKey(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): IdempotencyKeyCheck {
+  const raw = req.headers["idempotency-key"];
+  if (raw === undefined) return { ok: true, key: null };
+  if (typeof raw !== "string") return { ok: true, key: null };
+  const key = raw.trim();
+  if (key === "") return { ok: true, key: null };
+  if (key.length > 128) {
+    sendProblem(req, reply, 400, "Bad Request", {
+      detail: "Idempotency-Key must be 128 characters or fewer.",
+      code: "invalid_idempotency_key",
+    });
+    return { ok: false };
+  }
+  return { ok: true, key };
 }
 
 export function sha256Json(value: unknown): string {

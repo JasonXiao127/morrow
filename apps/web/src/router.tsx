@@ -67,6 +67,9 @@ function RootComponent() {
         theme={resolved}
         position="bottom-right"
         closeButton
+        // Stacked toasts collapse behind the front one; on touch there is no
+        // hover to expand them, which made an older toast's Undo unreachable.
+        expand
         toastOptions={{
           duration: 5_000,
         }}

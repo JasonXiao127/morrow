@@ -68,6 +68,7 @@ import {
   protectedSettingKey,
   validateSettingValue,
 } from "./settingsGuards.js";
+import { applyUserTimezone } from "./timezoneRebase.js";
 import {
   etagForRev,
   isValidTimeZone,
@@ -215,7 +216,7 @@ export function requireIfMatch(
 }
 
 import {
-  idempotencyKey,
+  checkIdempotencyKey,
   payloadHashFor,
   replayOrConflict,
   storeOperationTx,
@@ -586,7 +587,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     // Idempotency-Key replay first (safe result only — no secrets stored),
     // so a retried setup after a dropped response replays 201, not 409.
-    const opKey = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const opKey = checkedKey.key;
     const opId = opKey ? `setup:${opKey}` : null;
     const payloadHash = opKey
       ? payloadHashFor({ tz: parsed.data.timezone ?? null })
@@ -863,14 +866,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           code: "invalid_timezone",
         });
       }
-      const now = nowIso();
-      getDb()
-        .prepare(
-          "UPDATE users SET timezone = ?, rev = rev + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-        )
-        .run(timezone, now, auth.user.id);
+      const rebased = applyUserTimezone(
+        auth.user.id,
+        auth.user.timezone,
+        timezone,
+      );
       return reply.send({
         user: publicUser({ ...auth.user, timezone }),
+        rebased,
       });
     },
   );
@@ -1039,12 +1042,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
                   (SELECT COUNT(*) FROM task_tags tt
                      JOIN tasks t ON t.id = tt.task_id
                     WHERE tt.tag_id = tg.id AND t.deleted_at IS NULL
-                      AND t.status = 'open') AS open_count
+                      AND t.status = 'open' AND (${TASK_ACCESS_SQL})) AS open_count
              FROM tags tg
             WHERE tg.user_id = ? AND tg.deleted_at IS NULL
             ORDER BY lower(tg.name) ASC, tg.id ASC`,
         )
-        .all(auth.user.id) as Array<Record<string, unknown>>;
+        .all(
+          auth.user.id,
+          auth.user.id,
+          auth.user.id,
+          auth.user.id,
+        ) as Array<Record<string, unknown>>;
     } catch {
       tags = [];
     }
@@ -1537,7 +1545,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const auth = authenticateRequest(req);
     if (!auth) return unauthorized(req, reply);
     const raw = (req.params as { id?: string })?.id ?? "";
-    const seq = Number.parseInt(raw, 10);
+    const seq = /^\d{1,15}$/.test(raw) ? Number(raw) : Number.NaN;
     if (!Number.isSafeInteger(seq) || seq <= 0) {
       return sendProblem(req, reply, 400, "Bad Request", {
         detail: "Activity id must be a positive integer seq.",

@@ -90,13 +90,15 @@ function selectOperations(
   operations: ProposalOperation[],
   options: ApplyProposalOptions,
 ): Array<{ operation: ProposalOperation; index: number }> {
-  if (options.selectedOperationIds && options.selectedOperationIds.length > 0) {
+  // An explicitly empty selection is not "apply everything": the caller asked
+  // for nothing. `applyProposal` rejects it with invalid_proposal below.
+  if (options.selectedOperationIds !== undefined) {
     const wanted = new Set(options.selectedOperationIds);
     return operations
       .map((operation, index) => ({ operation, index }))
       .filter(({ operation }) => wanted.has(operation.operationId));
   }
-  if (options.selectedIndexes && options.selectedIndexes.length > 0) {
+  if (options.selectedIndexes !== undefined) {
     const wanted = new Set(options.selectedIndexes);
     return operations
       .map((operation, index) => ({ operation, index }))

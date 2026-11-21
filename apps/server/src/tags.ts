@@ -14,14 +14,18 @@ import {
   nowIso,
   uuidSchema,
 } from "@morrow/shared";
-import { canAccessTask } from "./access.js";
+import { TASK_ACCESS_SQL, canAccessTask } from "./access.js";
 import { requireAuth } from "./authz.js";
 import {
   badRequest,
   conflict,
   notFound,
 } from "./errors.js";
-import { checkIfMatch } from "./httpSupport.js";
+import {
+  checkIfMatch,
+  publishAfterCommit,
+  writeActivityTx,
+} from "./httpSupport.js";
 
 const MAX_TAGS_PER_TASK = 20;
 
@@ -104,12 +108,17 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
                 (SELECT COUNT(*) FROM task_tags tt
                    JOIN tasks t ON t.id = tt.task_id
                   WHERE tt.tag_id = tg.id AND t.deleted_at IS NULL
-                    AND t.status = 'open') AS open_count
+                    AND t.status = 'open' AND (${TASK_ACCESS_SQL})) AS open_count
            FROM tags tg
           WHERE tg.user_id = ? AND tg.deleted_at IS NULL
           ORDER BY lower(tg.name) ASC, tg.id ASC`,
       )
-      .all(auth.user.id) as Array<TagRow & { open_count: number }>;
+      .all(
+        auth.user.id,
+        auth.user.id,
+        auth.user.id,
+        auth.user.id,
+      ) as Array<TagRow & { open_count: number }>;
     return reply.send({ tags: rows });
   });
 
@@ -136,17 +145,39 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
     }
     const id = data.id ?? newId();
     const now = nowIso();
+    let row: TagRow;
     try {
-      getDb()
-        .prepare(
-          `INSERT INTO tags (id, user_id, name, color, rev, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1, ?, ?)`,
-        )
-        .run(id, auth.user.id, data.name, data.color ?? null, now, now);
+      const tx = getDb().transaction(() => {
+        getDb()
+          .prepare(
+            `INSERT INTO tags (id, user_id, name, color, rev, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1, ?, ?)`,
+          )
+          .run(id, auth.user.id, data.name, data.color ?? null, now, now);
+        const created = getTag(auth.user.id, id) as TagRow;
+        writeActivityTx({
+          batchId: newId(),
+          opId: null,
+          actorId: auth.user.id,
+          action: "tag.create",
+          entityType: "tag",
+          entityId: id,
+          before: null,
+          after: created,
+          summary: `created tag "${created.name}"`,
+        });
+        return created;
+      });
+      row = tx();
     } catch {
       return conflict(req, reply, "tag_exists", "A tag with that name already exists.");
     }
-    const row = getTag(auth.user.id, id) as TagRow;
+    publishAfterCommit({
+      type: "tag.create",
+      entityKind: "tag",
+      entityId: id,
+      rev: row.rev,
+    });
     return reply.code(201).header("ETag", etagForRev(row.rev)).send(row);
   });
 
@@ -163,24 +194,46 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
     }
     if (!requireTagIfMatch(req, reply, existing)) return reply;
     const now = nowIso();
+    let row: TagRow;
     try {
-      getDb()
-        .prepare(
-          `UPDATE tags
-              SET name = ?, color = ?, rev = rev + 1, updated_at = ?
-            WHERE id = ? AND user_id = ?`,
-        )
-        .run(
-          parsed.data.name ?? existing.name,
-          parsed.data.color !== undefined ? parsed.data.color : existing.color,
-          now,
-          id,
-          auth.user.id,
-        );
+      const tx = getDb().transaction(() => {
+        getDb()
+          .prepare(
+            `UPDATE tags
+                SET name = ?, color = ?, rev = rev + 1, updated_at = ?
+              WHERE id = ? AND user_id = ?`,
+          )
+          .run(
+            parsed.data.name ?? existing.name,
+            parsed.data.color !== undefined ? parsed.data.color : existing.color,
+            now,
+            id,
+            auth.user.id,
+          );
+        const updated = getTag(auth.user.id, id) as TagRow;
+        writeActivityTx({
+          batchId: newId(),
+          opId: null,
+          actorId: auth.user.id,
+          action: "tag.update",
+          entityType: "tag",
+          entityId: id,
+          before: existing,
+          after: updated,
+          summary: `updated tag "${updated.name}"`,
+        });
+        return updated;
+      });
+      row = tx();
     } catch {
       return conflict(req, reply, "tag_exists", "A tag with that name already exists.");
     }
-    const row = getTag(auth.user.id, id) as TagRow;
+    publishAfterCommit({
+      type: "tag.update",
+      entityKind: "tag",
+      entityId: id,
+      rev: row.rev,
+    });
     return reply.header("ETag", etagForRev(row.rev)).send(row);
   });
 
@@ -202,8 +255,25 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
         )
         .run(now, now, id, auth.user.id);
       getDb().prepare("DELETE FROM task_tags WHERE tag_id = ?").run(id);
+      writeActivityTx({
+        batchId: newId(),
+        opId: null,
+        actorId: auth.user.id,
+        action: "tag.delete",
+        entityType: "tag",
+        entityId: id,
+        before: existing,
+        after: null,
+        summary: `deleted tag "${existing.name}"`,
+      });
     });
     tx();
+    publishAfterCommit({
+      type: "tag.delete",
+      entityKind: "tag",
+      entityId: id,
+      rev: existing.rev + 1,
+    });
     return reply.send({ ok: true, id, rev: existing.rev + 1 });
   });
 
@@ -238,6 +308,7 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
       }
     }
     const now = nowIso();
+    const beforeTags = liveTagsForTask(auth.user.id, id).map((tag) => tag.id);
     const tx = getDb().transaction(() => {
       // Merge policy: a caller replaces only their own tag links on the task.
       // Other members'/owners' task_tags rows survive a shared-task tag edit.
@@ -253,8 +324,25 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
         "INSERT INTO task_tags (task_id, tag_id, created_at) VALUES (?, ?, ?)",
       );
       for (const tagId of tagIds) insert.run(id, tagId, now);
+      writeActivityTx({
+        batchId: newId(),
+        opId: null,
+        actorId: auth.user.id,
+        action: "task.tags.update",
+        entityType: "task",
+        entityId: id,
+        before: { tagIds: beforeTags },
+        after: { tagIds },
+        summary: `updated tags on task ${id}`,
+      });
     });
     tx();
+    publishAfterCommit({
+      type: "task.tags.update",
+      entityKind: "task",
+      entityId: id,
+      rev: 0,
+    });
     return reply.send({ tags: liveTagsForTask(auth.user.id, id) });
   });
 }

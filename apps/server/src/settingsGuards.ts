@@ -66,13 +66,38 @@ export function protectedSettingKey(key: string): ProtectedSetting | null {
   return null;
 }
 
-const wallTime = z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/, "expected HH:mm or HH:mm:ss");
+const wallTime = z
+  .string()
+  .regex(/^\d{2}:\d{2}(:\d{2})?$/, "expected HH:mm or HH:mm:ss")
+  .refine((value) => {
+    const [hour, minute, second = "0"] = value.split(":");
+    return (
+      Number(hour) <= 23 && Number(minute) <= 59 && Number(second) <= 59
+    );
+  }, "expected a valid wall time");
 
-const quietHoursSchema = z.object({
-  enabled: z.boolean(),
-  start: wallTime,
-  end: wallTime,
-});
+function normalizeWallTime(value: string): string {
+  return value.length === 5 ? `${value}:00` : value;
+}
+
+const quietHoursSchema = z
+  .object({
+    enabled: z.boolean(),
+    start: wallTime,
+    end: wallTime,
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.enabled &&
+      normalizeWallTime(value.start) === normalizeWallTime(value.end)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["end"],
+        message: "start and end must differ when quiet hours are enabled",
+      });
+    }
+  });
 
 const digestSchema = z.object({
   morning: z.object({ enabled: z.boolean(), time: wallTime }),

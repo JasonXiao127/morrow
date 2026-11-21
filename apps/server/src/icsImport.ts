@@ -13,6 +13,7 @@
  */
 import {
   CalDavIcsError,
+  MAX_ICAL_SEQUENCE,
   parseCalDavIcs,
   parseDateValue,
   parseDurationMinutes,
@@ -259,7 +260,7 @@ function hasAttach(lines: string[]): boolean {
 function subtractDays(date: string, days: number): string {
   const time = Date.parse(`${date}T00:00:00Z`);
   if (Number.isNaN(time)) return date;
-  return new Date(time + days * 86_400_000).toISOString().slice(0, 10);
+  return new Date(time - days * 86_400_000).toISOString().slice(0, 10);
 }
 
 function parseEventComponent(lines: string[]): ImportedIcsObject {
@@ -345,7 +346,17 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
       categories = [...(categories ?? []), ...names];
     } else if (name === "SEQUENCE") {
       const parsed = Number.parseInt(value.trim(), 10);
-      if (Number.isFinite(parsed) && parsed >= 0) sequence = parsed;
+      if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < 0 ||
+        parsed > MAX_ICAL_SEQUENCE
+      ) {
+        throw new CalDavIcsError(
+          "invalid_sequence",
+          "SEQUENCE must be a non-negative 32-bit integer.",
+        );
+      }
+      sequence = parsed;
     } else if (name === "RRULE") {
       rrule = value.trim();
     }

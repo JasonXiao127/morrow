@@ -4,6 +4,7 @@ import {
   RECURRENCE_OPTIONS,
   addDaysToDateKey,
   captureScheduleFromParsed,
+  extractRruleBounds,
   inMinutes,
   localDateKey,
   localDateTimeToIso,
@@ -11,9 +12,11 @@ import {
   recurrenceNeedsStart,
   recurrenceValue,
   rruleForValue,
+  rruleUntilDate,
   scheduleFields,
   scheduleForTask,
   snoozeLabel,
+  stripRruleBounds,
   toDateInput,
   toDateTimeLocal,
   todayDateInput,
@@ -38,10 +41,28 @@ describe("recurrence values and labels", () => {
     expect(recurrenceValue("RRULE:FREQ=YEARLY")).toBe("yearly");
   });
 
-  it("falls back to a family match, then to custom", () => {
-    expect(recurrenceValue("RRULE:FREQ=WEEKLY;COUNT=4")).toBe("weekly");
+  it("keeps bounded or extended rules custom instead of dropping parts", () => {
+    expect(recurrenceValue("RRULE:FREQ=WEEKLY;COUNT=4")).toBe("custom");
+    expect(recurrenceValue("RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=10")).toBe(
+      "custom",
+    );
     expect(recurrenceValue("FREQ=HOURLY;INTERVAL=3")).toBe("custom");
     expect(recurrenceValue("not-an-rrule")).toBe("custom");
+  });
+
+  it("extracts and strips inline COUNT/UNTIL without touching BYDAY", () => {
+    const rule = "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=10";
+    expect(extractRruleBounds(rule)).toEqual({ count: 10, until: null });
+    expect(stripRruleBounds(rule)).toBe(
+      "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR",
+    );
+    const until = "RRULE:FREQ=DAILY;UNTIL=20261231T000000Z";
+    expect(extractRruleBounds(until)).toEqual({
+      count: null,
+      until: "20261231T000000Z",
+    });
+    expect(stripRruleBounds(until)).toBe("RRULE:FREQ=DAILY");
+    expect(rruleUntilDate("20261231T000000Z")).toBe("2026-12-31");
   });
 
   it("returns labels and RRULE payloads for picker values", () => {
@@ -259,6 +280,21 @@ describe("local date and datetime helpers", () => {
     expect(dateKey(tomorrow)).toBe("2026-07-16");
     expect(tomorrow.getHours()).toBe(9);
     expect(tomorrow.getMinutes()).toBe(0);
+  });
+
+  it("resolves Tomorrow 9:00 in the account zone", () => {
+    expect(
+      tomorrowAtNine(
+        new Date("2026-11-20T12:00:00Z"),
+        "America/New_York",
+      ).toISOString(),
+    ).toBe("2026-11-21T14:00:00.000Z");
+    expect(
+      tomorrowAtNine(
+        new Date("2026-11-20T12:00:00Z"),
+        "Asia/Tokyo",
+      ).toISOString(),
+    ).toBe("2026-11-21T00:00:00.000Z");
   });
 
   it("labels a snooze target with a weekday and time", () => {

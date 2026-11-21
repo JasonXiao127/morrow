@@ -22,10 +22,14 @@ import { buildVtimezone, utcTimezone } from "./vtimezone.js";
 
 export const CALDAV_PRODID = "-//Morrow//Reminders//EN";
 
+/** iCalendar INTEGER is 32-bit signed (RFC 5545 §3.3.8). */
+export const MAX_ICAL_SEQUENCE = 2_147_483_647;
+
 export interface CalDavTask {
   id: string;
   ical_uid: string | null;
   caldav_href: string | null;
+  ical_sequence: number;
   title: string;
   notes: string | null;
   status: string;
@@ -333,7 +337,7 @@ export function taskToVtodo(task: CalDavTask, tags: CalDavTag[] = []): string {
     `DTSTAMP:${icsUtc(task.updated_at)}`,
     `CREATED:${icsUtc(task.created_at)}`,
     `LAST-MODIFIED:${icsUtc(task.updated_at)}`,
-    `SEQUENCE:${Math.max(1, task.rev)}`,
+    `SEQUENCE:${Math.max(0, task.ical_sequence ?? 0)}`,
     `SUMMARY:${escapeIcs(task.title)}`,
   ];
   if (task.notes !== null) {
@@ -920,9 +924,17 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
       parsed.categories = [...(parsed.categories ?? []), ...names];
     } else if (name === "SEQUENCE") {
       const sequence = Number.parseInt(value.trim(), 10);
-      if (Number.isFinite(sequence) && sequence >= 0) {
-        parsed.sequence = sequence;
+      if (
+        !Number.isSafeInteger(sequence) ||
+        sequence < 0 ||
+        sequence > MAX_ICAL_SEQUENCE
+      ) {
+        throw new CalDavIcsError(
+          "invalid_sequence",
+          "SEQUENCE must be a non-negative 32-bit integer.",
+        );
       }
+      parsed.sequence = sequence;
     } else if (name === "RECURRENCE-ID") {
       parsed.recurrenceId = parseDateValue(value, params, "RECURRENCE-ID");
       const range = /RANGE=([A-Z]+)/i.exec(params)?.[1];

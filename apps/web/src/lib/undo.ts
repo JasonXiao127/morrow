@@ -96,14 +96,16 @@ function emit(): void {
   }
 }
 
-export function pushUndo(entry: UndoRegistration): void {
+export function pushUndo(entry: UndoRegistration): string {
   sequence += 1;
+  const id = `undo-${sequence}`;
   stack = [
-    { ...entry, id: `undo-${sequence}`, at: Date.now() },
+    { ...entry, id, at: Date.now() },
     ...stack,
   ].slice(0, MAX_ENTRIES);
   persist();
   emit();
+  return id;
 }
 
 export function clearUndo(): void {
@@ -124,7 +126,25 @@ export async function undoLast(): Promise<boolean> {
     });
     return false;
   }
+  return undoEntry(entry);
+}
 
+/**
+ * Undo one specific stack entry. A toast carries the id it was created with,
+ * so clicking Undo on an older toast cannot pop a newer action instead.
+ */
+export async function undoById(id: string): Promise<boolean> {
+  const entry = stack.find((candidate) => candidate.id === id);
+  if (!entry) {
+    toast("That change is no longer undoable", {
+      description: "It may have expired or already been undone.",
+    });
+    return false;
+  }
+  return undoEntry(entry);
+}
+
+async function undoEntry(entry: UndoEntry): Promise<boolean> {
   const finish = (): void => {
     stack = stack.filter((candidate) => candidate.id !== entry.id);
     persist();

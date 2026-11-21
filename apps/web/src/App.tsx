@@ -242,11 +242,13 @@ export function App() {
           kind === "subtask" ||
           kind === "attachment" ||
           kind === "delivery" ||
+          kind === "tag" ||
           event.type.startsWith("task.") ||
           event.type.startsWith("list.") ||
           event.type.startsWith("subtask.") ||
           event.type.startsWith("attachment.") ||
-          event.type.startsWith("delivery.");
+          event.type.startsWith("delivery.") ||
+          event.type.startsWith("tag.");
         if (!relevant) return;
         if (activityTimer.current !== null) return;
         activityTimer.current = window.setTimeout(() => {

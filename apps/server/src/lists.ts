@@ -39,8 +39,8 @@ import {
   sendProblem,
 } from "./errors.js";
 import {
+  checkIdempotencyKey,
   checkIfMatch,
-  idempotencyKey,
   payloadHashFor,
   publishAfterCommit,
   replayOrConflict,
@@ -296,7 +296,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // Idempotency-Key replay (offline outbox retries after a dropped response).
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `list:create:${auth.user.id}:${key}` : null;
     const payloadHash = key ? payloadHashFor({ name, color, icon }) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash);
@@ -438,7 +440,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "Empty list patch.");
     }
 
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `list:patch:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key ? payloadHashFor(patch) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {

@@ -5,6 +5,7 @@ import {
   clearUndo,
   peekUndo,
   pushUndo,
+  undoById,
   undoLast,
 } from "../src/lib/undo.js";
 import { MemoryStorage, fakeWindow } from "./helpers.js";
@@ -69,6 +70,26 @@ describe("undo stack", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("undoById undoes its own entry without popping the newer one", async () => {
+    mocks.activityUndo.mockResolvedValue({});
+    const idA = pushUndo({
+      label: "A",
+      activityId: 7,
+      entityId: "task-a",
+      action: "task.complete",
+    });
+    pushUndo({
+      label: "B",
+      activityId: 8,
+      entityId: "task-b",
+      action: "task.complete",
+    });
+
+    expect(await undoById(idA)).toBe(true);
+    expect(mocks.activityUndo).toHaveBeenCalledWith(7);
+    expect(peekUndo()).toMatchObject({ label: "B", activityId: 8 });
   });
 
   it("registers entries newest-first and persists only serializable fields", () => {

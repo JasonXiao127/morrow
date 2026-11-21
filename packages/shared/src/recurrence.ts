@@ -447,7 +447,12 @@ function parseInput(input: RecurrenceInput): ParsedRecurrence {
  * Useful at API boundaries and in zod refinements.
  */
 export function assertValidRecurrence(input: RecurrenceInput): void {
-  parseInput(input);
+  const parsed = parseInput(input);
+  // The tasks.recurrence_count column and the REST schema cap at 100000. An
+  // inline COUNT above that would pass the RFC parser but cannot be stored.
+  if (parsed.count !== null && parsed.count > 100_000) {
+    throw new RangeError("COUNT must be no greater than 100000");
+  }
 }
 
 // ---------------------------------------------------------------------------

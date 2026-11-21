@@ -12,6 +12,7 @@ import {
   initialSortKey,
   newId,
   nowIso,
+  rebalanceSortKeys,
   sortKeyBetween,
   uuidSchema,
 } from "@morrow/shared";
@@ -133,33 +134,40 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
           .send(existing);
       }
     }
-    const count = getDb()
-      .prepare(
-        `SELECT COUNT(*) AS n FROM subtasks
-          WHERE task_id = ? AND deleted_at IS NULL`,
-      )
-      .get(taskId) as { n: number };
-    if (count.n >= MAX_SUBTASKS) {
-      return badRequest(
-        req,
-        reply,
-        `A task can have at most ${MAX_SUBTASKS} subtasks.`,
-        "too_many_subtasks",
-      );
-    }
-    const last = getDb()
-      .prepare(
-        `SELECT sort_key FROM subtasks
-          WHERE task_id = ? AND deleted_at IS NULL
-          ORDER BY sort_key DESC LIMIT 1`,
-      )
-      .get(taskId) as { sort_key: string } | undefined;
     const now = nowIso();
     const id = parsed.data.id ?? newId();
-    const sortKey = last
-      ? sortKeyBetween(last.sort_key, null)
-      : initialSortKey();
-    try {
+    const tx = getDb().transaction(() => {
+      const count = getDb()
+        .prepare(
+          `SELECT COUNT(*) AS n FROM subtasks
+            WHERE task_id = ? AND deleted_at IS NULL`,
+        )
+        .get(taskId) as { n: number };
+      if (count.n >= MAX_SUBTASKS) return false;
+
+      const rows = getDb()
+        .prepare(
+          `SELECT id, sort_key FROM subtasks
+            WHERE task_id = ? AND deleted_at IS NULL
+            ORDER BY sort_key ASC, created_at ASC`,
+        )
+        .all(taskId) as Array<{ id: string; sort_key: string }>;
+      let sortKey: string;
+      try {
+        const last = rows[rows.length - 1];
+        sortKey = last ? sortKeyBetween(last.sort_key, null) : initialSortKey();
+      } catch {
+        // Appending halves the remaining gap; after ~95 rows the midpoint is
+        // exhausted. Spread the existing rows and append after the new last.
+        const keys = rebalanceSortKeys(rows.length);
+        const update = getDb().prepare(
+          "UPDATE subtasks SET sort_key = ? WHERE id = ?",
+        );
+        rows.forEach((row, index) => update.run(keys[index]!, row.id));
+        const lastKey = keys[keys.length - 1];
+        sortKey = lastKey ? sortKeyBetween(lastKey, null) : initialSortKey();
+      }
+
       getDb()
         .prepare(
           `INSERT INTO subtasks
@@ -176,6 +184,11 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
           now,
           now,
         );
+      return true;
+    });
+    let inserted: boolean;
+    try {
+      inserted = tx();
     } catch (err) {
       if (
         err instanceof Error &&
@@ -192,6 +205,14 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
         });
       }
       throw err;
+    }
+    if (!inserted) {
+      return badRequest(
+        req,
+        reply,
+        `A task can have at most ${MAX_SUBTASKS} subtasks.`,
+        "too_many_subtasks",
+      );
     }
     const row = getSubtask(auth.user.id, id) as SubtaskRow;
     activity(

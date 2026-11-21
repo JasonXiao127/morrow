@@ -67,8 +67,8 @@ import {
 } from "./errors.js";
 import { taskMutationService } from "./taskWrites.js";
 import {
+  checkIdempotencyKey,
   checkIfMatch,
-  idempotencyKey,
   payloadHashFor,
   publishAfterCommit,
   replayOrConflict,
@@ -85,6 +85,8 @@ export interface TaskRow {
   notes: string | null;
   ical_uid: string | null;
   caldav_href: string | null;
+  /** Optional in row literals; the DB column defaults to 0. */
+  ical_sequence?: number;
   status: string;
   priority: number;
   due_at: string | null;
@@ -717,7 +719,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       }
     }
 
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `task:create:${auth.user.id}:${key}` : null;
     const payloadHash = key ? payloadHashFor(data) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash);
@@ -766,6 +770,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       // per-collection unique indexes protect REST-created tasks too.
       ical_uid: `${id}@morrow`,
       caldav_href: `${id}.ics`,
+      ical_sequence: 0,
       status: data.status ?? "open",
       priority: data.priority ?? 0,
       due_at: data.dueAt ?? null,
@@ -878,7 +883,8 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     limit = Math.min(200, Math.max(1, limit));
     let offset = 0;
     if (q["cursor"] !== undefined && q["cursor"] !== "") {
-      offset = Number.parseInt(q["cursor"] as string, 10);
+      const rawCursor = q["cursor"] as string;
+      offset = /^\d{1,12}$/.test(rawCursor) ? Number(rawCursor) : Number.NaN;
       if (!Number.isSafeInteger(offset) || offset < 0) {
         return badRequest(req, reply, "Invalid cursor.", "invalid_cursor");
       }
@@ -975,7 +981,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // Idempotent retry first (hash-gated): same key + same payload replays.
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `task:patch:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key ? payloadHashFor(patch) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
@@ -1096,35 +1104,51 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         finalNextAt = existing.next_occurrence_at;
         finalNextLocal = existing.next_occurrence_local;
         finalSeq = existing.occurrence_seq;
-        if (patch.remindAt === undefined) {
-          const mergedReminderTime =
-            patch.reminderTimeLocal !== undefined
-              ? patch.reminderTimeLocal
-              : existing.reminder_time_local;
-          const mergedOffset =
-            patch.remindOffsetMinutes !== undefined
-              ? patch.remindOffsetMinutes
-              : existing.remind_offset_minutes;
-          if (merged.all_day && existing.next_occurrence_local) {
+        const effectiveTz =
+          patch.timezone !== undefined
+            ? (patch.timezone ?? userTz)
+            : (existing.timezone ?? userTz);
+        const mergedReminderTime =
+          patch.reminderTimeLocal !== undefined
+            ? patch.reminderTimeLocal
+            : existing.reminder_time_local;
+        const mergedOffset =
+          patch.remindOffsetMinutes !== undefined
+            ? patch.remindOffsetMinutes
+            : existing.remind_offset_minutes;
+        // A timezone (or all-day reminder clock) change re-resolves the
+        // current occurrence's UTC instant without rewinding occurrence_seq.
+        // Before this, a timed series kept the old instant and fired at the
+        // old wall clock after an account/task timezone change.
+        if (
+          existing.next_occurrence_local &&
+          (patch.timezone !== undefined ||
+            (merged.all_day && patch.reminderTimeLocal !== undefined))
+        ) {
+          if (merged.all_day) {
             const date = existing.next_occurrence_local.slice(0, 10);
             const time = mergedReminderTime ?? "09:00:00";
             try {
-              const resolved = resolveWallTime(
+              finalNextAt = resolveWallTime(
                 `${date}T${time}`,
-                patch.timezone !== undefined
-                  ? (patch.timezone ?? userTz)
-                  : (existing.timezone ?? userTz),
-              );
-              finalRemindAt = applyReminderOffset(resolved.instantIso, mergedOffset);
+                effectiveTz,
+              ).instantIso;
             } catch {
-              finalRemindAt = existing.remind_at;
+              finalNextAt = existing.next_occurrence_at;
             }
-          } else if (existing.next_occurrence_at) {
-            finalRemindAt = applyReminderOffset(
-              existing.next_occurrence_at,
-              mergedOffset,
-            );
+          } else {
+            try {
+              finalNextAt = resolveWallTime(
+                existing.next_occurrence_local,
+                effectiveTz,
+              ).instantIso;
+            } catch {
+              finalNextAt = existing.next_occurrence_at;
+            }
           }
+        }
+        if (patch.remindAt === undefined && finalNextAt) {
+          finalRemindAt = applyReminderOffset(finalNextAt, mergedOffset);
         }
       } else if (!hasExplicitNext && merged.rrule) {
         finalNextAt = derivedPatch.nextOccurrenceAt;
@@ -1341,7 +1365,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "Invalid source.", "invalid_task");
     }
 
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `task:complete:${auth.user.id}:${id}:${key}` : null;
     // Hash only caller-supplied inputs, before deriving the occurrence key or
     // a completion timestamp. A retry of `{}` on an already-advanced series
@@ -1384,6 +1410,15 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         .header("ETag", etagForRev(existing.rev))
         .header("idempotent-replayed", "true")
         .send(existing);
+    }
+
+    if (existing.status === "cancelled") {
+      return conflict(
+        req,
+        reply,
+        "task_not_open",
+        "Cancelled tasks cannot be completed.",
+      );
     }
 
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
@@ -1500,7 +1535,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "snooze until must be in the future.", "invalid_until");
     }
 
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `task:snooze:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key ? payloadHashFor({ until }) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
@@ -1566,7 +1603,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (rawOcc !== undefined && (typeof rawOcc !== "string" || !isOccurrenceKey(rawOcc))) {
       return badRequest(req, reply, "Invalid occurrenceKey.", "invalid_task");
     }
-    const key = idempotencyKey(req);
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const opId = key ? `task:skip:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key
       ? payloadHashFor({
@@ -1589,6 +1628,15 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         .header("ETag", etagForRev(existing.rev))
         .header("idempotent-replayed", "true")
         .send(existing);
+    }
+
+    if (existing.status !== "open") {
+      return conflict(
+        req,
+        reply,
+        "task_not_open",
+        "Only open tasks can be skipped.",
+      );
     }
 
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;

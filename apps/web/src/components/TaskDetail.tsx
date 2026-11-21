@@ -45,11 +45,14 @@ import {
   RECURRENCE_OPTIONS,
   recurrenceValue,
   reminderSelectValue,
+  rruleForValue,
   scheduleFields,
   scheduleForTask,
   snoozeLabel,
+  stripRruleBounds,
   toDateTimeLocalInZone,
   tomorrowAtNine,
+  wallDateTimeInZoneToIso,
 } from "@/lib/schedule";
 import { useUndoState } from "@/lib/undo";
 import {
@@ -157,21 +160,36 @@ export function TaskDetail({
     setRecurrenceValueState(schedule.recurrence);
     setCustomRrule(schedule.customRrule);
     setPriority(String(task.priority ?? 0));
-    setRepeatEndMode(
-      task.recurrenceCount != null
-        ? "count"
-        : task.recurrenceUntilDate
-          ? "date"
-          : "none",
-    );
-    setRepeatUntilDate((task.recurrenceUntilDate ?? "").slice(0, 10));
-    setRepeatCount(
-      task.recurrenceCount != null ? String(task.recurrenceCount) : "10",
-    );
+    setRepeatEndMode(schedule.repeatEndMode ?? "none");
+    setRepeatUntilDate(schedule.repeatUntilDate ?? "");
+    setRepeatCount(schedule.repeatCount ?? "10");
     setRemindOffset(reminderSelectValue(task));
     setCustomOffset(customReminderOffset(task));
     setReminderTime((task.reminderTimeLocal ?? "09:00:00").slice(0, 5));
   }, [accountTimezone, editing, task]);
+
+  const lastTimezoneRef = useRef(accountTimezone);
+  useEffect(() => {
+    const previous = lastTimezoneRef.current;
+    lastTimezoneRef.current = accountTimezone;
+    if (previous === accountTimezone || !editing) return;
+    // All-day tasks keep their wall date. A timed value is rebased through its
+    // instant so an in-progress edit is not overwritten by a stale task field.
+    if (task.allDay || !dateValue) return;
+    const iso = wallDateTimeInZoneToIso(dateValue, previous);
+    if (iso) setDateValue(toDateTimeLocalInZone(iso, accountTimezone));
+  }, [accountTimezone, dateValue, editing, task.allDay]);
+
+  // Selecting another task while this editor is open must close the editor,
+  // not leave a form bound to the previous task's id.
+  useEffect(() => {
+    if (editing && editingTask && editingTask.id !== task.id) {
+      setEditing(false);
+      setEditingTask(null);
+      setFormError(null);
+      setConfirmDelete(false);
+    }
+  }, [editing, editingTask, task.id]);
 
   // D / R keyboard shortcuts focus the matching field and enter edit mode.
   useEffect(() => {
@@ -210,14 +228,26 @@ export function TaskDetail({
       titleRef.current?.focus();
       return;
     }
+    const nextCustomRrule = stripRruleBounds(customRrule);
+    if (
+      recurrenceValueState === "custom" &&
+      nextCustomRrule.trim() === ""
+    ) {
+      setFormError("Enter a custom RRULE, or choose a repeat preset.");
+      return;
+    }
     const schedule = scheduleFields({
       dateTimeLocal: allDay ? "" : dateValue,
       dateLocal: allDay ? dateValue.slice(0, 10) : "",
       allDay,
       rrule: recurrenceValueState,
-      customRrule,
+      customRrule: nextCustomRrule,
       timezone: accountTimezone,
     });
+    const rebuiltRrule = rruleForValue(
+      recurrenceValueState,
+      nextCustomRrule,
+    );
     // Reminder offset: preset values or a custom minute count (negative =
     // before due, 0 = at due time). Custom input is validated as an integer
     // in the allowed range.
@@ -262,21 +292,13 @@ export function TaskDetail({
       "09:00:00"
     ).slice(0, 5);
     const basePriority = baseTask.priority ?? 0;
-    const baseRepeatEnd =
-      baseTask.recurrenceCount != null
-        ? "count"
-        : baseTask.recurrenceUntilDate
-          ? "date"
-          : "none";
+    const baseRepeatEnd = base.repeatEndMode ?? "none";
     const repeatEndChanged =
       repeatEndMode !== baseRepeatEnd ||
       (repeatEndMode === "date" &&
-        repeatUntilDate !== (baseTask.recurrenceUntilDate ?? "").slice(0, 10)) ||
+        repeatUntilDate !== (base.repeatUntilDate ?? "")) ||
       (repeatEndMode === "count" &&
-        repeatCount !==
-          (baseTask.recurrenceCount != null
-            ? String(baseTask.recurrenceCount)
-            : "10"));
+        repeatCount !== (base.repeatCount ?? "10"));
     if (repeatEndMode === "date" && !repeatUntilDate) {
       setFormError("Pick an end date, or choose “Never”.");
       return;
@@ -293,7 +315,7 @@ export function TaskDetail({
       allDay !== base.allDay ||
       dateValue !== (base.allDay ? base.dateLocal : base.dateTimeLocal) ||
       recurrenceValueState !== base.recurrence ||
-      customRrule !== base.customRrule;
+      nextCustomRrule !== base.customRrule;
     const reminderChanged =
       remindOffset !== baseReminderValue ||
       (allDay ? reminderTime.trim().slice(0, 5) : null) !==
@@ -320,6 +342,19 @@ export function TaskDetail({
       }
     }
     if (scheduleChanged || repeatEndChanged) {
+      // An Ends change alone still has to rewrite the rule when the stored
+      // rule carries inline COUNT/UNTIL; otherwise the old bound stays in the
+      // string and the new column value conflicts with it. Sending the live
+      // occurrence explicitly keeps the rewrite from re-anchoring the series.
+      if (!scheduleChanged) {
+        patch.rrule = rebuiltRrule;
+        if (rebuiltRrule) {
+          patch.nextOccurrenceAt = baseTask.nextOccurrenceAt ?? null;
+          patch.nextOccurrenceLocal = baseTask.nextOccurrenceLocal ?? null;
+          patch.occurrenceSeq = baseTask.occurrenceSeq ?? 0;
+          patch.remindAt = baseTask.remindAt ?? null;
+        }
+      }
       if (!schedule.rrule) {
         patch.recurrenceUntilDate = null;
         patch.recurrenceUntilUtc = null;
@@ -368,6 +403,14 @@ export function TaskDetail({
 
   const openFullPage = () => {
     void navigate({ to: "/tasks/$taskId", params: { taskId: task.id } });
+  };
+
+  const clearSnooze = () => {
+    void updateTask.mutateAsync({
+      task,
+      patch: { snoozedUntil: null },
+      label: "Snooze cleared.",
+    });
   };
 
   const closeAfterDelete = () => {
@@ -797,10 +840,22 @@ export function TaskDetail({
                 Reminder
               </dt>
               <dd className="min-w-0 text-ink-soft">
-                {task.remindAt ? (
+                {snoozed ? (
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <span>
+                      Snoozed until {snoozeUntilLabel(task, accountTimezone)}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost min-h-9 px-2 text-12"
+                      onClick={clearSnooze}
+                      disabled={updateTask.isPending}
+                    >
+                      Clear snooze
+                    </button>
+                  </span>
+                ) : task.remindAt ? (
                   formatTimestamp(task.remindAt, accountTimezone)
-                ) : snoozed ? (
-                  `Snoozed until ${snoozeUntilLabel(task, accountTimezone)}`
                 ) : task.nextOccurrenceAt ? (
                   `Next ${formatTimestamp(task.nextOccurrenceAt, accountTimezone)}`
                 ) : (
@@ -922,7 +977,7 @@ export function TaskDetail({
               {[
                 { label: "10 minutes", until: inMinutes(10) },
                 { label: "1 hour", until: inMinutes(60) },
-                { label: "Tomorrow, 9:00", until: tomorrowAtNine() },
+                { label: "Tomorrow, 9:00", until: tomorrowAtNine(new Date(), accountTimezone) },
               ].map((option) => (
                 <DropdownMenu.Item
                   key={option.label}
@@ -931,7 +986,7 @@ export function TaskDetail({
                 >
                   <span>{option.label}</span>
                   <span className="mono ml-3 text-12 text-faint">
-                    {snoozeLabel(option.until)}
+                    {snoozeLabel(option.until, accountTimezone)}
                   </span>
                 </DropdownMenu.Item>
               ))}

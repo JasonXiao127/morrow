@@ -20,7 +20,7 @@ import {
   uuidSchema,
 } from "@morrow/shared";
 import { authenticateRequest, sha256Hex } from "./auth.js";
-import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
+import { checkIdempotencyKey, publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import { parseCapture } from "./captureParse.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
 
@@ -105,13 +105,6 @@ function publicToken(row: CaptureTokenRow): Record<string, unknown> {
     createdAt: row.created_at,
     lastUsedAt: row.last_used_at,
   };
-}
-
-function idempotencyKey(req: FastifyRequest): string | null {
-  const v = req.headers["idempotency-key"];
-  if (typeof v !== "string" || v.trim() === "") return null;
-  const key = v.trim();
-  return key.length > 128 ? null : key;
 }
 
 /** Mailgun/SendGrid/Cloudflare style `Message-ID` extraction. */
@@ -514,7 +507,9 @@ export async function registerCaptureTokenRoutes(
       if (!parsed.success) {
         return badRequest(req, reply, "Invalid quick capture.", "invalid_capture");
       }
-      const key = idempotencyKey(req);
+      const checkedKey = checkIdempotencyKey(req, reply);
+      if (!checkedKey.ok) return reply;
+      const key = checkedKey.key;
       const dedupe = key
         ? {
             scope: "quick" as const,
@@ -616,8 +611,12 @@ export async function registerCaptureTokenRoutes(
       // Provider retries reuse Message-ID (Mailgun/SendGrid) or, for generic
       // senders, the caller can send Idempotency-Key. A missing id has no safe
       // dedupe key: two genuinely identical emails may be intentional.
-      const dedupeKey =
-        providerMessageId(parsed.data) ?? idempotencyKey(req);
+      let dedupeKey = providerMessageId(parsed.data);
+      if (!dedupeKey) {
+        const checkedKey = checkIdempotencyKey(req, reply);
+        if (!checkedKey.ok) return reply;
+        dedupeKey = checkedKey.key;
+      }
       const dedupe = dedupeKey
         ? {
             scope: "email" as const,

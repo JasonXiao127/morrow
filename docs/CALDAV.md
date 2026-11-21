@@ -52,8 +52,12 @@ collections for unambiguous addresses.
 - `PRIORITY` mapping (Morrow 0–4 → iCalendar 0–9):
   `0→0`, `1→9`, `2→5`, `3→3`, `4→1`.
 - `CATEGORIES` from the user's tags, sorted and escaped.
-- `SEQUENCE` from the task `rev`; a higher client-supplied value is honoured
-  and the sequence never decreases.
+- `SEQUENCE` is the client's change counter, stored separately in
+  `tasks.ical_sequence` / `task_recurrence_exceptions.ical_sequence` (starting
+  at 0). It is independent of the server `rev` (the ETag revision). A higher
+  client value is honoured; an equal value with different content is a
+  conflict; a lower value is stale and never decreases the stored sequence or
+  bumps it.
 - `RRULE` is emitted when present (the base rule, `COUNT`, or date `UNTIL`).
 - `VALARM` with `ACTION:DISPLAY` and a relative `TRIGGER` from
   `remind_offset_minutes`. If only an absolute reminder instant exists, an

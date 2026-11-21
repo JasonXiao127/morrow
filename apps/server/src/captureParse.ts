@@ -84,42 +84,64 @@ function pad2(n: number): string {
 interface TimeOfDay {
   hour: number;
   minute: number;
-  token: string;
+  index: number;
+  length: number;
 }
 
-/** Find a time expression; returns clock time + the matched source text. */
-function findTime(lower: string): TimeOfDay | null {
-  const ampm =
-    /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/.exec(lower);
+/**
+ * Find a time expression; returns clock time + the span in `haystack`.
+ *
+ * The regexes run on the original string (case-insensitive) rather than a
+ * lowercased copy. Lowercasing can change length (Turkish `İ` becomes two code
+ * units), which shifted every span after it and removed the wrong text.
+ */
+function findTime(haystack: string): TimeOfDay | null {
+  const ampm = /(?<!:)\b(\d{1,2})(?::(\d{1,2}))?\s*(am|pm)\b/i.exec(haystack);
   if (ampm) {
+    if (ampm[2] !== undefined && ampm[2].length !== 2) return null;
     let hour = Number.parseInt(ampm[1] as string, 10);
     const minute = ampm[2] !== undefined ? Number.parseInt(ampm[2], 10) : 0;
-    const meridiem = ampm[3] as string;
+    const meridiem = (ampm[3] as string).toLowerCase();
     if (hour < 1 || hour > 12 || minute > 59) return null;
     if (meridiem === "am") {
       if (hour === 12) hour = 0;
     } else if (hour !== 12) {
       hour += 12;
     }
-    return { hour, minute, token: ampm[0] };
+    return { hour, minute, index: ampm.index, length: ampm[0].length };
   }
-  const h24 = /\b([01]?\d|2[0-3]):([0-5]\d)\b/.exec(lower);
+  const h24 = /(?<!:)\b([01]?\d|2[0-3]):([0-5]\d)\b/.exec(haystack);
   if (h24) {
     return {
       hour: Number.parseInt(h24[1] as string, 10),
       minute: Number.parseInt(h24[2] as string, 10),
-      token: h24[0],
+      index: h24.index,
+      length: h24[0].length,
     };
   }
-  if (/\bnoon\b/.test(lower)) return { hour: 12, minute: 0, token: "noon" };
-  if (/\bmidnight\b/.test(lower)) return { hour: 0, minute: 0, token: "midnight" };
+  const noon = /\bnoon\b/i.exec(haystack);
+  if (noon) {
+    return { hour: 12, minute: 0, index: noon.index, length: noon[0].length };
+  }
+  const midnight = /\bmidnight\b/i.exec(haystack);
+  if (midnight) {
+    return {
+      hour: 0,
+      minute: 0,
+      index: midnight.index,
+      length: midnight[0].length,
+    };
+  }
   return null;
 }
 
-function removeTokenOnce(haystack: string, token: string): string {
-  const idx = haystack.toLowerCase().indexOf(token.toLowerCase());
-  if (idx < 0) return haystack;
-  return (haystack.slice(0, idx) + " " + haystack.slice(idx + token.length));
+function removeSpan(haystack: string, index: number, length: number): string {
+  if (index < 0 || length <= 0) return haystack;
+  return haystack.slice(0, index) + " " + haystack.slice(index + length);
+}
+
+function removeMatch(haystack: string, match: RegExpExecArray): string {
+  return removeSpan(haystack, match.index, match[0].length);
 }
 
 function cleanTitle(rest: string, fallback: string): string {
@@ -150,18 +172,28 @@ export function parseCapture(
   if (pri) {
     const level = Number.parseInt(pri[1] as string, 10);
     priority = 5 - level; // #p1 (most urgent) → 4 … #p4 → 1
-    rest = removeTokenOnce(rest, pri[0].trim());
+    rest = removeMatch(rest, pri);
   }
-  const list = /(?:^|\s)@([\p{L}\p{N}][\p{L}\p{N}_-]*)/u.exec(rest);
-  if (list) {
-    listName = list[1] as string;
-    rest = removeTokenOnce(rest, list[0].trim());
+  const quotedList = /(?:^|\s)@"([^"]{1,80})"/.exec(rest);
+  if (quotedList && quotedList[1]?.trim()) {
+    listName = quotedList[1].trim();
+    rest = removeMatch(rest, quotedList);
+  } else {
+    const list = /(?:^|\s)@([\p{L}\p{N}][\p{L}\p{N}_-]*)/u.exec(rest);
+    if (list) {
+      listName = list[1] as string;
+      rest = removeMatch(rest, list);
+    }
   }
 
   const lower0 = rest.toLowerCase();
 
   // Recurrence.
-  if (/\bevery\s*day\b|\beveryday\b/.test(lower0)) {
+  if (/\bevery\s+weekdays?\b/.test(lower0)) {
+    rrule = "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR";
+    sawRecurrence = true;
+    rest = rest.replace(/\bevery\s+weekdays?\b/i, " ");
+  } else if (/\bevery\s*day\b|\beveryday\b/.test(lower0)) {
     rrule = "RRULE:FREQ=DAILY";
     sawRecurrence = true;
     rest = rest.replace(/\bevery\s*day\b|\beveryday\b/i, " ");
@@ -182,7 +214,7 @@ export function parseCapture(
         const delta = (day.idx - todayIdx + 7) % 7;
         dateWall = addWallDays(todayWall, delta);
         sawDate = true;
-        rest = removeTokenOnce(rest, everyWeekday[0]);
+        rest = removeMatch(rest, everyWeekday);
       }
     } else if (/\bevery\s+week\b/i.test(rest)) {
       rrule = "RRULE:FREQ=WEEKLY";
@@ -200,33 +232,79 @@ export function parseCapture(
   }
 
   // Relative `in N <unit>` — minutes/hours are timed, days/weeks are dates.
+  // Bound N so a huge number never overflows Date/Temporal. Over-limit tokens
+  // are left in the title rather than silently producing a bogus date.
   const rel = /\bin\s+(\d+)\s*(minutes?|mins?|m|hours?|hrs?|hr|h|days?|d|weeks?|w)\b/i.exec(rest);
   if (rel) {
-    const n = Number.parseInt(rel[1] as string, 10);
+    const rawN = rel[1] as string;
+    const n = rawN.length <= 7 ? Number.parseInt(rawN, 10) : Number.NaN;
     const unit = (rel[2] as string).toLowerCase();
     const todayWall = todayKeyInTz(timezone, now);
-    if (unit[0] === "m" || unit[0] === "h") {
-      const ms = unit[0] === "m" ? n * 60_000 : n * 3_600_000;
-      relativeMs = now.getTime() + ms;
-      sawDate = true;
-    } else if (unit[0] === "d") {
-      relativeAllDay = addWallDays(todayWall, n);
-      sawDate = true;
-    } else {
-      relativeAllDay = addWallDays(todayWall, n * 7);
-      sawDate = true;
+    const validRel =
+      Number.isSafeInteger(n) &&
+      n >= 1 &&
+      ((unit[0] === "m" && n <= 525_600) ||
+        (unit[0] === "h" && n <= 8_760) ||
+        (unit[0] === "d" && n <= 3_650) ||
+        (unit[0] === "w" && n <= 520));
+    if (validRel) {
+      if (unit[0] === "m" || unit[0] === "h") {
+        const ms = unit[0] === "m" ? n * 60_000 : n * 3_600_000;
+        relativeMs = now.getTime() + ms;
+        sawDate = true;
+      } else if (unit[0] === "d") {
+        relativeAllDay = addWallDays(todayWall, n);
+        sawDate = true;
+      } else {
+        relativeAllDay = addWallDays(todayWall, n * 7);
+        sawDate = true;
+      }
+      rest = removeMatch(rest, rel);
     }
-    rest = removeTokenOnce(rest, rel[0]);
   }
 
-  // Explicit ISO date.
-  const iso = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(rest);
-  if (iso && !dateWall && relativeAllDay === null) {
-    const candidate = `${iso[1]}-${iso[2]}-${iso[3]}`;
-    if (isWallDate(candidate)) {
-      dateWall = candidate;
-      sawDate = true;
-      rest = removeTokenOnce(rest, iso[0]);
+  // Explicit ISO datetime (YYYY-MM-DDTHH:mm[:ss][Z]) or ISO date.
+  if (!dateWall && relativeAllDay === null) {
+    const isoDt =
+      /\b(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(Z)?\b/i.exec(
+        rest,
+      );
+    if (isoDt) {
+      const candidate = `${isoDt[1]}-${isoDt[2]}-${isoDt[3]}`;
+      if (isWallDate(candidate)) {
+        if (isoDt[7]) {
+          const ms = Date.parse(
+            `${candidate}T${isoDt[4]}:${isoDt[5]}:${isoDt[6] ?? "00"}Z`,
+          );
+          if (!Number.isNaN(ms)) {
+            relativeMs = ms;
+            sawDate = true;
+            sawTime = true;
+            rest = removeMatch(rest, isoDt);
+          }
+        } else {
+          dateWall = candidate;
+          time = {
+            hour: Number.parseInt(isoDt[4] as string, 10),
+            minute: Number.parseInt(isoDt[5] as string, 10),
+            index: -1,
+            length: 0,
+          };
+          sawDate = true;
+          sawTime = true;
+          rest = removeMatch(rest, isoDt);
+        }
+      }
+    } else {
+      const iso = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(rest);
+      if (iso) {
+        const candidate = `${iso[1]}-${iso[2]}-${iso[3]}`;
+        if (isWallDate(candidate)) {
+          dateWall = candidate;
+          sawDate = true;
+          rest = removeMatch(rest, iso);
+        }
+      }
     }
   }
 
@@ -240,11 +318,10 @@ export function parseCapture(
         const todayIdx = weekdayIndexInTz(now, timezone);
         const isNext = /\bnext\s+/i.test(named[1] ?? "");
         let delta = (day.idx - todayIdx + 7) % 7;
-        if (delta === 0 && isNext) delta = 7;
         if (isNext) delta += 7;
         dateWall = addWallDays(todayWall, delta);
         sawDate = true;
-        rest = removeTokenOnce(rest, named[0]);
+        rest = removeMatch(rest, named);
       }
     }
   }
@@ -255,7 +332,7 @@ export function parseCapture(
     const lower = rest.toLowerCase();
     if (/\btonight\b/.test(lower)) {
       dateWall = todayWall;
-      time = { hour: 21, minute: 0, token: "tonight" };
+      time = { hour: 21, minute: 0, index: -1, length: 0 };
       sawDate = true;
       sawTime = true;
       rest = rest.replace(/\btonight\b/i, " ");
@@ -276,11 +353,11 @@ export function parseCapture(
 
   // Time of day (after dates so “tomorrow 9am” composes).
   if (!time) {
-    const found = findTime(rest.toLowerCase());
+    const found = findTime(rest);
     if (found) {
       time = found;
       sawTime = true;
-      rest = removeTokenOnce(rest, found.token);
+      rest = removeSpan(rest, found.index, found.length);
     }
   } else {
     // “tonight” consumed the time token already.

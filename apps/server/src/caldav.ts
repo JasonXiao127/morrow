@@ -73,6 +73,7 @@ import {
   parseEntityTagHeader,
   parseDurationMinutes,
   priorityFromIcal,
+  MAX_ICAL_SEQUENCE,
   vtodoFeed,
   type CalDavTag,
   type CalDavTask,
@@ -138,6 +139,7 @@ interface CalDavExceptionRow {
   user_id: string;
   recurrence_id: string;
   caldav_href: string;
+  ical_sequence: number;
   patch_json: string;
   status: string | null;
   completed_at: string | null;
@@ -370,7 +372,7 @@ function requireUser(
 // ---------------------------------------------------------------------------
 
 const CALDAV_TASK_COLUMNS = `t.id, t.user_id, t.list_id, t.ical_uid,
-  t.caldav_href, t.title, t.notes, t.status, t.priority, t.due_at,
+  t.caldav_href, t.ical_sequence, t.title, t.notes, t.status, t.priority, t.due_at,
   t.due_date, t.all_day, t.timezone, t.remind_at, t.reminder_time_local,
   t.remind_offset_minutes, t.dtstart_local, t.next_occurrence_at,
   t.next_occurrence_local, t.rrule, t.recurrence_until_utc, t.recurrence_until_date,
@@ -630,7 +632,8 @@ function taskForCollectionId(
 
 const EXCEPTION_SELECT = `e.id AS exception_id, e.task_id AS exception_task_id,
   e.user_id AS exception_user_id, e.recurrence_id AS exception_recurrence_id,
-  e.caldav_href AS exception_caldav_href, e.patch_json AS exception_patch_json,
+  e.caldav_href AS exception_caldav_href, e.ical_sequence AS exception_ical_sequence,
+  e.patch_json AS exception_patch_json,
   e.status AS exception_status, e.completed_at AS exception_completed_at,
   e.ical_extra_json AS exception_ical_extra_json, e.rev AS exception_rev,
   e.created_at AS exception_created_at, e.updated_at AS exception_updated_at`;
@@ -642,6 +645,7 @@ function exceptionFromRow(row: Record<string, unknown>): CalDavExceptionRow {
     user_id: String(row["exception_user_id"]),
     recurrence_id: String(row["exception_recurrence_id"]),
     caldav_href: String(row["exception_caldav_href"]),
+    ical_sequence: Number(row["exception_ical_sequence"] ?? 0),
     patch_json: String(row["exception_patch_json"] ?? "{}"),
     status:
       row["exception_status"] === null ||
@@ -704,6 +708,7 @@ function virtualExceptionTask(
     recurrence_until_date: null,
     recurrence_count: null,
     rev: Math.max(base.rev, exception.rev),
+    ical_sequence: Math.max(base.ical_sequence, exception.ical_sequence),
     created_at: exception.created_at,
     updated_at: exception.updated_at,
   };
@@ -1318,11 +1323,14 @@ function upsertTask(
     parsed.priority !== null
       ? priorityFromIcal(parsed.priority)
       : (existing?.priority ?? 0);
-  // Never move SEQUENCE/rev backwards, even if a client sends a higher value
-  // than the stored revision (e.g. after an offline edit or restore).
-  const nextRev = existing
-    ? Math.max(existing.rev + 1, parsed.sequence ?? 0)
-    : Math.max(1, parsed.sequence ?? 0);
+  // `rev` is the server revision (bumped on every write); SEQUENCE belongs to
+  // the client and only moves forward. They must not stand in for each other:
+  // an in-app edit bumps rev without a client SEQUENCE bump.
+  const nextRev = existing ? existing.rev + 1 : 1;
+  const nextSequence = Math.max(
+    existing?.ical_sequence ?? 0,
+    Math.min(parsed.sequence ?? 0, MAX_ICAL_SEQUENCE),
+  );
 
   const values = {
     id,
@@ -1333,6 +1341,7 @@ function upsertTask(
     notes: parsed.description ?? existing?.notes ?? null,
     ical_uid: uid,
     caldav_href: href,
+    ical_sequence: nextSequence,
     status,
     priority,
     due_at: dueAt,
@@ -1367,6 +1376,7 @@ function upsertTask(
     notes: values.notes,
     ical_uid: values.ical_uid,
     caldav_href: values.caldav_href,
+    ical_sequence: values.ical_sequence,
     status: values.status,
     priority: values.priority,
     due_at: values.due_at,
@@ -1710,9 +1720,11 @@ function upsertException(
       ? (parsed.completed ??
         (existing?.exception.completed_at ?? now))
       : null;
-  const nextRev = existing
-    ? Math.max(existing.exception.rev + 1, parsed.sequence ?? 0)
-    : Math.max(1, parsed.sequence ?? 0);
+  const nextRev = existing ? existing.exception.rev + 1 : 1;
+  const nextSequence = Math.max(
+    existing?.exception.ical_sequence ?? 0,
+    Math.min(parsed.sequence ?? 0, MAX_ICAL_SEQUENCE),
+  );
 
   const db = getDb();
   const write = db.transaction(() => {
@@ -1727,12 +1739,14 @@ function upsertException(
       }
       db.prepare(
         `UPDATE task_recurrence_exceptions
-            SET recurrence_id = ?, caldav_href = ?, patch_json = ?,
-                status = ?, completed_at = ?, rev = ?, updated_at = ?
+            SET recurrence_id = ?, caldav_href = ?, ical_sequence = ?,
+                patch_json = ?, status = ?, completed_at = ?, rev = ?,
+                updated_at = ?
           WHERE id = ?`,
       ).run(
         recurrenceId,
         href,
+        nextSequence,
         JSON.stringify(patch),
         status,
         completedAt,
@@ -1747,16 +1761,17 @@ function upsertException(
       const id = newId();
       db.prepare(
         `INSERT INTO task_recurrence_exceptions
-           (id, task_id, user_id, recurrence_id, caldav_href, patch_json,
-            status, completed_at, ical_extra_json, rev, created_at,
+           (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+            patch_json, status, completed_at, ical_extra_json, rev, created_at,
             updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)`,
       ).run(
         id,
         base.id,
         base.user_id,
         recurrenceId,
         href,
+        nextSequence,
         JSON.stringify(patch),
         status,
         completedAt,
@@ -2017,16 +2032,16 @@ function importOneObject(
   const uid = object.uid?.trim() || null;
   const existing = uid ? taskForImportUid(user.id, target, uid) : null;
   if (existing) {
-    if (object.sequence < existing.rev) {
+    if (object.sequence < existing.ical_sequence) {
       return {
         index: object.index,
         uid,
         status: "stale",
         taskId: existing.id,
-        detail: `SEQUENCE ${object.sequence} is older than the stored ${existing.rev}; left unchanged.`,
+        detail: `SEQUENCE ${object.sequence} is older than the stored ${existing.ical_sequence}; left unchanged.`,
       };
     }
-    if (object.sequence === existing.rev) {
+    if (object.sequence === existing.ical_sequence) {
       const same =
         importFingerprint(object) ===
         importFingerprintForTask(

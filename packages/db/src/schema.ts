@@ -143,6 +143,13 @@ export const tasks = sqliteTable(
     icalUid: text("ical_uid"),
     /** Relative resource path inside the single `morrow` collection. */
     caldavHref: text("caldav_href"),
+    /**
+     * iCalendar SEQUENCE (RFC 5545). Starts at 0 and is owned by the CalDAV
+     * client; `rev` stays the server ETag revision and must not stand in for
+     * it. The two diverged once an in-app edit bumped `rev` without a client
+     * SEQUENCE bump.
+     */
+    icalSequence: integer("ical_sequence").notNull().default(0),
     status: text("status").notNull().default("open"),
     priority: integer("priority").notNull().default(0),
     dueAt: text("due_at"),
@@ -218,6 +225,7 @@ export const tasks = sqliteTable(
     ),
     check("tasks_occurrence_seq_check", sql`${t.occurrenceSeq} >= 0`),
     check("tasks_missed_count_check", sql`${t.missedCount} >= 0`),
+    check("tasks_ical_sequence_check", sql`${t.icalSequence} >= 0`),
     check("tasks_rev_check", sql`${t.rev} >= 1`),
     check(
       "tasks_recurrence_count_check",
@@ -372,6 +380,7 @@ export const taskRecurrenceExceptions = sqliteTable(
     /** Canonical identity: YYYY-MM-DD for all-day, UTC ISO for timed. */
     recurrenceId: text("recurrence_id").notNull(),
     caldavHref: text("caldav_href").notNull(),
+    icalSequence: integer("ical_sequence").notNull().default(0),
     patchJson: text("patch_json").notNull().default("{}"),
     status: text("status"),
     completedAt: text("completed_at"),
@@ -393,7 +402,14 @@ export const taskRecurrenceExceptions = sqliteTable(
       "task_recurrence_exceptions_status_check",
       sql`${t.status} is null or ${t.status} in ('open','done','cancelled')`,
     ),
-    check("task_recurrence_exceptions_rev_check", sql`${t.rev} >= 1`),
+    check(
+      "task_recurrence_exceptions_rev_check",
+      sql`${t.rev} >= 1`,
+    ),
+    check(
+      "task_recurrence_exceptions_ical_sequence_check",
+      sql`${t.icalSequence} >= 0`,
+    ),
   ],
 );
 

@@ -1352,6 +1352,8 @@ export const authApi = {
     return apiFetch("/auth/password", {
       method: "POST",
       body: { password },
+      // A wrong password is an expected inline error, not an expired session.
+      suppressAuthEvent: true,
     });
   },
 
@@ -1362,6 +1364,7 @@ export const authApi = {
     return apiFetch("/auth/change-password", {
       method: "POST",
       body: { currentPassword, newPassword },
+      suppressAuthEvent: true,
     });
   },
 

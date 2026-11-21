@@ -44,7 +44,7 @@ import {
   snapshotTaskCaches,
   upsertTaskInCaches,
 } from "./task-cache";
-import { pushUndo, undoLast } from "./undo";
+import { pushUndo, undoById } from "./undo";
 
 /* -------------------------------------------------------------------------- */
 /* Reads                                                                      */
@@ -661,7 +661,7 @@ export function useCompleteTask() {
         return;
       }
 
-      pushUndo({
+      const undoId = pushUndo({
         label: `completion of “${completed.title}”`,
         activityId: completed.activityId,
         entityId: completed.id,
@@ -674,7 +674,7 @@ export function useCompleteTask() {
         action: {
           label: "Undo",
           onClick: () => {
-            void undoLast();
+            void undoById(undoId);
           },
         },
       });

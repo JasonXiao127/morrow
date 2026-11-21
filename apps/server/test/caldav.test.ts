@@ -488,7 +488,17 @@ describe("CalDAV conditional writes", () => {
     });
     expect(update.statusCode).toBe(204);
     const get2 = await dav("GET", `/calendars/inbox/${href}`);
-    expect(get2.body).toContain("SEQUENCE:8");
+    // A stale SEQUENCE must not bump the stored one; the server rev still
+    // advanced (new ETag), but SEQUENCE is the client's counter.
+    expect(get2.body).toContain("SEQUENCE:7");
+
+    const newer = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: vtodo("sequence@example.test", "Sequence v3", ["SEQUENCE:8"]),
+      headers: { "if-match": String(update.headers["etag"]) },
+    });
+    expect(newer.statusCode).toBe(204);
+    const get3 = await dav("GET", `/calendars/inbox/${href}`);
+    expect(get3.body).toContain("SEQUENCE:8");
   });
 
   it("enforces If-None-Match: * on create", async () => {

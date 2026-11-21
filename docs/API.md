@@ -10,7 +10,8 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - `Idempotency-Key` replays the stored result with `200` +
   `idempotent-replayed: true`. Reusing a key with a **different** payload
   returns `409 idempotency_conflict` instead of replaying stale data or
-  executing a second write.
+  executing a second write. A key longer than 128 characters is rejected with
+  `400 invalid_idempotency_key` before any write; it is never silently ignored.
 - Operation records are pruned after `OPERATION_RETENTION_DAYS = 7`, so the
   replay window is seven days. A retry after that window is a new mutation.
 - `/complete` and `/skip` hash only caller-supplied inputs, so a retry that

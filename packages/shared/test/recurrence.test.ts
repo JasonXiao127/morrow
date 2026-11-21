@@ -412,6 +412,19 @@ describe("generation options and validation", () => {
     ).toThrow(/INTERVAL/);
   });
 
+  it("bounds inline COUNT to the column limit", () => {
+    const rule = (count: string): RecurrenceInput => ({
+      rrule: `FREQ=DAILY;COUNT=${count}`,
+      dtstartLocal: "2026-11-20T09:00:00",
+      timezone: NY,
+    });
+    expect(() => assertValidRecurrence(rule("100000"))).not.toThrow();
+    expect(() => assertValidRecurrence(rule("100001"))).toThrow(/COUNT/);
+    expect(() => assertValidRecurrence(rule("999999999999999"))).toThrow(
+      /COUNT/,
+    );
+  });
+
   it("rejects recurrence parts the parser tolerates but cannot schedule", () => {
     const rule = (rrule: string): RecurrenceInput => ({
       rrule,

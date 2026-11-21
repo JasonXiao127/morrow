@@ -287,7 +287,7 @@ export function TaskRow({
                       {[
                         { label: "10 minutes", until: inMinutes(10) },
                         { label: "1 hour", until: inMinutes(60) },
-                        { label: "Tomorrow, 9:00", until: tomorrowAtNine() },
+                        { label: "Tomorrow, 9:00", until: tomorrowAtNine(new Date(), user?.timezone ?? undefined) },
                       ].map((option) => (
                         <DropdownMenu.Item
                           key={option.label}
@@ -297,7 +297,7 @@ export function TaskRow({
                         >
                           <span>{option.label}</span>
                           <span className="mono ml-3 text-12 text-faint">
-                            {snoozeLabel(option.until)}
+                            {snoozeLabel(option.until, user?.timezone ?? undefined)}
                           </span>
                         </DropdownMenu.Item>
                       ))}

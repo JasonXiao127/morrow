@@ -285,13 +285,19 @@ export async function registerAttachmentRoutes(
         // Best-effort on filesystems without POSIX modes.
       }
       const now = nowIso();
+      let inserted = false;
       try {
-        getDb()
+        // Count and insert in one statement: the pre-buffer check above is only
+        // a fast fail. Multipart buffering awaits, so two uploads can both pass
+        // that check; the conditional insert keeps the 20-file cap exact.
+        const info = getDb()
           .prepare(
             `INSERT INTO attachments
                (id, task_id, user_id, filename, mime_type, bytes, sha256,
                 storage_path, rev, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?
+              WHERE (SELECT COUNT(*) FROM attachments
+                      WHERE task_id = ? AND deleted_at IS NULL) < ?`,
           )
           .run(
             id,
@@ -303,7 +309,10 @@ export async function registerAttachmentRoutes(
             sha256,
             storagePath,
             now,
+            taskId,
+            MAX_ATTACHMENTS_PER_TASK,
           );
+        inserted = info.changes === 1;
       } catch (err) {
         try {
           fs.unlinkSync(storagePath);
@@ -311,6 +320,19 @@ export async function registerAttachmentRoutes(
           // best-effort cleanup
         }
         throw err;
+      }
+      if (!inserted) {
+        try {
+          fs.unlinkSync(storagePath);
+        } catch {
+          // best-effort cleanup
+        }
+        return badRequest(
+          req,
+          reply,
+          `A task can have at most ${MAX_ATTACHMENTS_PER_TASK} attachments.`,
+          "too_many_attachments",
+        );
       }
       const row = getAttachment(auth.user.id, id) as AttachmentRow;
       audit(

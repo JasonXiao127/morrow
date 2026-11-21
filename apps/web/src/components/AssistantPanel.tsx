@@ -382,6 +382,34 @@ export function AssistantPanel({ onClose }: { onClose?: () => void }) {
     };
   }, [conversationId, handleEvent]);
 
+  // Polling fallback: a proxy that buffers or blocks `/stream` leaves `running`
+  // true forever, which disables the composer. While a run is active, poll the
+  // transcript so the reply and the done state still arrive. The cap stops a
+  // hard 403 from turning into an endless request loop.
+  useEffect(() => {
+    if (!conversationId || !running) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    let attempts = 0;
+    const tick = async () => {
+      if (cancelled) return;
+      attempts += 1;
+      await refreshConversation();
+      if (cancelled) return;
+      if (attempts >= 36) {
+        setRunning(false);
+        setStreamError("The assistant stream is unavailable. Polling stopped.");
+        return;
+      }
+      timer = window.setTimeout(() => void tick(), 2_500);
+    };
+    timer = window.setTimeout(() => void tick(), 2_500);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [conversationId, refreshConversation, running]);
+
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;

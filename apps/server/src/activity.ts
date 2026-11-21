@@ -273,6 +273,7 @@ const UNDO_WRITABLE_COLUMNS: Record<"tasks" | "lists", ReadonlySet<string>> = {
     "notes",
     "ical_uid",
     "caldav_href",
+    "ical_sequence",
     "status",
     "priority",
     "due_at",

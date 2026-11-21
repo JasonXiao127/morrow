@@ -350,6 +350,43 @@ describe("proposal apply atomicity and undo", () => {
     database.close();
   });
 
+  it("rejects an explicitly empty selection instead of applying everything", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000331";
+    addTask(database, taskId, "Nothing selected");
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "One edit",
+      operations: [
+        {
+          kind: "update_task",
+          operationId: "a",
+          taskId,
+          baseRev: 1,
+          patch: { dueAt: "2026-11-05T10:00:00.000Z" },
+        },
+      ],
+    });
+    for (const selection of [
+      { selectedIndexes: [] as number[] },
+      { selectedOperationIds: [] as string[] },
+    ]) {
+      expect(() =>
+        applyProposal(store, proposal.id, {
+          actorId: USER_ID,
+          baseRev: proposal.baseRev ?? undefined,
+          ...selection,
+        }),
+      ).toThrow(/at least one/);
+    }
+    const row = database.sqlite
+      .prepare("SELECT due_at FROM tasks WHERE id = ?")
+      .get(taskId) as { due_at: string };
+    expect(row.due_at).toBe("2026-10-31T09:00:00.000Z");
+    database.close();
+  });
+
   it("requires the proposal base revision before applying", () => {
     const database = seed();
     const store = new TaskStore(database.sqlite);

@@ -31,8 +31,10 @@ import {
   recurrenceNeedsStart,
   rruleForValue,
   scheduleFields,
+  stripRruleBounds,
   toDateTimeLocalInZone,
   wallDateTimeFromLocal,
+  wallDateTimeInZoneToIso,
 } from "@/lib/schedule";
 import { uuidv7 } from "@/lib/utils";
 import { useOnline } from "@/lib/hooks";
@@ -158,6 +160,20 @@ export function CaptureSheet({
     setError(null);
   }, [initialDate, initialListId, initialTitle, open]);
 
+  const lastTimezoneRef = useRef(accountTimezone);
+  useEffect(() => {
+    const previous = lastTimezoneRef.current;
+    lastTimezoneRef.current = accountTimezone;
+    if (previous === accountTimezone || !open) return;
+    // The parse (and any manual wall time) was computed for the previous zone.
+    // Drop the suggestion and rebase a timed value through its instant.
+    setParsed(null);
+    if (!allDay && dateValue) {
+      const iso = wallDateTimeInZoneToIso(dateValue, previous);
+      if (iso) setDateValue(toDateTimeLocalInZone(iso, accountTimezone));
+    }
+  }, [accountTimezone, allDay, dateValue, open]);
+
   useEffect(() => {
     if (!open) return;
     // A calendar day (or another surface) can seed a date as the sheet opens.
@@ -281,6 +297,16 @@ export function CaptureSheet({
     }
     const timezone = accountTimezone;
     const useParsedSchedule = Boolean(parsed) && !manualSchedule;
+    const customRule = stripRruleBounds(customRrule);
+    if (
+      !useParsedSchedule &&
+      effectiveRecurrence === "custom" &&
+      customRule.trim() === ""
+    ) {
+      setError("Enter a custom RRULE, or choose a repeat preset.");
+      repeatRef.current?.focus();
+      return;
+    }
     const schedule = useParsedSchedule && parsed
       ? {
           dueAt: parsed.dueAt ?? null,
@@ -301,14 +327,14 @@ export function CaptureSheet({
           dateLocal: allDay ? dateValue.slice(0, 10) : "",
           allDay,
           rrule: effectiveRecurrence,
-          customRrule,
+          customRrule: customRule,
           timezone,
         });
 
     const requestedRrule =
       useParsedSchedule && parsed
         ? parsed.rrule ?? null
-        : rruleForValue(effectiveRecurrence, customRrule);
+        : rruleForValue(effectiveRecurrence, customRule);
     if (
       recurrenceNeedsStart({
         rrule: requestedRrule,
@@ -324,7 +350,7 @@ export function CaptureSheet({
     const input = {
       id: uuidv7(),
       title: savedTitle || typed,
-      listId: listId || resolveCaptureListId(parsed, lists) || null,
+      listId: listId || (manualList ? null : resolveCaptureListId(parsed, lists)) || null,
       timezone,
       remindAt: useParsedSchedule ? parsed?.remindAt ?? null : null,
       reminderTimeLocal: useParsedSchedule

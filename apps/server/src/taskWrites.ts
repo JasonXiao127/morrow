@@ -65,6 +65,7 @@ const TASK_WRITE_COLUMNS = [
   "notes",
   "ical_uid",
   "caldav_href",
+  "ical_sequence",
   "status",
   "priority",
   "due_at",
@@ -100,6 +101,26 @@ const TASK_WRITE_COLUMNS = [
 
 function rowValue(row: TaskRow, column: string): unknown {
   return (row as unknown as Record<string, unknown>)[column] ?? null;
+}
+
+/**
+ * CalDAV SEQUENCE is not in every row literal (REST create does not set it).
+ * Create defaults to 0; an update preserves the existing value when the after
+ * row omitted it, so a REST edit cannot reset a client's sequence.
+ */
+function columnValue(
+  row: TaskRow,
+  column: string,
+  fallback: TaskRow | null,
+): unknown {
+  if (column === "ical_sequence") {
+    const value = (row as { ical_sequence?: unknown }).ical_sequence;
+    if (typeof value === "number") return value;
+    const previous = (fallback as { ical_sequence?: unknown } | null)
+      ?.ical_sequence;
+    return typeof previous === "number" ? previous : 0;
+  }
+  return rowValue(row, column);
 }
 
 function cancelDeliveries(
@@ -159,7 +180,7 @@ export class TaskMutationService {
           Object.fromEntries(
             TASK_WRITE_COLUMNS.map((column) => [
               column,
-              rowValue(input.after, column),
+              columnValue(input.after, column, input.before),
             ]),
           ),
         );
@@ -173,7 +194,7 @@ export class TaskMutationService {
           Object.fromEntries(
             TASK_WRITE_COLUMNS.map((column) => [
               column,
-              rowValue(input.after, column),
+              columnValue(input.after, column, input.before),
             ]),
           ),
         );
