@@ -29,6 +29,7 @@ import {
   recurrenceLabelForValue,
   RECURRENCE_OPTIONS,
   recurrenceNeedsStart,
+  rruleEndFields,
   rruleForValue,
   scheduleFields,
   stripRruleBounds,
@@ -313,7 +314,7 @@ export function CaptureSheet({
           dueDate: parsed.dueDate ? parsed.dueDate.slice(0, 10) : null,
           allDay: Boolean(parsed.allDay || (parsed.dueDate && !parsed.dueAt)),
           timezone: parsed.timezone ?? timezone,
-          rrule: parsed.rrule ?? null,
+          rrule: stripRruleBounds(parsed.rrule) || null,
           dtstartLocal:
             parsed.dtstartLocal ??
             (parsed.dueAt
@@ -347,6 +348,17 @@ export function CaptureSheet({
       return;
     }
 
+    // A custom RRULE may carry inline COUNT/UNTIL. The rule itself is stored
+    // without those tokens, so carry them into the dedicated columns or the
+    // series would be saved unbounded.
+    const bounds = rruleEndFields(
+      useParsedSchedule
+        ? parsed?.rrule ?? null
+        : effectiveRecurrence === "custom"
+          ? customRrule
+          : null,
+    );
+
     const input = {
       id: uuidv7(),
       title: savedTitle || typed,
@@ -364,6 +376,14 @@ export function CaptureSheet({
       // the sentence has no priority instead of sending null.
       priority: parsed?.priority ?? undefined,
       ...schedule,
+      ...(schedule.rrule
+        ? {
+            recurrenceCount:
+              bounds.mode === "count" ? Number(bounds.count) : null,
+            recurrenceUntilDate:
+              bounds.mode === "date" ? bounds.untilDate : null,
+          }
+        : {}),
     };
 
     setError(null);

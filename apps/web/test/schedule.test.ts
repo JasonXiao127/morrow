@@ -11,6 +11,7 @@ import {
   recurrenceLabelForValue,
   recurrenceNeedsStart,
   recurrenceValue,
+  rruleEndFields,
   rruleForValue,
   rruleUntilDate,
   scheduleFields,
@@ -63,6 +64,34 @@ describe("recurrence values and labels", () => {
     });
     expect(stripRruleBounds(until)).toBe("RRULE:FREQ=DAILY");
     expect(rruleUntilDate("20261231T000000Z")).toBe("2026-12-31");
+  });
+
+  it("turns inline COUNT/UNTIL into Ends fields before the bounds are stripped", () => {
+    // Regression: a bounded custom rule saved through the editor or capture
+    // sheet used to lose its COUNT/UNTIL because only the stripped string was
+    // persisted. The bounds must travel in the dedicated columns.
+    expect(rruleEndFields("RRULE:FREQ=DAILY;COUNT=3")).toEqual({
+      mode: "count",
+      untilDate: "",
+      count: "3",
+    });
+    expect(
+      rruleEndFields("RRULE:FREQ=WEEKLY;UNTIL=20270630T235959Z;BYDAY=MO"),
+    ).toEqual({
+      mode: "date",
+      untilDate: "2027-06-30",
+      count: "10",
+    });
+    expect(rruleEndFields("RRULE:FREQ=DAILY")).toEqual({
+      mode: "none",
+      untilDate: "",
+      count: "10",
+    });
+    expect(rruleEndFields(null)).toEqual({
+      mode: "none",
+      untilDate: "",
+      count: "10",
+    });
   });
 
   it("returns labels and RRULE payloads for picker values", () => {

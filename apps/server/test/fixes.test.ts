@@ -293,6 +293,56 @@ describe("CalDAV sequence independence", () => {
   });
 });
 
+describe("recurrence re-anchoring", () => {
+  it("retires stale completion keys when a schedule edit restarts a series", async () => {
+    const id = newId();
+    const startIso = "2027-10-01T09:00:00.000Z";
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Re-anchor after skip",
+        dueAt: startIso,
+        dtstartLocal: "2027-10-01T09:00:00",
+        timezone: "UTC",
+        rrule: "RRULE:FREQ=DAILY",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    type TaskJson = { rev: number; next_occurrence_at: string | null };
+    const first = created.json() as TaskJson;
+    expect(first.next_occurrence_at).toBe(startIso);
+
+    const skip1 = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: { occurrenceKey: first.next_occurrence_at },
+      headers: { "if-match": `"rev-${first.rev}"` },
+    });
+    expect(skip1.statusCode).toBe(200);
+    const advanced = skip1.json() as TaskJson;
+    expect(advanced.next_occurrence_at).not.toBe(startIso);
+
+    // Move the series back onto the date that was just skipped. Before the fix
+    // the old completion row made the next Skip replay forever.
+    const reanchor = await api("PATCH", `/api/tasks/${id}`, {
+      payload: {
+        dueAt: startIso,
+        dtstartLocal: "2027-10-01T09:00:00",
+      },
+      headers: { "if-match": `"rev-${advanced.rev}"` },
+    });
+    expect(reanchor.statusCode).toBe(200);
+    const restarted = reanchor.json() as TaskJson;
+    expect(restarted.next_occurrence_at).toBe(startIso);
+
+    const skip2 = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: { occurrenceKey: restarted.next_occurrence_at },
+      headers: { "if-match": `"rev-${restarted.rev}"` },
+    });
+    expect(skip2.statusCode).toBe(200);
+    expect(skip2.headers["idempotent-replayed"]).not.toBe("true");
+    expect((skip2.json() as TaskJson).next_occurrence_at).not.toBe(startIso);
+  });
+});
+
 describe("terminal task guards", () => {
   it("refuses to complete a cancelled task", async () => {
     const id = newId();

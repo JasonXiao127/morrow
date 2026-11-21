@@ -367,7 +367,9 @@ export function CommandPalette({
               icon={<Undo2 className="h-4 w-4" />}
               value="undo last action"
               disabled={!undo.canUndo}
-              keywords={undo.label ?? undefined}
+              // Do not index the undo label: it contains the target task's
+              // title, so a title search would surface this destructive action
+              // above the task result and Enter would delete the task.
               onSelect={() => go(() => void undo.undo())}
             >
               Undo {undo.label ? `“${undo.label}”` : "last action"}

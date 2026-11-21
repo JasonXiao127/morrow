@@ -45,6 +45,7 @@ import {
   RECURRENCE_OPTIONS,
   recurrenceValue,
   reminderSelectValue,
+  rruleEndFields,
   rruleForValue,
   scheduleFields,
   scheduleForTask,
@@ -293,20 +294,30 @@ export function TaskDetail({
     ).slice(0, 5);
     const basePriority = baseTask.priority ?? 0;
     const baseRepeatEnd = base.repeatEndMode ?? "none";
+    // Inline COUNT/UNTIL typed into a custom RRULE are authoritative. Move
+    // them into the Ends columns before saving; otherwise stripRruleBounds()
+    // discards them and a bounded series silently becomes unbounded.
+    const typedEnd =
+      recurrenceValueState === "custom" && customRrule.trim()
+        ? rruleEndFields(customRrule)
+        : null;
+    const effectiveEndMode = typedEnd?.mode ?? repeatEndMode;
+    const effectiveUntilDate = typedEnd ? typedEnd.untilDate : repeatUntilDate;
+    const effectiveRepeatCount = typedEnd ? typedEnd.count : repeatCount;
     const repeatEndChanged =
-      repeatEndMode !== baseRepeatEnd ||
-      (repeatEndMode === "date" &&
-        repeatUntilDate !== (base.repeatUntilDate ?? "")) ||
-      (repeatEndMode === "count" &&
-        repeatCount !== (base.repeatCount ?? "10"));
-    if (repeatEndMode === "date" && !repeatUntilDate) {
+      effectiveEndMode !== baseRepeatEnd ||
+      (effectiveEndMode === "date" &&
+        effectiveUntilDate !== (base.repeatUntilDate ?? "")) ||
+      (effectiveEndMode === "count" &&
+        effectiveRepeatCount !== (base.repeatCount ?? "10"));
+    if (effectiveEndMode === "date" && !effectiveUntilDate) {
       setFormError("Pick an end date, or choose “Never”.");
       return;
     }
     if (
-      repeatEndMode === "count" &&
-      (!Number.isSafeInteger(Number.parseInt(repeatCount, 10)) ||
-        Number.parseInt(repeatCount, 10) < 1)
+      effectiveEndMode === "count" &&
+      (!Number.isSafeInteger(Number.parseInt(effectiveRepeatCount, 10)) ||
+        Number.parseInt(effectiveRepeatCount, 10) < 1)
     ) {
       setFormError("Repeat count must be a whole number of at least 1.");
       return;
@@ -359,14 +370,14 @@ export function TaskDetail({
         patch.recurrenceUntilDate = null;
         patch.recurrenceUntilUtc = null;
         patch.recurrenceCount = null;
-      } else if (repeatEndMode === "date") {
-        patch.recurrenceUntilDate = repeatUntilDate;
+      } else if (effectiveEndMode === "date") {
+        patch.recurrenceUntilDate = effectiveUntilDate;
         patch.recurrenceUntilUtc = null;
         patch.recurrenceCount = null;
-      } else if (repeatEndMode === "count") {
+      } else if (effectiveEndMode === "count") {
         patch.recurrenceUntilDate = null;
         patch.recurrenceUntilUtc = null;
-        patch.recurrenceCount = Number.parseInt(repeatCount, 10);
+        patch.recurrenceCount = Number.parseInt(effectiveRepeatCount, 10);
       } else {
         patch.recurrenceUntilDate = null;
         patch.recurrenceUntilUtc = null;

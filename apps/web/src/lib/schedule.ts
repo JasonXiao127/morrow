@@ -69,6 +69,27 @@ export function rruleUntilDate(until: string | null | undefined): string {
   return match ? `${match[1]}-${match[2]}-${match[3]}` : "";
 }
 
+/**
+ * Inline COUNT/UNTIL from a typed RRULE expressed as the editor's Ends fields.
+ * When a custom rule is saved its inline bounds are stripped from the string,
+ * so they must be carried into the dedicated columns or the series is saved
+ * unbounded. A rule with no inline bounds reports `mode: "none"`.
+ */
+export function rruleEndFields(rrule: string | null | undefined): {
+  mode: "none" | "date" | "count";
+  untilDate: string;
+  count: string;
+} {
+  const bounds = extractRruleBounds(rrule);
+  if (bounds.count != null) {
+    return { mode: "count", untilDate: "", count: String(bounds.count) };
+  }
+  if (bounds.until != null) {
+    return { mode: "date", untilDate: rruleUntilDate(bounds.until), count: "10" };
+  }
+  return { mode: "none", untilDate: "", count: "10" };
+}
+
 export function recurrenceLabelForValue(value: string, rrule?: string | null): string {
   if (value === "custom") return rrule ? "Custom repeat" : "Repeat";
   return RECURRENCE_OPTIONS.find((option) => option.id === value)?.label ?? "Doesn’t repeat";

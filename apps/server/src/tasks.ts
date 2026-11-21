@@ -177,6 +177,25 @@ function getCompletion(taskId: string, occurrenceKey: string): CompletionRow | n
   return row ?? null;
 }
 
+/**
+ * Re-anchoring a series restarts it at a new DTSTART. Completion keys are
+ * date-based, so a previously skipped/completed date can be revisited; the old
+ * row would otherwise make Skip/Mark done replay forever and never advance.
+ * Soft-delete (rather than hard-delete) so the history is still auditable.
+ */
+function retireCompletionsFrom(
+  taskId: string,
+  occurrenceKey: string,
+  now: string,
+): void {
+  getDb()
+    .prepare(
+      `UPDATE task_completions SET deleted_at = ?
+        WHERE task_id = ? AND deleted_at IS NULL AND occurrence_key >= ?`,
+    )
+    .run(now, taskId, occurrenceKey);
+}
+
 function liveList(userId: string, listId: string): boolean {
   return canAccessList(userId, listId);
 }
@@ -1051,6 +1070,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     let finalSeq: number =
       patch.occurrenceSeq ?? existing.occurrence_seq;
     let rescheduled = false;
+    let seriesReanchored = false;
     if (scheduleTouched) {
       const derivedPatch = deriveReminder({
         dueAt: merged.due_at,
@@ -1154,6 +1174,11 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         finalNextAt = derivedPatch.nextOccurrenceAt;
         finalNextLocal = derivedPatch.nextOccurrenceLocal;
         finalSeq = derivedPatch.occurrenceSeq;
+        // A schedule-defining edit restarted the series at a new occurrence.
+        // Its completion keys from this anchor onward are stale (see
+        // retireCompletionsFrom) even if the new anchor is a date we already
+        // skipped in the previous pass through the series.
+        seriesReanchored = true;
       } else if (!hasExplicitNext && !merged.rrule) {
         // One-off reschedule without a rule: clear stale recurrence state.
         // The derived remind_at above already reflects the new due instant.
@@ -1277,19 +1302,25 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
             }
           : null,
       opId: key,
-      txWork:
-        opId && payloadHash
-          ? () => {
-              storeOperationTx({
-                opId,
-                kind: "task-patch",
-                entityId: id,
-                baseRev: existing.rev,
-                payloadHash,
-                result: after,
-              });
-            }
-          : undefined,
+      txWork: () => {
+        if (seriesReanchored && (finalNextAt || finalNextLocal)) {
+          retireCompletionsFrom(
+            id,
+            defaultOccurrenceKey(after, userTz),
+            now,
+          );
+        }
+        if (opId && payloadHash) {
+          storeOperationTx({
+            opId,
+            kind: "task-patch",
+            entityId: id,
+            baseRev: existing.rev,
+            payloadHash,
+            result: after,
+          });
+        }
+      },
     });
     if (written.event) publishAfterCommit(written.event);
     return reply
