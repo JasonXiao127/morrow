@@ -13,6 +13,7 @@ import {
   recurrenceValue,
   rruleEndFields,
   rruleForValue,
+  savedEndFields,
   rruleUntilDate,
   scheduleFields,
   scheduleForTask,
@@ -90,6 +91,25 @@ describe("recurrence values and labels", () => {
     expect(rruleEndFields(null)).toEqual({
       mode: "none",
       untilDate: "",
+      count: "10",
+    });
+  });
+
+  it("keeps a stored COUNT when a CalDAV rule has no inline bound", () => {
+    // Regression: CalDAV normalizes RRULE:FREQ=DAILY;COUNT=5 to `FREQ=DAILY`
+    // and keeps the 5 in recurrence_count. An unrelated edit must not clear it.
+    const stored = { mode: "count" as const, untilDate: "", count: "5" };
+    expect(savedEndFields("custom", "FREQ=DAILY", stored)).toEqual(stored);
+    expect(savedEndFields("custom", "RRULE:FREQ=DAILY", stored)).toEqual(stored);
+    // An explicitly typed inline bound still wins.
+    expect(savedEndFields("custom", "RRULE:FREQ=DAILY;COUNT=3", stored)).toEqual({
+      mode: "count",
+      untilDate: "",
+      count: "3",
+    });
+    expect(savedEndFields("custom", "RRULE:FREQ=DAILY;UNTIL=20270630T235959Z", stored)).toEqual({
+      mode: "date",
+      untilDate: "2027-06-30",
       count: "10",
     });
   });

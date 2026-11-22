@@ -45,8 +45,8 @@ import {
   RECURRENCE_OPTIONS,
   recurrenceValue,
   reminderSelectValue,
-  rruleEndFields,
   rruleForValue,
+  savedEndFields,
   scheduleFields,
   scheduleForTask,
   snoozeLabel,
@@ -297,13 +297,14 @@ export function TaskDetail({
     // Inline COUNT/UNTIL typed into a custom RRULE are authoritative. Move
     // them into the Ends columns before saving; otherwise stripRruleBounds()
     // discards them and a bounded series silently becomes unbounded.
-    const typedEnd =
-      recurrenceValueState === "custom" && customRrule.trim()
-        ? rruleEndFields(customRrule)
-        : null;
-    const effectiveEndMode = typedEnd?.mode ?? repeatEndMode;
-    const effectiveUntilDate = typedEnd ? typedEnd.untilDate : repeatUntilDate;
-    const effectiveRepeatCount = typedEnd ? typedEnd.count : repeatCount;
+    const endFields = savedEndFields(recurrenceValueState, customRrule, {
+      mode: repeatEndMode,
+      untilDate: repeatUntilDate,
+      count: repeatCount,
+    });
+    const effectiveEndMode = endFields.mode;
+    const effectiveUntilDate = endFields.untilDate;
+    const effectiveRepeatCount = endFields.count;
     const repeatEndChanged =
       effectiveEndMode !== baseRepeatEnd ||
       (effectiveEndMode === "date" &&

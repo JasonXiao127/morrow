@@ -90,6 +90,24 @@ export function rruleEndFields(rrule: string | null | undefined): {
   return { mode: "none", untilDate: "", count: "10" };
 }
 
+/**
+ * Ends fields to persist from the editor. Inline COUNT/UNTIL typed into a
+ * custom rule win, but a rule without inline bounds must NOT reset an existing
+ * bound (e.g. a CalDAV-imported `FREQ=DAILY` whose COUNT lives in the dedicated
+ * column). In that case the editor's current Ends controls are authoritative.
+ */
+export function savedEndFields(
+  recurrence: string,
+  customRrule: string,
+  fallback: { mode: "none" | "date" | "count"; untilDate: string; count: string },
+): { mode: "none" | "date" | "count"; untilDate: string; count: string } {
+  if (recurrence === "custom" && customRrule.trim()) {
+    const inline = rruleEndFields(customRrule);
+    if (inline.mode !== "none") return inline;
+  }
+  return fallback;
+}
+
 export function recurrenceLabelForValue(value: string, rrule?: string | null): string {
   if (value === "custom") return rrule ? "Custom repeat" : "Repeat";
   return RECURRENCE_OPTIONS.find((option) => option.id === value)?.label ?? "Doesn’t repeat";
