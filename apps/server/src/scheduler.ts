@@ -861,6 +861,11 @@ function selectDueTasks(
  *   `substr(...)`) so the partial index is usable.
  * `NULL` sort keys go last: SQLite orders NULL first by default, which would
  * otherwise let fired all-day reminders starve genuinely due timed tasks.
+ * Armed sources (snooze/recurrence/remind_at) also sort ahead of the legacy
+ * `due_at`/`due_date` fallback so 500 permanently-due fallback rows cannot
+ * occupy the LIMIT and starve a newly armed reminder. Fallbacks stay
+ * selectable across recipient timezones: an all-day reminder may need a
+ * second tick for a member whose local 09:00 has not arrived yet.
  */
 export function schedulerDueTasksQuery(
   nowIso: string,
@@ -905,7 +910,15 @@ export function schedulerDueTasksQuery(
               AND next_occurrence_local IS NOT NULL
               AND next_occurrence_local < ?
          )
-       ORDER BY (COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) IS NULL) ASC,
+       ORDER BY CASE
+                  WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ? THEN 0
+                  WHEN t.next_occurrence_at IS NOT NULL AND t.next_occurrence_at <= ? THEN 1
+                  WHEN t.remind_at IS NOT NULL AND t.remind_at <= ? THEN 2
+                  WHEN t.all_day = 1 AND t.due_date IS NOT NULL THEN 3
+                  WHEN t.due_at IS NOT NULL THEN 4
+                  ELSE 5
+                END ASC,
+                (COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) IS NULL) ASC,
                 COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) ASC
        LIMIT ?`;
   return {
@@ -918,6 +931,9 @@ export function schedulerDueTasksQuery(
       nowIso,
       allDayHorizon,
       legacyHorizonExclusive,
+      nowIso,
+      nowIso,
+      nowIso,
       limit,
     ],
   };

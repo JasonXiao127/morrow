@@ -336,7 +336,9 @@ mutation or app start retries, and `GET /api/providers` reports
 
 - `GET/POST /api/capture/tokens`, `DELETE /api/capture/tokens/:id`.
   POST accepts `{ id?, name, kind?: "capture" | "caldav" }`; omitted `kind`
-  defaults to `capture`.
+  defaults to `capture`. Creating a `caldav` token requires a fresh
+  step-up; new tokens expire after 365 days (existing tokens stay valid until
+  rotated or revoked).
 - `POST /api/capture/quick` with `Authorization: Bearer <capture-kind token>`
   and `{ text, timezone? }`. Send `Idempotency-Key` to make retries return the
   existing task (`200`, `idempotent-replayed: true`) instead of creating a

@@ -73,6 +73,14 @@
 		-Server
 	}
 
+	# Readiness is an operator probe, not a public status endpoint. The
+	# container healthcheck and deploy/upgrade.sh call the app directly.
+	# A specific handle must precede the catch-all handle below: Caddy runs
+	# handle blocks in source order before the later respond directive.
+	handle /readyz {
+		respond 404
+	}
+
 	# SSE / streaming endpoints: no encode, immediate flush.
 	@sse {
 		path /api/events /api/assistant/conversations/*/stream

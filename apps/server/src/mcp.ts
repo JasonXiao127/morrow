@@ -217,12 +217,17 @@ export function authenticateMcpToken(
   if (Date.now() - last > 60_000) {
     lastUsedWrite.set(match.id, Date.now());
     try {
-      const next = tokens.map((record) =>
-        record.id === match?.id
-          ? { ...record, lastUsedAt: new Date().toISOString() }
-          : record,
-      );
-      writeTokens(db, next);
+      // Re-read under the write lock: writing the pre-auth array back would
+      // resurrect a token revoked by a concurrent password reset.
+      db.transaction(() => {
+        const fresh = readTokens(db);
+        const next = fresh.map((record) =>
+          record.id === match?.id
+            ? { ...record, lastUsedAt: new Date().toISOString() }
+            : record,
+        );
+        writeTokens(db, next);
+      }).immediate();
     } catch {
       // last_used is operational metadata; never fail auth for it.
     }
@@ -259,6 +264,28 @@ export function rotateMcpToken(
   revoked.push(record);
   writeTokens(db, revoked);
   return { token, record };
+}
+
+/** Revoke every live bearer, e.g. after a password change or reset. */
+export function revokeAllMcpTokens(db: BetterDb = getDb()): number {
+  const revoke = (): number => {
+    const tokens = readTokens(db);
+    const now = new Date().toISOString();
+    let revoked = 0;
+    const next = tokens.map((record) => {
+      if (record.revokedAt) return record;
+      revoked += 1;
+      return { ...record, revokedAt: now };
+    });
+    if (revoked > 0) writeTokens(db, next);
+    return revoked;
+  };
+  // The MCP CLI is a separate process. A plain deferred transaction lets it
+  // read an old token array behind a concurrent password reset and then write
+  // it back after the reset, un-revoking credentials. An immediate transaction
+  // takes the write lock before reading so the array is always fresh.
+  if (db.inTransaction) return revoke();
+  return db.transaction(revoke).immediate();
 }
 
 export function revokeMcpToken(db: BetterDb, id: string): boolean {

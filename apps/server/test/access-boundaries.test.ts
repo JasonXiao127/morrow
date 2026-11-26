@@ -336,6 +336,13 @@ describe("MKCALENDAR collection-name opacity", () => {
     expect(list.statusCode).toBe(201);
     const ownerListId = (list.json() as { id: string }).id;
 
+    const stepUp = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      headers: { cookie: memberCookie },
+      payload: { password: MEMBER_PASSWORD },
+    });
+    expect(stepUp.statusCode).toBe(200);
     const tokenRes = await api("POST", "/api/capture/tokens", {
       payload: { name: "member dav", kind: "caldav" },
       cookie: memberCookie,
@@ -377,6 +384,13 @@ describe("post-revocation creator access", () => {
     });
     expect(created.statusCode).toBe(201);
 
+    const stepUp = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      headers: { cookie: memberCookie },
+      payload: { password: MEMBER_PASSWORD },
+    });
+    expect(stepUp.statusCode).toBe(200);
     const tokenRes = await api("POST", "/api/capture/tokens", {
       payload: { name: "member caldav", kind: "caldav" },
       cookie: memberCookie,

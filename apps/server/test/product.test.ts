@@ -331,6 +331,10 @@ describe("capture tokens and email ingestion", () => {
   });
 
   it("creates a separate CalDAV-scoped token", async () => {
+    const stepUp = await api("POST", "/api/auth/password", {
+      payload: { password: PASSWORD },
+    });
+    expect(stepUp.statusCode).toBe(200);
     const created = await api("POST", "/api/capture/tokens", {
       payload: { name: "Calendar", kind: "caldav" },
     });

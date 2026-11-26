@@ -1101,6 +1101,81 @@ describe("step-up gates", () => {
     expect(allowed.statusCode).toBe(200);
   });
 
+  it("requires step-up for CalDAV token creation (persistent credential)", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+
+    const denied = await app.inject({
+      method: "POST",
+      url: "/api/capture/tokens",
+      headers: { cookie },
+      payload: { name: "Calendar", kind: "caldav" },
+    });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().code).toBe("step_up_required");
+
+    // Capture tokens stay usable without a step-up: they cannot read data.
+    const capture = await app.inject({
+      method: "POST",
+      url: "/api/capture/tokens",
+      headers: { cookie },
+      payload: { name: "Shortcuts", kind: "capture" },
+    });
+    expect(capture.statusCode).toBe(201);
+
+    await stepUp(app, cookie);
+    const allowed = await app.inject({
+      method: "POST",
+      url: "/api/capture/tokens",
+      headers: { cookie },
+      payload: { name: "Calendar", kind: "caldav" },
+    });
+    expect(allowed.statusCode).toBe(201);
+    expect(allowed.json().expiresAt).toMatch(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    );
+
+    const rawToken = String(allowed.json().token ?? "");
+    const { getDb } = await import("@morrow/db");
+    getDb()
+      .prepare("UPDATE capture_tokens SET expires_at = ? WHERE kind = 'caldav'")
+      .run("2000-01-01T00:00:00.000Z");
+    const expired = await app.inject({
+      method: "GET",
+      url: "/caldav/",
+      headers: {
+        authorization: `Basic ${Buffer.from(`owner:${rawToken}`).toString("base64")}`,
+      },
+    });
+    expect(expired.statusCode).toBe(401);
+  });
+
+  it("revokes MCP bearers when the owner changes password", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const { getDb } = await import("@morrow/db");
+    const { mcpStatus, rotateMcpToken } = await import("../src/mcp.js");
+
+    rotateMcpToken(getDb(), "security-test");
+    expect(
+      mcpStatus(getDb()).tokens.some((token) => token.revokedAt === null),
+    ).toBe(true);
+
+    const changed = await app.inject({
+      method: "POST",
+      url: "/api/auth/change-password",
+      headers: { cookie },
+      payload: {
+        currentPassword: PASSWORD,
+        newPassword: "replacement-password-02",
+      },
+    });
+    expect(changed.statusCode).toBe(200);
+    expect(
+      mcpStatus(getDb()).tokens.every((token) => token.revokedAt !== null),
+    ).toBe(true);
+  });
+
   it("requires step-up for backup export/download/run (bulk data)", async () => {
     const { app } = await freshApp();
     const cookie = await setupAndLogin(app);

@@ -228,6 +228,14 @@ describe("restore drill: export -> wipe -> import round-trip", () => {
           .prepare("SELECT value FROM settings WHERE key = 'login_reset_required'")
           .get() as { value: string } | undefined;
         expect(resetFlag?.value).toBe("true");
+        // The fresh restore explains the backup owner through the Inbox list;
+        // the stubbed user must carry the owner role, not just the name.
+        const restoredOwner = temp.sqlite
+          .prepare(
+            "SELECT id FROM users WHERE role = 'owner' AND deleted_at IS NULL",
+          )
+          .get() as { id: string } | undefined;
+        expect(restoredOwner?.id).toBe(USER_ID);
       } finally {
         temp.close();
       }

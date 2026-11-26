@@ -61,6 +61,24 @@ describe("classifyHost", () => {
     expect(classifyHost("100.127.255.254")).toBe("private");
     expect(classifyHost("opencode")).toBe("private");
     expect(classifyHost("app")).toBe("private");
+    expect(classifyHost("printer.lan")).toBe("private");
+    expect(classifyHost("router.home.arpa")).toBe("private");
+  });
+
+  it("blocks IPv4 transition and documentation ranges", () => {
+    for (const host of [
+      "64:ff9b::7f00:1",
+      "2002:7f00:1::1",
+      "2001:0:4136:e378::1",
+      "2001::4136:e378:0:1",
+      "2001:db8::1",
+    ]) {
+      expect(classifyHost(host)).toBe("reserved");
+    }
+    expect(classifyHost("192.0.2.10")).toBe("reserved");
+    expect(classifyHost("198.18.0.1")).toBe("reserved");
+    expect(classifyHost("198.51.100.10")).toBe("reserved");
+    expect(classifyHost("203.0.113.10")).toBe("reserved");
   });
 
   it("leaves a public FQDN public", () => {

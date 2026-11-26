@@ -22,10 +22,11 @@ sg docker -c 'docker compose up -d --build'
 ```
 
 `init-env.sh` is idempotent: it fills only empty values, generates
-`SESSION_SECRET`, `SETUP_TOKEN`, `OPENCODE_PASSWORD`, and
-`REMINDERS_MCP_TOKEN`, then `chmod 600 .env`. It never prints or overwrites a
-secret that is already set. `SETUP_TOKEN` is only used when
-`SETUP_MODE=token`; open first-run (the default) ignores it.
+`SESSION_SECRET`, `SETUP_TOKEN`, `READYZ_TOKEN`, `OPENCODE_PASSWORD`,
+`REMINDERS_MCP_TOKEN`, and local P-256 VAPID keys, then `chmod 600 .env`. It
+never prints or overwrites a secret that is already set. `SETUP_TOKEN` is used
+when `SETUP_MODE=token` (the `.env.example` default); `SETUP_MODE=open` is an
+explicit LAN opt-in.
 
 Set the public address **before** first start if you have a domain. `APP_URL`
 is the canonical origin (`scheme://host[:port]`, no trailing slash) used for
@@ -54,7 +55,8 @@ Check the stack:
 sg docker -c 'docker compose ps'
 ./deploy/healthcheck.sh https://morrow.example.com
 curl -fsS https://morrow.example.com/healthz
-curl -fsS -H "X-Readyz-Token: $READYZ_TOKEN" https://morrow.example.com/readyz
+# Caddy blocks /readyz publicly; probe the app directly from the host.
+curl -fsS -H "X-Readyz-Token: $READYZ_TOKEN" http://127.0.0.1:3300/readyz
 ```
 
 `/healthz` is liveness (no auth, no DB). `/readyz` reports DB, scheduler, and
@@ -80,12 +82,13 @@ unset when no proxy is in front and you do not need forwarded client IPs.
 
 1. Open `APP_URL`. With no users, `/` and `/login` redirect to `/setup`
    automatically (the server logs a first-run line at boot).
-2. Default `SETUP_MODE=open`: the first visitor creates the owner account
-   (password ≥12 characters + timezone). There is no token. This is intended
-   for a trusted LAN or Tailscale; finish setup before exposing the port. If
-   `APP_URL` is public, the server logs a warning at boot.
-3. Internet-facing host? Set `SETUP_MODE=token` before exposing it. Setup then
-   requires `SETUP_TOKEN` (print it with
+2. `.env.example` ships `SETUP_MODE=token`: the first visitor must supply the
+   generated `SETUP_TOKEN` before creating the owner account (password ≥12
+   characters + timezone). This is the safe default for an internet-facing
+   host. For a trusted LAN or Tailscale, set `SETUP_MODE=open` explicitly and
+   finish setup before exposing the port. If `APP_URL` is public with open
+   mode, the server logs a warning at boot.
+3. Token mode uses `SETUP_TOKEN` (print it with
    `grep '^SETUP_TOKEN=' .env | cut -d= -f2-`, or read
    `SECRETS_DIR/setup_token`), and `/setup?token=…` prefills it.
 4. Submit once. The first-user insert is atomic; every later setup attempt is
@@ -94,11 +97,11 @@ unset when no proxy is in front and you do not need forwarded client IPs.
    the `.env` copy is inert. Blank it after setup if you like:
    `sed -i 's/^SETUP_TOKEN=.*/SETUP_TOKEN=/' .env`.
 6. Log in, create a task, then install the PWA and enable notifications
-   (`docs/PWA.md`). If push is wanted, generate VAPID keys first
-   (`npx web-push generate-vapid-keys`) and set `VAPID_PUBLIC_KEY`,
-   `VAPID_PRIVATE_KEY`, and a real `VAPID_SUBJECT`
-   (`mailto:you@example.com` or `https://…`); Apple rejects `localhost`.
-   Restart the app after changing VAPID keys.
+   (`docs/PWA.md`). `init-env.sh` generates VAPID P-256 keys locally with
+   Node's `crypto` module; to replace them, generate a P-256 key pair
+   yourself and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and a real
+   `VAPID_SUBJECT` (`mailto:you@example.com` or `https://…`). Apple rejects
+   `localhost`. Restart the app after changing VAPID keys.
 
 Lost the password after setup? The setup token cannot recover it. Use the CLI
 on the app container. It resets the named account (default: the workspace

@@ -24,6 +24,12 @@ import {
   setMcpEnabled,
 } from "./mcp.js";
 
+// Assistant streams are long-lived and owner-only. Cap them so a single
+// browser (or a reconnect loop) cannot exhaust sockets; /api/events has its
+// own cap in sse.ts.
+const MAX_ASSISTANT_SSE = 100;
+let assistantSseConnections = 0;
+
 const conversationCreateSchema = z.object({
   title: z.string().trim().max(100).optional(),
 });
@@ -50,7 +56,9 @@ const applySchema = z.object({
     .string()
     .regex(/^[0-9a-f]{64}$/i)
     .optional(),
-  baseRev: z.number().int().positive().optional(),
+  // A fresh workspace has currentMaxRev() === 0; rejecting 0 makes every
+  // proposal unapplicable until some other entity bumps the revision.
+  baseRev: z.number().int().min(0).optional(),
 });
 
 const undoBatchSchema = z.object({
@@ -282,70 +290,28 @@ export async function registerAssistantRoutes(
     const status = await service.status();
     const lastEventId = parseLastEventId(req);
 
+    // Re-check after the awaits above: two requests that both passed an early
+    // check could otherwise exceed the cap. Check and increment with no await
+    // between them.
+    if (assistantSseConnections >= MAX_ASSISTANT_SSE) {
+      return sendProblem(req, reply, 503, "Service Unavailable", {
+        detail: "Too many assistant streams are open. Retry shortly.",
+        code: "assistant_stream_limit",
+      });
+    }
+    assistantSseConnections += 1;
     reply.hijack();
     const res = reply.raw;
-    res.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache, no-transform",
-      connection: "keep-alive",
-      "x-accel-buffering": "no",
-    });
-    try {
-      (res as unknown as { flushHeaders?: () => void }).flushHeaders?.();
-    } catch {
-      // ignore
-    }
-    res.write("retry: 3000\n\n");
-
     let closed = false;
-    let ready = false;
-    const buffered: Array<import("./assistant.js").StreamEvent> = [];
-    const writeEvent = (event: import("./assistant.js").StreamEvent): void => {
-      if (closed) return;
-      sseWrite(res, event.id, event.type, event.data);
-    };
-    const unsubscribe = service.bus.addListener(id, (event) => {
-      if (!ready) buffered.push(event);
-      else writeEvent(event);
-    });
-    // The snapshot is the authoritative transcript/proposal state. Replay only
-    // events that happened after it, so a reconnect never paints stale deltas
-    // back over completed messages.
-    const snapshotCursor = service.bus.currentId();
-    const messages = service.listMessages(id);
-    const proposals = service.listProposals({ conversationId: id, limit: 20 });
-    sseWrite(res, 0, "assistant.snapshot", {
-      conversation,
-      messages,
-      proposals,
-      running: service.isRunning(id),
-      status,
-      // A reconnecting client must be able to rebuild the error banner: the
-      // conversation carries it, but the panel reads the snapshot directly.
-      lastError: conversation.lastError,
-      cursor: snapshotCursor,
-    });
-    const replayAfter = Math.max(lastEventId ?? 0, snapshotCursor);
-    for (const event of service.bus.replay(id, replayAfter)) writeEvent(event);
-    ready = true;
-    for (const event of buffered.splice(0)) {
-      if (event.id > snapshotCursor) writeEvent(event);
-    }
-
-    const heartbeat = setInterval(() => {
-      if (closed) return;
-      try {
-        res.write(`: heartbeat ${nowIso()}\n\n`);
-      } catch {
-        // close handler cleans up
-      }
-    }, 20_000);
-    heartbeat.unref?.();
-
-    const cleanup = (): void => {
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let unsubscribe = (): void => {};
+    // Release is installed before the body is written so an early disconnect
+    // or a snapshot error cannot leak the connection slot or the listener.
+    const release = (): void => {
       if (closed) return;
       closed = true;
-      clearInterval(heartbeat);
+      assistantSseConnections = Math.max(0, assistantSseConnections - 1);
+      if (heartbeat) clearInterval(heartbeat);
       unsubscribe();
       try {
         res.end();
@@ -353,8 +319,73 @@ export async function registerAssistantRoutes(
         // ignore
       }
     };
-    req.raw.socket.on("close", cleanup);
-    res.on("close", cleanup);
+    req.raw.socket.on("close", release);
+    res.on("close", release);
+
+    try {
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      try {
+        (res as unknown as { flushHeaders?: () => void }).flushHeaders?.();
+      } catch {
+        // ignore
+      }
+      res.write("retry: 3000\n\n");
+      if (closed) return;
+
+      let ready = false;
+      const buffered: Array<import("./assistant.js").StreamEvent> = [];
+      const writeEvent = (event: import("./assistant.js").StreamEvent): void => {
+        if (closed) return;
+        sseWrite(res, event.id, event.type, event.data);
+      };
+      unsubscribe = service.bus.addListener(id, (event) => {
+        if (!ready) buffered.push(event);
+        else writeEvent(event);
+      });
+      // The snapshot is the authoritative transcript/proposal state. Replay only
+      // events that happened after it, so a reconnect never paints stale deltas
+      // back over completed messages.
+      const snapshotCursor = service.bus.currentId();
+      const messages = service.listMessages(id);
+      const proposals = service.listProposals({ conversationId: id, limit: 20 });
+      sseWrite(res, 0, "assistant.snapshot", {
+        conversation,
+        messages,
+        proposals,
+        running: service.isRunning(id),
+        status,
+        // A reconnecting client must be able to rebuild the error banner: the
+        // conversation carries it, but the panel reads the snapshot directly.
+        lastError: conversation.lastError,
+        cursor: snapshotCursor,
+      });
+      const replayAfter = Math.max(lastEventId ?? 0, snapshotCursor);
+      for (const event of service.bus.replay(id, replayAfter)) writeEvent(event);
+      ready = true;
+      for (const event of buffered.splice(0)) {
+        if (event.id > snapshotCursor) writeEvent(event);
+      }
+
+      heartbeat = setInterval(() => {
+        if (closed) return;
+        try {
+          res.write(`: heartbeat ${nowIso()}\n\n`);
+        } catch {
+          // A synchronous write failure may not emit close; release here so
+          // the slot and bus listener cannot leak.
+          release();
+        }
+      }, 20_000);
+      heartbeat.unref?.();
+    } catch (error) {
+      release();
+      throw error;
+    }
   });
 
   // ---- capture fallback ----------------------------------------------------

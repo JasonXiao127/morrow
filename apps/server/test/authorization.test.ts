@@ -303,6 +303,13 @@ describe("password change revokes persistent tokens", () => {
     });
     expect(login.statusCode).toBe(200);
     const userCookie = cookieOf(login);
+    const userStepUp = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      headers: { cookie: userCookie },
+      payload: { password },
+    });
+    expect(userStepUp.statusCode).toBe(200);
     const tokenRes = await api("POST", "/api/capture/tokens", {
       cookie: userCookie,
       payload: { name: "Token to revoke", kind: "caldav" },
@@ -956,6 +963,13 @@ describe("capture vs CalDAV credentials", () => {
     });
     expect(quick.statusCode).toBe(201);
 
+    const memberStepUp = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      headers: { cookie: memberCookie },
+      payload: { password: MEMBER_PASSWORD },
+    });
+    expect(memberStepUp.statusCode).toBe(200);
     const caldav = await api("POST", "/api/capture/tokens", {
       cookie: memberCookie,
       payload: { name: "Member CalDAV", kind: "caldav" },

@@ -738,6 +738,12 @@ export function verifyBackupBytes(
   const expectedSha = sha256Hex(payloadBytes);
 
   let hmac: BackupVerification["hmac"] = "absent";
+  if (options.hmacKey && !document.hmac) {
+    // A configured key turns HMAC from an optional signature into a required
+    // one. Otherwise stripping the field downgrades tamper resistance to the
+    // unkeyed sha256 checksum.
+    errors.push("backup is missing required HMAC");
+  }
   if (document.hmac) {
     if (!options.hmacKey) {
       hmac = "unchecked";
@@ -1293,7 +1299,7 @@ export async function exportBackup(
   // M4.1: provider key files live under SECRETS_DIR; never let BACKUP_DIR
   // overlap it (or a future directory walk would copy key material).
   assertBackupDirOutsideSecrets(backupDir);
-  fs.mkdirSync(backupDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const name = backupFileName(document.exportedAt, Boolean(ageRecipient));
   if (!SAFE_BACKUP_NAME.test(name)) {
     throw new Error(`generated unsafe backup filename: ${name}`);
@@ -1857,22 +1863,57 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
   const settingsTz = data.settings["timezone"];
   const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
   const now = new Date().toISOString();
-  for (const id of [...ids].sort()) {
+  // On a fresh-database restore there is no live owner to remap to. Use the
+  // backup's Inbox owner (or its earliest list owner) so the original owner
+  // is promoted, not whichever UUID happens to sort first.
+  const inboxOwner = data.lists.find(
+    (row) => row["is_inbox"] === 1 || row["is_inbox"] === true,
+  )?.["user_id"];
+  const earliestList = [...data.lists].sort((a, b) =>
+    String(a["created_at"] ?? "").localeCompare(String(b["created_at"] ?? "")),
+  )[0]?.["user_id"];
+  const preferredOwnerId =
+    typeof inboxOwner === "string"
+      ? inboxOwner
+      : typeof earliestList === "string"
+        ? earliestList
+        : null;
+  const preferred =
+    preferredOwnerId && ids.has(preferredOwnerId) ? preferredOwnerId : null;
+  const orderedIds = [...ids].sort((a, b) => {
+    if (a === preferred) return -1;
+    if (b === preferred) return 1;
+    return a.localeCompare(b);
+  });
+  const ownerRoleTaken = Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS found FROM users WHERE role = 'owner' AND deleted_at IS NULL",
+      )
+      .get(),
+  );
+  let ownerAssigned = ownerRoleTaken;
+  for (const id of orderedIds) {
     const existing = db.prepare("SELECT id FROM users WHERE id = ?").get(id);
     if (existing) continue;
-    const ownerTaken = db
+    const shouldOwn = !ownerAssigned && (preferred ? id === preferred : true);
+    if (shouldOwn) ownerAssigned = true;
+    const ownerNameTaken = db
       .prepare("SELECT id FROM users WHERE username = 'owner'")
       .get();
-    const username = ownerTaken
-      ? `restored-${id.replaceAll("-", "").slice(0, 8)}`
-      : "owner";
+    const username =
+      shouldOwn && !ownerNameTaken
+        ? "owner"
+        : `restored-${id.replaceAll("-", "").slice(0, 8)}`;
     db.prepare(
-      `INSERT INTO users (id, username, password_hash, timezone, rev, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?)`,
+      `INSERT INTO users
+         (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
     ).run(
       id,
       username,
       `UNUSABLE-RESTORED-${randomBytes(16).toString("hex")}`,
+      shouldOwn ? "owner" : "member",
       timezone,
       now,
       now,

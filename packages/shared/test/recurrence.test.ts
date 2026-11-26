@@ -410,6 +410,20 @@ describe("generation options and validation", () => {
         timezone: NY,
       }),
     ).toThrow(/INTERVAL/);
+    expect(() =>
+      assertValidRecurrence({
+        rrule: "FREQ=SECONDLY;COUNT=2",
+        dtstartLocal: "2026-01-01T09:00:00",
+        timezone: NY,
+      }),
+    ).toThrow(/SECONDLY/);
+    expect(() =>
+      assertValidRecurrence({
+        rrule: "FREQ=MINUTELY;COUNT=2",
+        dtstartLocal: "2026-01-01T09:00:00",
+        timezone: NY,
+      }),
+    ).toThrow(/MINUTELY/);
   });
 
   it("bounds inline COUNT to the column limit", () => {

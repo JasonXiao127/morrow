@@ -451,6 +451,7 @@ export const captureTokens = sqliteTable(
     kind: text("kind").notNull().default("capture"),
     tokenHash: text("token_hash").notNull(),
     lastUsedAt: text("last_used_at"),
+    expiresAt: text("expires_at"),
     createdAt: text("created_at").notNull(),
     revokedAt: text("revoked_at"),
   },

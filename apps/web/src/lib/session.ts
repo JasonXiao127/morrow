@@ -19,6 +19,15 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
   // The persister must be quiet before the database is deleted, otherwise its
   // subscription reopens the DB while deletion is in flight.
   setQueryPersistenceEnabled(false);
+  // Drop the push credential while the session can still authenticate the
+  // DELETE. Doing this after logout leaves a server row pointing at a dead
+  // browser subscription; an expired session skips logout but must still
+  // release the browser subscription for the next account.
+  try {
+    await withTimeout(unsubscribeFromPush(), 2_000);
+  } catch {
+    // Push cleanup is best-effort; never let it strand the local purge.
+  }
   if (!options.expired) {
     try {
       await api.logout();
@@ -29,11 +38,6 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
   clearUndo();
   resetLaunchOutboxState();
   resetPushLaunchState();
-  if (!options.expired) {
-    // Leave no live subscription behind: the next account on this browser
-    // would otherwise hit 409 subscription_owned.
-    await withTimeout(unsubscribeFromPush(), 2_000);
-  }
   await clearAppBadge();
   await purgeLocalData();
   queryClient.clear();

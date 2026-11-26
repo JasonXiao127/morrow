@@ -74,6 +74,15 @@ const UNSAFE_METHODS = new Set([
   "MOVE",
 ]);
 
+// GET handlers that perform writes (backup export ledger, first-run bootstrap,
+// proposal expiry). They must join the restore drain even though the method is
+// nominally safe.
+const MUTATING_GET_PATHS = new Set([
+  "/api/backup/export",
+  "/api/bootstrap",
+  "/api/proposals",
+]);
+
 function isRestoreRoute(req: { method: string; url: string }): boolean {
   if (req.method !== "POST") return false;
   const [pathname, query = ""] = req.url.split("?");
@@ -223,7 +232,19 @@ export async function buildApp() {
     }
     // The active restore request itself must not become a tracked write, or it
     // would deadlock waiting for in-flight writes to drain (including itself).
-    if (isRestoreRoute(req) || !UNSAFE_METHODS.has(req.method)) return;
+    const mutatingGet =
+      req.method === "GET" &&
+      (MUTATING_GET_PATHS.has(path) ||
+        path.startsWith("/api/proposals/") ||
+        path.startsWith("/caldav/") ||
+        path === "/api/calendar.ics" ||
+        path === "/api/tasks.ics");
+    if (
+      isRestoreRoute(req) ||
+      (!UNSAFE_METHODS.has(req.method) && !mutatingGet)
+    ) {
+      return;
+    }
     enterWrite();
     trackedWrites.add(req);
     const release = (): void => {

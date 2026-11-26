@@ -96,6 +96,7 @@ export interface CaptureToken {
   name: string;
   kind?: CaptureTokenKind;
   createdAt: string;
+  expiresAt?: string | null;
   lastUsedAt?: string | null;
   token?: string;
   [key: string]: unknown;
@@ -1063,6 +1064,10 @@ export const captureTokenApi = {
         name: String(row["name"] ?? ""),
         kind: row["kind"] === "caldav" ? "caldav" : "capture",
         createdAt: String(row["createdAt"] ?? row["created_at"] ?? ""),
+        expiresAt:
+          (row["expiresAt"] as string | null | undefined) ??
+          (row["expires_at"] as string | null | undefined) ??
+          null,
         lastUsedAt:
           (row["lastUsedAt"] as string | null | undefined) ??
           (row["last_used_at"] as string | null | undefined) ??
@@ -1085,6 +1090,7 @@ export const captureTokenApi = {
       name: String(raw["name"] ?? name),
       kind: raw["kind"] === "caldav" ? "caldav" : "capture",
       createdAt: String(raw["createdAt"] ?? ""),
+      expiresAt: (raw["expiresAt"] as string | null | undefined) ?? null,
       lastUsedAt: (raw["lastUsedAt"] as string | null | undefined) ?? null,
       token: typeof raw["token"] === "string" ? raw["token"] : undefined,
     };

@@ -21,6 +21,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getDb, initSchema } from "@morrow/db";
 import { ensureOwnerRole, hashPassword } from "./auth.js";
+import { revokeAllMcpTokens } from "./mcp.js";
 import { nowIso } from "@morrow/shared";
 
 const MIN_PASSWORD_LENGTH = 12;
@@ -124,22 +125,24 @@ export async function runResetPassword(
   initSchema(db);
   ensureOwnerRole();
 
-  let target: { id: string; username: string } | undefined;
+  let target: { id: string; username: string; role: string } | undefined;
   if (parsedArgs.username) {
     target = db
       .prepare(
-        `SELECT id, username FROM users
+        `SELECT id, username, role FROM users
           WHERE lower(username) = ? AND deleted_at IS NULL`,
       )
-      .get(parsedArgs.username) as { id: string; username: string } | undefined;
+      .get(parsedArgs.username) as
+      | { id: string; username: string; role: string }
+      | undefined;
   } else {
     target = db
       .prepare(
-        `SELECT id, username FROM users
+        `SELECT id, username, role FROM users
           WHERE role = 'owner' AND deleted_at IS NULL
           ORDER BY created_at ASC, id ASC LIMIT 1`,
       )
-      .get() as { id: string; username: string } | undefined;
+      .get() as { id: string; username: string; role: string } | undefined;
   }
   if (!target) {
     stderr.write(
@@ -164,6 +167,9 @@ export async function runResetPassword(
     db.prepare(
       "UPDATE capture_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
     ).run(now, target!.id);
+    // MCP bearers are workspace-global. Revoke them only when the reset
+    // targets the owner, so resetting a member does not disturb the owner.
+    if (target!.role === "owner") revokeAllMcpTokens(db);
   });
   tx();
   stdout.write(

@@ -251,6 +251,19 @@ describe("overlay renderer", () => {
         { paths, env: hostileEnv },
       ),
     ).rejects.toMatchObject({ code: "env_reference_not_allowed" });
+    await expect(
+      createProviderCredential(
+        db,
+        {
+          kind: "custom",
+          providerId: "evil-auth-header",
+          baseUrl: "https://api.example.com/v1",
+          key: "sk-live-12345678",
+          headers: { Authorization: "Bearer server-side-canary" },
+        },
+        { paths, env: hostileEnv },
+      ),
+    ).rejects.toMatchObject({ code: "invalid_headers" });
     // Nothing hostile was stored or rendered.
     const overlayText = fs.existsSync(paths.overlayPath)
       ? fs.readFileSync(paths.overlayPath, "utf8")

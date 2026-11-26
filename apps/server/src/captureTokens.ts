@@ -19,12 +19,14 @@ import {
   nowIso,
   uuidSchema,
 } from "@morrow/shared";
-import { authenticateRequest, sha256Hex } from "./auth.js";
+import { authenticateRequest, isStepUpFresh, sha256Hex } from "./auth.js";
 import { checkIdempotencyKey, publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import { parseCapture } from "./captureParse.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
 
 const MAX_TOKENS = 20;
+/** New credentials are bounded; legacy rows stay NULL until rotated. */
+const TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
 export type CaptureTokenKind = "capture" | "caldav";
 
@@ -61,6 +63,7 @@ interface CaptureTokenRow {
   kind: CaptureTokenKind;
   token_hash: string;
   last_used_at: string | null;
+  expires_at: string | null;
   created_at: string;
   revoked_at: string | null;
 }
@@ -82,9 +85,10 @@ function tokenOwner(
   const row = getDb()
     .prepare(
       `SELECT * FROM capture_tokens
-        WHERE token_hash = ? AND kind = ? AND revoked_at IS NULL`,
+        WHERE token_hash = ? AND kind = ? AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)`,
     )
-    .get(sha256Hex(raw), kind) as CaptureTokenRow | undefined;
+    .get(sha256Hex(raw), kind, nowIso()) as CaptureTokenRow | undefined;
   return row ?? null;
 }
 
@@ -103,6 +107,7 @@ function publicToken(row: CaptureTokenRow): Record<string, unknown> {
     name: row.name,
     kind: row.kind,
     createdAt: row.created_at,
+    expiresAt: row.expires_at,
     lastUsedAt: row.last_used_at,
   };
 }
@@ -408,63 +413,90 @@ export async function registerCaptureTokenRoutes(
     return reply.send({ tokens: rows.map(publicToken) });
   });
 
-  app.post("/api/capture/tokens", async (req, reply) => {
-    const auth = authed(req, reply);
-    if (!auth) return reply;
-    const parsed = createSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return badRequest(req, reply, "Invalid capture token.", "invalid_token");
-    }
-    const count = getDb()
-      .prepare(
-        `SELECT COUNT(*) AS n FROM capture_tokens
-          WHERE user_id = ? AND revoked_at IS NULL`,
-      )
-      .get(auth.user.id) as { n: number };
-    if (count.n >= MAX_TOKENS) {
-      return badRequest(
-        req,
-        reply,
-        `At most ${MAX_TOKENS} capture tokens can be active.`,
-        "too_many_tokens",
-      );
-    }
-    const raw = `morrow_${crypto.randomBytes(24).toString("base64url")}`;
-    const id = parsed.data.id ?? newId();
-    const kind = parsed.data.kind ?? "capture";
-    const now = nowIso();
-    try {
-      getDb()
-        .prepare(
-          `INSERT INTO capture_tokens
-             (id, user_id, name, kind, token_hash, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(id, auth.user.id, parsed.data.name, kind, sha256Hex(raw), now);
-    } catch (err) {
-      if (
-        err instanceof Error &&
-        /UNIQUE constraint failed/.test(err.message)
-      ) {
-        return sendProblem(req, reply, 409, "Conflict", {
-          detail: "A token with that id already exists.",
-          code: "token_exists",
-        });
+  app.post(
+    "/api/capture/tokens",
+    { config: { rateLimit: { max: 10, timeWindow: "10 minutes" } } },
+    async (req, reply) => {
+      const auth = authed(req, reply);
+      if (!auth) return reply;
+      const parsed = createSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return badRequest(req, reply, "Invalid capture token.", "invalid_token");
       }
-      throw err;
-    }
-    const row = getDb()
-      .prepare("SELECT * FROM capture_tokens WHERE id = ?")
-      .get(id) as CaptureTokenRow;
-    return reply.code(201).send({
-      ...publicToken(row),
-      token: raw,
-      note:
-        kind === "caldav"
-          ? "Copy this CalDAV password now. It cannot create capture/email tasks."
-          : "Copy this capture token now. It cannot be used for CalDAV.",
-    });
-  });
+      const kind = parsed.data.kind ?? "capture";
+      // A CalDAV token is a read/write credential for the whole task database.
+      // Minting one from a session alone would let a stolen cookie outlive its
+      // own expiry, so the password must be re-proven first.
+      if (kind === "caldav" && !isStepUpFresh(auth.session)) {
+        return forbidden(
+          req,
+          reply,
+          "step_up_required",
+          "Confirm your password before creating a CalDAV token.",
+        );
+      }
+      const count = getDb()
+        .prepare(
+          `SELECT COUNT(*) AS n FROM capture_tokens
+            WHERE user_id = ? AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)`,
+        )
+        .get(auth.user.id, nowIso()) as { n: number };
+      if (count.n >= MAX_TOKENS) {
+        return badRequest(
+          req,
+          reply,
+          `At most ${MAX_TOKENS} capture tokens can be active.`,
+          "too_many_tokens",
+        );
+      }
+      const raw = `morrow_${crypto.randomBytes(24).toString("base64url")}`;
+      const id = parsed.data.id ?? newId();
+      const now = nowIso();
+      // Bounded for new credentials; NULL legacy rows keep working until the
+      // operator rotates them.
+      const expiresAt = new Date(Date.now() + TOKEN_TTL_MS).toISOString();
+      try {
+        getDb()
+          .prepare(
+            `INSERT INTO capture_tokens
+               (id, user_id, name, kind, token_hash, expires_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            id,
+            auth.user.id,
+            parsed.data.name,
+            kind,
+            sha256Hex(raw),
+            expiresAt,
+            now,
+          );
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          /UNIQUE constraint failed/.test(err.message)
+        ) {
+          return sendProblem(req, reply, 409, "Conflict", {
+            detail: "A token with that id already exists.",
+            code: "token_exists",
+          });
+        }
+        throw err;
+      }
+      const row = getDb()
+        .prepare("SELECT * FROM capture_tokens WHERE id = ?")
+        .get(id) as CaptureTokenRow;
+      return reply.code(201).send({
+        ...publicToken(row),
+        token: raw,
+        note:
+          kind === "caldav"
+            ? "Copy this CalDAV password now. It cannot create capture/email tasks."
+            : "Copy this capture token now. It cannot be used for CalDAV.",
+      });
+    },
+  );
 
   app.delete("/api/capture/tokens/:id", async (req, reply) => {
     const auth = authed(req, reply);

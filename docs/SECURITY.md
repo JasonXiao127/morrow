@@ -1,7 +1,7 @@
 # Security
 
-v0.3 security model: atomic first-run claim (open by default, optional setup
-token for public hosts), Argon2id logins with
+v0.3 security model: atomic first-run claim (setup token in the shipped
+`.env.example`; open only by explicit opt-in), Argon2id logins with
 `__Host-` Strict cookies, Origin + `Sec-Fetch-Site` CSRF checks, step-up for
 destructive actions, hashed scoped MCP bearer tokens on an isolated listener,
 0600 provider API-key files with fingerprint-only metadata, allowlisted
@@ -11,13 +11,13 @@ operator procedures; this file states the controls and their exact limits.
 
 ## First-run setup
 
-- `SETUP_MODE=open` (default): the first visitor to `/setup` creates the owner
-  account. The gate is the atomic first-user insert, not a secret. Intended for
-  a trusted LAN/VPN; the app logs a warning at boot if `APP_URL` is a public
+- `SETUP_MODE=open`: explicit trusted-LAN/VPN opt-in. The first visitor to
+  `/setup` creates the owner account. The gate is the atomic first-user
+  insert, not a secret; the app logs a warning at boot if `APP_URL` is a public
   origin. Finish setup before exposing the port.
-- `SETUP_MODE=token`: internet-facing deployments should set this before
-  exposing the app. `deploy/init-env.sh` generates 32 random bytes (64 hex
-  characters) into `SETUP_TOKEN` in `.env` and sets mode 0600. The server reads
+- `SETUP_MODE=token`: the shipped `.env.example` default. `deploy/init-env.sh`
+  generates 32 random bytes (64 hex characters) into `SETUP_TOKEN` in `.env`
+  and sets mode 0600. The server reads
   `SECRETS_DIR/setup_token` first, then the env value. Both are one-time
   bootstrap secrets, never logged.
 - `POST /api/setup` accepts `{token?, password, timezone?}`; `token` is
@@ -98,6 +98,7 @@ Required for:
 | `POST /api/backup/import` | both `dryRun=1` preview and the applying call |
 | `DELETE /api/trash/tasks/:id`, `DELETE /api/trash/lists/:id` | permanent purge |
 | `PATCH /api/mcp` | MCP kill switch |
+| `POST /api/capture/tokens` with `kind: "caldav"` | mint a persistent read/write CalDAV credential |
 | `POST /api/mcp/tokens/rotate` | issue a new MCP bearer |
 | `DELETE /api/mcp/tokens/:id` | revoke an MCP bearer |
 | `POST /api/providers`, `PATCH /api/providers/:id`, `PATCH /api/providers/:id/rotate`, `DELETE /api/providers/:id`, `POST /api/providers/:id/test`, `POST /api/providers/:id/discover-models` | connect, edit, rotate, remove, probe, or discover models for a provider key |

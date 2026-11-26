@@ -383,7 +383,13 @@ export function createSession(
 export function getSessionByToken(rawToken: string): SessionRow | null {
   const db = getDb();
   const row = db
-    .prepare("SELECT * FROM sessions WHERE token_hash = ?")
+    // Revocation currently deletes rows, but the schema also carries
+    // soft-revocation columns; filtering them here keeps the lookup fail-closed
+    // if a future writer starts using them.
+    .prepare(
+      `SELECT * FROM sessions
+        WHERE token_hash = ? AND revoked_at IS NULL AND deleted_at IS NULL`,
+    )
     .get(sha256Hex(rawToken)) as SessionRow | undefined;
   return row ?? null;
 }
@@ -481,7 +487,9 @@ export function listSessions(userId: string): Array<
     .prepare(
       `SELECT id, user_id, created_at, last_seen_at, expires_at,
               absolute_expires_at, step_up_at, ip, user_agent
-       FROM sessions WHERE user_id = ? ORDER BY created_at DESC`,
+       FROM sessions
+       WHERE user_id = ? AND revoked_at IS NULL AND deleted_at IS NULL
+       ORDER BY created_at DESC`,
     )
     .all(userId) as Array<Omit<SessionRow, "token_hash">>;
   return rows;
@@ -500,7 +508,9 @@ export function confirmStepUp(sessionId: string): void {
 export function isStepUpFresh(session: SessionRow): boolean {
   if (!session.step_up_at) return false;
   const cfg = loadConfig();
-  return Date.now() - Date.parse(session.step_up_at) <= cfg.stepUpSeconds * 1000;
+  const age = Date.now() - Date.parse(session.step_up_at);
+  // A future stamp is a clock anomaly, not a fresh proof.
+  return Number.isFinite(age) && age >= 0 && age <= cfg.stepUpSeconds * 1000;
 }
 
 /** Verify password for step-up; on success stamps step_up_at. Uniform false. */

@@ -45,7 +45,8 @@ ENV NODE_ENV=production
 
 RUN useradd -m -u 10001 appuser \
   && mkdir -p /app /data \
-  && chown appuser:appuser /app /data
+  && chown appuser:appuser /app /data \
+  && chmod 700 /data
 
 WORKDIR /app
 

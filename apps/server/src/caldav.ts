@@ -272,9 +272,10 @@ function tokenUser(raw: string | null): CalendarUser | null {
     const row = db
       .prepare(
         `SELECT id, user_id, last_used_at FROM capture_tokens
-          WHERE token_hash = ? AND kind = 'caldav' AND revoked_at IS NULL`,
+          WHERE token_hash = ? AND kind = 'caldav' AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > ?)`,
       )
-      .get(sha256Hex(raw)) as
+      .get(sha256Hex(raw), nowIso()) as
       | { id: string; user_id: string; last_used_at: string | null }
       | undefined;
     userId = row?.user_id ?? null;

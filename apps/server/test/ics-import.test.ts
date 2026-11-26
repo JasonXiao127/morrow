@@ -118,6 +118,13 @@ beforeAll(async () => {
   });
   expect(setup.statusCode).toBe(201);
   cookie = cookieOf(setup);
+  const stepUp = await app.inject({
+    method: "POST",
+    url: "/api/auth/password",
+    headers: { cookie },
+    payload: { password: PASSWORD },
+  });
+  expect(stepUp.statusCode).toBe(200);
   const token = await app.inject({
     method: "POST",
     url: "/api/capture/tokens",

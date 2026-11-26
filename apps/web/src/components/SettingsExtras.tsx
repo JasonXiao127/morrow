@@ -778,15 +778,28 @@ export function CaptureTokensPanel() {
   const { create, revoke } = useCaptureTokenMutations();
   const [name, setName] = useState("Shortcuts");
   const [kind, setKind] = useState<"capture" | "caldav">("capture");
+  const [stepUpPassword, setStepUpPassword] = useState("");
   const [freshToken, setFreshToken] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const submit = async () => {
-    if (!name.trim()) return;
+    if (!name.trim() || submitting) return;
+    if (kind === "caldav" && !stepUpPassword) {
+      toast.error("Enter your Morrow password to confirm the CalDAV credential.");
+      return;
+    }
+    setSubmitting(true);
     try {
+      // CalDAV tokens are persistent read/write credentials, so the server
+      // requires a fresh password proof before minting one.
+      if (kind === "caldav") await authApi.stepUp(stepUpPassword);
       const token = await create.mutateAsync({ name: name.trim(), kind });
       setFreshToken(token.token ?? null);
-    } catch {
-      // handled
+      setStepUpPassword("");
+    } catch (error) {
+      toast.error(apiErrorMessage(error));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -820,7 +833,27 @@ export function CaptureTokensPanel() {
           <option value="capture">Capture / email</option>
           <option value="caldav">CalDAV</option>
         </select>
-        <button className="btn btn-secondary" type="submit" disabled={!name.trim() || create.isPending}>
+        {kind === "caldav" ? (
+          <input
+            className="input min-w-[12rem] flex-1"
+            type="password"
+            autoComplete="current-password"
+            placeholder="Password (step-up)"
+            value={stepUpPassword}
+            onChange={(event) => setStepUpPassword(event.target.value)}
+            aria-label="Password step-up for CalDAV token"
+          />
+        ) : null}
+        <button
+          className="btn btn-secondary"
+          type="submit"
+          disabled={
+            !name.trim() ||
+            submitting ||
+            create.isPending ||
+            (kind === "caldav" && !stepUpPassword)
+          }
+        >
           <Plus className="h-4 w-4" aria-hidden="true" />
           Create token
         </button>
@@ -872,6 +905,9 @@ export function CaptureTokensPanel() {
               </p>
               <p className="mono text-11 text-faint">
                 last used {formatWhen(token.lastUsedAt)}
+                {token.expiresAt
+                  ? ` · expires ${formatWhen(token.expiresAt)}`
+                  : " · no expiry (legacy)"}
               </p>
             </div>
             <button

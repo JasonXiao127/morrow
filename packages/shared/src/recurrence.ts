@@ -351,6 +351,16 @@ function parseRuleText(text: string): {
   if (options.freq === undefined || options.freq === null) {
     throw new RangeError("rrule must include FREQ");
   }
+  // Sub-minute rules turn a single task into an unbounded catch-up/ delivery
+  // workload. Hourly is the finest supported cadence.
+  if (
+    options.freq === Frequency.SECONDLY ||
+    options.freq === Frequency.MINUTELY
+  ) {
+    throw new RangeError(
+      "FREQ=SECONDLY and FREQ=MINUTELY are not supported; use HOURLY or coarser",
+    );
+  }
   validateParsedOptions(options);
   if (
     options.interval !== undefined &&

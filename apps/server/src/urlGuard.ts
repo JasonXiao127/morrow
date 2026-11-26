@@ -64,6 +64,12 @@ function ipv4Class(ip: string): HostClass {
   if (a === 192 && b === 168) return "private";
   if (a === 169 && b === 254) return "link_local";
   if (a === 100 && b >= 64 && b <= 127) return "private"; // CGNAT
+  // Documentation, benchmarking, and reserved blocks are not valid fetch
+  // targets even though they are globally routable in principle.
+  if (a === 192 && b === 0 && parts[2] === 2) return "reserved";
+  if (a === 198 && (b === 18 || b === 19)) return "reserved";
+  if (a === 198 && b === 51 && parts[2] === 100) return "reserved";
+  if (a === 203 && b === 0 && parts[2] === 113) return "reserved";
   if (a >= 224) return "reserved";
   return "public";
 }
@@ -89,6 +95,16 @@ function ipv6Class(raw: string): HostClass {
   if (ip === "fd00:ec2::254") return "metadata";
   const embedded = embeddedIpv4FromIpv6(ip);
   if (embedded) return ipv4Class(embedded);
+  // IPv4 transition and tunnelling ranges can encode an internal target.
+  if (
+    ip.startsWith("64:ff9b:") || // NAT64
+    ip.startsWith("2002:") || // 6to4
+    ip.startsWith("2001:0:") || // Teredo
+    ip.startsWith("2001::") || // Teredo, compressed
+    ip.startsWith("2001:db8:") // documentation
+  ) {
+    return "reserved";
+  }
   if (ip.startsWith("fc") || ip.startsWith("fd")) return "private";
   if (/^fe[89ab]/.test(ip)) return "link_local";
   if (ip.startsWith("ff")) return "reserved";
@@ -105,7 +121,14 @@ export function classifyHost(hostname: string): HostClass {
     return "metadata";
   }
   if (host === "localhost" || host.endsWith(".localhost")) return "loopback";
-  if (host.endsWith(".local") || host.endsWith(".internal")) return "private";
+  if (
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa") ||
+    host.endsWith(".lan")
+  ) {
+    return "private";
+  }
   // Docker Compose service names (`ollama`, `opencode`, `app`) are single
   // labels. Treat them as private so the safety flag is required, while a
   // public FQDN still has a dot.

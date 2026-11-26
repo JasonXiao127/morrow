@@ -266,17 +266,34 @@ export function migrateDatabase(
 /**
  * Open a connection, configure pragmas, and migrate. Caller owns `close()`.
  */
+/** SQLite creates sidecars with the process umask; tighten them best-effort. */
+function hardenDatabaseFiles(databasePath: string): void {
+  if (databasePath === ":memory:") return;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      fs.chmodSync(`${databasePath}${suffix}`, 0o600);
+    } catch {
+      // Sidecar may not exist yet; the DB file is the important one.
+    }
+  }
+}
+
 export function openDatabase(
   options: OpenDatabaseOptions = {},
 ): MorrowDatabase {
   const databasePath = options.path ?? resolveDatabasePath();
   if (databasePath !== ":memory:") {
-    fs.mkdirSync(path.dirname(path.resolve(databasePath)), { recursive: true });
+    fs.mkdirSync(path.dirname(path.resolve(databasePath)), {
+      recursive: true,
+      mode: 0o700,
+    });
   }
 
   const sqlite = new Database(databasePath);
+  hardenDatabaseFiles(databasePath);
   try {
     applyPragmas(sqlite);
+    hardenDatabaseFiles(databasePath);
     const db = drizzle(sqlite, { schema });
     if (options.migrate !== false) {
       const migrationsFolder =
@@ -289,6 +306,7 @@ export function openDatabase(
       }
       migrate(db, { migrationsFolder });
       verifyForeignKeys(sqlite);
+      hardenDatabaseFiles(databasePath);
     }
     return {
       sqlite,

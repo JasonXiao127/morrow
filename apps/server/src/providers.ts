@@ -307,6 +307,12 @@ const BLOCKED_HEADERS = new Set([
   "upgrade",
   "keep-alive",
   "proxy-authorization",
+  // The overlay is written 0644 for the sidecar to read. Credentials belong
+  // in the key file (apiKey), not in a world-readable header map.
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
 ]);
 
 export function assertProviderId(providerId: string): string {

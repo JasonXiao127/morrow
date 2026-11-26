@@ -37,20 +37,19 @@ never commit that file.
    `SITE_ADDRESS=localhost` + `APP_URL=https://localhost` (Caddy internal CA);
    for a real domain use `SITE_ADDRESS=morrow.example.com` +
    `APP_URL=https://morrow.example.com`.
-2. `./deploy/init-env.sh` — generates 0600 `SESSION_SECRET`, `SETUP_TOKEN`
-   (only used with `SETUP_MODE=token`), `OPENCODE_PASSWORD`,
-   `REMINDERS_MCP_TOKEN`, VAPID keys
-   (`npx web-push generate-vapid-keys` shape), sane `VAPID_SUBJECT`, host data
-   dirs (0700), and ensures `config/opencode.jsonc` exists (committed, no
-   secrets). Never commit `.env`, `data/`, or provider keys.
+2. `./deploy/init-env.sh` — generates 0600 `SESSION_SECRET`, `SETUP_TOKEN`,
+   `READYZ_TOKEN`, `OPENCODE_PASSWORD`, `REMINDERS_MCP_TOKEN`, local P-256
+   VAPID keys, sane `VAPID_SUBJECT`, host data dirs (0700), and ensures
+   `config/opencode.jsonc` exists (committed, no secrets). Never commit `.env`,
+   `data/`, or provider keys.
 3. `docker compose up -d --build` — Caddy (80/443) + app (3000, MCP 3001 on
    the private `agent` network only) + OpenCode 2.2.5 sidecar (4096, never
    published; `agent` is internal for MCP, `egress` is a dedicated outbound
    network for cloud model inference). `docker compose config` stays valid.
-4. Open `$APP_URL`; with no users, `/` redirects to `/setup`. By default the
-   first visitor creates the owner account (password ≥12 chars + timezone).
-   For an internet-facing host, set `SETUP_MODE=token` before exposing the
-   port. Setup is atomic; afterwards it returns `409 setup_complete`.
+4. Open `$APP_URL`; with no users, `/` redirects to `/setup`. The shipped
+   `.env.example` uses `SETUP_MODE=token`, so setup requires the generated
+   `SETUP_TOKEN`. For a trusted LAN you may opt into `SETUP_MODE=open` before
+   first run. Setup is atomic; afterwards it returns `409 setup_complete`.
 5. Create a due-date task — the reminder arms automatically (`dueAt` or
    `dueDate + reminder_time_local`, offset supported). The scheduler ticks
    every 15s; the ledger shows “Next … · N devices · Last sent …”.

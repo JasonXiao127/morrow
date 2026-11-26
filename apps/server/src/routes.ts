@@ -68,6 +68,7 @@ import {
   protectedSettingKey,
   validateSettingValue,
 } from "./settingsGuards.js";
+import { revokeAllMcpTokens } from "./mcp.js";
 import { applyUserTimezone } from "./timezoneRebase.js";
 import {
   etagForRev,
@@ -822,6 +823,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         db.prepare(
           "UPDATE capture_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
         ).run(now, auth.user.id);
+        // A compromised MCP bearer must not survive the owner's lockout
+        // action. MCP is workspace-global, so a member reset stays scoped.
+        if (auth.user.role === "owner") revokeAllMcpTokens(db);
       });
       tx();
       confirmStepUp(auth.session.id);

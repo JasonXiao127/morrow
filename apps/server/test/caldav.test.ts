@@ -131,6 +131,10 @@ beforeAll(async () => {
   });
   expect(setup.statusCode).toBe(201);
   cookie = cookieOf(setup);
+  const stepUp = await api("POST", "/api/auth/password", {
+    payload: { password: PASSWORD },
+  });
+  expect(stepUp.statusCode).toBe(200);
   const token = await api("POST", "/api/capture/tokens", {
     payload: { name: "CalDAV", kind: "caldav" },
   });
@@ -1525,6 +1529,16 @@ describe("CalDAV collection management", () => {
     });
     expect(login.statusCode).toBe(200);
     const memberCookie = cookieOf(login);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/auth/password",
+          headers: { cookie: memberCookie },
+          payload: { password: memberPassword },
+        })
+      ).statusCode,
+    ).toBe(200);
 
     const list = await api("POST", "/api/lists", {
       payload: { id: newId(), name: "Shared MOVE list" },
@@ -1852,6 +1866,16 @@ describe("CalDAV per-list collections and sharing", () => {
     });
     expect(login.statusCode).toBe(200);
     const memberCookie = cookieOf(login);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/auth/password",
+          headers: { cookie: memberCookie },
+          payload: { password: memberPassword },
+        })
+      ).statusCode,
+    ).toBe(200);
 
     const sharedList = await api("POST", "/api/lists", {
       payload: { id: newId(), name: "Shared CalDAV list" },
@@ -2722,6 +2746,16 @@ describe("CalDAV attachments", () => {
     });
     expect(login.statusCode).toBe(200);
     const outsiderCookie = cookieOf(login);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/auth/password",
+          headers: { cookie: outsiderCookie },
+          payload: { password: outsiderPassword },
+        })
+      ).statusCode,
+    ).toBe(200);
     const outsiderTokenRes = await api("POST", "/api/capture/tokens", {
       cookie: outsiderCookie,
       payload: { name: "Outsider CalDAV", kind: "caldav" },

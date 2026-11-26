@@ -350,6 +350,81 @@ describe("proposal apply atomicity and undo", () => {
     database.close();
   });
 
+  it("does not race itself when a proposal updates one task twice", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000303";
+    addTask(database, taskId, "Two-step update");
+
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Rename and reschedule",
+      operations: [
+        {
+          kind: "update_task",
+          operationId: "rename",
+          taskId,
+          patch: { title: "Renamed" },
+        },
+        {
+          kind: "update_task",
+          operationId: "reschedule",
+          taskId,
+          patch: { dueAt: "2026-11-04T10:00:00.000Z" },
+        },
+      ],
+    });
+
+    const applied = applyProposal(store, proposal.id, {
+      actorId: USER_ID,
+      selectedIndexes: [0, 1],
+      baseRev: proposal.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(2);
+    const row = database.sqlite
+      .prepare("SELECT title, due_at FROM tasks WHERE id = ?")
+      .get(taskId) as { title: string; due_at: string };
+    expect(row.title).toBe("Renamed");
+    expect(row.due_at).toBe("2026-11-04T10:00:00.000Z");
+    database.close();
+  });
+
+  it("allows an update to a task created earlier in the same proposal", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000304";
+
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Create then rename",
+      operations: [
+        {
+          kind: "create_task",
+          operationId: "create",
+          input: { id: taskId, title: "Created inline" },
+        },
+        {
+          kind: "update_task",
+          operationId: "rename",
+          taskId,
+          patch: { title: "Renamed inline" },
+        },
+      ],
+    });
+
+    const applied = applyProposal(store, proposal.id, {
+      actorId: USER_ID,
+      selectedIndexes: [0, 1],
+      baseRev: proposal.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(2);
+    const row = database.sqlite
+      .prepare("SELECT title FROM tasks WHERE id = ?")
+      .get(taskId) as { title: string };
+    expect(row.title).toBe("Renamed inline");
+    database.close();
+  });
+
   it("rejects an explicitly empty selection instead of applying everything", () => {
     const database = seed();
     const store = new TaskStore(database.sqlite);

@@ -75,6 +75,7 @@ interface TaskOverrides {
   remindOffsetMinutes?: number | null;
   reminderTimeLocal?: string | null;
   recurrenceMode?: "schedule" | "completion";
+  dueAt?: string | null;
   dueDate?: string | null;
   missedCount?: number;
 }
@@ -88,12 +89,12 @@ function insertTask(
   database.sqlite
     .prepare(
       `INSERT INTO tasks
-         (id, user_id, list_id, title, status, priority, all_day, timezone, due_date,
+         (id, user_id, list_id, title, status, priority, all_day, timezone, due_at, due_date,
           remind_at, reminder_time_local, remind_offset_minutes, dtstart_local,
           next_occurrence_at, next_occurrence_local,
           rrule, recurrence_mode, clamp_policy, missed_count, occurrence_seq,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skip', ?, 0, ?, ?)`,
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skip', ?, 0, ?, ?)`,
     )
     .run(
       id,
@@ -103,6 +104,7 @@ function insertTask(
       overrides.priority ?? 1,
       overrides.allDay ? 1 : 0,
       overrides.timezone === undefined ? "UTC" : overrides.timezone,
+      overrides.dueAt ?? null,
       overrides.dueDate ?? null,
       overrides.remindAt ?? null,
       overrides.reminderTimeLocal ?? null,
@@ -1222,6 +1224,27 @@ describe("scheduler due scan", () => {
 
     expect(
       count(database, "deliveries", "WHERE task_id = ?", timedId),
+    ).toBeGreaterThan(0);
+  }, 20_000);
+
+  it("prioritises armed reminders over stale due-date fallbacks", () => {
+    const database = setup();
+    insertSubscription(database);
+    for (let index = 0; index < 600; index += 1) {
+      insertTask(database, {
+        title: `Overdue fallback ${index}`,
+        dueAt: "2026-11-01T12:00:00.000Z",
+      });
+    }
+    const armedId = insertTask(database, {
+      title: "Armed now",
+      remindAt: "2026-11-02T11:59:00.000Z",
+    });
+
+    enqueueDueWork(database.sqlite, { now: NOW, taskLimit: 500 });
+
+    expect(
+      count(database, "deliveries", "WHERE task_id = ?", armedId),
     ).toBeGreaterThan(0);
   }, 20_000);
 

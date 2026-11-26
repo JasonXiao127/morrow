@@ -172,6 +172,21 @@ describe("backup format", () => {
     expect(bad.errors.join(" ")).toMatch(/HMAC/);
   });
 
+  it("requires an HMAC when a key is configured", () => {
+    const key = "backup-hmac-key-outside-backup-dir";
+    const { bytes } = createBackupDocument(sampleData(), {
+      exportedAt: NOW,
+    });
+
+    // Unsigned backups remain readable without a configured key.
+    expect(verifyBackupBytes(bytes).ok).toBe(true);
+
+    const verified = verifyBackupBytes(bytes, { hmacKey: key });
+    expect(verified.ok).toBe(false);
+    expect(verified.hmac).toBe("absent");
+    expect(verified.errors.join(" ")).toMatch(/missing required HMAC/);
+  });
+
   it("drops secrets and non-allowlisted settings from the export", () => {
     const { bytes } = createBackupDocument(sampleData(), { exportedAt: NOW });
     const text = new TextDecoder().decode(bytes);

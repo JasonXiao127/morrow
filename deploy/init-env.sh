@@ -3,6 +3,8 @@
 # Idempotent: fills only empty/missing values in .env, never overwrites set ones.
 # Usage: cp .env.example .env && ./deploy/init-env.sh
 set -euo pipefail
+# Secrets are written incrementally; never create the file world-readable.
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env}"
@@ -21,6 +23,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "Copying .env.example -> .env"
   cp "$ROOT/.env.example" "$ENV_FILE"
 fi
+chmod 600 "$ENV_FILE"
 
 rand_hex() { # $1 = bytes
   if command -v openssl >/dev/null 2>&1; then
@@ -36,6 +39,7 @@ declare -A SECRETS=(
   [SETUP_TOKEN]=32
   [OPENCODE_PASSWORD]=24
   [REMINDERS_MCP_TOKEN]=32
+  [READYZ_TOKEN]=32
 )
 
 get_val() {
@@ -167,26 +171,31 @@ if [[ ! -f "$ROOT/config/opencode.jsonc" ]]; then
 JSON
 fi
 
-# VAPID keys for Web Push. Generate once via `npx web-push generate-vapid-keys`
-# (same output shape as `web-push generate-vapid-keys`); never overwrite set
-# values. Push stays off (503 push_not_configured) until these are present and
-# the app restarts over HTTPS (or localhost for dev).
-if [[ -z "$(get_val VAPID_PUBLIC_KEY)" || -z "$(get_val VAPID_PRIVATE_KEY)" ]]; then
-  if command -v npx >/dev/null 2>&1; then
-    echo "Generating VAPID keys (web-push)…"
-    VAPID_OUT="$(npx -y web-push generate-vapid-keys 2>/dev/null || true)"
-    PUB="$(printf '%s\n' "$VAPID_OUT" | grep -i 'public' | sed -E 's/.*[:=][[:space:]]*//' | tr -d '\r' | head -n1 || true)"
-    PRIV="$(printf '%s\n' "$VAPID_OUT" | grep -i 'private' | sed -E 's/.*[:=][[:space:]]*//' | tr -d '\r' | head -n1 || true)"
+# VAPID keys for Web Push. Generate locally with Node's crypto module so the
+# bootstrap never downloads and executes an unpinned npm package while .env is
+# open. Never overwrite set values. Push stays off (503) until both keys exist
+# and the app restarts over HTTPS (or localhost for dev).
+PUB_VAL="$(get_val VAPID_PUBLIC_KEY)"
+PRIV_VAL="$(get_val VAPID_PRIVATE_KEY)"
+if [[ -z "$PUB_VAL" && -z "$PRIV_VAL" ]]; then
+  if command -v node >/dev/null 2>&1; then
+    echo "Generating VAPID keys (local P-256)…"
+    VAPID_OUT="$(node -e 'const {generateKeyPairSync}=require("node:crypto");const {privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});const jwk=privateKey.export({format:"jwk"});const pub=Buffer.concat([Buffer.from([4]),Buffer.from(jwk.x,"base64url"),Buffer.from(jwk.y,"base64url")]).toString("base64url");process.stdout.write(pub+"\n"+jwk.d+"\n")' 2>/dev/null || true)"
+    PUB="$(printf '%s\n' "$VAPID_OUT" | sed -n '1p' | tr -d '\r' || true)"
+    PRIV="$(printf '%s\n' "$VAPID_OUT" | sed -n '2p' | tr -d '\r' || true)"
     if [[ -n "$PUB" && -n "$PRIV" ]]; then
-      [[ -z "$(get_val VAPID_PUBLIC_KEY)" ]] && set_val "VAPID_PUBLIC_KEY" "$PUB" && echo "Generated VAPID_PUBLIC_KEY"
-      [[ -z "$(get_val VAPID_PRIVATE_KEY)" ]] && set_val "VAPID_PRIVATE_KEY" "$PRIV" && echo "Generated VAPID_PRIVATE_KEY"
+      set_val "VAPID_PUBLIC_KEY" "$PUB" && echo "Generated VAPID_PUBLIC_KEY"
+      set_val "VAPID_PRIVATE_KEY" "$PRIV" && echo "Generated VAPID_PRIVATE_KEY"
     else
-      echo "Could not parse web-push output; set VAPID keys manually:"
-      echo "  npx web-push generate-vapid-keys"
+      echo "Could not generate VAPID keys; set them manually (P-256, base64url)."
     fi
   else
-    echo "npx not found; set VAPID keys manually: npx web-push generate-vapid-keys"
+    echo "node not found; set VAPID keys manually (P-256, base64url)."
   fi
+elif [[ -z "$PUB_VAL" || -z "$PRIV_VAL" ]]; then
+  # Filling only the missing half with a freshly generated key would silently
+  # pair unrelated keys and break every push. Refuse and let the operator fix.
+  echo "VAPID key pair is incomplete; set both keys or blank both." >&2
 else
   echo "Kept existing VAPID keys"
 fi

@@ -58,11 +58,38 @@ export function createProposal(
   },
 ): ProposalRecord {
   validateOperations(input.operations);
+  // Snapshot each existing task's revision at proposal time. Without this a
+  // later edit is silently overwritten because store methods skip the
+  // optimistic check when baseRev is absent.
+  const createdIds = new Set(
+    input.operations.flatMap((operation) =>
+      operation.kind === "create_task" && operation.input.id
+        ? [operation.input.id]
+        : [],
+    ),
+  );
+  const operations = input.operations.map((operation) => {
+    if (operation.kind === "create_task") return operation;
+    if (operation.baseRev !== undefined) return operation;
+    const task = store.getTask(operation.taskId);
+    if (!task) {
+      // A later operation may target an explicit id created earlier in this
+      // same proposal. There is no revision to snapshot; apply-time ordering
+      // supplies the revision produced by the create.
+      if (createdIds.has(operation.taskId)) return operation;
+      throw new AgentError(
+        "not_found",
+        `Task ${operation.taskId} was not found.`,
+        404,
+      );
+    }
+    return { ...operation, baseRev: task.rev };
+  });
   const summary = input.summary.trim().slice(0, 500) || "Suggested changes";
   const proposal = store.createProposal({
     conversationId: input.conversationId,
     summary,
-    operations: input.operations,
+    operations,
     baseRev: store.currentMaxRev(),
     expiresAt: proposalExpiry(),
   });
@@ -171,6 +198,15 @@ export function applyProposal(
     const batchId = newId();
     const activityIds: number[] = [];
     let applied = 0;
+    // A proposal may touch the same task twice (or create then update an
+    // explicit id). The first operation owns the snapshot revision; later
+    // operations in the same proposal must use the revision produced by the
+    // earlier one, otherwise the batch races itself with a false 412.
+    const touchedTargets = new Set<string>();
+    const revisionFor = (taskId: string, baseRev?: number): number | undefined => {
+      if (!touchedTargets.has(taskId)) return baseRev;
+      return store.getTaskRow(taskId)?.rev;
+    };
 
     for (const { operation } of selected) {
       const opId = operation.operationId;
@@ -181,6 +217,7 @@ export function applyProposal(
           ...operation.input,
           id: operation.input.id ?? newId(),
         });
+        touchedTargets.add(created.id);
         const row = store.getTaskRow(created.id);
         const seq = store.insertActivity({
           actor: "user",
@@ -202,7 +239,9 @@ export function applyProposal(
       const taskId = operation.taskId;
       if (operation.kind === "update_task") {
         const beforeRow = store.getTaskRow(taskId);
-        store.updateTask(taskId, operation.patch, operation.baseRev);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        store.updateTask(taskId, operation.patch, expectedRev);
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({
           actor: "user",
@@ -223,7 +262,9 @@ export function applyProposal(
 
       if (operation.kind === "delete_task") {
         const beforeRow = store.getTaskRow(taskId);
-        const result = store.softDeleteTask(taskId, operation.baseRev);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        const result = store.softDeleteTask(taskId, expectedRev);
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({
           actor: "user",
@@ -245,7 +286,13 @@ export function applyProposal(
 
       if (operation.kind === "complete_task") {
         const beforeRow = store.getTaskRow(taskId);
-        const result = store.completeTask(taskId, operation.occurrenceKey, operation.baseRev);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        const result = store.completeTask(
+          taskId,
+          operation.occurrenceKey,
+          expectedRev,
+        );
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({
           actor: "user",
@@ -266,7 +313,9 @@ export function applyProposal(
 
       if (operation.kind === "snooze_task") {
         const beforeRow = store.getTaskRow(taskId);
-        store.snoozeTask(taskId, operation.until, operation.baseRev);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        store.snoozeTask(taskId, operation.until, expectedRev);
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({
           actor: "user",
@@ -287,7 +336,13 @@ export function applyProposal(
 
       if (operation.kind === "skip_task") {
         const beforeRow = store.getTaskRow(taskId);
-        const result = store.skipTask(taskId, operation.occurrenceKey, operation.baseRev);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        const result = store.skipTask(
+          taskId,
+          operation.occurrenceKey,
+          expectedRev,
+        );
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({
           actor: "user",
