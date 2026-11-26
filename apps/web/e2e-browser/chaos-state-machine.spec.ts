@@ -80,6 +80,11 @@ async function patch(
   return { ...task, title, rev: body.rev };
 }
 
+test.skip(
+  process.env["QA_CHAOS"] !== "1",
+  "Phase 5B chaos runs explicitly with QA_CHAOS=1 (QA_CHAOS_RUNS=200 default).",
+);
+
 test("chaos: 200 seeded state-machine sequences stay consistent", async ({
   page,
 }) => {

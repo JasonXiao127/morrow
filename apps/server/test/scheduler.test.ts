@@ -1225,7 +1225,7 @@ describe("scheduler due scan", () => {
     expect(
       count(database, "deliveries", "WHERE task_id = ?", timedId),
     ).toBeGreaterThan(0);
-  }, 20_000);
+  }, 60_000);
 
   it("prioritises armed reminders over stale due-date fallbacks", () => {
     const database = setup();

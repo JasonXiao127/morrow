@@ -1,5 +1,9 @@
 # Security
 
+> Phase 2 removed the OpenCode sidecar, in-app assistant, provider credential
+> API/UI, and provider overlay. Provider sections below are historical and no
+> longer describe a shipped surface. MCP tokens now live in `mcp_tokens`.
+
 v0.3 security model: atomic first-run claim (setup token in the shipped
 `.env.example`; open only by explicit opt-in), Argon2id logins with
 `__Host-` Strict cookies, Origin + `Sec-Fetch-Site` CSRF checks, step-up for
