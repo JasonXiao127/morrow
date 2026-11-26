@@ -241,6 +241,35 @@ export function applyProposal(
         const beforeRow = store.getTaskRow(taskId);
         const expectedRev = revisionFor(taskId, operation.baseRev);
         touchedTargets.add(taskId);
+        // Legacy proposals may still carry `update_task` + `status: "done"`.
+        // A raw status write bypasses task_completions, recurrence advance,
+        // and delivery cancellation, so normalize it to the real completion
+        // path at apply time. Keep `cancelled` as the existing delete-like
+        // status proposal.
+        if (operation.patch.status === "done") {
+          const { status: _status, ...rest } = operation.patch;
+          void _status;
+          const result = store.completeTask(taskId, undefined, expectedRev);
+          if (Object.keys(rest).length > 0) {
+            store.updateTask(taskId, rest, store.getTaskRow(taskId)?.rev);
+          }
+          const afterRow = store.getTaskRow(taskId);
+          const seq = store.insertActivity({
+            actor: "user",
+            actorId: options.actorId,
+            batchId,
+            opId,
+            action: "task.complete",
+            entityType: "task",
+            entityId: taskId,
+            before: activitySnapshot(beforeRow, null),
+            after: activitySnapshot(afterRow, result.completion),
+            summary: `Completed ${title ? `“${title}”` : "task"} via approved proposal`,
+          });
+          activityIds.push(seq);
+          applied += 1;
+          continue;
+        }
         store.updateTask(taskId, operation.patch, expectedRev);
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({

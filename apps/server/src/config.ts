@@ -113,8 +113,10 @@ export interface ServerConfig {
   appUrl: string;
   isSecureCookies: boolean;
   /**
-   * open: first visitor claims the owner account (default, LAN/Tailscale).
-   * token: setup requires SETUP_TOKEN (internet-facing deployments).
+   * token: setup requires SETUP_TOKEN (fail-closed default; the shipped
+   * `.env.example` and `deploy/init-env.sh` already work this way).
+   * open: explicit trusted-LAN/VPN opt-in; the first visitor claims the owner
+   * account. Never selected implicitly.
    */
   setupMode: "open" | "token";
   setupToken: string | null;
@@ -164,7 +166,9 @@ export function loadConfig(): ServerConfig {
     trustProxy = parts.length === 1 ? parts[0] : parts;
   }
 
-  const rawSetupMode = (process.env["SETUP_MODE"] ?? "open")
+  // Fail closed: a missing SETUP_MODE is token mode, never an implicit open
+  // first-run claim. Deployments that want LAN first-run must say so.
+  const rawSetupMode = (process.env["SETUP_MODE"] ?? "token")
     .trim()
     .toLowerCase();
   if (rawSetupMode !== "open" && rawSetupMode !== "token") {

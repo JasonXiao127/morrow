@@ -101,7 +101,7 @@ Delete:
   `packages/agent/src/plan.ts`.
 - `apps/server/src/routesMcp.ts` — new home for `/api/mcp/status`,
   `/api/mcp`, `/api/mcp/tokens/rotate`, and `/api/mcp/tokens/:id`.
-- `packages/db/migrations/0020_mcp_tokens.sql` — forward-only `mcp_tokens`
+- `packages/db/migrations/0021_mcp_tokens.sql` — forward-only `mcp_tokens`
   table, migrating hashes from `settings['mcp.tokens.v1']`.
 - `apps/server/src/mcp.ts` — zero-token startup, table-backed tokens,
   `publishLatestActivity` callback, `bootstrapEnvToken: false` after restore.
@@ -233,7 +233,7 @@ Remove these handlers with `routesAssistant.ts` / `routesProviders.ts`:
 
 ## 5. Database and backup
 
-- Add `packages/db/migrations/0020_mcp_tokens.sql`; do not edit `0001`–`0019`.
+- Add `packages/db/migrations/0021_mcp_tokens.sql`; do not edit `0001`–`0020`.
 - Keep `provider_credentials` and its schema for upgrade compatibility. It
   stays in `BACKUP_EXCLUDED_TABLES` and is never exported.
 - Keep `agent_conversations` / `agent_messages` tables for upgrade
@@ -356,5 +356,5 @@ docker compose -f compose.yaml -f compose.hermes.yaml config
 ```
 
 Expected: zero OpenCode runtime references, zero broken `/assistant` links,
-856+ tests green including the MCP contract and zero-token lifecycle suites,
+877+ tests green including the MCP contract and zero-token lifecycle suites,
 and every Compose overlay valid.

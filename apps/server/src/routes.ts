@@ -45,7 +45,7 @@ import {
 import {
   resolveBackupMaxBytes,
   BackupVerificationError,
-  exportBackup,
+  buildBackupBytes,
   getBackupRun,
   isSecretLikeKey,
   listBackupRuns,
@@ -88,6 +88,7 @@ import {
   createSession,
   createUser,
   confirmStepUp,
+  ensureInboxList,
   getSessionByToken,
   getUserByUsername,
   hashPassword,
@@ -224,7 +225,7 @@ import {
 } from "./httpSupport.js";
 
 // ---------------------------------------------------------------------------
-// Login rate limiting: per IP + per account (§8)
+// Login rate limiting: per IP + failed-only global per account (§8)
 // ---------------------------------------------------------------------------
 
 interface Bucket {
@@ -235,28 +236,77 @@ const loginBuckets = new Map<string, Bucket>();
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_PER_ACCOUNT = 10;
 const LOGIN_MAX_PER_IP = 30;
+/** Hard cap on the in-memory bucket map; oldest entry is evicted first. */
+const LOGIN_MAX_BUCKETS = 10_000;
 
-function hitBucket(key: string, max: number): boolean {
-  const now = Date.now();
-  if (loginBuckets.size > 10_000) {
-    for (const [entryKey, bucket] of loginBuckets) {
-      if (bucket.resetAt <= now) loginBuckets.delete(entryKey);
-    }
-  }
-  const b = loginBuckets.get(key);
-  if (!b || b.resetAt <= now) {
-    loginBuckets.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
-    return true;
-  }
-  b.count += 1;
-  return b.count <= max;
+function normalizeAccount(account: string): string {
+  return account.trim().toLowerCase() || "owner";
 }
 
-function loginAllowed(ip: string, account: string): boolean {
-  return (
-    hitBucket(`ip:${ip}`, LOGIN_MAX_PER_IP) &&
-    hitBucket(`acct:${ip}|${account.toLowerCase()}`, LOGIN_MAX_PER_ACCOUNT)
-  );
+function accountKey(account: string): string {
+  // Global by account, not by IP: a distributed attempt must not get a fresh
+  // budget per source address.
+  return `acct:${normalizeAccount(account)}`;
+}
+
+function touchBucket(key: string, bucket: Bucket): void {
+  // Map preserves insertion order; deleting and re-inserting makes this the
+  // most-recently-used entry for strict LRU eviction.
+  loginBuckets.delete(key);
+  loginBuckets.set(key, bucket);
+}
+
+function pruneBuckets(now: number): void {
+  for (const [key, bucket] of loginBuckets) {
+    if (bucket.resetAt <= now) loginBuckets.delete(key);
+  }
+  // Evict the least-recently-used entries even if they have not expired.
+  while (loginBuckets.size > LOGIN_MAX_BUCKETS) {
+    const oldest = loginBuckets.keys().next().value;
+    if (oldest === undefined) break;
+    loginBuckets.delete(oldest);
+  }
+}
+
+function hitIpBucket(ip: string, now: number): boolean {
+  const key = `ip:${ip}`;
+  const existing = loginBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    touchBucket(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    pruneBuckets(now);
+    return true;
+  }
+  existing.count += 1;
+  touchBucket(key, existing);
+  pruneBuckets(now);
+  return existing.count <= LOGIN_MAX_PER_IP;
+}
+
+/**
+ * Pre-hash admission. The account bucket is deliberately not consulted here:
+ * a legitimate password must be allowed through so a successful login can
+ * clear accumulated failures (the bucket resets on success). Failed attempts
+ * are counted after verification, and the 11th failure is the 429.
+ */
+function loginAllowed(ip: string): boolean {
+  return hitIpBucket(ip, Date.now());
+}
+
+function recordLoginFailure(account: string, now: number): number {
+  const key = accountKey(account);
+  const existing = loginBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    touchBucket(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    existing.count += 1;
+    touchBucket(key, existing);
+  }
+  pruneBuckets(now);
+  return loginBuckets.get(key)?.count ?? 0;
+}
+
+function resetLoginFailures(account: string): void {
+  loginBuckets.delete(accountKey(account));
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +722,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         return unauthorized(req, reply, "invalid_credentials", "Invalid credentials.");
       }
       const account = parsed.data.username ?? "owner";
-      if (!loginAllowed(req.ip, account)) {
+      if (!loginAllowed(req.ip)) {
         reply.header("retry-after", "600");
         return sendProblem(req, reply, 429, "Too Many Requests", {
           detail: "Too many login attempts. Try again later.",
@@ -685,8 +735,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         parsed.data.password,
       );
       if (!ok || !verified) {
+        const failures = recordLoginFailure(account, Date.now());
+        if (failures > LOGIN_MAX_PER_ACCOUNT) {
+          reply.header("retry-after", "600");
+          return sendProblem(req, reply, 429, "Too Many Requests", {
+            detail: "Too many failed login attempts. Try again later.",
+            code: "rate_limited",
+          });
+        }
         return unauthorized(req, reply, "invalid_credentials", "Invalid credentials.");
       }
+      // A valid login clears the failed-attempt budget for this account.
+      resetLoginFailures(account);
       // Rotate: drop the presenting session (if it belonged to this user),
       // then issue exactly one fresh token.
       const presenting = readSessionToken(req);
@@ -1003,8 +1063,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     let tasks: Array<Record<string, unknown>> = [];
     let tags: Array<Record<string, unknown>> = [];
     let taskTags: Array<Record<string, unknown>> = [];
-    try {
-      lists = db
+    const readLists = (): Array<Record<string, unknown>> =>
+      db
         .prepare(
           `SELECT l.*,
                   CASE WHEN l.user_id = ? THEN 0 ELSE 1 END AS shared,
@@ -1021,6 +1081,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         .all(auth.user.id, auth.user.id, auth.user.id) as Array<
         Record<string, unknown>
       >;
+    try {
+      lists = readLists();
     } catch {
       lists = [];
     }
@@ -1075,21 +1137,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       taskTags = [];
     }
-    // Ensure a default list exists for fresh installs (M1 owns full CRUD).
-    // Seeded BEFORE revision computation so ETag/cursor reflect it.
+    // Seed the Inbox before revision computation so the ETag/cursor reflect
+    // it. ensureInboxList is the same helper user creation uses; the partial
+    // unique index makes concurrent bootstrap calls converge instead of
+    // racing two Inbox rows into existence.
     if (lists.length === 0) {
-      const now = nowIso();
-      const id = newId();
       try {
-        db.prepare(
-          `INSERT INTO lists (id, user_id, name, is_inbox, rev, created_at, updated_at)
-           VALUES (?, ?, 'Inbox', 1, 1, ?, ?)`,
-        ).run(id, auth.user.id, now, now);
-        lists = db
-          .prepare("SELECT * FROM lists WHERE id = ?")
-          .all(id) as Array<Record<string, unknown>>;
+        ensureInboxList(auth.user.id);
+        lists = readLists();
       } catch {
-        // ignore; M1 owns list seeding policy
+        // A concurrent request may have just created it; the next bootstrap
+        // (or the response below) will see the row.
+        try {
+          lists = readLists();
+        } catch {
+          lists = [];
+        }
       }
     }
     const maxRev = currentMaxRev();
@@ -1203,13 +1266,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         "Confirm your password first.",
       );
     }
-    const result = await exportBackup(m3db(), { status: "manual" });
+    // Pure read: build bytes in memory. No file, no backup_runs row. A
+    // snapshot is persisted only by POST /api/backup/run.
+    const result = await buildBackupBytes(m3db());
     const body = Buffer.from(result.bytes);
     if (result.age?.enabled) {
       reply.header("x-backup-age", "age");
       reply.header("x-backup-age-recipient", result.age.recipient ?? "");
     }
     return reply
+      .header("cache-control", "no-store")
       .header(
         "content-type",
         result.encrypted ? "application/octet-stream" : "application/json",

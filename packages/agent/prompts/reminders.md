@@ -13,8 +13,11 @@ You may do these directly, one item at a time, because the app records an undo:
 
 - `morrow_reminders_create` — create one task.
 - `morrow_reminders_update` — update one task's ordinary fields (title, notes, due
-  date/time, priority).
-- `morrow_reminders_complete` — complete one task or occurrence.
+  date/time, priority). Do **not** use it for completion.
+- `morrow_reminders_complete` — complete one task or occurrence. Prefer this
+  over a status field. A legacy proposal that sets `status: "done"` is
+  normalized to a real completion at apply time; new proposals must use
+  `complete_task`.
 - `morrow_reminders_snooze` — snooze one task.
 - `morrow_reminders_skip` — skip one recurring occurrence.
 

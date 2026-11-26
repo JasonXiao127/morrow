@@ -1,13 +1,9 @@
-import { expect, test } from "@playwright/test";
+import { expect, freshTest as test } from "./fixtures";
 
-// Runs only through e2e.sh's pre-setup gate (MORROW_FRESH_E2E=1). The normal
-// suite runs after the owner exists, where this scenario cannot be reproduced.
+// Uses the `freshTest` fixture: a dedicated zero-user server with a fresh temp
+// database. The other packs use `test`, whose worker server already has an
+// owner.
 test.describe("first run", () => {
-  test.skip(
-    process.env["MORROW_FRESH_E2E"] !== "1",
-    "fresh-install gate; run via e2e.sh",
-  );
-
   test("a zero-user instance opens setup, not login or session-expired", async ({
     page,
   }, testInfo) => {

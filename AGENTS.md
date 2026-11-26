@@ -10,8 +10,8 @@ beta, and owner-only. Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with AI off.
 
 Phase 0 evidence and locked contracts live in `docs/PHASE-0-BASELINE.md`,
-`docs/adr/` (ADR-01–05), and `docs/PHASE-2-DELETION-MANIFEST.md` before any
-Phase 1/2 work begins.
+`docs/adr/` (ADR-01–05), and `docs/PHASE-2-DELETION-MANIFEST.md`. Phase 1A and
+the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 
 ## Architecture map
 
@@ -63,7 +63,7 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 856 tests: server 536, web 152, shared 80, db 43, agent
+- The current suite is 877 tests: server 555, web 152, shared 80, db 45, agent
   45. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo

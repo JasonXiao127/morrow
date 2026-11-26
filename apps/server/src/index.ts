@@ -74,11 +74,10 @@ const UNSAFE_METHODS = new Set([
   "MOVE",
 ]);
 
-// GET handlers that perform writes (backup export ledger, first-run bootstrap,
-// proposal expiry). They must join the restore drain even though the method is
-// nominally safe.
+// GET handlers that perform writes (first-run bootstrap, proposal expiry).
+// They must join the restore drain even though the method is nominally safe.
+// `/api/backup/export` is deliberately absent: it is a pure in-memory read.
 const MUTATING_GET_PATHS = new Set([
-  "/api/backup/export",
   "/api/bootstrap",
   "/api/proposals",
 ]);
@@ -336,6 +335,18 @@ export async function buildApp() {
   // sees plugin-direct responses): map them to the same rate_limited
   // problem shape so every throttled caller sees one contract.
   app.setErrorHandler((err, req, reply) => {
+    // Argon2 backpressure is retryable. Keep it distinct from a credential
+    // failure and from an internal 500.
+    if (
+      err instanceof Error &&
+      (err as { code?: unknown }).code === "auth_busy"
+    ) {
+      reply.header("retry-after", "1");
+      return sendProblem(req, reply, 503, "Service Unavailable", {
+        detail: err.message,
+        code: "auth_busy",
+      });
+    }
     const status =
       typeof (err as { statusCode?: unknown }).statusCode === "number" &&
       (err as { statusCode: number }).statusCode >= 400 &&

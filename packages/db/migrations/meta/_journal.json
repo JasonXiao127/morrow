@@ -134,6 +134,13 @@
       "when": 1794640000000,
       "tag": "0019_capture_token_expiry",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1794726400000,
+      "tag": "0020_inbox_unique",
+      "breakpoints": true
     }
   ]
 }

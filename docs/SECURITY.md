@@ -15,7 +15,8 @@ operator procedures; this file states the controls and their exact limits.
   `/setup` creates the owner account. The gate is the atomic first-user
   insert, not a secret; the app logs a warning at boot if `APP_URL` is a public
   origin. Finish setup before exposing the port.
-- `SETUP_MODE=token`: the shipped `.env.example` default. `deploy/init-env.sh`
+- `SETUP_MODE=token`: the code default and the shipped `.env.example` default;
+  an unset `SETUP_MODE` never falls back to open. `deploy/init-env.sh`
   generates 32 random bytes (64 hex characters) into `SETUP_TOKEN` in `.env`
   and sets mode 0600. The server reads
   `SECRETS_DIR/setup_token` first, then the env value. Both are one-time
@@ -44,7 +45,9 @@ Argon2id (`@node-rs/argon2`), 64 MiB memory (`m=65536` KiB), `t=3`, `p=1`,
 floor of 19 MiB / t≥2 / p≥1. `hashNeedsRehash` upgrades a stored PHC string on
 successful login when its parameters are weaker. Unknown-user login performs a
 dummy Argon2 verify against a hash precomputed at boot; all failures return the
-same `401 invalid_credentials`.
+same `401 invalid_credentials`. A process-wide semaphore admits at most four
+concurrent Argon2 operations and queues at most eight; overflow is a retryable
+`503 auth_busy` with `Retry-After: 1`, never a credential failure or a 500.
 
 Session cookies:
 
@@ -57,9 +60,11 @@ Session cookies:
 that. The raw token is 32 random bytes base64url (256 bits); SQLite stores only
 its SHA-256 hex hash. Tokens rotate on login and password reset. Idle expiry is
 7 days, refreshed only after half the window has elapsed; absolute expiry is 30
-days and is never extended. Logout, current-session revoke, password reset, and
-a live restore revoke the relevant sessions. There is no bearer session token in
-JSON, `localStorage`, or logs.
+days and is never extended. The `sessions.last_seen_at` audit write is throttled
+to once per minute; an idle session that crosses half its window still extends
+`expires_at` inside that throttle window. Logout, current-session revoke,
+password reset, and a live restore revoke the relevant sessions. There is no
+bearer session token in JSON, `localStorage`, or logs.
 
 ## CSRF matrix
 
@@ -469,7 +474,7 @@ an app running on the host or with host networking.
 |---|---|
 | All app routes (`@fastify/rate-limit`) | 300 requests/minute per IP |
 | `POST /api/login` (plugin) | 30 requests/10 minutes per IP |
-| `POST /api/login` (in-house) | 30/10 min per IP and 10/10 min per IP+account |
+| `POST /api/login` (in-house) | 30/10 min per IP; 10 failed/10 min per global account |
 | `POST /api/push/subscriptions` | 30/minute |
 | `POST /api/push/test` | 6/minute |
 | MCP HTTP | 120/minute per token and 240/minute per IP |
@@ -477,8 +482,12 @@ an app running on the host or with host networking.
 
 App `429` responses are `application/problem+json`; MCP `429` is JSON-RPC with
 `Retry-After: 60`. The in-house login bucket also sends `Retry-After: 600`.
-Login failures are uniform `401`; the bucket is checked before Argon2, so a
-burst spends the budget without hashing.
+The per-IP bucket is checked before Argon2. The global per-account bucket counts
+failed verifications only: the first ten failures return the uniform `401`, the
+eleventh returns `429`, and a valid login clears the counter. The bucket never
+blocks a valid password, so a legitimate user cannot be permanently locked out
+by accumulated failures. The in-memory bucket map is capped at 10,000 entries
+with strict LRU eviction.
 
 ## Transport headers
 

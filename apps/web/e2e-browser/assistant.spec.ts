@@ -1,36 +1,5 @@
-import { expect, test } from "@playwright/test";
-
-const SETUP_TOKEN = process.env["SETUP_TOKEN"] ?? "e2e-refine-123";
-const PASSWORD = process.env["E2E_PASSWORD"] ?? "e2e-password-12345";
-
-async function ensureAuth(page) {
-  // Ensure the owner exists via API (idempotent: 201 fresh, 409 already).
-  await page.goto("/setup");
-  await page.evaluate(
-    async ({ token, pwd }) => {
-      try {
-        await fetch("/api/setup", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ token, password: pwd, timezone: "UTC" }),
-        });
-      } catch {
-        // Network errors surface below via UI assertions.
-      }
-    },
-    { token: SETUP_TOKEN, pwd: PASSWORD },
-  );
-  // Now sign in via UI (real browser coverage of the login flow).
-  await page.goto("/login");
-  const loginPassword = page.locator("#login-password");
-  const todayHeading = page.getByRole("heading", { level: 1, name: "Today" });
-  await expect(loginPassword.or(todayHeading)).toBeVisible({ timeout: 15_000 });
-  if (await loginPassword.isVisible().catch(() => false)) {
-    await loginPassword.fill(PASSWORD);
-    await page.keyboard.press("Enter");
-    await expect(todayHeading).toBeVisible({ timeout: 15_000 });
-  }
-}
+import { expect, test } from "./fixtures";
+import { ensureAuth } from "./auth";
 
 async function assistantStatus(page) {
   return page.evaluate(async () => {

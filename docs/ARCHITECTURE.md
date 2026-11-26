@@ -43,6 +43,10 @@ offline, and backup work without the sidecar.
   source of truth for
   owner-or-shared-list task access; `list_members` is duplicated into backup
   schema v2.
+- **Inbox invariant:** exactly one active (`is_inbox = 1`, not deleted) Inbox
+  row per user, enforced by a partial unique index. User creation seeds it,
+  bootstrap uses the same idempotent helper, and restore dedupes legacy backups
+  that predate the invariant.
 - **PWA (React 19 + Vite + TanStack):** installable desktop/mobile, offline
   shell (precached), IndexedDB outbox (create/complete/snooze only, FIFO, Web
   Locks, replay before bootstrap), TanStack Query persistence, push service

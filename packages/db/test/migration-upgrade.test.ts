@@ -250,6 +250,88 @@ describe("schema compatibility guard", () => {
   });
 });
 
+describe("inbox normalization migration", () => {
+  it("keeps the earliest inbox, reparents tasks/members, and enforces one active inbox", () => {
+    const dir = fs.mkdtempSync(path.join(root, "inbox-normalize-"));
+    const dbPath = path.join(dir, "morrow.db");
+    const keeper = "01900000-0000-7000-8000-0000000000a1";
+    const duplicate = "01900000-0000-7000-8000-0000000000a2";
+    const taskA = "01900000-0000-7000-8000-0000000000a3";
+    const taskB = "01900000-0000-7000-8000-0000000000a4";
+
+    const legacy = openDatabase({
+      path: dbPath,
+      migrationsFolder: prefixFolder(19),
+    });
+    try {
+      legacy.sqlite
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, timezone, role, created_at, updated_at)
+           VALUES (?, 'owner', 'hash', 'UTC', 'owner', ?, ?)`,
+        )
+        .run(USER_ID, NOW, NOW);
+      const insertList = legacy.sqlite.prepare(
+        `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, created_at, updated_at)
+         VALUES (?, ?, 'Inbox', 'V00000000000000', 1, ?, ?)`,
+      );
+      insertList.run(keeper, USER_ID, "2026-01-01T00:00:00.000Z", NOW);
+      insertList.run(duplicate, USER_ID, "2026-01-02T00:00:00.000Z", NOW);
+      const insertTask = legacy.sqlite.prepare(
+        `INSERT INTO tasks (id, user_id, list_id, title, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      insertTask.run(taskA, USER_ID, keeper, "A", NOW, NOW);
+      insertTask.run(taskB, USER_ID, duplicate, "B", NOW, NOW);
+      const insertMember = legacy.sqlite.prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      );
+      insertMember.run(keeper, USER_ID, NOW);
+      insertMember.run(duplicate, USER_ID, NOW);
+    } finally {
+      legacy.close();
+    }
+
+    const upgraded = openDatabase({ path: dbPath });
+    try {
+      const inboxes = upgraded.sqlite
+        .prepare(
+          "SELECT id FROM lists WHERE user_id = ? AND is_inbox = 1 AND deleted_at IS NULL",
+        )
+        .all(USER_ID) as Array<{ id: string }>;
+      expect(inboxes).toHaveLength(1);
+      expect(inboxes[0]?.id).toBe(keeper);
+
+      const tasks = upgraded.sqlite
+        .prepare("SELECT id, list_id FROM tasks WHERE id IN (?, ?) ORDER BY id")
+        .all(taskA, taskB) as Array<{ id: string; list_id: string }>;
+      expect(tasks.every((task) => task.list_id === keeper)).toBe(true);
+
+      const members = upgraded.sqlite
+        .prepare("SELECT list_id FROM list_members WHERE user_id = ?")
+        .all(USER_ID) as Array<{ list_id: string }>;
+      expect(members.map((member) => member.list_id)).toEqual([keeper]);
+
+      const duplicateRow = upgraded.sqlite
+        .prepare("SELECT is_inbox, deleted_at FROM lists WHERE id = ?")
+        .get(duplicate) as { is_inbox: number; deleted_at: string | null };
+      expect(duplicateRow.is_inbox).toBe(0);
+      expect(duplicateRow.deleted_at).toBeTruthy();
+
+      expect(() =>
+        upgraded.sqlite
+          .prepare(
+            `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, created_at, updated_at)
+             VALUES ('01900000-0000-7000-8000-0000000000a5', ?, 'Second', '', 1, ?, ?)`,
+          )
+          .run(USER_ID, NOW, NOW),
+      ).toThrow(/UNIQUE/);
+    } finally {
+      upgraded.close();
+    }
+  });
+});
+
 describe("migration failure rollback", () => {
   it("keeps the previous schema and core data when a migration fails", () => {
     const dir = fs.mkdtempSync(path.join(root, "bad-migration-"));

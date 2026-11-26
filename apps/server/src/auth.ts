@@ -28,6 +28,100 @@ const ARGON_MEMORY_KIB = 65536;
 const ARGON_TIME = 3;
 const ARGON_PARALLELISM = 1;
 
+/** Audit writes for `sessions.last_seen_at` are throttled to one per minute. */
+const LAST_SEEN_THROTTLE_MS = 60_000;
+
+// ---------------------------------------------------------------------------
+// Argon2 backpressure
+// ---------------------------------------------------------------------------
+
+/**
+ * A request is retryable, not a credential failure. Routes surface this as
+ * 503 + Retry-After instead of a 500 or a misleading 401.
+ */
+export class ArgonBusyError extends Error {
+  readonly code = "auth_busy";
+  readonly statusCode = 503;
+
+  constructor() {
+    super("Password hashing is busy. Retry shortly.");
+    this.name = "ArgonBusyError";
+  }
+}
+
+const ARGON_MAX_ACTIVE = 4;
+const ARGON_MAX_QUEUE = 8;
+
+interface ArgonWaiter {
+  resolve: () => void;
+}
+
+let argonActive = 0;
+let argonPeakActive = 0;
+let argonRejected = 0;
+const argonWaiters: ArgonWaiter[] = [];
+
+export interface ArgonSemaphoreStats {
+  active: number;
+  queued: number;
+  peakActive: number;
+  rejected: number;
+  maxActive: number;
+  maxQueue: number;
+}
+
+export function argonSemaphoreStats(): ArgonSemaphoreStats {
+  return {
+    active: argonActive,
+    queued: argonWaiters.length,
+    peakActive: argonPeakActive,
+    rejected: argonRejected,
+    maxActive: ARGON_MAX_ACTIVE,
+    maxQueue: ARGON_MAX_QUEUE,
+  };
+}
+
+/** Test/diagnostic hook. Only call when the semaphore is idle. */
+export function resetArgonSemaphoreStats(): void {
+  argonPeakActive = argonActive;
+  argonRejected = 0;
+}
+
+async function acquireArgonSlot(): Promise<void> {
+  if (argonActive < ARGON_MAX_ACTIVE) {
+    argonActive += 1;
+    if (argonActive > argonPeakActive) argonPeakActive = argonActive;
+    return;
+  }
+  if (argonWaiters.length >= ARGON_MAX_QUEUE) {
+    argonRejected += 1;
+    throw new ArgonBusyError();
+  }
+  // The releasing operation transfers its slot directly to this waiter, so
+  // `argonActive` intentionally stays unchanged.
+  await new Promise<void>((resolve) => {
+    argonWaiters.push({ resolve });
+  });
+}
+
+function releaseArgonSlot(): void {
+  const next = argonWaiters.shift();
+  if (next) {
+    next.resolve();
+    return;
+  }
+  argonActive = Math.max(0, argonActive - 1);
+}
+
+async function withArgonSlot<T>(operation: () => Promise<T>): Promise<T> {
+  await acquireArgonSlot();
+  try {
+    return await operation();
+  } finally {
+    releaseArgonSlot();
+  }
+}
+
 export type UserRole = "owner" | "member";
 
 export interface UserRow {
@@ -63,14 +157,16 @@ export interface SessionRow {
 // ---------------------------------------------------------------------------
 
 export async function hashPassword(password: string): Promise<string> {
-  return hash(password, {
-    // 2 === Algorithm.Argon2id (numeric literal: @node-rs/argon2 declares
-    // Algorithm as an ambient const enum, unusable with isolatedModules).
-    algorithm: 2,
-    memoryCost: ARGON_MEMORY_KIB,
-    timeCost: ARGON_TIME,
-    parallelism: ARGON_PARALLELISM,
-  });
+  return withArgonSlot(() =>
+    hash(password, {
+      // 2 === Algorithm.Argon2id (numeric literal: @node-rs/argon2 declares
+      // Algorithm as an ambient const enum, unusable with isolatedModules).
+      algorithm: 2,
+      memoryCost: ARGON_MEMORY_KIB,
+      timeCost: ARGON_TIME,
+      parallelism: ARGON_PARALLELISM,
+    }),
+  );
 }
 
 export async function verifyPassword(
@@ -78,8 +174,10 @@ export async function verifyPassword(
   password: string,
 ): Promise<boolean> {
   try {
-    return await verify(storedHash, password);
-  } catch {
+    return await withArgonSlot(() => verify(storedHash, password));
+  } catch (error) {
+    // Backpressure is not a wrong password; the caller must return 503.
+    if (error instanceof ArgonBusyError) throw error;
     return false;
   }
 }
@@ -112,9 +210,10 @@ async function dummyVerify(): Promise<void> {
         `dummy:${crypto.randomBytes(16).toString("hex")}`,
       );
     }
-    await verify(dummyHash, "dummy-wrong-password");
-  } catch {
-    // Timing only; ignore result.
+    await withArgonSlot(() => verify(dummyHash as string, "dummy-wrong-password"));
+  } catch (error) {
+    if (error instanceof ArgonBusyError) throw error;
+    // Timing only; ignore any other verify result.
   }
 }
 
@@ -173,6 +272,41 @@ export function countUsers(): number {
     n: number;
   };
   return row.n;
+}
+
+/**
+ * Return the user's active Inbox id, creating it if absent. The partial unique
+ * index `lists_user_inbox_unique` makes concurrent bootstrap calls converge on
+ * one row: the loser catches SQLITE_CONSTRAINT and re-reads the winner.
+ */
+export function ensureInboxList(userId: string): string {
+  const db = getDb();
+  const read = (): string | null => {
+    const row = db
+      .prepare(
+        `SELECT id FROM lists
+          WHERE user_id = ? AND is_inbox = 1 AND deleted_at IS NULL
+          ORDER BY created_at ASC, id ASC LIMIT 1`,
+      )
+      .get(userId) as { id: string } | undefined;
+    return row?.id ?? null;
+  };
+  const existing = read();
+  if (existing) return existing;
+  const id = newId();
+  const now = nowIso();
+  try {
+    db.prepare(
+      `INSERT INTO lists
+         (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+       VALUES (?, ?, 'Inbox', '', 1, 1, ?, ?)`,
+    ).run(id, userId, now, now);
+    return id;
+  } catch (error) {
+    const raced = read();
+    if (raced) return raced;
+    throw error;
+  }
 }
 
 /**
@@ -259,17 +393,20 @@ export async function createUser(opts: {
   const now = nowIso();
   const id = newId();
   const db = getDb();
-  db.prepare(
-    `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
-     VALUES (?, ?, ?, 'member', ?, ?, ?)`,
-  ).run(
-    id,
-    opts.username,
-    passwordHash,
-    opts.timezone ?? "UTC",
-    now,
-    now,
-  );
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
+       VALUES (?, ?, ?, 'member', ?, ?, ?)`,
+    ).run(
+      id,
+      opts.username,
+      passwordHash,
+      opts.timezone ?? "UTC",
+      now,
+      now,
+    );
+    ensureInboxList(id);
+  })();
   const user = getUserById(id);
   if (!user) throw new Error("user insert failed");
   return user;
@@ -312,6 +449,7 @@ export async function createFirstUserAtomic(opts: {
       `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
        VALUES (?, 'owner', ?, 'owner', ?, ?, ?)`,
     ).run(userId, passwordHash, opts.timezone ?? "UTC", now, now);
+    ensureInboxList(userId);
     db.prepare(
       `INSERT INTO sessions
         (id, user_id, token_hash, created_at, last_seen_at, expires_at, absolute_expires_at, ip, user_agent)
@@ -424,30 +562,49 @@ export function authenticateRequest(req: FastifyRequest): {
   }
   const user = getUserById(session.user_id);
   if (!user) return null;
-  // Rolling idle refresh (extend expires_at, capped by absolute_expires_at).
+  // Two independent concerns:
+  //  - the idle licence slides when more than half the window has elapsed;
+  //  - last_seen_at is an audit timestamp, written at most once per minute.
+  // Mixing them made every authenticated GET a write, which is unnecessary
+  // write amplification on a polling PWA.
   try {
     const cfg = loadConfig();
-    const remaining = Date.parse(session.expires_at) - Date.now();
+    const now = Date.now();
+    const nowStamp = new Date(now).toISOString();
+    const priorLastSeen = Date.parse(session.last_seen_at);
+    const lastSeenStale =
+      !Number.isFinite(priorLastSeen) ||
+      now - priorLastSeen >= LAST_SEEN_THROTTLE_MS;
+    const remaining = Date.parse(session.expires_at) - now;
+    let nextLastSeen = session.last_seen_at;
+    let nextExpires = session.expires_at;
+    if (lastSeenStale) nextLastSeen = nowStamp;
     if (remaining < (cfg.sessionIdleSeconds * 1000) / 2) {
-      const next = new Date(
-        Date.now() + cfg.sessionIdleSeconds * 1000,
+      const extended = new Date(
+        now + cfg.sessionIdleSeconds * 1000,
       ).toISOString();
-      const capped =
-        next > session.absolute_expires_at
+      nextExpires =
+        extended > session.absolute_expires_at
           ? session.absolute_expires_at
-          : next;
+          : extended;
+    }
+    if (nextLastSeen !== session.last_seen_at && nextExpires !== session.expires_at) {
       getDb()
         .prepare(
           "UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?",
         )
-        .run(nowIso(), capped, session.id);
-      session.last_seen_at = nowIso();
-      session.expires_at = capped;
-    } else {
+        .run(nextLastSeen, nextExpires, session.id);
+    } else if (nextExpires !== session.expires_at) {
+      getDb()
+        .prepare("UPDATE sessions SET expires_at = ? WHERE id = ?")
+        .run(nextExpires, session.id);
+    } else if (nextLastSeen !== session.last_seen_at) {
       getDb()
         .prepare("UPDATE sessions SET last_seen_at = ? WHERE id = ?")
-        .run(nowIso(), session.id);
+        .run(nextLastSeen, session.id);
     }
+    session.last_seen_at = nextLastSeen;
+    session.expires_at = nextExpires;
   } catch {
     // Non-fatal; session remains valid.
   }

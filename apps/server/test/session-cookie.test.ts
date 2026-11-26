@@ -19,9 +19,12 @@ import { resetConfigCache } from "../src/config.js";
 const saved: Record<string, string | undefined> = {};
 
 function setEnv(values: Record<string, string>): void {
-  for (const key of ["APP_URL", "NODE_ENV"]) {
+  for (const key of ["APP_URL", "NODE_ENV", "SETUP_MODE"]) {
     saved[key] ??= process.env[key];
   }
+  // This suite exercises cookie selection, not first-run; use the explicit
+  // LAN opt-in so loadConfig() does not require a setup token.
+  process.env["SETUP_MODE"] ??= "open";
   Object.assign(process.env, values);
   resetConfigCache();
 }

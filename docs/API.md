@@ -399,11 +399,13 @@ mutation or app start retries, and `GET /api/providers` reports
 - `POST /api/ntfy/test`; ntfy lives in `settings.ntfy`
   `{ enabled, url, topic, priority }`; token from `NTFY_TOKEN`.
 - Morning/weekly briefs live in `settings.digest`.
-- `GET /api/backup/export` and `/api/backup/runs` return `.json` or
-  `.json.age` depending on `BACKUP_AGE_RECIPIENT`; restore decrypts when
-  `BACKUP_AGE_IDENTITY` is configured. Export/download/run require fresh
-  step-up. `POST /api/backup/run` writes one backup now and
-  `GET /api/backup/download/:id` downloads a retained run.
+- `GET /api/backup/export` is a pure read: it returns canonical `.json` (or
+  `.json.age` when `BACKUP_AGE_RECIPIENT` is set) with `Cache-Control: no-store`
+  and does not write a file or a `backup_runs` row. `POST /api/backup/run`
+  persists one backup now; `GET /api/backup/runs` lists the ledger and
+  `GET /api/backup/download/:id` downloads a retained run. Export/download/run
+  require fresh step-up. Restore decrypts when `BACKUP_AGE_IDENTITY` is
+  configured.
 - `POST /api/backup/import` (step-up + `confirm: "RESTORE"`) is the only
   mutation allowed during maintenance. A successful restore revokes all
   sessions and invalidates capture/CalDAV/MCP credentials, proposals,

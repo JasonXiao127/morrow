@@ -1,16 +1,17 @@
 import { defineConfig, devices } from "@playwright/test";
 
-// Real browser gate (§4). Runs against the same built app + fresh DB as
-// ./e2e.sh (E2E_BASE, default :4591). Node fetch specs stay for cheap API
-// checks; this suite proves the UI renders and behaves.
+// Real browser gate (§4). The e2e-browser fixtures start a dedicated server +
+// fresh temp DB per worker and override `baseURL`; this static value is only a
+// fallback for ad-hoc specs that do not import fixtures.
 const baseURL = process.env["E2E_BASE"] ?? "http://127.0.0.1:4591";
 
 export default defineConfig({
   testDir: "./e2e-browser",
   timeout: 60_000,
   expect: { timeout: 10_000 },
-  fullyParallel: false,
-  workers: 1,
+  // Each worker owns a server + temp DB (see e2e-browser/fixtures.ts).
+  fullyParallel: true,
+  workers: Number.parseInt(process.env["E2E_WORKERS"] ?? "2", 10),
   retries: 0,
   reporter: [["list"]],
   outputDir: "/tmp/morrow-playwright",

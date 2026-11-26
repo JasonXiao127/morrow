@@ -1210,17 +1210,20 @@ export interface ExportBackupOptions extends CreateBackupOptions {
   ageRecipient?: string | null;
 }
 
-export interface BackupExportResult {
+export interface BackupBytesResult {
   document: BackupDocument;
   /** Ciphertext when age is enabled, otherwise canonical JSON. */
   bytes: Uint8Array;
-  path: string;
   name: string;
   sha256: string;
-  bytesWritten: number;
-  backupRunId: string;
   encrypted: boolean;
   age: { enabled: boolean; recipient: string | null } | null;
+}
+
+export interface BackupExportResult extends BackupBytesResult {
+  path: string;
+  bytesWritten: number;
+  backupRunId: string;
 }
 
 /** Best-effort fsync of a freshly written backup file. */
@@ -1265,15 +1268,15 @@ export function recordBackupRun(
 }
 
 /**
- * Read the allowlisted tables, build the canonical document (§3), write it
- * to `${BACKUP_DIR}/morrow-<stamp>-<rand>.json` (0600, fsynced), and record
- * a `backup_runs` row. Never exports users/sessions/push/scheduler state —
- * see BACKUP_TABLE_ALLOWLIST.
+ * Pure backup byte builder: read the allowlisted tables and return the
+ * canonical (or age-encrypted) bytes. It never creates a file, a directory, or
+ * a `backup_runs` row. `GET /api/backup/export` uses this path;
+ * `POST /api/backup/run` adds persistence on top.
  */
-export async function exportBackup(
+export async function buildBackupBytes(
   db?: BackupDb | ExportBackupOptions,
   options: ExportBackupOptions = {},
-): Promise<BackupExportResult> {
+): Promise<BackupBytesResult> {
   const { handle, opts } = normalizeDbArg(db, options);
   const sqlite = handle ?? getSingletonDb();
   // One read transaction pins a consistent WAL snapshot; a concurrent write
@@ -1294,13 +1297,39 @@ export async function exportBackup(
     bytes = await encrypter.encrypt(plaintext);
   }
   const fileSha256 = sha256Hex(bytes);
+  const name = backupFileName(document.exportedAt, Boolean(ageRecipient));
+  return {
+    document,
+    bytes,
+    name,
+    sha256: fileSha256,
+    encrypted: Boolean(ageRecipient),
+    age: ageRecipient
+      ? { enabled: true, recipient: ageRecipient }
+      : null,
+  };
+}
+
+/**
+ * Read the allowlisted tables, build the canonical document (§3), write it
+ * to `${BACKUP_DIR}/morrow-<stamp>-<rand>.json` (0600, fsynced), and record
+ * a `backup_runs` row. Never exports users/sessions/push/scheduler state —
+ * see BACKUP_TABLE_ALLOWLIST.
+ */
+export async function exportBackup(
+  db?: BackupDb | ExportBackupOptions,
+  options: ExportBackupOptions = {},
+): Promise<BackupExportResult> {
+  const { handle, opts } = normalizeDbArg(db, options);
+  const sqlite = handle ?? getSingletonDb();
+  const built = await buildBackupBytes(sqlite, opts);
+  const { bytes, name, sha256: fileSha256 } = built;
 
   const backupDir = path.resolve(opts.backupDir ?? resolveBackupDir());
   // M4.1: provider key files live under SECRETS_DIR; never let BACKUP_DIR
   // overlap it (or a future directory walk would copy key material).
   assertBackupDirOutsideSecrets(backupDir);
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  const name = backupFileName(document.exportedAt, Boolean(ageRecipient));
   if (!SAFE_BACKUP_NAME.test(name)) {
     throw new Error(`generated unsafe backup filename: ${name}`);
   }
@@ -1317,17 +1346,10 @@ export async function exportBackup(
   });
 
   return {
-    document,
-    bytes,
+    ...built,
     path: fullPath,
-    name,
-    sha256: fileSha256,
     bytesWritten: bytes.byteLength,
     backupRunId,
-    encrypted: Boolean(ageRecipient),
-    age: ageRecipient
-      ? { enabled: true, recipient: ageRecipient }
-      : null,
   };
 }
 
@@ -1570,6 +1592,15 @@ export function pruneBackups(
 ): PruneResult {
   const sqlite = db ?? getSingletonDb();
   const dir = path.resolve(backupDir ?? resolveBackupDir());
+  // Resolve the directory once. A symlinked BACKUP_DIR is intentional, but a
+  // symlinked parent *inside* it must not let a ledger row delete an outside
+  // file. This mirrors readBackupRunFile's containment check.
+  let dirReal: string;
+  try {
+    dirReal = fs.realpathSync(dir);
+  } catch {
+    dirReal = dir;
+  }
   let rows: Array<{ id: string; path: string; created_at: string; status: string }> = [];
   try {
     rows = sqlite
@@ -1595,11 +1626,36 @@ export function pruneBackups(
       const row = byId.get(id);
       if (!row) continue;
       const resolved = path.resolve(row.path);
-      if (resolved === dir || resolved.startsWith(dir + path.sep)) {
-        try {
-          fs.unlinkSync(resolved);
-        } catch {
-          // Missing file: still drop the ledger row.
+      let parentReal: string;
+      try {
+        parentReal = fs.realpathSync(path.dirname(resolved));
+      } catch {
+        // Cannot prove containment: keep both the file and its ledger row.
+        kept.push(id);
+        continue;
+      }
+      if (
+        parentReal !== dirReal &&
+        !parentReal.startsWith(dirReal + path.sep)
+      ) {
+        kept.push(id);
+        continue;
+      }
+      try {
+        // lstat, not stat: a symlinked file must not be followed out of the
+        // directory even when its lexical parent is contained.
+        const stat = fs.lstatSync(resolved);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          kept.push(id);
+          continue;
+        }
+        fs.unlinkSync(resolved);
+      } catch (error) {
+        // A genuinely missing file inside a contained directory still drops
+        // its ledger row. Any other error is a containment/IO failure.
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          kept.push(id);
+          continue;
         }
       }
       sqlite.prepare("DELETE FROM backup_runs WHERE id = ?").run(id);
@@ -1927,8 +1983,85 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
  * from the format); settings are replaced key-by-key for allowlisted keys
  * only. integrity_check + foreign_key_check run INSIDE the transaction.
  */
+/**
+ * Dedupe active Inbox rows in a legacy backup before insertion.
+ *
+ * The backup format predates the one-Inbox-per-user invariant. Keep the
+ * earliest active Inbox per user, reparent tasks and members, and soft-delete
+ * duplicates. A member row that would collide on the keeper's composite key
+ * is dropped; a task keeps its id and is reparented, so ids/hrefs survive.
+ */
+export function dedupeInboxLists(
+  data: BackupData,
+  deletedAt = new Date().toISOString(),
+): BackupData {
+  const groups = new Map<string, BackupRow[]>();
+  for (const row of data.lists) {
+    if (row["deleted_at"] != null) continue;
+    if (row["is_inbox"] !== 1 && row["is_inbox"] !== true) continue;
+    const userId = typeof row["user_id"] === "string" ? row["user_id"] : "";
+    const rows = groups.get(userId) ?? [];
+    rows.push(row);
+    groups.set(userId, rows);
+  }
+  const remap = new Map<string, string>();
+  for (const rows of groups.values()) {
+    if (rows.length < 2) continue;
+    rows.sort((left, right) => {
+      const created =
+        String(left["created_at"] ?? "").localeCompare(
+          String(right["created_at"] ?? ""),
+        );
+      return created !== 0
+        ? created
+        : String(left["id"] ?? "").localeCompare(String(right["id"] ?? ""));
+    });
+    const keeper = rows[0];
+    const keeperId = typeof keeper?.["id"] === "string" ? keeper["id"] : null;
+    if (!keeperId) continue;
+    for (const row of rows.slice(1)) {
+      if (typeof row["id"] === "string") remap.set(row["id"], keeperId);
+    }
+  }
+  if (remap.size === 0) return data;
+
+  const tasks = data.tasks.map((row) => {
+    const listId = typeof row["list_id"] === "string" ? row["list_id"] : null;
+    const keeper = listId ? remap.get(listId) : undefined;
+    return keeper ? { ...row, list_id: keeper } : row;
+  });
+  let listMembers = data.listMembers;
+  if (listMembers) {
+    const seen = new Set<string>();
+    const next: BackupRow[] = [];
+    for (const row of listMembers) {
+      const listId = typeof row["list_id"] === "string" ? row["list_id"] : "";
+      const keeper = remap.get(listId) ?? listId;
+      const key = `${keeper}:${String(row["user_id"] ?? "")}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      next.push(keeper === listId ? row : { ...row, list_id: keeper });
+    }
+    listMembers = next;
+  }
+  const lists = data.lists.map((row) => {
+    const id = typeof row["id"] === "string" ? row["id"] : "";
+    if (!remap.has(id)) return row;
+    return {
+      ...row,
+      is_inbox: 0,
+      deleted_at: deletedAt,
+      rev: typeof row["rev"] === "number" ? row["rev"] + 1 : row["rev"],
+    };
+  });
+  return { ...data, lists, tasks, listMembers };
+}
+
 export function applyBackupDocument(db: BackupDb, document: BackupDocument): void {
-  const data = remapBackupPrimaryOwner(db, sanitizeBackupData(document.data));
+  const data = dedupeInboxLists(
+    remapBackupPrimaryOwner(db, sanitizeBackupData(document.data)),
+    document.exportedAt,
+  );
   const tx = db.transaction(() => {
     // Users are excluded from the payload; stub the referenced ones first so
     // the inserts below satisfy `users.id` foreign keys (fresh restores).

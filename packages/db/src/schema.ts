@@ -100,6 +100,11 @@ export const lists = sqliteTable(
   },
   (t) => [
     index("lists_user_sort_idx").on(t.userId, t.sortKey),
+    // Exactly one active Inbox per user. Partial so soft-deleted rows and
+    // ordinary lists never collide.
+    uniqueIndex("lists_user_inbox_unique")
+      .on(t.userId)
+      .where(sql`${t.isInbox} = 1 and ${t.deletedAt} is null`),
     check("lists_rev_check", sql`${t.rev} >= 1`),
   ],
 );

@@ -497,6 +497,40 @@ describe("M3 export ledger + retention", () => {
     }
   });
 
+  it("keeps the ledger row and external file when a symlinked parent escapes BACKUP_DIR", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-"));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-outside-"));
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    try {
+      seedSecretsDb(db);
+      fs.writeFileSync(path.join(outside, "secret.json"), "{}");
+      fs.symlinkSync(outside, path.join(dir, "escape"));
+      const escapedPath = path.join(dir, "escape", "secret.json");
+      db.prepare(
+        `INSERT INTO backup_runs (id, path, sha256, bytes, schema_version, created_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "escape-run",
+        escapedPath,
+        "0".repeat(64),
+        2,
+        1,
+        "2020-01-01T00:00:00.000Z",
+        "manual",
+      );
+
+      const { pruned } = pruneBackups(db, dir, Date.parse(NOW));
+      expect(pruned.map((p) => p.id)).not.toContain("escape-run");
+      expect(fs.existsSync(path.join(outside, "secret.json"))).toBe(true);
+      expect(listBackupRuns(db).map((r) => r.id)).toContain("escape-run");
+    } finally {
+      close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it("never prunes a pre-restore snapshot inside 7 days", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-"));
     const { sqlite, close } = openDatabase({ path: ":memory:" });
@@ -606,6 +640,65 @@ describe("M3 export ledger + retention", () => {
     } finally {
       source.close();
       target.close();
+    }
+  });
+
+  it("dedupes two active Inboxes from a legacy backup and reparents their children", async () => {
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    try {
+      seedSecretsDb(db);
+      const data = sampleData();
+      const keeper = data.lists[0]!["id"] as string;
+      const duplicate = "01900000-0000-7000-8000-0000000000b1";
+      data.lists.push({
+        ...data.lists[0]!,
+        id: duplicate,
+        created_at: "2026-11-03T00:00:00.000Z",
+      });
+      data.tasks[0]!["list_id"] = duplicate;
+      data.listMembers = [
+        {
+          list_id: keeper,
+          user_id: USER_ID,
+          role: "owner",
+          created_at: NOW,
+        },
+        {
+          list_id: duplicate,
+          user_id: USER_ID,
+          role: "owner",
+          created_at: NOW,
+        },
+      ];
+      const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+      await importBackup(bytes, { db, dryRun: false });
+
+      const inboxes = sqlite
+        .prepare(
+          "SELECT id FROM lists WHERE user_id = ? AND is_inbox = 1 AND deleted_at IS NULL",
+        )
+        .all(USER_ID) as Array<{ id: string }>;
+      expect(inboxes).toEqual([{ id: keeper }]);
+      const task = sqlite
+        .prepare("SELECT list_id FROM tasks WHERE id = ?")
+        .get("01900000-0000-7000-8000-000000000003") as {
+        list_id: string;
+      };
+      expect(task.list_id).toBe(keeper);
+      const members = sqlite
+        .prepare("SELECT list_id FROM list_members WHERE user_id = ?")
+        .all(USER_ID) as Array<{ list_id: string }>;
+      expect(members).toEqual([{ list_id: keeper }]);
+      const duplicateRow = sqlite
+        .prepare("SELECT is_inbox, deleted_at FROM lists WHERE id = ?")
+        .get(duplicate) as { is_inbox: number; deleted_at: string | null };
+      expect(duplicateRow.is_inbox).toBe(0);
+      expect(duplicateRow.deleted_at).toBe(NOW);
+      expect(sqlite.pragma("integrity_check")).toEqual([{ integrity_check: "ok" }]);
+      expect(sqlite.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      close();
     }
   });
 

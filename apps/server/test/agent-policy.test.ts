@@ -14,6 +14,7 @@ import {
   listProposalsWithPreview,
   parseCaptureDeterministic,
   undoActivityBatch,
+  undoProposal,
   type McpToolContext,
   type ProposalOperation,
 } from "@morrow/agent";
@@ -558,6 +559,108 @@ describe("agent recurrence writes stay consistent with M1", () => {
     expect(row.next_occurrence_at).toBe("2026-11-02T09:00:00.000Z");
     expect(row.next_occurrence_local).toBe("2026-11-02T09:00:00");
     expect(row.occurrence_seq).toBe(0);
+    database.close();
+  });
+
+  it("normalizes a legacy update_task status done into completeTask", () => {
+    const database = seed();
+    const recurringId = "01900000-0000-7000-8000-000000000411";
+    database.sqlite
+      .prepare(
+        `INSERT INTO tasks
+          (id, user_id, list_id, title, status, priority, due_at, all_day,
+           timezone, dtstart_local, next_occurrence_at, next_occurrence_local,
+           occurrence_seq, rrule, recurrence_mode, clamp_policy, missed_count,
+           sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 'Legacy recurring', 'open', 0, ?, 0, 'UTC',
+           '2026-11-02T09:00:00', ?, '2026-11-02T09:00:00', 0,
+           'FREQ=DAILY', 'schedule', 'skip', 0, 'R411', 1, ?, ?)`,
+      )
+      .run(
+        recurringId,
+        USER_ID,
+        LIST_ID,
+        "2026-11-02T09:00:00.000Z",
+        "2026-11-02T09:00:00.000Z",
+        NOW,
+        NOW,
+      );
+    database.sqlite
+      .prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, subscription_id,
+            status, attempts, rev, created_at, updated_at)
+         VALUES ('legacy-delivery', ?, '2026-11-02T09:00:00.000Z',
+                 'reminder', 'webpush', '', 'pending', 0, 1, ?, ?)`,
+      )
+      .run(recurringId, NOW, NOW);
+
+    const store = new TaskStore(database.sqlite);
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Legacy done proposal",
+      operations: [
+        {
+          kind: "update_task",
+          operationId: "legacy-done",
+          taskId: recurringId,
+          baseRev: 1,
+          patch: { status: "done" },
+          title: "Legacy recurring",
+        },
+      ],
+    });
+    const applied = applyProposal(store, proposal.id, {
+      actorId: USER_ID,
+      baseRev: proposal.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(1);
+
+    const row = database.sqlite
+      .prepare(
+        "SELECT status, next_occurrence_at, occurrence_seq FROM tasks WHERE id = ?",
+      )
+      .get(recurringId) as {
+      status: string;
+      next_occurrence_at: string;
+      occurrence_seq: number;
+    };
+    expect(row.status).toBe("open");
+    expect(row.next_occurrence_at).toBe("2026-11-03T09:00:00.000Z");
+    expect(row.occurrence_seq).toBe(1);
+    const completion = database.sqlite
+      .prepare(
+        "SELECT status FROM task_completions WHERE task_id = ? AND occurrence_key = ?",
+      )
+      .get(recurringId, "2026-11-02T09:00:00.000Z") as { status: string };
+    expect(completion.status).toBe("completed");
+    const pending = database.sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ? AND status IN ('pending','retry')",
+      )
+      .get(recurringId) as { n: number };
+    expect(pending.n).toBe(0);
+
+    const undone = undoProposal(store, proposal.id, USER_ID);
+    expect(undone.undone).toBe(1);
+    const restored = database.sqlite
+      .prepare(
+        "SELECT status, next_occurrence_at, occurrence_seq FROM tasks WHERE id = ?",
+      )
+      .get(recurringId) as {
+      status: string;
+      next_occurrence_at: string;
+      occurrence_seq: number;
+    };
+    expect(restored.status).toBe("open");
+    expect(restored.next_occurrence_at).toBe("2026-11-02T09:00:00.000Z");
+    expect(restored.occurrence_seq).toBe(0);
+    const completionCount = database.sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
+      )
+      .get(recurringId) as { n: number };
+    expect(completionCount.n).toBe(0);
     database.close();
   });
 

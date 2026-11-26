@@ -1,34 +1,5 @@
-import { expect, test } from "@playwright/test";
-
-const SETUP_TOKEN = process.env["SETUP_TOKEN"] ?? "e2e-refine-123";
-const PASSWORD = process.env["E2E_PASSWORD"] ?? "e2e-password-12345";
-
-async function ensureAuth(page) {
-  await page.goto("/setup");
-  await page.evaluate(
-    async ({ token, pwd }) => {
-      try {
-        await fetch("/api/setup", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ token, password: pwd, timezone: "UTC" }),
-        });
-      } catch {
-        // The UI assertions below surface a failed boot.
-      }
-    },
-    { token: SETUP_TOKEN, pwd: PASSWORD },
-  );
-  await page.goto("/login");
-  const loginPassword = page.locator("#login-password");
-  const todayHeading = page.getByRole("heading", { level: 1, name: "Today" });
-  await expect(loginPassword.or(todayHeading)).toBeVisible({ timeout: 15_000 });
-  if (await loginPassword.isVisible().catch(() => false)) {
-    await loginPassword.fill(PASSWORD);
-    await page.keyboard.press("Enter");
-    await expect(todayHeading).toBeVisible({ timeout: 15_000 });
-  }
-}
+import { expect, expectApiUiTaskParity, test } from "./fixtures";
+import { ensureAuth } from "./auth";
 
 test("product: tag, subtask, attachment, calendar, integrations", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop", "desktop-only; mobile covered by mobile.spec.ts");
@@ -54,6 +25,7 @@ test("product: tag, subtask, attachment, calendar, integrations", async ({ page 
 
   await page.goto(`/tasks/${created.id}`);
   await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
+  await expectApiUiTaskParity(page, created.id);
   const tagsRegion = page.getByRole("region", { name: "Tags" });
   await tagsRegion.getByRole("button", { name: "New tag" }).click();
   await tagsRegion.getByPlaceholder("Tag name").fill(tagName);

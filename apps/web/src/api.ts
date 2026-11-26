@@ -1464,10 +1464,6 @@ export const backupApi = {
     return apiFetch("/backup/runs");
   },
 
-  exportUrl(): string {
-    return `${API_BASE}/backup/export`;
-  },
-
   async import(
     file: File,
     options: { dryRun?: boolean; confirm?: string },

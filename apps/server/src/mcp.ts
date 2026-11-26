@@ -289,15 +289,22 @@ export function revokeAllMcpTokens(db: BetterDb = getDb()): number {
 }
 
 export function revokeMcpToken(db: BetterDb, id: string): boolean {
-  const tokens = readTokens(db);
-  const next = tokens.map((record) =>
-    record.id === id
-      ? { ...record, revokedAt: new Date().toISOString() }
-      : record,
-  );
-  if (JSON.stringify(next) === JSON.stringify(tokens)) return false;
-  writeTokens(db, next);
-  return true;
+  const revoke = (): boolean => {
+    const tokens = readTokens(db);
+    const next = tokens.map((record) =>
+      record.id === id
+        ? { ...record, revokedAt: new Date().toISOString() }
+        : record,
+    );
+    if (JSON.stringify(next) === JSON.stringify(tokens)) return false;
+    writeTokens(db, next);
+    return true;
+  };
+  // Read and write the token array under one immediate transaction. A
+  // deferred read-then-write can lose a concurrent revoke-all (password reset)
+  // and write the stale array back, resurrecting a credential.
+  if (db.inTransaction) return revoke();
+  return db.transaction(revoke).immediate();
 }
 
 export function mcpStatus(db: BetterDb = getDb()): {

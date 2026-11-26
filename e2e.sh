@@ -75,19 +75,6 @@ done
 
 export E2E_BASE
 
-# Fresh-install gate: before any owner exists, the real browser must be sent
-# to /setup from both / and /login. This runs before the API suite provisions
-# the owner; the same spec skips itself in the normal run.
-if [[ -f "${ROOT}/apps/web/dist/index.html" ]]; then
-  echo "browser: fresh-install setup routing"
-  (cd "${ROOT}/apps/web" && MORROW_FRESH_E2E=1 npx playwright test e2e-browser/first-run.spec.ts)
-  FRESH_CODE=$?
-  if [ "${FRESH_CODE}" -ne 0 ]; then
-    echo "FAIL fresh-install browser gate (${FRESH_CODE})"
-    exit "${FRESH_CODE}"
-  fi
-fi
-
 node "${ROOT}/apps/web/e2e/run.mjs"
 CODE=$?
 if [ "${CODE}" -ne 0 ]; then
@@ -118,7 +105,7 @@ echo "PASS first-run routing flips to sign-in after setup"
 # Real browser gate (§4): Playwright proves the UI, not just the API.
 # Artifacts go to /tmp/morrow-playwright (outside the repo).
 if [ "${SKIP_BROWSER:-0}" != "1" ]; then
-  echo "browser: playwright core + reminder + assistant + mobile"
+  echo "browser: per-worker playwright suite (first-run + core + reminder + product + mobile + assistant + offline-conflict)"
   (cd "${ROOT}/apps/web" && npx playwright test --config=playwright.config.ts)
   BROWSER_CODE=$?
   if [ "${BROWSER_CODE}" -ne 0 ]; then
