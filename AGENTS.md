@@ -9,6 +9,10 @@ Morrow is a self-hosted reminders PWA (v0.3.0). The AI assistant is optional,
 beta, and owner-only. Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with AI off.
 
+Phase 0 evidence and locked contracts live in `docs/PHASE-0-BASELINE.md`,
+`docs/adr/` (ADR-01–05), and `docs/PHASE-2-DELETION-MANIFEST.md` before any
+Phase 1/2 work begins.
+
 ## Architecture map
 
 - `apps/server` — Node 22 + Fastify + better-sqlite3 app on `:3000`. Owns REST +
