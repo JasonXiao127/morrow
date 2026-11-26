@@ -29,19 +29,15 @@ import {
   passesCsrf,
 } from "./auth.js";
 import {
-  closeAssistant,
-  getAssistant,
-  initAssistant,
-} from "./assistant.js";
-import {
   deploymentUrlWarnings,
   isPublicOrigin,
   loadConfig,
   sessionCookieWarnings,
 } from "./config.js";
-import { resolveBackupMaxBytes } from "./backup.js";
+import { backupMemoryWarning, resolveBackupMaxBytes } from "./backup.js";
 import { sendProblem } from "./errors.js";
 import { buildLoggerOptions } from "./logging.js";
+import { publishLatestActivity } from "./sse.js";
 import {
   MAINTENANCE_RETRY_AFTER_SECONDS,
   enterWrite,
@@ -50,7 +46,8 @@ import {
 } from "./maintenance.js";
 import { startMcpServer, stopMcpServer } from "./mcp.js";
 import { registerRoutes } from "./routes.js";
-import { registerAssistantRoutes } from "./routesAssistant.js";
+import { registerProposalRoutes } from "./routesProposals.js";
+import { registerMcpRoutes } from "./routesMcp.js";
 import { registerAttachmentRoutes } from "./attachments.js";
 import { registerCalendarRoutes } from "./caldav.js";
 import { registerCaptureTokenRoutes } from "./captureTokens.js";
@@ -72,14 +69,6 @@ const UNSAFE_METHODS = new Set([
   "MKCALENDAR",
   "PROPPATCH",
   "MOVE",
-]);
-
-// GET handlers that perform writes (first-run bootstrap, proposal expiry).
-// They must join the restore drain even though the method is nominally safe.
-// `/api/backup/export` is deliberately absent: it is a pure in-memory read.
-const MUTATING_GET_PATHS = new Set([
-  "/api/bootstrap",
-  "/api/proposals",
 ]);
 
 function isRestoreRoute(req: { method: string; url: string }): boolean {
@@ -210,9 +199,11 @@ export async function buildApp() {
   }
 
   // Maintenance gate (Round 3): while a live restore swaps the DB file every
-  // mutating API request gets a retryable 503. The restore route itself is
-  // exempt so it can complete and clear the gate. In-flight writes are counted
-  // so restore.ts can drain them before closing the singleton handle.
+  // API request that can touch the database gets a retryable 503. The restore
+  // route itself is exempt so it can complete and clear the gate. In-flight
+  // requests are counted so restore.ts can drain them before closing the
+  // singleton handle. Long-lived SSE routes are excluded: they never finish on
+  // their own and restore closes them explicitly before the swap.
   const trackedWrites = new WeakSet<object>();
   app.addHook("onRequest", async (req, reply) => {
     const path = req.url.split("?")[0] ?? "";
@@ -229,22 +220,38 @@ export async function buildApp() {
         code: "maintenance",
       });
     }
+    const longLived =
+      path === "/api/events" ||
+      path.startsWith("/api/assistant/conversations/") &&
+        path.endsWith("/stream");
+    const dbBacked =
+      path.startsWith("/api/") ||
+      path.startsWith("/caldav/") ||
+      path === "/api/calendar.ics" ||
+      path === "/api/tasks.ics";
+    // Track short-lived reads as well as writes so the swap cannot close the
+    // DB underneath a GET. SSE and health probes are the only exclusions.
+    const trackedRead =
+      (req.method === "GET" || req.method === "HEAD") &&
+      dbBacked &&
+      !longLived &&
+      !healthProbe;
     // The active restore request itself must not become a tracked write, or it
     // would deadlock waiting for in-flight writes to drain (including itself).
-    const mutatingGet =
-      req.method === "GET" &&
-      (MUTATING_GET_PATHS.has(path) ||
-        path.startsWith("/api/proposals/") ||
-        path.startsWith("/caldav/") ||
-        path === "/api/calendar.ics" ||
-        path === "/api/tasks.ics");
     if (
       isRestoreRoute(req) ||
-      (!UNSAFE_METHODS.has(req.method) && !mutatingGet)
+      (!UNSAFE_METHODS.has(req.method) && !trackedRead)
     ) {
       return;
     }
-    enterWrite();
+    if (!enterWrite()) {
+      reply.header("retry-after", String(MAINTENANCE_RETRY_AFTER_SECONDS));
+      return sendProblem(req, reply, 503, "Service Unavailable", {
+        detail:
+          "The server is restoring its database. Retry after the maintenance window.",
+        code: "maintenance",
+      });
+    }
     trackedWrites.add(req);
     const release = (): void => {
       if (!trackedWrites.delete(req)) return;
@@ -308,12 +315,9 @@ export async function buildApp() {
     return payload;
   });
 
-  // Assistant routes are appended before the 404/SPA handler in routes.ts.
-  const assistant = initAssistant({ db: getDb(), logger: app.log });
-  await registerAssistantRoutes(app, assistant);
-  app.addHook("onClose", async () => {
-    closeAssistant();
-  });
+  // Proposal inbox and MCP admin are independent of any AI runtime.
+  await registerProposalRoutes(app);
+  await registerMcpRoutes(app);
 
   // v0.2 product surfaces. These must register before routes.ts installs the
   // SPA catch-all.
@@ -387,6 +391,18 @@ export async function buildApp() {
 async function main(): Promise<void> {
   const cfg = loadConfig();
   const app = await buildApp();
+  const memoryWarning = backupMemoryWarning();
+  if (memoryWarning) {
+    app.log.warn(
+      {
+        backupMaxBytes: memoryWarning.maxBytes,
+        memoryLimitBytes: memoryWarning.memoryLimitBytes,
+        ratio: Number(memoryWarning.ratio.toFixed(3)),
+        limitSource: memoryWarning.limitSource,
+      },
+      "BACKUP_MAX_MB is above 10% of available memory; large imports may exhaust the container",
+    );
+  }
   // M2-SCHEDULER-BEGIN: one loop per process; the scheduler_state lease is
   // the cross-container guard. Sending is awaited inside the tick, but the
   // SQLite transactions themselves never span a network call.
@@ -419,7 +435,6 @@ async function main(): Promise<void> {
       await stopMcpServer();
       await app.close();
     } finally {
-      closeAssistant();
       // App.close() stops the scheduler through its onClose hook. Flush the
       // WAL before the final connection close so an abrupt container stop
       // leaves no uncheckpointed frames beside the database.
@@ -464,7 +479,8 @@ async function main(): Promise<void> {
   try {
     await startMcpServer({
       logger: app.log,
-      emit: (event) => getAssistant().handleExternalEvent(event),
+      onWrite: (entityType, entityId) =>
+        publishLatestActivity(entityType, entityId),
     });
   } catch (error) {
     // The MCP listener is optional. A bad port or token must never take the

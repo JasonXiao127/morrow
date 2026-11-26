@@ -13,6 +13,9 @@ const CACHE_KEY = "morrow.query-cache.v1";
  * /api is cached by the service worker. The persisted cache is purged on
  * logout/session expiry along with the outbox database.
  */
+// Only the bootstrap snapshot is persisted. Assistant/model/provider caches
+// were removed with ADR-02; proposals stay server-fresh because an approval
+// must never be applied from a stale IndexedDB copy.
 const PERSISTED_KEYS = new Set(["bootstrap"]);
 
 let persistenceEnabled = true;

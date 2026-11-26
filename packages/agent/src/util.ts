@@ -137,6 +137,19 @@ export function toTaskView(row: Record<string, unknown>): TaskView {
       (row["next_occurrence_at"] as string | null | undefined) ?? null,
     nextOccurrenceLocal:
       (row["next_occurrence_local"] as string | null | undefined) ?? null,
+    recurrenceCount:
+      row["recurrence_count"] == null ? null : asNumber(row["recurrence_count"]),
+    recurrenceUntilDate:
+      (row["recurrence_until_date"] as string | null | undefined) ?? null,
+    recurrenceUntilUtc:
+      (row["recurrence_until_utc"] as string | null | undefined) ?? null,
+    recurrenceMode:
+      (row["recurrence_mode"] as string | null | undefined) ?? null,
+    clampPolicy: (row["clamp_policy"] as string | null | undefined) ?? null,
+    dtstartLocal: (row["dtstart_local"] as string | null | undefined) ?? null,
+    seriesEndedAt:
+      (row["series_ended_at"] as string | null | undefined) ?? null,
+    createdBy: (row["created_by"] as string | null | undefined) ?? null,
     completedAt: (row["completed_at"] as string | null | undefined) ?? null,
     rev: asNumber(row["rev"]),
     createdAt: String(row["created_at"] ?? ""),

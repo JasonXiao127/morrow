@@ -10,6 +10,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
 import { newId, nowIso } from "@morrow/shared";
@@ -213,15 +215,20 @@ export async function registerAttachmentRoutes(
         | {
             filename: string;
             mimeType: string;
-            buffer: Buffer;
+            storagePath: string;
+            tempPath: string;
+            bytes: number;
+            sha256: string;
           }
         | null = null;
+      const dir = resolveAttachmentsDir();
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       // Enforce the attachment cap before buffering: the global multipart
       // limit is BACKUP_MAX_MB (up to 128 MiB), so without a per-request limit
       // an attachment upload could sit in heap far beyond 10 MiB.
       try {
         for await (const part of req.parts({
-          limits: { fileSize: MAX_ATTACHMENT_BYTES },
+          limits: { fileSize: MAX_ATTACHMENT_BYTES + 1 },
         })) {
           if (part.type !== "file") continue;
           if (filePart) {
@@ -230,11 +237,48 @@ export async function registerAttachmentRoutes(
             part.file.resume();
             continue;
           }
-          let buffer: Buffer;
+          // Stream straight to a temp file while hashing and enforcing the
+          // byte cap. Nothing is buffered in heap, so a 10 MiB upload costs a
+          // file descriptor and a 64 KiB stream chunk, not 10 MiB of RSS.
+          const id = newId();
+          const tempPath = path.join(dir, `.upload-${id}`);
+          const storagePath = path.join(dir, id);
+          const hash = crypto.createHash("sha256");
+          let bytes = 0;
+          let tooLarge = false;
+          const meter = new Transform({
+            transform(chunk: Buffer, _encoding, callback) {
+              bytes += chunk.length;
+              if (bytes > MAX_ATTACHMENT_BYTES) {
+                tooLarge = true;
+                callback(
+                  Object.assign(new Error("attachment too large"), {
+                    code: "ATTACHMENT_TOO_LARGE",
+                  }),
+                );
+                return;
+              }
+              hash.update(chunk);
+              callback(null, chunk);
+            },
+          });
           try {
-            buffer = await part.toBuffer();
+            await pipeline(
+              part.file,
+              meter,
+              fs.createWriteStream(tempPath, { mode: 0o600 }),
+            );
           } catch (error) {
-            if (isFileTooLarge(error)) {
+            try {
+              fs.unlinkSync(tempPath);
+            } catch {
+              // The stream may have failed before the file was created.
+            }
+            if (
+              tooLarge ||
+              isFileTooLarge(error) ||
+              (error as { code?: string })?.code === "ATTACHMENT_TOO_LARGE"
+            ) {
               return sendProblem(req, reply, 413, "Payload Too Large", {
                 detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
                 code: "attachment_too_large",
@@ -242,19 +286,29 @@ export async function registerAttachmentRoutes(
             }
             throw error;
           }
-          if (
-            part.file.truncated ||
-            buffer.byteLength > MAX_ATTACHMENT_BYTES
-          ) {
+          if (part.file.truncated || bytes > MAX_ATTACHMENT_BYTES) {
+            try {
+              fs.unlinkSync(tempPath);
+            } catch {
+              // best-effort cleanup
+            }
             return sendProblem(req, reply, 413, "Payload Too Large", {
               detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
               code: "attachment_too_large",
             });
           }
+          try {
+            fs.chmodSync(tempPath, 0o600);
+          } catch {
+            // Best-effort on filesystems without POSIX modes.
+          }
           filePart = {
             filename: safeFilename(part.filename ?? "attachment"),
             mimeType: (part.mimetype || "application/octet-stream").slice(0, 200),
-            buffer,
+            storagePath,
+            tempPath,
+            bytes,
+            sha256: hash.digest("hex"),
           };
         }
       } catch (error) {
@@ -270,26 +324,24 @@ export async function registerAttachmentRoutes(
         return badRequest(req, reply, "No file was uploaded.", "missing_file");
       }
 
-      const dir = resolveAttachmentsDir();
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const id = newId();
-      const storagePath = path.join(dir, id);
-      const sha256 = crypto
-        .createHash("sha256")
-        .update(filePart.buffer)
-        .digest("hex");
-      fs.writeFileSync(storagePath, filePart.buffer, { mode: 0o600 });
+      const id = path.basename(filePart.storagePath);
       try {
-        fs.chmodSync(storagePath, 0o600);
-      } catch {
-        // Best-effort on filesystems without POSIX modes.
+        // Atomic publish: the final name never exists with partial bytes.
+        fs.renameSync(filePart.tempPath, filePart.storagePath);
+      } catch (err) {
+        try {
+          fs.unlinkSync(filePart.tempPath);
+        } catch {
+          // best-effort cleanup
+        }
+        throw err;
       }
       const now = nowIso();
       let inserted = false;
       try {
-        // Count and insert in one statement: the pre-buffer check above is only
-        // a fast fail. Multipart buffering awaits, so two uploads can both pass
-        // that check; the conditional insert keeps the 20-file cap exact.
+        // Count and insert in one statement: the pre-stream check above is only
+        // a fast fail. Two uploads can both pass that check; the conditional
+        // insert keeps the 20-file cap exact.
         const info = getDb()
           .prepare(
             `INSERT INTO attachments
@@ -305,9 +357,9 @@ export async function registerAttachmentRoutes(
             auth.user.id,
             filePart.filename,
             filePart.mimeType,
-            filePart.buffer.byteLength,
-            sha256,
-            storagePath,
+            filePart.bytes,
+            filePart.sha256,
+            filePart.storagePath,
             now,
             taskId,
             MAX_ATTACHMENTS_PER_TASK,
@@ -315,7 +367,7 @@ export async function registerAttachmentRoutes(
         inserted = info.changes === 1;
       } catch (err) {
         try {
-          fs.unlinkSync(storagePath);
+          fs.unlinkSync(filePart.storagePath);
         } catch {
           // best-effort cleanup
         }
@@ -323,7 +375,7 @@ export async function registerAttachmentRoutes(
       }
       if (!inserted) {
         try {
-          fs.unlinkSync(storagePath);
+          fs.unlinkSync(filePart.storagePath);
         } catch {
           // best-effort cleanup
         }

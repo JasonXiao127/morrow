@@ -371,6 +371,105 @@ describe("MKCALENDAR collection-name opacity", () => {
         .get(missingId),
     ).toBeUndefined();
   });
+
+  it("lets two accounts own the same MKCALENDAR slug independently", async () => {
+    const ownerTokenRes = await api("POST", "/api/capture/tokens", {
+      payload: { name: "owner dav slug", kind: "caldav" },
+      cookie: ownerCookie,
+    });
+    expect(ownerTokenRes.statusCode).toBe(201);
+    const ownerToken = (ownerTokenRes.json() as { token: string }).token;
+
+    const memberStepUp = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      headers: { cookie: memberCookie },
+      payload: { password: MEMBER_PASSWORD },
+    });
+    expect(memberStepUp.statusCode).toBe(200);
+    const memberTokenRes = await api("POST", "/api/capture/tokens", {
+      payload: { name: "member dav slug", kind: "caldav" },
+      cookie: memberCookie,
+    });
+    expect(memberTokenRes.statusCode).toBe(201);
+    const memberToken = (memberTokenRes.json() as { token: string }).token;
+
+    const mk = (token: string, key: string) =>
+      app.inject({
+        method: "MKCALENDAR" as "POST",
+        url: `/caldav/calendars/${key}/`,
+        headers: {
+          authorization: `Basic ${Buffer.from(`owner:${token}`).toString("base64")}`,
+        },
+      });
+
+    const slug = "shared-name";
+    expect((await mk(ownerToken, slug)).statusCode).toBe(201);
+    expect((await mk(memberToken, slug)).statusCode).toBe(201);
+
+    const rows = getDb()
+      .prepare(
+        `SELECT id, user_id, caldav_slug FROM lists
+          WHERE caldav_slug = ? AND deleted_at IS NULL
+          ORDER BY user_id`,
+      )
+      .all(slug) as Array<{
+      id: string;
+      user_id: string;
+      caldav_slug: string;
+    }>;
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+    expect(new Set(rows.map((row) => row.user_id))).toEqual(
+      new Set([ownerId, memberId]),
+    );
+  });
+
+  it("keeps a legacy slug-backed list id and URL working", async () => {
+    const now = new Date().toISOString();
+    getDb()
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, caldav_slug, rev, created_at, updated_at)
+         VALUES ('legacy-work', ?, 'Legacy Work', 'Ulllllllllllllll', 0, 'legacy-work', 1, ?, ?)`,
+      )
+      .run(ownerId, now, now);
+
+    const tokenRes = await api("POST", "/api/capture/tokens", {
+      payload: { name: "legacy slug dav", kind: "caldav" },
+      cookie: ownerCookie,
+    });
+    expect(tokenRes.statusCode).toBe(201);
+    const token = (tokenRes.json() as { token: string }).token;
+
+    const home = await app.inject({
+      method: "PROPFIND",
+      url: "/caldav/calendars/",
+      headers: {
+        depth: "1",
+        authorization: `Basic ${Buffer.from(`owner:${token}`).toString("base64")}`,
+      },
+    });
+    expect(home.statusCode).toBe(207);
+    expect(home.body).toContain("/caldav/calendars/legacy-work/");
+    expect(home.body).toContain("Legacy Work");
+
+    const bySlug = await app.inject({
+      method: "PROPFIND",
+      url: "/caldav/calendars/legacy-work/",
+      headers: {
+        depth: "0",
+        authorization: `Basic ${Buffer.from(`owner:${token}`).toString("base64")}`,
+      },
+    });
+    expect(bySlug.statusCode).toBe(207);
+    expect(bySlug.body).toContain("Legacy Work");
+    expect(
+      getDb()
+        .prepare("SELECT id FROM lists WHERE caldav_slug = 'legacy-work'")
+        .get(),
+    ).toEqual({ id: "legacy-work" });
+  });
 });
 
 describe("post-revocation creator access", () => {

@@ -1,0 +1,58 @@
+# Morrow × Hermes — pinned example configuration.
+#
+# Pin an exact patched Hermes version (post-CVE-2026-18976 and post-#88857).
+# Verify /tools list on every surface: some versions emit cosmetic "unknown
+# toolset" warnings for MCP names (#78102 / #142931); ignore the warning only
+# when all 11 mcp_morrow_reminders_* tools are present.
+#
+# Host Hermes: keep the loopback URL below and start Morrow with
+#   docker compose -f compose.yaml -f compose.hermes.yaml up -d --build app
+# Docker-hosted Hermes: attach Hermes to the `morrow_agent` network, replace
+# the URL with http://app:3001/mcp, and add `app` to MCP_ALLOWED_HOSTS.
+
+mcp_servers:
+  morrow:
+    url: "http://127.0.0.1:3001/mcp"
+    headers:
+      Authorization: "Bearer ${MORROW_MCP_TOKEN}"
+    tools:
+      include:
+        - reminders_list
+        - reminders_get
+        - reminders_search
+        - reminders_lists
+        - reminders_day
+        - reminders_create
+        - reminders_update
+        - reminders_complete
+        - reminders_snooze
+        - reminders_skip
+        - reminders_propose
+
+platform_toolsets:
+  cli: [mcp-morrow, clarify]
+  telegram: [mcp-morrow, clarify]
+  desktop: [mcp-morrow, clarify]
+  acp: [mcp-morrow, clarify]
+
+agent:
+  disabled_toolsets:
+    - terminal
+    - file
+    - browser
+    - web
+    - search
+    - messaging
+    - code_execution
+    - delegation
+    - cronjob
+    - computer_use
+    - project
+    - catalog
+    - image_gen
+    - tts
+    - vision
+    - session_search
+    - todo
+    - memory
+    - skills

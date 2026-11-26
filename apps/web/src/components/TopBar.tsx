@@ -1,4 +1,5 @@
-import { Search, Sparkles } from "lucide-react";
+import { ClipboardCheck, Search } from "lucide-react";
+import { Link } from "@tanstack/react-router";
 import { formatRelativeTime } from "@/lib/format";
 import { useNow, useOnline } from "@/lib/hooks";
 import { replayOutbox } from "@/lib/outbox";
@@ -54,7 +55,7 @@ function SyncStatus() {
 }
 
 export function TopBar() {
-  const { openPalette, openAssistant } = useShell();
+  const { openPalette } = useShell();
   const { data: bootstrap } = useBootstrapQuery();
   const isOwner = bootstrap?.user?.role === "owner";
 
@@ -87,15 +88,14 @@ export function TopBar() {
           <Search className="h-[18px] w-[18px]" aria-hidden="true" />
         </button>
         {isOwner ? (
-          <Hint label="Assistant" side="bottom">
-            <button
-              type="button"
+          <Hint label="Proposal inbox" side="bottom">
+            <Link
+              to="/proposals"
               className="icon-btn"
-              aria-label="Open assistant"
-              onClick={() => openAssistant()}
+              aria-label="Open proposal inbox"
             >
-              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />
-            </button>
+              <ClipboardCheck className="h-[18px] w-[18px]" aria-hidden="true" />
+            </Link>
           </Hint>
         ) : null}
         <ThemeToggle />

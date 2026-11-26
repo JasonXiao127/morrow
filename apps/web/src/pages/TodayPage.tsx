@@ -20,7 +20,7 @@ import {
   todayKeyInZone,
 } from "@/lib/format";
 import { useAppData, useTaskListData } from "@/lib/queries";
-import { usePlanMyDay, useProposals } from "@/lib/assistant";
+import { usePlanMyDay, useProposals } from "@/lib/proposals";
 
 export function TodayPage() {
   const { tasks: bootstrapTasks, lists, user } = useAppData();
@@ -131,15 +131,15 @@ export function TodayPage() {
           <ProposalCard
             proposal={nextProposal}
             compact
-            onReview={() => void navigate({ to: "/assistant" })}
+            onReview={() => void navigate({ to: "/proposals" })}
           />
           {pending.length > 1 ? (
             <Link
-              to="/assistant"
+              to="/proposals"
               className="mt-2 inline-block text-12 text-accent underline underline-offset-2"
             >
               {pending.length - 1} more proposal
-              {pending.length - 1 === 1 ? "" : "s"} in the assistant
+              {pending.length - 1 === 1 ? "" : "s"} in the proposal inbox
             </Link>
           ) : null}
         </div>

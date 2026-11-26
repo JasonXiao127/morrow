@@ -25,6 +25,7 @@
  *   `WHERE id=? AND claim_token=? AND status='sending'`.
  */
 import crypto from "node:crypto";
+import https from "node:https";
 import { type BetterDb } from "@morrow/db";
 import {
   endOfWallDateExclusive,
@@ -38,7 +39,7 @@ import { readNtfyConfig, sendNtfy } from "./ntfy.js";
 import { TASK_ACCESS_SQL } from "./access.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
 import { readSecret } from "./config.js";
-import { guardResolvedUrl, guardUrl, UrlGuardError } from "./urlGuard.js";
+import { guardResolvedUrl, guardUrl, pinnedLookupFor, resolveGuardedUrl, UrlGuardError } from "./urlGuard.js";
 import type { ClaimedDelivery } from "./scheduler.js";
 
 export const PUSH_TIMEOUT_MS = 5_000;
@@ -380,21 +381,42 @@ export interface PushTransport {
 const defaultTransport: PushTransport = {
   async send(request) {
     const config = loadPushConfig();
-    const result = await webpush.sendNotification(
-      request.subscription,
-      request.payload,
-      {
-        vapidDetails: vapidDetails(config),
-        TTL: request.ttl,
-        urgency: request.urgency,
-        topic: request.topic,
-        timeout: request.timeoutMs,
-      },
-    );
-    return {
-      statusCode: result.statusCode,
-      headers: result.headers as unknown as Record<string, string>,
-    };
+    // A custom relay resolves at registration time and again before the send.
+    // Pin the second answer into the TLS lookup so a rebinding DNS server
+    // cannot swap in a loopback/private address between check and connect.
+    let agent: https.Agent | undefined;
+    if (needsSendTimeDnsGuard()) {
+      const target = await resolveGuardedUrl(request.subscription.endpoint, {
+        allowPrivate: false,
+        allowHttp: false,
+        allowPort443Only: true,
+      });
+      agent = new https.Agent({
+        lookup: pinnedLookupFor(target.address),
+        servername: target.url.hostname,
+        keepAlive: false,
+      });
+    }
+    try {
+      const result = await webpush.sendNotification(
+        request.subscription,
+        request.payload,
+        {
+          vapidDetails: vapidDetails(config),
+          TTL: request.ttl,
+          urgency: request.urgency,
+          topic: request.topic,
+          timeout: request.timeoutMs,
+          ...(agent ? { agent } : {}),
+        },
+      );
+      return {
+        statusCode: result.statusCode,
+        headers: result.headers as unknown as Record<string, string>,
+      };
+    } finally {
+      agent?.destroy();
+    }
   },
 };
 

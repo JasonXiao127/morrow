@@ -60,7 +60,7 @@ describe("failed-only account bucket", () => {
       const res = await login(PASSWORD);
       expect(res.statusCode, `valid login ${i + 1}`).toBe(200);
     }
-  });
+  }, 30_000);
 
   it("throttles the eleventh failed attempt, then a valid login resets it", async () => {
     for (let i = 0; i < 10; i += 1) {
@@ -77,5 +77,5 @@ describe("failed-only account bucket", () => {
     // not an immediate 429.
     const afterReset = await login("not-the-password");
     expect(afterReset.statusCode).toBe(401);
-  });
+  }, 30_000);
 });

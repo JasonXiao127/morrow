@@ -151,6 +151,15 @@ function activityVisibleTo(row: ActivityEventRow, userId: string): boolean {
     if (row.entity_type === "brief") {
       return row.actor_id === userId;
     }
+    if (row.entity_type === "proposal") {
+      // Owner-only (ADR-01); members never see proposal activity.
+      const owner = db
+        .prepare(
+          "SELECT 1 AS ok FROM users WHERE id = ? AND role = 'owner' AND deleted_at IS NULL",
+        )
+        .get(userId) as { ok: number } | undefined;
+      return Boolean(owner);
+    }
   } catch {
     return false;
   }
@@ -268,6 +277,19 @@ export function invalidateSseClients(): number {
   clients.clear();
   sseUserCounts.clear();
   return count;
+}
+
+/**
+ * Stop the shared poller and close every stream before a live restore closes
+ * the SQLite handle. Clients reconnect without a stale cursor afterwards; the
+ * maintenance gate keeps new streams out until the database is live again.
+ */
+export function pauseSseAndCloseClients(): number {
+  if (poller) {
+    clearInterval(poller);
+    poller = null;
+  }
+  return invalidateSseClients();
 }
 
 /**

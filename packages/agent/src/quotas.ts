@@ -22,7 +22,12 @@ interface SessionQuota {
   runStartedAt: number;
   writes: number;
   callTimes: number[];
+  /** Token bucket for immediate writes: burst `writesPerRun`, 1/20s refill. */
+  writeTokens: number;
+  lastWriteRefillAt: number;
 }
+
+const WRITE_REFILL_MS = 20_000;
 
 export class QuotaTracker {
   private readonly sessions = new Map<string, SessionQuota>();
@@ -43,6 +48,8 @@ export class QuotaTracker {
       runStartedAt: now,
       writes: 0,
       callTimes: this.sessions.get(sessionKey)?.callTimes ?? [],
+      writeTokens: this.limits.writesPerRun,
+      lastWriteRefillAt: now,
     });
   }
 
@@ -55,6 +62,8 @@ export class QuotaTracker {
       runStartedAt: now,
       writes: 0,
       callTimes: existing?.callTimes ?? [],
+      writeTokens: this.limits.writesPerRun,
+      lastWriteRefillAt: now,
     };
     this.sessions.set(sessionKey, fresh);
     return fresh;
@@ -75,16 +84,30 @@ export class QuotaTracker {
     session.callTimes.push(now);
   }
 
-  /** Reserve one immediate write in the current run. */
+  /**
+   * Reserve one immediate write from a token bucket: burst `writesPerRun`,
+   * refilling one token every 20 seconds. A retry that succeeds through
+   * idempotency never reaches this check.
+   */
   checkWrite(sessionKey: string, now = Date.now()): void {
     const session = this.session(sessionKey, now);
-    if (session.writes >= this.limits.writesPerRun) {
+    const elapsed = Math.max(0, now - session.lastWriteRefillAt);
+    const refill = Math.floor(elapsed / WRITE_REFILL_MS);
+    if (refill > 0) {
+      session.writeTokens = Math.min(
+        this.limits.writesPerRun,
+        session.writeTokens + refill,
+      );
+      session.lastWriteRefillAt += refill * WRITE_REFILL_MS;
+    }
+    if (session.writeTokens < 1) {
       throw new AgentError(
         "quota_writes",
-        `Write quota exhausted (${this.limits.writesPerRun} per run). Use reminders_propose for the remaining changes.`,
+        `Write quota exhausted (burst ${this.limits.writesPerRun}, refill 1/20s). Use reminders_propose for the remaining changes.`,
         429,
       );
     }
+    session.writeTokens -= 1;
     session.writes += 1;
   }
 

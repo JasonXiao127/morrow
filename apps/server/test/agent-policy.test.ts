@@ -12,7 +12,6 @@ import {
   callTool,
   createProposal,
   listProposalsWithPreview,
-  parseCaptureDeterministic,
   undoActivityBatch,
   undoProposal,
   type McpToolContext,
@@ -91,6 +90,8 @@ function deleteOp(taskId: string): ProposalOperation {
   };
 }
 
+import { parseCapture } from "../src/captureParse.js";
+
 describe("agent policy gate", () => {
   let database: MorrowDatabase;
   beforeEach(() => {
@@ -166,6 +167,7 @@ describe("agent policy gate", () => {
     ]) {
       const result = await callTool(ctx, "reminders_update", {
         taskId,
+        baseRev: 1,
         patch,
       });
       expect(result.ok).toBe(false);
@@ -217,20 +219,31 @@ describe("agent policy gate", () => {
     expect(row.deleted_at).toBeNull();
   });
 
-  it("config denies shell/edit/read/webfetch/websearch and has no delete tool", () => {
+  it("ships the strict Hermes profile with no delete tool", () => {
     const configPath = path.resolve(
       __dirname,
       "..",
       "..",
       "..",
-      "config",
-      "opencode.jsonc",
+      "integrations",
+      "hermes",
+      "config.example.yaml",
     );
     const config = fs.readFileSync(configPath, "utf8");
-    for (const denied of ["shell", "edit", "read", "webfetch", "websearch"]) {
-      expect(config).toContain(`"tool.use", "resource": "${denied}:*"`);
+    for (const denied of [
+      "terminal",
+      "file",
+      "browser",
+      "web",
+      "search",
+      "messaging",
+      "code_execution",
+      "delegation",
+      "memory",
+      "skills",
+    ]) {
+      expect(config).toContain(`- ${denied}`);
     }
-    expect(config).toContain('"effect": "deny"');
     expect(config).not.toMatch(/reminders_delete/);
     expect(MCP_TOOL_NAMES).not.toContain("reminders_delete");
   });
@@ -729,7 +742,7 @@ describe("agent recurrence writes stay consistent with M1", () => {
 
 describe("deterministic capture", () => {
   it("parses the acceptance sentence and keeps the title", () => {
-    const parsed = parseCaptureDeterministic(
+    const parsed = parseCapture(
       "Milk tomorrow 9am",
       "America/New_York",
       new Date("2026-11-02T12:00:00.000Z"),
@@ -737,6 +750,5 @@ describe("deterministic capture", () => {
     expect(parsed.title.toLowerCase()).toContain("milk");
     expect(parsed.allDay).toBe(false);
     expect(parsed.dueAt).toBeTruthy();
-    expect(parsed.source).toBe("deterministic");
   });
 });

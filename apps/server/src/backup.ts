@@ -50,6 +50,9 @@
  * rejected as an invalid backup rather than surfacing a raw SQLite error.
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Decrypter, Encrypter } from "age-encryption";
 
 export const BACKUP_FORMAT = "morrow.backup" as const;
@@ -71,6 +74,63 @@ export function resolveBackupMaxBytes(
   const mb = Number(raw);
   if (!Number.isFinite(mb) || mb < 1 || mb > 128) return BACKUP_MAX_BYTES;
   return Math.floor(mb * 1024 * 1024);
+}
+
+/**
+ * A verified 128 MiB import measured ~1.5 GiB peak RSS (Phase 0), so the cap
+ * must stay well below the container's memory limit. Warn above 10%.
+ */
+export const BACKUP_MAX_MEMORY_RATIO = 0.1;
+
+const CGROUP_LIMIT_PATHS = [
+  "/sys/fs/cgroup/memory.max",
+  "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+];
+
+/**
+ * Effective container memory limit: cgroup v2 `memory.max`, then cgroup v1,
+ * then `os.totalmem()`. A literal `max` or an effectively unlimited sentinel
+ * falls through to the next source.
+ */
+export function effectiveMemoryLimitBytes(
+  readFile: (file: string) => string = (file) => fs.readFileSync(file, "utf8"),
+  totalmem: () => number = () => os.totalmem(),
+): number {
+  for (const file of CGROUP_LIMIT_PATHS) {
+    try {
+      const raw = readFile(file).trim();
+      if (raw === "" || raw === "max") continue;
+      const value = Number(raw);
+      // cgroup v1 reports a huge sentinel when unlimited.
+      if (Number.isFinite(value) && value > 0 && value < 2 ** 50) return value;
+    } catch {
+      // not mounted in this environment; try the next source
+    }
+  }
+  return totalmem();
+}
+
+export interface BackupMemoryWarning {
+  maxBytes: number;
+  memoryLimitBytes: number;
+  ratio: number;
+  limitSource: string;
+}
+
+/** Returns a boot warning when `BACKUP_MAX_MB` is unsafe for this container. */
+export function backupMemoryWarning(
+  maxBytes: number = resolveBackupMaxBytes(),
+  memoryLimitBytes: number = effectiveMemoryLimitBytes(),
+): BackupMemoryWarning | null {
+  if (!Number.isFinite(memoryLimitBytes) || memoryLimitBytes <= 0) return null;
+  if (maxBytes <= memoryLimitBytes * BACKUP_MAX_MEMORY_RATIO) return null;
+  return {
+    maxBytes,
+    memoryLimitBytes,
+    ratio: maxBytes / memoryLimitBytes,
+    limitSource:
+      memoryLimitBytes === os.totalmem() ? "host" : "cgroup",
+  };
 }
 /**
  * Activity is audit/undo history, not core reminder data. Keep the JSON
@@ -104,6 +164,7 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "icon",
     "sort_key",
     "is_inbox",
+    "caldav_slug",
     "created_by",
     "updated_by",
     "rev",
@@ -267,10 +328,12 @@ export const BACKUP_EXCLUDED_TABLES = [
   "proposals",
   "attachments", // binary files live under ATTACHMENTS_DIR; JSON keeps metadata-free backups
   "capture_tokens", // bearer tokens are secrets
+  "mcp_tokens", // bearer token hashes are secrets
   "backup_runs",
   "scheduler_state",
   "caldav_changes", // sync journal; a restore rotates the token epoch instead
   "provider_credentials", // M4.1: key fingerprint/last4 metadata + key refs
+  "mcp_tokens", // bearer hashes: restored DBs must mint fresh tokens
   "sqlite_sequence",
   "__drizzle_migrations",
 ] as const;
@@ -629,7 +692,6 @@ export function verifyBackupBytes(
   const bytes =
     typeof input === "string" ? new TextEncoder().encode(input) : input;
   const maxBytes = options.maxBytes ?? resolveBackupMaxBytes();
-  const errors: string[] = [];
 
   if (bytes.byteLength > maxBytes) {
     return {
@@ -669,6 +731,21 @@ export function verifyBackupBytes(
       hmac: "absent",
     };
   }
+
+  return verifyParsedBackup(parsed, bytes, options);
+}
+
+/**
+ * Structural, digest, HMAC, and canonical-byte verification for an already
+ * parsed document. Upload validation parses exactly once and calls this with
+ * that value; `verifyBackupBytes` decodes and parses then delegates here.
+ */
+export function verifyParsedBackup(
+  parsed: unknown,
+  bytes: Uint8Array,
+  options: VerifyBackupOptions = {},
+): BackupVerification {
+  const errors: string[] = [];
 
   if (!isRecord(parsed)) {
     return {
@@ -804,8 +881,6 @@ export function decodeAndVerifyBackup(
 // ---------------------------------------------------------------------------
 
 import { randomBytes } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import { readSecret } from "./config.js";
@@ -1175,9 +1250,13 @@ export function verifyUploadBackup(
   } catch {
     throw new BackupVerificationError(["backup is not valid UTF-8"]);
   }
-  parseJsonWithLimits(text, options);
+  const parsed = parseJsonWithLimits(text, options);
   const hmacKey = options.hmacKey ?? resolveHmacKey() ?? undefined;
-  return decodeAndVerifyBackup(bytes, { ...options, hmacKey });
+  const result = verifyParsedBackup(parsed, bytes, { ...options, hmacKey });
+  if (!result.ok || !result.document) {
+    throw new BackupVerificationError(result.errors);
+  }
+  return result.document;
 }
 
 /**

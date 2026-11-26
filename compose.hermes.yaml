@@ -1,0 +1,15 @@
+# Opt-in Hermes/MCP exposure (plan §2.2).
+#
+# The default compose.yaml publishes nothing on :3001. This overlay adds a
+# loopback-only publish for a host-run Hermes. For a Docker-hosted Hermes,
+# prefer attaching it to the existing `agent` network and using
+# http://app:3001/mcp instead of publishing a port.
+#
+# Keep MCP_ALLOWED_HOSTS aligned with the hostname Hermes sends (`app` for the
+# Compose service, `localhost`/`127.0.0.1` for a loopback publish).
+services:
+  app:
+    ports:
+      - "127.0.0.1:${MORROW_MCP_PORT:-3001}:3001"
+    environment:
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-app,localhost,127.0.0.1,::1}

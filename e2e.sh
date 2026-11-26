@@ -105,7 +105,7 @@ echo "PASS first-run routing flips to sign-in after setup"
 # Real browser gate (§4): Playwright proves the UI, not just the API.
 # Artifacts go to /tmp/morrow-playwright (outside the repo).
 if [ "${SKIP_BROWSER:-0}" != "1" ]; then
-  echo "browser: per-worker playwright suite (first-run + core + reminder + product + mobile + assistant + offline-conflict)"
+  echo "browser: per-worker playwright suite (first-run + core + reminder + product + mobile + proposals-mcp + offline-conflict)"
   (cd "${ROOT}/apps/web" && npx playwright test --config=playwright.config.ts)
   BROWSER_CODE=$?
   if [ "${BROWSER_CODE}" -ne 0 ]; then

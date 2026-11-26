@@ -57,47 +57,16 @@ afterAll(async () => {
   closeDb();
 });
 
-describe("assistant AI-off path", () => {
-  it("reports the assistant as optional and keeps conversations readable", async () => {
-    const status = await app.inject({
-      method: "GET",
-      url: "/api/assistant/status",
-      headers: headers(),
-    });
-    expect(status.statusCode).toBe(200);
-    const body = status.json() as {
-      status: { enabled: boolean; available: boolean; status: string };
-    };
-    expect(body.status.enabled).toBe(false);
-    expect(body.status.available).toBe(false);
-    expect(body.status.status).toBe("not_configured");
-
-    const created = await app.inject({
-      method: "POST",
-      url: "/api/assistant/conversations",
-      headers: headers(),
-      payload: { title: "Offline notes" },
-    });
-    expect(created.statusCode).toBe(201);
-    const conversation = (created.json() as { conversation: { id: string } })
-      .conversation;
-    const messages = await app.inject({
-      method: "GET",
-      url: `/api/assistant/conversations/${conversation.id}/messages`,
-      headers: headers(),
-    });
-    expect(messages.statusCode).toBe(200);
-    expect((messages.json() as { messages: unknown[] }).messages).toHaveLength(0);
-
-    const prompt = await app.inject({
-      method: "POST",
-      url: `/api/assistant/conversations/${conversation.id}/messages`,
-      headers: headers(),
-      payload: { text: "Plan my day" },
-    });
-    expect(prompt.statusCode).toBe(503);
-    const problem = prompt.json() as { code?: string };
-    expect(problem.code).toBe("agent_not_configured");
+describe("AI-off path", () => {
+  it("has removed the in-app assistant chat and model catalog", async () => {
+    for (const [method, url] of [
+      ["GET", "/api/assistant/status"],
+      ["POST", "/api/assistant/conversations"],
+      ["GET", "/api/model"],
+    ] as const) {
+      const response = await app.inject({ method, url, headers: headers() });
+      expect(response.statusCode, `${method} ${url}`).toBe(404);
+    }
   });
 
   it("creates, applies, and undoes a deterministic plan proposal", async () => {

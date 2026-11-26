@@ -33,7 +33,6 @@ import {
 import { isMaintenanceActive } from "./maintenance.js";
 import { readSecret } from "./config.js";
 
-const MCP_SETTINGS_KEY = "mcp.tokens.v1";
 const MCP_ENABLED_KEY = "mcp.enabled";
 const MCP_MAX_BODY_BYTES = 256 * 1024;
 const MCP_HTTP_PER_MINUTE = 120;
@@ -67,43 +66,62 @@ interface RateBucket {
 const httpBuckets = new Map<string, RateBucket>();
 const lastUsedWrite = new Map<string, number>();
 
+function ownerIdFor(db: BetterDb): string | null {
+  return ownerUserId(db) ?? null;
+}
+
+function parseScopes(raw: unknown): McpTokenRecord["scopes"] {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+  return value.filter((scope): scope is "read" | "write" | "propose" =>
+    scope === "read" || scope === "write" || scope === "propose",
+  );
+}
+
 function readTokens(db: BetterDb): McpTokenRecord[] {
   try {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL")
-      .get(MCP_SETTINGS_KEY) as { value: string } | undefined;
-    if (!row) return [];
-    const parsed = JSON.parse(row.value) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is McpTokenRecord =>
-          Boolean(item) &&
-          typeof item === "object" &&
-          typeof (item as McpTokenRecord).id === "string" &&
-          typeof (item as McpTokenRecord).tokenHash === "string",
+    const rows = db
+      .prepare(
+        `SELECT id, name, token_hash, scopes, created_at, expires_at,
+                last_used_at, revoked_at
+           FROM mcp_tokens
+          ORDER BY created_at ASC, id ASC`,
       )
-      .map((item) => ({
-        ...item,
-        scopes: Array.isArray(item.scopes)
-          ? (item.scopes.filter((scope) =>
-              ["read", "write", "propose"].includes(scope),
-            ) as McpTokenRecord["scopes"])
-          : [],
-      }));
+      .all() as Array<{
+      id: string;
+      name: string;
+      token_hash: string;
+      scopes: string;
+      created_at: string;
+      expires_at: string | null;
+      last_used_at: string | null;
+      revoked_at: string | null;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      tokenHash: row.token_hash,
+      scopes: parseScopes(row.scopes),
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      lastUsedAt: row.last_used_at,
+      revokedAt: row.revoked_at,
+    }));
   } catch {
     return [];
   }
 }
 
-function writeTokens(db: BetterDb, tokens: McpTokenRecord[]): void {
-  db.prepare(
-    `INSERT INTO settings (key, value, rev, updated_at)
-     VALUES (?, ?, 1, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-       rev = settings.rev + 1, updated_at = excluded.updated_at,
-       deleted_at = NULL`,
-  ).run(MCP_SETTINGS_KEY, JSON.stringify(tokens), new Date().toISOString());
+export interface McpAuth {
+  tokenId: string;
+  scopes: string[];
 }
 
 export function mcpGloballyEnabled(db: BetterDb): boolean {
@@ -142,35 +160,31 @@ export function ensureMcpTokenFromEnv(
 ): McpTokenRecord | null {
   const token = readTokenFromEnv();
   if (!token) return null;
+  const ownerId = ownerIdFor(db);
+  if (!ownerId) return null;
   const hash = sha256(token);
-  const tokens = readTokens(db);
-  const existingIndex = tokens.findIndex((record) => record.id === "primary");
+  const existing = readTokens(db).find((record) => record.id === "primary");
   const now = new Date().toISOString();
-  if (existingIndex >= 0) {
-    const existing = tokens[existingIndex]!;
+  if (existing) {
     if (existing.tokenHash === hash) return existing;
-    if (existing.revokedAt) {
-      // A revoked token must stay revoked even if an old env is still around.
-      return existing;
-    }
-    const updated: McpTokenRecord = { ...existing, tokenHash: hash, createdAt: now };
-    tokens[existingIndex] = updated;
-    writeTokens(db, tokens);
-    return updated;
+    // A revoked token must stay revoked even if an old env is still around.
+    if (existing.revokedAt) return existing;
+    db.prepare(
+      "UPDATE mcp_tokens SET token_hash = ?, created_at = ? WHERE id = 'primary'",
+    ).run(hash, now);
+    return { ...existing, tokenHash: hash, createdAt: now };
   }
-  const record: McpTokenRecord = {
-    id: "primary",
-    name: "REMINDERS_MCP_TOKEN",
-    tokenHash: hash,
-    scopes: ["read", "write", "propose"],
-    createdAt: now,
-    expiresAt: null,
-    lastUsedAt: null,
-    revokedAt: null,
-  };
-  tokens.push(record);
-  writeTokens(db, tokens);
-  return record;
+  db.prepare(
+    `INSERT OR IGNORE INTO mcp_tokens
+       (id, user_id, name, token_hash, scopes, created_at)
+     VALUES ('primary', ?, 'REMINDERS_MCP_TOKEN', ?, ?, ?)`,
+  ).run(
+    ownerId,
+    hash,
+    JSON.stringify(["read", "write", "propose"]),
+    now,
+  );
+  return readTokens(db).find((record) => record.id === "primary") ?? null;
 }
 
 function timingSafeHashEqual(a: string, b: string): boolean {
@@ -217,17 +231,9 @@ export function authenticateMcpToken(
   if (Date.now() - last > 60_000) {
     lastUsedWrite.set(match.id, Date.now());
     try {
-      // Re-read under the write lock: writing the pre-auth array back would
-      // resurrect a token revoked by a concurrent password reset.
-      db.transaction(() => {
-        const fresh = readTokens(db);
-        const next = fresh.map((record) =>
-          record.id === match?.id
-            ? { ...record, lastUsedAt: new Date().toISOString() }
-            : record,
-        );
-        writeTokens(db, next);
-      }).immediate();
+      db.prepare(
+        "UPDATE mcp_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL",
+      ).run(new Date().toISOString(), match.id);
     } catch {
       // last_used is operational metadata; never fail auth for it.
     }
@@ -245,12 +251,10 @@ export function rotateMcpToken(
 ): { token: string; record: McpTokenRecord } {
   const token = randomToken(32);
   const now = new Date().toISOString();
-  const tokens = readTokens(db);
-  // Rotation revokes every previous live token, including the env bootstrap
-  // token. A restart with an old env cannot silently restore it.
-  const revoked = tokens.map((record) =>
-    record.revokedAt ? record : { ...record, revokedAt: now },
-  );
+  const ownerId = ownerIdFor(db);
+  if (!ownerId) {
+    throw new Error("MCP tokens require an owner account.");
+  }
   const record: McpTokenRecord = {
     id: `tok_${randomToken(9)}`,
     name,
@@ -261,50 +265,46 @@ export function rotateMcpToken(
     lastUsedAt: null,
     revokedAt: null,
   };
-  revoked.push(record);
-  writeTokens(db, revoked);
+  const rotate = (): void => {
+    // Rotation revokes every previous live token, including the env bootstrap
+    // token. A restart with an old env cannot silently restore it.
+    db.prepare(
+      "UPDATE mcp_tokens SET revoked_at = ? WHERE revoked_at IS NULL",
+    ).run(now);
+    db.prepare(
+      `INSERT INTO mcp_tokens
+         (id, user_id, name, token_hash, scopes, created_at, expires_at,
+          last_used_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+    ).run(
+      record.id,
+      ownerId,
+      record.name,
+      record.tokenHash,
+      JSON.stringify(record.scopes),
+      record.createdAt,
+    );
+  };
+  if (db.inTransaction) rotate();
+  else db.transaction(rotate).immediate();
   return { token, record };
 }
 
 /** Revoke every live bearer, e.g. after a password change or reset. */
 export function revokeAllMcpTokens(db: BetterDb = getDb()): number {
-  const revoke = (): number => {
-    const tokens = readTokens(db);
-    const now = new Date().toISOString();
-    let revoked = 0;
-    const next = tokens.map((record) => {
-      if (record.revokedAt) return record;
-      revoked += 1;
-      return { ...record, revokedAt: now };
-    });
-    if (revoked > 0) writeTokens(db, next);
-    return revoked;
-  };
-  // The MCP CLI is a separate process. A plain deferred transaction lets it
-  // read an old token array behind a concurrent password reset and then write
-  // it back after the reset, un-revoking credentials. An immediate transaction
-  // takes the write lock before reading so the array is always fresh.
-  if (db.inTransaction) return revoke();
-  return db.transaction(revoke).immediate();
+  const info = db
+    .prepare("UPDATE mcp_tokens SET revoked_at = ? WHERE revoked_at IS NULL")
+    .run(new Date().toISOString());
+  return Number(info.changes);
 }
 
 export function revokeMcpToken(db: BetterDb, id: string): boolean {
-  const revoke = (): boolean => {
-    const tokens = readTokens(db);
-    const next = tokens.map((record) =>
-      record.id === id
-        ? { ...record, revokedAt: new Date().toISOString() }
-        : record,
-    );
-    if (JSON.stringify(next) === JSON.stringify(tokens)) return false;
-    writeTokens(db, next);
-    return true;
-  };
-  // Read and write the token array under one immediate transaction. A
-  // deferred read-then-write can lose a concurrent revoke-all (password reset)
-  // and write the stale array back, resurrecting a credential.
-  if (db.inTransaction) return revoke();
-  return db.transaction(revoke).immediate();
+  const info = db
+    .prepare(
+      "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+    )
+    .run(new Date().toISOString(), id);
+  return Number(info.changes) > 0;
 }
 
 export function mcpStatus(db: BetterDb = getDb()): {
@@ -374,11 +374,8 @@ function jsonRpcError(
 
 export interface McpServerOptions {
   db?: BetterDb;
-  emit?: (event: {
-    type: string;
-    conversationId: string | null;
-    data: Record<string, unknown>;
-  }) => void;
+  /** Post-commit SSE hook for the six mutating tools. */
+  onWrite?: (entityType: string, entityId: string) => void;
   logger?: { warn: (value: unknown, message?: string) => void; info?: (value: unknown, message?: string) => void };
   /**
    * False after a restore: the backup deliberately excludes MCP credential
@@ -409,7 +406,16 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
         quotas,
         auth,
         actorId: auth.tokenId,
-        emit: options.emit,
+        appUrl: process.env["APP_URL"] ?? "http://localhost:3000",
+        emit: (event) => {
+          const data = event.data ?? {};
+          const proposalId =
+            typeof data["proposalId"] === "string" ? data["proposalId"] : null;
+          const taskId =
+            typeof data["taskId"] === "string" ? data["taskId"] : null;
+          if (proposalId) options.onWrite?.("proposal", proposalId);
+          else if (taskId) options.onWrite?.("task", taskId);
+        },
       });
     },
     {
@@ -556,17 +562,19 @@ export async function startMcpServer(
   options: StartMcpOptions = {},
 ): Promise<FastifyInstance | null> {
   const db = options.db ?? getDb();
-  const token = readTokenFromEnv();
-  if (!token) {
-    options.logger?.warn(
-      {},
-      "MCP not started: REMINDERS_MCP_TOKEN is not configured (AI-off is supported).",
-    );
-    return null;
-  }
   if (!mcpGloballyEnabled(db)) {
     options.logger?.warn({}, "MCP not started: kill switch is off.");
     return null;
+  }
+  // A zero-token listener is intentional: it starts and rejects every /mcp
+  // request with 401 until the owner mints a token in Settings. This makes the
+  // kill switch and the token lifecycle observable without a restart.
+  const tokenCount = readTokens(db).filter((record) => !record.revokedAt).length;
+  if (tokenCount === 0) {
+    options.logger?.warn(
+      {},
+      "MCP listener starting without an active token; /mcp returns 401 until the owner mints one.",
+    );
   }
   const port = options.port ?? Number(process.env["MCP_PORT"] ?? 3001);
   const host = resolveMcpHost(process.env, options.host);

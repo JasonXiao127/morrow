@@ -310,6 +310,7 @@ const UNDO_WRITABLE_COLUMNS: Record<"tasks" | "lists", ReadonlySet<string>> = {
     "icon",
     "sort_key",
     "is_inbox",
+    "caldav_slug",
     "created_by",
     "updated_by",
     "deleted_at",

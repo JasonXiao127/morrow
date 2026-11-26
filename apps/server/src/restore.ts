@@ -45,7 +45,6 @@ import { recordActivity } from "./activity.js";
 import { invalidateCalDavSync } from "./caldavSync.js";
 import { bumpWorkspaceEpoch } from "./workspaceEpoch.js";
 import { ensureOwnerRole } from "./auth.js";
-import { rebindAssistant } from "./assistant.js";
 import { beginMaintenance, endMaintenance, waitForActiveWrites } from "./maintenance.js";
 import { restartMcpServerAfterRestore, stopMcpServer } from "./mcp.js";
 import {
@@ -53,7 +52,7 @@ import {
   stopScheduler,
   waitForSchedulerIdle,
 } from "./scheduler.js";
-import { invalidateSseClients } from "./sse.js";
+import { invalidateSseClients, pauseSseAndCloseClients } from "./sse.js";
 
 export const RESTORE_CONFIRM_STRING = "RESTORE";
 
@@ -278,6 +277,7 @@ export function revokeAllSessions(db: BackupDb): number {
 export function invalidateRestoredCredentials(db: BackupDb): void {
   for (const sql of [
     "DELETE FROM capture_tokens",
+    "DELETE FROM mcp_tokens",
     "DELETE FROM proposals",
     "DELETE FROM operations",
     "DELETE FROM settings WHERE key = 'mcp.tokens.v1'",
@@ -452,7 +452,7 @@ function unlinkIfPresent(filePath: string): void {
  * Full §3 drill with a process-wide maintenance window:
  * verify → gate/drain → pre-restore backup → checkpoint/close → temp-DB apply
  * (migrate + integrity/foreign-key checks) → fsync → atomic rename → reopen →
- * rebind scheduler/assistant/MCP → invalidate sessions/tokens/SSE cursors.
+ * rebind scheduler/MCP → invalidate sessions/tokens/SSE cursors.
  *
  * The live file is never copied over in place: the already-verified temp DB is
  * renamed over it in one same-directory operation. `-wal`/`-shm` are removed
@@ -522,15 +522,20 @@ export async function restoreDatabaseFromBackup(
     await stopMcpServer();
     restarted.length = 0;
 
+    // 2. Close long-lived streams and pause the SSE poller before the handle
+    //    goes away. A poller tick or a hijacked stream must never touch a
+    //    closed connection; clients reconnect after the swap.
+    pauseSseAndCloseClients();
+
     await options.onMaintenance?.();
 
-    // 2. Always snapshot first — the restore is reversible via this file.
+    // 3. Always snapshot first — the restore is reversible via this file.
     pre = await exportBackup(getDb() as unknown as BackupDb, {
       backupDir,
       status: "pre-restore",
     });
 
-    // 3. Checkpoint and close the live handle, then copy to the temp DB. The
+    // 4. Checkpoint and close the live handle, then copy to the temp DB. The
     //    copy is the base schema/data for applying the verified document; the
     //    live file is untouched until the rename below.
     const liveMode = fs.statSync(livePath).mode & 0o777;
@@ -547,7 +552,7 @@ export async function restoreDatabaseFromBackup(
       unlinkIfPresent(`${tempPath}${suffix}`);
     }
 
-    // 4. Apply into the temp DB (openDatabase migrates first), with the
+    // 5. Apply into the temp DB (openDatabase migrates first), with the
     //    integrity + foreign-key checks enforced inside the transaction.
     let applied: RestoreIntoDbResult | null = null;
     const temp = openDatabase({ path: tempPath });
@@ -571,7 +576,7 @@ export async function restoreDatabaseFromBackup(
     fs.chmodSync(tempPath, liveMode);
     fsyncFile(tempPath);
 
-    // 5. Drop old sidecars, then rename the fsynced temp over live in one
+    // 6. Drop old sidecars, then rename the fsynced temp over live in one
     //    atomic same-directory operation. A stale `-wal` must never survive.
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       unlinkIfPresent(`${livePath}${suffix}`);
@@ -642,12 +647,7 @@ export async function restoreDatabaseFromBackup(
         } catch {
           // SSE invalidation is best-effort; clients also fail over/reconnect.
         }
-        try {
-          if (rebindAssistant(getDb())) restarted.push("assistant");
-        } catch {
-          // Report-only: routes will surface a normal 500 until the next restart.
-        }
-        try {
+         try {
           if (restartSchedulerAfterRestore()) restarted.push("scheduler");
         } catch {
           // Report-only.

@@ -84,6 +84,14 @@ export interface TaskView {
   rrule: string | null;
   nextOccurrenceAt: string | null;
   nextOccurrenceLocal: string | null;
+  recurrenceCount: number | null;
+  recurrenceUntilDate: string | null;
+  recurrenceUntilUtc: string | null;
+  recurrenceMode: string | null;
+  clampPolicy: string | null;
+  dtstartLocal: string | null;
+  seriesEndedAt: string | null;
+  createdBy: string | null;
   completedAt: string | null;
   rev: number;
   createdAt: string;
@@ -281,6 +289,11 @@ export interface McpToolContext {
   auth: McpAuthContext;
   sessionId: string | null;
   actorId: string;
+  /**
+   * Canonical public origin. `reminders_propose` returns an absolute approval
+   * link built from it; the model-facing text carries the link.
+   */
+  appUrl?: string;
   emit?: (event: {
     type: string;
     conversationId: string | null;

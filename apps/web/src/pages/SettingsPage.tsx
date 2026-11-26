@@ -4,8 +4,8 @@ import * as Switch from "@radix-ui/react-switch";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Bell,
-  Bot,
   CloudDownload,
+  Copy,
   Database,
   HardDrive,
   Info,
@@ -15,6 +15,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  PlugZap,
   ShieldCheck,
   Smartphone,
   Sun,
@@ -22,7 +23,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiErrorMessage, authApi, backupApi, providersApi, userApi, type ProviderRecord } from "@/api";
+import { apiErrorMessage, authApi, backupApi, userApi } from "@/api";
 import { DialogFrame } from "@/components/DialogFrame";
 import { announce } from "@/lib/announce";
 import { InstallHelp } from "@/components/InstallHelp";
@@ -40,7 +41,6 @@ import {
   TagsSettingsPanel,
 } from "@/components/SettingsExtras";
 import { PageHeader } from "@/components/PageHeader";
-import { useShell } from "@/components/shell-context";
 import {
   OwnerOnlyNotice,
   Panel,
@@ -53,26 +53,16 @@ import { isLocalhostOrigin, usePushStatus } from "@/lib/push";
 import { useAppData, useUpdateSettings } from "@/lib/queries";
 import { queryKeys } from "@/lib/query";
 import {
-  statusLabel,
-  useAssistantModels,
-  useAssistantSettings,
-  useAssistantStatus,
-} from "@/lib/assistant";
-import {
-  maskedKey,
-  presetFor,
-  providerHost,
-  providerStateLabel,
-  providerTone,
-  PROVIDER_PRESETS,
-  refreshProviderViews,
-  testErrorCopy,
-  useDiscoverProviderModels,
-  useProviders,
-  useTestProvider,
-  useToggleProvider,
-  providersPendingError,
-} from "@/lib/providers";
+  copyToClipboard,
+  hermesConfigSnippet,
+  MCP_DEFAULT_URL,
+  MCP_TOOL_NAMES,
+  useMcpStatus,
+  useRevokeMcpToken,
+  useRotateMcpToken,
+  useToggleMcp,
+  type McpToken,
+} from "@/lib/mcp";
 import { endSession } from "@/lib/session";
 import { useTheme, type ThemePreference } from "@/lib/theme";
 import {
@@ -86,7 +76,7 @@ import { userDisplayName } from "@/lib/format";
 type SettingsSection =
   | "account"
   | "timezone"
-  | "ai"
+  | "mcp"
   | "devices"
   | "tags"
   | "integrations"
@@ -100,7 +90,7 @@ const SECTIONS: Array<{
 }> = [
   { id: "account", label: "Account", icon: <UserRound className="h-4 w-4" /> },
   { id: "timezone", label: "Timezone", icon: <Palette className="h-4 w-4" /> },
-  { id: "ai", label: "AI", icon: <Bot className="h-4 w-4" /> },
+  { id: "mcp", label: "Hermes / MCP", icon: <PlugZap className="h-4 w-4" /> },
   { id: "devices", label: "Devices & notifications", icon: <Bell className="h-4 w-4" /> },
   { id: "tags", label: "Tags", icon: <TagIcon className="h-4 w-4" /> },
   { id: "integrations", label: "Integrations", icon: <KeyRound className="h-4 w-4" /> },
@@ -111,844 +101,345 @@ const SECTIONS: Array<{
 /** Global settings the server also restricts to the workspace owner. */
 const OWNER_ONLY_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   "timezone",
-  "ai",
+  "mcp",
   "backup",
 ]);
 
-function isSection(value: string | null): value is SettingsSection {
-  return SECTIONS.some((section) => section.id === value);
+/** Old `/settings?section=ai` links land on the MCP panel, not Account. */
+function resolveSection(value: string | null): SettingsSection {
+  if (value === "ai") return "mcp";
+  return SECTIONS.some((section) => section.id === value)
+    ? (value as SettingsSection)
+    : "account";
 }
 
-/* -------------------------------------------------------------------------- */
-/* M4.1 AI providers (apps/web only)                                         */
-/*                                                                           */
-/* Contract used (backend landing in parallel — adapts if it drifts):        */
-/* GET /api/providers -> { providers: [{ id, providerId, label, kind,        */
-/* baseUrl, models, enabled, connected, keyLast4, lastTestOk, lastError }] }. */
-/* Keys are write-only; only `keyLast4` is shown, masked. Step-up           */
-/* (POST /api/auth/password) runs before add/rotate/delete.                  */
-/* -------------------------------------------------------------------------- */
-
-function boundedSignal(ms: number): { signal: AbortSignal; done: () => void } {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), ms);
-  return {
-    signal: controller.signal,
-    done: () => window.clearTimeout(timer),
-  };
+function formatTimestamp(value: string | null): string {
+  if (!value) return "Never";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-function parseModelIds(text: string): string[] {
-  return text
-    .split(/[\n,]+/)
-    .map((model) => model.trim())
-    .filter(Boolean);
+function McpTokenList({
+  tokens,
+  onRevoke,
+  revokingId,
+}: {
+  tokens: McpToken[];
+  onRevoke: (token: McpToken) => void;
+  revokingId: string | null;
+}) {
+  if (tokens.length === 0) {
+    return (
+      <div className="rounded-md border border-dashed border-hairline-strong bg-canvas px-3 py-3 text-12 leading-relaxed text-muted">
+        <p className="font-semibold text-ink-soft">No tokens yet.</p>
+        <p className="mt-1">
+          A zero-token MCP listener still starts and rejects every request with
+          401. Mint a token to connect Hermes; no restart is needed.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <ul className="divide-y divide-[var(--hairline)] rounded-md border border-hairline">
+      {tokens.map((token) => (
+        <li
+          key={token.id}
+          data-testid="mcp-token-row"
+          className="flex flex-wrap items-start gap-3 px-3 py-3"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-13 font-semibold text-ink">{token.name}</p>
+              <StatusPill tone={token.revokedAt ? "danger" : "success"}>
+                {token.revokedAt ? "revoked" : "active"}
+              </StatusPill>
+            </div>
+            <p className="mono mt-0.5 truncate text-12 text-muted">{token.id}</p>
+            <p className="mt-1 text-12 leading-relaxed text-muted">
+              Created {formatTimestamp(token.createdAt)} · Last used{" "}
+              {token.lastUsedAt ? formatTimestamp(token.lastUsedAt) : "never"}
+              {token.revokedAt
+                ? ` · Revoked ${formatTimestamp(token.revokedAt)}`
+                : ""}
+            </p>
+            <p className="mt-0.5 text-12 text-faint">
+              Scopes: {token.scopes.join(", ") || "none"}
+              {token.expiresAt
+                ? ` · Expires ${formatTimestamp(token.expiresAt)}`
+                : ""}
+            </p>
+          </div>
+          {token.revokedAt ? null : (
+            <button
+              type="button"
+              className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
+              onClick={() => onRevoke(token)}
+              disabled={revokingId !== null}
+              aria-busy={revokingId === token.id}
+            >
+              Revoke
+            </button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
-function ProviderSection() {
-  const queryClient = useQueryClient();
-  const providersQuery = useProviders(true);
-  const toggle = useToggleProvider();
-  const test = useTestProvider();
-  const discover = useDiscoverProviderModels();
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [editing, setEditing] = useState<ProviderRecord | null>(null);
-  const [removing, setRemoving] = useState<ProviderRecord | null>(null);
-  const [actionPassword, setActionPassword] = useState("");
+function HermesMcpPanel() {
+  const statusQuery = useMcpStatus();
+  const toggle = useToggleMcp();
+  const rotate = useRotateMcpToken();
+  const revoke = useRevokeMcpToken();
+  const [password, setPassword] = useState("");
+  const [plaintext, setPlaintext] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
 
-  const withStepUp = async (action: () => void): Promise<void> => {
-    if (!actionPassword) {
+  const status = statusQuery.data;
+  const tokens = status?.tokens ?? [];
+  const activeTokens = tokens.filter((token) => !token.revokedAt);
+  const snippet = hermesConfigSnippet(plaintext);
+
+  const confirmStepUp = async (): Promise<boolean> => {
+    if (!password) {
       toast.error("Enter your Morrow password first.", {
-        description: "Test, refresh, and enable/disable need a fresh step-up.",
+        description: "MCP changes need a fresh step-up confirmation.",
       });
-      return;
+      return false;
     }
     try {
-      await authApi.stepUp(actionPassword);
-      action();
-    } catch {
-      toast.error("That password didn't match.");
+      await authApi.stepUp(password);
+      return true;
+    } catch (error) {
+      toast.error(apiErrorMessage(error));
+      return false;
     }
   };
 
-  const providers = useMemo(
-    () => providersQuery.data?.providers ?? [],
-    [providersQuery.data],
-  );
-  const pending = providersQuery.isError
-    ? providersPendingError(providersQuery.error)
-    : false;
-
-  const openAdd = () => {
-    setEditing(null);
-    setWizardOpen(true);
+  const toggleListener = async (enabled: boolean): Promise<void> => {
+    if (!(await confirmStepUp())) return;
+    toggle.mutate(enabled);
   };
-  const openRotate = (provider: ProviderRecord) => {
-    setEditing(provider);
-    setWizardOpen(true);
+
+  const mintToken = async (): Promise<void> => {
+    if (!(await confirmStepUp())) return;
+    rotate.mutate(undefined, {
+      onSuccess: (result) => {
+        setPlaintext(result.token);
+        setCopiedField(null);
+      },
+    });
+  };
+
+  const revokeToken = async (token: McpToken): Promise<void> => {
+    if (!(await confirmStepUp())) return;
+    revoke.mutate(token.id);
+  };
+
+  const copy = async (value: string, field: string): Promise<void> => {
+    const copied = await copyToClipboard(value);
+    setCopiedField(copied ? field : null);
+    if (copied) {
+      toast.success("Copied to clipboard.");
+    } else {
+      toast.error("Couldn’t copy automatically.", {
+        description: "Select the text and copy it manually.",
+      });
+    }
   };
 
   return (
     <Panel
-      title="Providers"
-      description="Bring your own key. Reminders, tasks, and push work fine with AI switched off — providers only power the assistant."
+      title="Hermes / MCP"
+      description="Hermes is an external agent. Morrow exposes its 11 reminder tools over MCP and keeps every bulk change as a proposal you approve; there is no delete, shell, file, or web tool."
     >
-      {pending ? (
-        <div
-          className="rounded-md border border-dashed border-hairline-strong bg-canvas px-3 py-3 text-12 leading-relaxed text-muted"
-          role="note"
-        >
-          <p className="font-semibold text-ink-soft">
-            Provider settings are PENDING on this server.
-          </p>
-          <p className="mt-1">
-            This build doesn&apos;t expose{" "}
-            <code className="mono">/api/providers</code> yet, so nothing here
-            is live and nothing was saved. Configure a provider with{" "}
-            <code className="mono text-12">
-              docker compose exec -it opencode opencode auth login
-            </code>
-            , then reload this page.
-          </p>
-        </div>
-      ) : providersQuery.isPending ? (
+      {statusQuery.isPending ? (
         <div className="space-y-2" aria-busy="true" aria-live="polite">
           <div className="skeleton h-11 w-full" />
           <div className="skeleton h-11 w-full" />
         </div>
-      ) : providersQuery.isError ? (
+      ) : statusQuery.isError ? (
         <div role="alert" className="text-12 leading-relaxed text-danger">
-          <p>Couldn&apos;t load providers: {apiErrorMessage(providersQuery.error)}</p>
+          <p>Couldn’t load MCP status: {apiErrorMessage(statusQuery.error)}</p>
           <button
             type="button"
             className="btn btn-secondary mt-2"
-            onClick={() => void providersQuery.refetch()}
+            onClick={() => void statusQuery.refetch()}
           >
             Try again
           </button>
         </div>
-      ) : providers.length === 0 ? (
-        <div className="rounded-md border border-hairline bg-canvas px-3 py-3 text-12 leading-relaxed text-muted">
-          <p>
-            No Morrow-managed providers yet. If the OpenCode sidecar already
-            has a model configured, the assistant can still run; everything
-            else works regardless.
-            Capture it, sort it later.
-          </p>
-          <p className="mt-1">
-            ChatGPT Plus and Copilot stay CLI-only: they can&apos;t be added
-            here. Connect them on the host with{" "}
-            <code className="mono">opencode auth login</code>; API keys go
-            through Add provider below.
-          </p>
-        </div>
       ) : (
-        <ul className="divide-y divide-[var(--hairline)] rounded-md border border-hairline">
-          {providers.map((provider) => {
-            const tone = providerTone(provider);
-            const busyRow =
-              (toggle.isPending && toggle.variables?.id === provider.id) ||
-              (test.isPending && test.variables?.id === provider.id) ||
-              (discover.isPending && discover.variables?.id === provider.id);
-            return (
-              <li key={provider.id} className="px-3 py-3">
-                <div className="flex items-center gap-3">
-                  <span
-                    className={cn(
-                      "h-2 w-2 shrink-0 rounded-full",
-                      tone === "success" && "bg-success",
-                      tone === "warning" && "bg-warning",
-                      tone === "muted" && "bg-[var(--hairline-strong)]",
-                    )}
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-13 font-semibold text-ink">
-                      {provider.label}
-                    </p>
-                    <p className="truncate text-12 text-muted">
-                      {providerHost(provider.baseUrl)} ·{" "}
-                      {provider.models.length}{" "}
-                      {provider.models.length === 1 ? "model" : "models"} ·{" "}
-                      <span className="mono">{maskedKey(provider.keyLast4)}</span>
-                    </p>
-                  </div>
-                  <StatusPill tone={tone}>{providerStateLabel(provider)}</StatusPill>
-                  <Switch.Root
-                    checked={provider.enabled}
-                    disabled={toggle.isPending}
-                    onCheckedChange={() =>
-                      void withStepUp(() => toggle.mutate(provider))
-                    }
-                    aria-label={`${provider.enabled ? "Disable" : "Enable"} ${provider.label}`}
-                    className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
-                  >
-                    <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
-                  </Switch.Root>
-                </div>
-                {provider.lastError && provider.enabled ? (
-                  <p className="mt-2 text-12 leading-relaxed text-warning" role="note">
-                    Last test: {provider.lastError}{" "}
-                    <button
-                      type="button"
-                      className="font-semibold underline underline-offset-2"
-                      onClick={() =>
-                        void withStepUp(() => test.mutate(provider))
-                      }
-                      disabled={busyRow}
-                    >
-                      Test again
-                    </button>
-                  </p>
-                ) : null}
-                <div className="mt-2 flex min-h-11 flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    onClick={() =>
-                      void withStepUp(() => test.mutate(provider))
-                    }
-                    disabled={busyRow}
-                    aria-busy={test.isPending && test.variables?.id === provider.id}
-                  >
-                    {test.isPending && test.variables?.id === provider.id
-                      ? "Testing…"
-                      : "Test"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    onClick={() =>
-                      void withStepUp(() => discover.mutate(provider))
-                    }
-                    disabled={busyRow}
-                    title="Refresh the model list from this provider"
-                  >
-                    {discover.isPending && discover.variables?.id === provider.id
-                      ? "Reading…"
-                      : "Refresh models"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    onClick={() => openRotate(provider)}
-                  >
-                    Rotate key
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
-                    onClick={() => setRemoving(provider)}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      {providers.length > 0 ? (
-        <div className="mt-3">
-          <label htmlFor="provider-action-password" className="field-label">
-            Morrow password (for Test / Refresh / Enable)
-          </label>
-          <input
-            id="provider-action-password"
-            type="password"
-            className="input"
-            value={actionPassword}
-            onChange={(event) => setActionPassword(event.target.value)}
-            autoComplete="current-password"
-            placeholder="Your Morrow password"
-          />
-          <p className="field-help">
-            These actions need a fresh step-up confirmation. Enter your password
-            once; it stays in this page only.
-          </p>
-        </div>
-      ) : null}
-
-      {!pending && !providersQuery.isError ? (
-        <div className="mt-3">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={openAdd}
-            disabled={providersQuery.isPending}
-          >
-            Add provider
-          </button>
-          {providers.length > 0 ? (
-            <p className="field-help">
-              ChatGPT Plus and Copilot stay CLI-only — connect those on the
-              host with <code className="mono">opencode auth login</code>. API
-              keys added here refresh the Chat model list above.
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-
-      {wizardOpen ? (
-        <ProviderWizard
-          key={editing?.id ?? "new"}
-          editing={editing}
-          onClose={() => setWizardOpen(false)}
-          onSaved={() => {
-            setWizardOpen(false);
-            void queryClient.invalidateQueries({ queryKey: ["assistant"] });
-          }}
-        />
-      ) : null}
-
-      <ProviderRemoveDialog
-        target={removing}
-        isLast={providers.length <= 1}
-        onClose={() => setRemoving(null)}
-        onRemoved={() => {
-          setRemoving(null);
-          void refreshProviderViews(queryClient);
-        }}
-      />
-    </Panel>
-  );
-}
-
-function ProviderWizard({
-  editing,
-  onClose,
-  onSaved,
-}: {
-  editing: ProviderRecord | null;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const queryClient = useQueryClient();
-  const initialPreset = presetFor(editing?.providerId);
-  const [presetId, setPresetId] = useState(initialPreset.id);
-  const preset = presetFor(presetId);
-  const [step, setStep] = useState<"pick" | "fields">(editing ? "fields" : "pick");
-  const [label, setLabel] = useState(editing?.label ?? "");
-  const [baseUrl, setBaseUrl] = useState(editing?.baseUrl ?? initialPreset.baseUrl);
-  const [modelsText, setModelsText] = useState((editing?.models ?? []).join("\n"));
-  const [keyValue, setKeyValue] = useState("");
-  const [headersText, setHeadersText] = useState("");
-  const [stepUp, setStepUp] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [testing, setTesting] = useState(false);
-
-  const pickPreset = (id: string) => {
-    const next = presetFor(id);
-    const prev = presetFor(presetId);
-    setPresetId(id);
-    // Prefill the endpoint; keep a hand-edited URL when it no longer matches
-    // the previous preset. Custom stays blank for a hand-typed URL.
-    setBaseUrl((current) => {
-      if (id === "custom") return "";
-      if (!current.trim() || current.trim() === prev.baseUrl) return next.baseUrl;
-      return current;
-    });
-    if (!label.trim()) setLabel(next.label);
-    setStep("fields");
-  };
-
-  const runTest = async (id: string): Promise<boolean> => {
-    setTesting(true);
-    setError(null);
-    try {
-      const bounded = boundedSignal(25_000);
-      try {
-        const result = await providersApi.test(id, bounded.signal);
-        if (result.ok) {
-          const count = result.models?.length;
-          setNotice(
-            typeof count === "number" && count > 0
-              ? `Test passed — the provider answered with ${count} model${count === 1 ? "" : "s"}.`
-              : "Test passed — the provider answered.",
-          );
-          try {
-            await providersApi.discoverModels(id);
-          } catch {
-            // Best effort: the test already passed.
-          }
-          await refreshProviderViews(queryClient);
-          announce("Provider test passed.");
-          return true;
-        }
-        setError(
-          typeof result.error === "string" && result.error
-            ? result.error
-            : "The provider answered with an error. Check the endpoint and key.",
-        );
-        return false;
-      } finally {
-        bounded.done();
-      }
-    } catch (caught) {
-      setError(testErrorCopy(caught));
-      return false;
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  const save = async () => {
-    setError(null);
-    setNotice(null);
-    const trimmedUrl = baseUrl.trim();
-    if (!trimmedUrl) {
-      setError("Add the endpoint URL — Custom needs a hand-typed one.");
-      return;
-    }
-    try {
-      const parsed = new URL(trimmedUrl);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        setError("That endpoint URL should start with http:// or https://.");
-        return;
-      }
-    } catch {
-      setError("That endpoint URL doesn't parse — it should start with http:// or https://.");
-      return;
-    }
-    if (!editing && preset.needsKey && !keyValue) {
-      setError("Paste a key — it stays write-only and is never shown again.");
-      return;
-    }
-    let headers: Record<string, string> | undefined;
-    if (headersText.trim()) {
-      try {
-        const parsed: unknown = JSON.parse(headersText);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("not an object");
-        }
-        headers = Object.fromEntries(
-          Object.entries(parsed as Record<string, unknown>).map(([key, value]) => [
-            key,
-            String(value),
-          ]),
-        );
-      } catch {
-        setError('Headers must be a flat JSON object, e.g. {"X-Team": "home"}.');
-        return;
-      }
-    }
-    if (!stepUp) {
-      setError("Enter your Morrow password — adding a provider needs a fresh confirmation (step-up).");
-      return;
-    }
-    setBusy(true);
-    try {
-      // Step-up first: the server rejects add/rotate without it.
-      try {
-        await authApi.stepUp(stepUp);
-      } catch {
-        setError("That password didn't match — the provider wasn't saved.");
-        return;
-      }
-      const models = parseModelIds(modelsText);
-      let saved: ProviderRecord;
-      if (editing) {
-        saved = await providersApi.update(editing.id, {
-          label: label.trim() || editing.label,
-          baseUrl: trimmedUrl,
-          models,
-          ...(keyValue ? { key: keyValue } : {}),
-          ...(headers ? { headers } : {}),
-        });
-      } else {
-        saved = await providersApi.create({
-          kind: preset.id === "custom" ? "custom" : "preset",
-          ...(preset.id === "custom" ? {} : { preset: preset.id }),
-          label: label.trim() || preset.label,
-          baseUrl: trimmedUrl,
-          models,
-          ...(keyValue ? { key: keyValue } : {}),
-          ...(headers ? { headers } : {}),
-        });
-      }
-      await refreshProviderViews(queryClient);
-      setNotice("Saved. Testing the connection…");
-      const ok = await runTest(saved.id);
-      if (ok) {
-        toast.success(editing ? "Key rotated." : "Provider saved.", {
-          description: `“${saved.label}” connected. The Chat model list above just refreshed — pick a model there.`,
-        });
-        announce(editing ? `Key rotated for ${saved.label}.` : `Provider ${saved.label} saved.`);
-        onSaved();
-      } else {
-        toast.error(editing ? "Saved, but the test failed." : "Saved, but the test failed.", {
-          description: "The provider is stored. Fix the key or endpoint, then Test again.",
-        });
-      }
-    } catch (caught) {
-      setError(apiErrorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <DialogFrame
-      open
-      onOpenChange={(open) => {
-        if (!open && !busy && !testing) onClose();
-      }}
-      title={editing ? `Rotate key for ${editing.label}` : "Add provider"}
-      description={
-        editing
-          ? "Replace the stored key. The old key is discarded; the new one is never shown again."
-          : "Pick a preset, paste a key, save with a password confirmation."
-      }
-    >
-      <div className="max-h-[80dvh] overflow-y-auto p-5 md:p-6">
-        <h2 className="serif text-22">
-          {editing ? `Rotate key · ${editing.label}` : "Add provider"}
-        </h2>
-        <p className="mt-1 text-13 leading-relaxed text-muted">
-          {editing
-            ? "Leave the key blank to keep the current one. Saving still needs your password."
-            : "Keys stay write-only — Morrow shows only the last four characters, never the key."}
-        </p>
-
-        {step === "pick" && !editing ? (
-          <div className="mt-4">
-            <p className="field-label" id="provider-preset-label">
-              Preset
-            </p>
-            <div
-              className="grid grid-cols-2 gap-2 sm:grid-cols-3"
-              role="group"
-              aria-labelledby="provider-preset-label"
-            >
-              {PROVIDER_PRESETS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => pickPreset(item.id)}
-                  aria-pressed={presetId === item.id}
-                  className="flex min-h-11 flex-col items-start justify-center gap-0.5 rounded-md border border-hairline bg-canvas px-3 py-2 text-left hover:border-hairline-strong aria-pressed:border-accent aria-pressed:bg-accent-soft"
-                >
-                  <span className="text-13 font-semibold text-ink">{item.label}</span>
-                  <span className="text-12 text-muted">
-                    {item.needsKey ? "API key" : "No key"}
-                  </span>
-                </button>
-              ))}
-            </div>
-            <p className="field-help">{preset.hint}</p>
-          </div>
-        ) : (
-          <div className="mt-4 space-y-3">
-            {!editing ? (
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-13 font-semibold text-ink">
-                  Preset · {preset.label}
+        <>
+          <div className="rounded-md border border-hairline bg-canvas px-3 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-13 font-medium text-ink">
+                  MCP listener enabled
                 </p>
-                <button
-                  type="button"
-                  className="btn btn-ghost min-h-11 px-2 text-12"
-                  onClick={() => setStep("pick")}
-                >
-                  Change preset
-                </button>
+                <p className="mt-0.5 text-12 leading-relaxed text-muted">
+                  A kill switch for new MCP requests. A deployment-level{" "}
+                  <code className="mono text-12">MCP_ENABLED=false</code> always
+                  wins, and revoking tokens never touches your reminders.
+                </p>
               </div>
-            ) : null}
-            <div>
-              <label htmlFor="provider-label" className="field-label">
-                Label
-              </label>
-              <input
-                id="provider-label"
-                className="input"
-                value={label}
-                onChange={(event) => setLabel(event.target.value)}
-                placeholder={preset.label}
-                autoComplete="off"
+              <Switch.Root
+                checked={Boolean(status?.enabled)}
+                disabled={toggle.isPending}
+                onCheckedChange={(checked) => void toggleListener(checked)}
+                aria-label="Enable MCP listener"
+                className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
+              >
+                <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
+              </Switch.Root>
+            </div>
+            <div className="mt-3">
+              <Row
+                label="Endpoint"
+                value={<span className="mono text-12">{MCP_DEFAULT_URL}</span>}
+                status={
+                  <StatusPill tone={status?.enabled ? "success" : "muted"}>
+                    {status?.enabled ? "on" : "off"}
+                  </StatusPill>
+                }
+              />
+              <Row
+                label="Tool surface"
+                value={`${MCP_TOOL_NAMES.length} reminders_* tools · propose-only for bulk changes`}
+              />
+              <Row label="Owner" value="Workspace owner only" />
+            </div>
+          </div>
+
+          <div className="mt-4">
+            <label htmlFor="mcp-step-up-password" className="field-label">
+              Morrow password (for MCP changes)
+            </label>
+            <input
+              id="mcp-step-up-password"
+              type="password"
+              className="input"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              autoComplete="current-password"
+              placeholder="Your Morrow password"
+            />
+            <p className="field-help">
+              Minting, rotating, revoking, and the kill switch need a fresh
+              step-up confirmation. The password stays in this page only.
+            </p>
+          </div>
+
+          <div className="mt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-13 font-semibold text-ink">Tokens</h4>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void mintToken()}
+                disabled={rotate.isPending}
+                aria-busy={rotate.isPending}
+              >
+                {rotate.isPending
+                  ? "Minting…"
+                  : activeTokens.length > 0
+                    ? "Rotate token"
+                    : "Mint token"}
+              </button>
+            </div>
+            <p className="mt-1 text-12 leading-relaxed text-muted">
+              Rotating revokes every live token, including a{" "}
+              <code className="mono text-12">REMINDERS_MCP_TOKEN</code>{" "}
+              bootstrap. Existing Hermes configs must be updated.
+            </p>
+            <div className="mt-3">
+              <McpTokenList
+                tokens={tokens}
+                onRevoke={(token) => void revokeToken(token)}
+                revokingId={revoke.isPending ? (revoke.variables ?? null) : null}
               />
             </div>
-            <div>
-              <label htmlFor="provider-baseurl" className="field-label">
-                Endpoint URL
-              </label>
-              <input
-                id="provider-baseurl"
-                className="input mono text-13"
-                value={baseUrl}
-                onChange={(event) => setBaseUrl(event.target.value)}
-                placeholder="https://…/v1"
-                autoComplete="off"
-                inputMode="url"
-              />
-              <p className="field-help">
-                Prefilled from the preset{preset.id === "custom" ? " — type any OpenAI-compatible endpoint" : " — edit it for a self-hosted host"}.
+          </div>
+
+          {plaintext ? (
+            <div
+              className="mt-4 rounded-md border border-warning/30 bg-warning-soft px-3 py-3"
+              role="note"
+            >
+              <p className="text-13 font-semibold text-warning">
+                Copy this token now.
               </p>
-            </div>
-            <div>
-              <label htmlFor="provider-models" className="field-label">
-                Model IDs <span className="font-normal text-muted">(one per line, optional)</span>
-              </label>
-              <textarea
-                id="provider-models"
-                className="textarea mono text-13"
-                value={modelsText}
-                onChange={(event) => setModelsText(event.target.value)}
-                placeholder={"gpt-4o-mini\nclaude-sonnet-4-5"}
-                rows={3}
-              />
-              <p className="field-help">
-                Leave blank to pull the list from the provider after saving (Refresh models).
+              <p className="mt-1 text-12 leading-relaxed text-warning">
+                Morrow stores only a SHA-256 hash. The plaintext is never shown
+                again, and rotating it revokes the previous token.
               </p>
-            </div>
-            <div>
-              <label htmlFor="provider-key" className="field-label">
-                {editing ? "New key (rotates the stored key)" : "API key"}
-                {preset.needsKey && !editing ? null : (
-                  <span className="font-normal text-muted"> — optional for local endpoints</span>
-                )}
-              </label>
-              <input
-                id="provider-key"
-                type="password"
-                className="input mono text-13"
-                value={keyValue}
-                onChange={(event) => setKeyValue(event.target.value)}
-                autoComplete="new-password"
-                placeholder={editing ? "Leave blank to keep the current key" : "sk-… (never shown again)"}
-              />
-              <p className="field-help">
-                Write-only. Morrow stores it server-side and shows only{" "}
-                <span className="mono">••••last4</span> afterwards.
-              </p>
-            </div>
-            <details className="rounded-md border border-hairline bg-canvas px-3 py-2">
-              <summary className="min-h-11 cursor-pointer text-13 font-semibold text-ink-soft">
-                Advanced headers (optional)
-              </summary>
-              <label htmlFor="provider-headers" className="field-label mt-2">
-                Extra headers as JSON
-              </label>
-              <textarea
-                id="provider-headers"
-                className="textarea mono text-13"
-                value={headersText}
-                onChange={(event) => setHeadersText(event.target.value)}
-                placeholder={'{"X-Team": "home"}'}
-                rows={2}
-              />
-            </details>
-            <div>
-              <label htmlFor="provider-stepup" className="field-label">
-                Morrow password (step-up)
-              </label>
-              <input
-                id="provider-stepup"
-                type="password"
-                className="input"
-                value={stepUp}
-                onChange={(event) => setStepUp(event.target.value)}
-                autoComplete="current-password"
-                placeholder="Confirms it is really you"
-              />
-              <p className="field-help">
-                Adding or rotating a key needs a fresh confirmation — your session alone is not enough.
-              </p>
-            </div>
-            {editing ? (
-              <div className="flex flex-wrap gap-2">
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                <input
+                  id="mcp-token-plaintext"
+                  className="input mono min-w-0 flex-1 text-12"
+                  value={plaintext}
+                  readOnly
+                  aria-label="New MCP token"
+                  onFocus={(event) => event.currentTarget.select()}
+                />
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => void runTest(editing.id)}
-                  disabled={busy || testing}
-                  aria-busy={testing}
+                  onClick={() => void copy(plaintext, "token")}
                 >
-                  {testing ? "Testing…" : "Test current connection"}
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  {copiedField === "token" ? "Copied" : "Copy token"}
                 </button>
               </div>
-            ) : null}
-          </div>
-        )}
+            </div>
+          ) : null}
 
-        <div aria-live="polite">
-          {notice ? (
-            <p className="mt-3 rounded-md border border-hairline bg-canvas px-3 py-2 text-12 leading-relaxed text-muted">
-              {notice}
+          <div className="mt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-13 font-semibold text-ink">
+                Hermes config snippet
+              </h4>
+              <button
+                type="button"
+                className="btn btn-ghost min-h-11 px-2 text-12"
+                onClick={() => void copy(snippet, "snippet")}
+              >
+                <Copy className="h-4 w-4" aria-hidden="true" />
+                {copiedField === "snippet" ? "Copied" : "Copy config"}
+              </button>
+            </div>
+            <pre
+              id="mcp-config-snippet"
+              className="mono mt-2 max-h-72 overflow-auto rounded-md border border-hairline bg-canvas px-3 py-3 text-12 leading-relaxed text-ink-soft"
+            >
+              {snippet}
+            </pre>
+            <p className="mt-2 text-12 leading-relaxed text-muted">
+              Use <code className="mono text-12">127.0.0.1:3001</code> for a
+              host-run Hermes. In Docker, use the Compose service address on the{" "}
+              <code className="mono text-12">agent</code> network and add that
+              hostname to <code className="mono text-12">MCP_ALLOWED_HOSTS</code>
+              . Never attach this server to a general shell or web profile.
             </p>
-          ) : null}
-        </div>
-        {error ? (
-          <p role="alert" className="mt-3 text-13 leading-relaxed text-danger">
-            {error}
-          </p>
-        ) : null}
-
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={onClose}
-            disabled={busy || testing}
-          >
-            Cancel
-          </button>
-          {step === "fields" || editing ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void save()}
-              disabled={busy || testing}
-              aria-busy={busy}
-            >
-              {busy ? "Saving…" : editing ? "Rotate key" : "Save provider"}
-            </button>
-          ) : null}
-        </div>
-      </div>
-    </DialogFrame>
-  );
-}
-
-function ProviderRemoveDialog({
-  target,
-  isLast,
-  onClose,
-  onRemoved,
-}: {
-  target: ProviderRecord | null;
-  isLast: boolean;
-  onClose: () => void;
-  onRemoved: () => void;
-}) {
-  const [confirm, setConfirm] = useState("");
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const expected = target?.label ?? "";
-  const confirmOk = expected.length > 0 && confirm.trim() === expected.trim();
-
-  const remove = async () => {
-    if (!target) return;
-    if (!confirmOk) {
-      setError(`Type “${expected}” to confirm.`);
-      return;
-    }
-    if (!password) {
-      setError("Enter your password — removing a provider needs a fresh confirmation.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      // Step-up first: DELETE returns 403 step_up_required without it.
-      try {
-        await authApi.stepUp(password);
-      } catch {
-        setError("That password didn't match — nothing was removed.");
-        return;
-      }
-      await providersApi.remove(target.id);
-      announce(`Removed provider ${target.label}.`);
-      toast.success("Provider removed.", {
-        description: isLast
-          ? "That was the last one — the assistant is off · optional again. Reminders, tasks, and push are untouched."
-          : `“${target.label}” is gone. Reminders, tasks, and push are untouched.`,
-      });
-      onRemoved();
-      onClose();
-    } catch (caught) {
-      setError(apiErrorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <DialogFrame
-      open={target !== null}
-      onOpenChange={(open) => {
-        if (!open && !busy) {
-          setConfirm("");
-          setPassword("");
-          setError(null);
-          onClose();
-        }
-      }}
-      title={target ? `Remove ${target.label}` : "Remove provider"}
-      description="Removing a provider drops its stored key. A typed confirmation plus password is required."
-    >
-      {target ? (
-        <div className="p-5 md:p-6">
-          <h2 className="serif text-22">Remove “{target.label}”?</h2>
-          <p className="mt-2 text-13 leading-relaxed text-muted">
-            This drops the stored key and its {target.models.length}{" "}
-            {target.models.length === 1 ? "model" : "models"}. Nothing else
-            changes — tasks, reminders, and push keep working
-            {isLast
-              ? ", and the assistant returns to off · optional."
-              : "."}{" "}
-            Removing needs a typed confirmation plus a fresh password (step-up)
-            — your session alone is not enough.
-          </p>
-          <div className="mt-4 space-y-3">
-            <div>
-              <label htmlFor="provider-remove-confirm" className="field-label">
-                Type “{expected}” to confirm
-              </label>
-              <input
-                id="provider-remove-confirm"
-                className="input mono text-13"
-                value={confirm}
-                onChange={(event) => setConfirm(event.target.value)}
-                autoComplete="off"
-                placeholder={expected}
-              />
-            </div>
-            <div>
-              <label htmlFor="provider-remove-password" className="field-label">
-                Password (step-up)
-              </label>
-              <input
-                id="provider-remove-password"
-                type="password"
-                className="input"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                autoComplete="current-password"
-                placeholder="Your Morrow password"
-              />
-            </div>
-            {error ? (
-              <p role="alert" className="text-13 leading-relaxed text-danger">
-                {error}
-              </p>
-            ) : null}
           </div>
-          <div className="mt-5 flex justify-end gap-2">
+
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Link to="/proposals" className="btn btn-secondary">
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              Open proposal inbox
+            </Link>
             <button
               type="button"
-              className="btn btn-secondary"
-              onClick={onClose}
-              disabled={busy}
+              className="btn btn-ghost"
+              onClick={() => void statusQuery.refetch()}
             >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => void remove()}
-              disabled={busy || !confirmOk || !password}
-              aria-busy={busy}
-            >
-              {busy ? "Removing…" : "Remove provider"}
+              Refresh status
             </button>
           </div>
-        </div>
-      ) : null}
-    </DialogFrame>
+        </>
+      )}
+    </Panel>
   );
 }
 
@@ -958,16 +449,13 @@ export function SettingsPage() {
     select: (state) => state.location.searchStr,
   });
   const requestedSection = new URLSearchParams(searchString).get("section");
-  const section: SettingsSection = isSection(requestedSection)
-    ? requestedSection
-    : "account";
+  const section: SettingsSection = resolveSection(requestedSection);
 
   const { user, settings } = useAppData();
   const isOwner = user?.role === "owner";
   const visibleSections = SECTIONS.filter(
     (item) => isOwner || !OWNER_ONLY_SECTIONS.has(item.id),
   );
-  const { openAssistant } = useShell();
   const queryClient = useQueryClient();
   const updateSettings = useUpdateSettings();
   const push = usePushStatus();
@@ -983,16 +471,7 @@ export function SettingsPage() {
   const [accountTimezone, setAccountTimezone] = useState(
     () => user?.timezone || detected,
   );
-  const [assistantPassword, setAssistantPassword] = useState("");
   const [signingOut, setSigningOut] = useState(false);
-  const assistantStatusQuery = useAssistantStatus(isOwner);
-  const assistantStatus = assistantStatusQuery.data?.status;
-  const assistantModelsQuery = useAssistantModels(
-    Boolean(assistantStatus?.enabled),
-  );
-  const assistantSettings = useAssistantSettings();
-  const [aiModel, setAiModel] = useState("");
-  const [aiFallbackModel, setAiFallbackModel] = useState("");
 
   useEffect(() => {
     setTimezone(settings.timezone || detected);
@@ -1001,25 +480,6 @@ export function SettingsPage() {
   useEffect(() => {
     setAccountTimezone(user?.timezone || detected);
   }, [detected, user?.timezone]);
-
-  const saveAssistantSettings = async (patch: {
-    aiEnabled?: boolean;
-    model?: string | null;
-    fallbackModel?: string | null;
-  }): Promise<void> => {
-    if (!assistantPassword) {
-      toast.error("Enter your Morrow password first.", {
-        description: "Assistant changes need a fresh step-up.",
-      });
-      return;
-    }
-    try {
-      await authApi.stepUp(assistantPassword);
-      await assistantSettings.mutateAsync(patch);
-    } catch (error) {
-      toast.error(apiErrorMessage(error));
-    }
-  };
 
   const updateMyTimezone = useMutation({
     mutationFn: (next: string) => userApi.updateTimezone(next),
@@ -1031,14 +491,6 @@ export function SettingsPage() {
       toast.error(apiErrorMessage(error));
     },
   });
-
-  useEffect(() => {
-    setAiModel(assistantStatus?.model ?? "");
-  }, [assistantStatus?.model]);
-
-  useEffect(() => {
-    setAiFallbackModel(assistantStatus?.fallbackModel ?? "");
-  }, [assistantStatus?.fallbackModel]);
 
   const goToSection = (next: SettingsSection) => {
     void navigate({
@@ -1284,7 +736,7 @@ export function SettingsPage() {
       <PageHeader
         eyebrow={<span className="label-caps">Morrow · v0.3</span>}
         title="Settings"
-        description="Account, time, assistant, delivery, and the quiet parts."
+        description="Account, time, Hermes, delivery, and the quiet parts."
       />
 
       <div className="mt-6 grid gap-7 md:grid-cols-[190px_minmax(0,1fr)]">
@@ -1321,8 +773,8 @@ export function SettingsPage() {
           {!isOwner && OWNER_ONLY_SECTIONS.has(section) ? (
             <OwnerOnlyNotice
               title={
-                section === "ai"
-                  ? "Assistant"
+                section === "mcp"
+                  ? "Hermes / MCP"
                   : section === "backup"
                     ? "Backup"
                     : "Timezone"
@@ -1476,276 +928,16 @@ export function SettingsPage() {
             </div>
           ) : null}
 
-          {isOwner && section === "ai" ? (
+          {isOwner && section === "mcp" ? (
             <div className="space-y-4">
               <div>
-                <h2 className="serif text-22">Assistant</h2>
+                <h2 className="serif text-22">Hermes / MCP</h2>
                 <p className="mt-1 text-13 text-muted">
-                  Optional. The deterministic core works with AI switched off.
+                  Optional. Reminders, recurrence, push, CalDAV, and backups
+                  keep working with MCP disabled and no AI runtime.
                 </p>
               </div>
-              <Panel
-                title="AI assistance"
-                description="The assistant can propose changes; you always approve bulk edits and deletes. It only gets the narrow reminders_* tools."
-              >
-                <div className="mb-3">
-                  <label htmlFor="assistant-step-up" className="field-label">
-                    Morrow password (for assistant changes)
-                  </label>
-                  <input
-                    id="assistant-step-up"
-                    type="password"
-                    className="input"
-                    value={assistantPassword}
-                    onChange={(event) =>
-                      setAssistantPassword(event.target.value)
-                    }
-                    autoComplete="current-password"
-                    placeholder="Your Morrow password"
-                  />
-                  <p className="field-help">
-                    Enabling the assistant or changing its model needs a fresh
-                    step-up confirmation.
-                  </p>
-                </div>
-                <div className="flex items-center justify-between gap-4 rounded-md border border-hairline bg-canvas px-3 py-3">
-                  <div>
-                    <p className="text-13 font-medium text-ink">Enable assistant</p>
-                    <p className="mt-0.5 text-12 text-muted">
-                      The sidecar is optional. Turning this off never affects
-                      tasks, reminders, push, or backups.
-                    </p>
-                  </div>
-                  <Switch.Root
-                    checked={Boolean(assistantStatus?.enabled)}
-                    disabled={
-                      assistantSettings.isPending ||
-                      !assistantStatus ||
-                      assistantStatus.status === "not_configured"
-                    }
-                    onCheckedChange={(checked) =>
-                      void saveAssistantSettings({ aiEnabled: checked })
-                    }
-                    aria-label="Enable assistant"
-                    className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong data-[state=checked]:bg-accent disabled:opacity-60"
-                  >
-                    <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
-                  </Switch.Root>
-                </div>
-
-                <div className="mt-3">
-                  <Row
-                    label="Status"
-                    value={statusLabel(assistantStatus)}
-                    status={
-                      <StatusPill
-                        tone={
-                          assistantStatus?.connected
-                            ? "success"
-                            : assistantStatus?.status === "model_missing" ||
-                                assistantStatus?.status === "model_not_tool_capable"
-                              ? "warning"
-                              : "muted"
-                        }
-                      >
-                        {assistantStatus?.status ?? "checking"}
-                      </StatusPill>
-                    }
-                  />
-                  <Row
-                    label="Model"
-                    value={assistantStatus?.model || "No model selected"}
-                  />
-                  <Row
-                    label="Fallback"
-                    value={assistantStatus?.fallbackModel || "Not set"}
-                  />
-                  <Row
-                    label="OpenCode"
-                    value={
-                      assistantStatus?.version
-                        ? `${assistantStatus.version} · pinned ${assistantStatus.pinnedVersion ?? "2.2.5"}`
-                        : "Not connected"
-                    }
-                  />
-                  <Row label="Policy" value="Propose bulk changes · no delete tool" />
-                </div>
-
-                {assistantStatus?.message ? (
-                  <p className="mt-3 rounded-md border border-hairline bg-canvas px-3 py-2 text-12 leading-relaxed text-muted">
-                    {assistantStatus.message}
-                  </p>
-                ) : null}
-
-                <div className="mt-4">
-                  <label htmlFor="ai-model" className="field-label">
-                    Chat model
-                  </label>
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                    <select
-                      id="ai-model"
-                      className="select min-w-0 flex-1"
-                      value={aiModel}
-                      onChange={(event) => setAiModel(event.target.value)}
-                      disabled={
-                        assistantSettings.isPending ||
-                        !assistantStatus?.enabled ||
-                        assistantModelsQuery.isPending
-                      }
-                    >
-                      <option value="">Use the sidecar default</option>
-                      {(assistantModelsQuery.data?.models ?? [])
-                        .filter((model) => model.tools)
-                        .map((model) => (
-                          <option key={model.id} value={model.id}>
-                            {model.name} · {model.providerID}
-                          </option>
-                        ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() =>
-                        void saveAssistantSettings({ model: aiModel || null })
-                      }
-                      disabled={
-                        assistantSettings.isPending ||
-                        !assistantStatus?.enabled ||
-                        aiModel === (assistantStatus?.model ?? "")
-                      }
-                    >
-                      {assistantSettings.isPending ? "Saving…" : "Save model"}
-                    </button>
-                  </div>
-                  {(() => {
-                    const models = assistantModelsQuery.data?.models ?? [];
-                    const currentId = aiModel || assistantStatus?.model || "";
-                    const selected = models.find(
-                      (model) => model.id === currentId,
-                    );
-                    const vision =
-                      selected?.vision ??
-                      (Array.isArray(selected?.input) &&
-                        selected.input.includes("image")) ??
-                      assistantStatus?.vision ??
-                      false;
-                    if (!currentId || !selected) return null;
-                    return (
-                      <p className="mt-2 text-12 leading-relaxed text-muted">
-                        {vision ? "Reads images" : "Text only"} · attachments
-                        need image input.
-                      </p>
-                    );
-                  })()}
-                  <p className="field-help">
-                    Only tool-capable models are listed. The app validates the
-                    selection against OpenCode’s <code>/api/model</code> before
-                    saving. Providers added below refresh this list
-                    automatically — or configure one with{" "}
-                    <code className="mono text-12">
-                      docker compose exec -it opencode opencode auth login
-                    </code>
-                    , then reload this page.
-                  </p>
-                  {!assistantModelsQuery.isPending &&
-                  assistantStatus?.enabled &&
-                  (assistantModelsQuery.data?.models ?? []).filter(
-                    (model) => model.tools,
-                  ).length === 0 ? (
-                    <p className="mt-2 text-12 leading-relaxed text-warning">
-                      No tool-capable models are connected. The assistant stays
-                      off; remind me later.
-                    </p>
-                  ) : null}
-                </div>
-
-                <div className="mt-4">
-                  <label htmlFor="ai-fallback-model" className="field-label">
-                    Fallback model
-                  </label>
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                    <select
-                      id="ai-fallback-model"
-                      className="select min-w-0 flex-1"
-                      value={aiFallbackModel}
-                      onChange={(event) =>
-                        setAiFallbackModel(event.target.value)
-                      }
-                      disabled={
-                        assistantSettings.isPending ||
-                        !assistantStatus?.enabled ||
-                        assistantModelsQuery.isPending
-                      }
-                    >
-                      <option value="">No fallback</option>
-                      {(assistantModelsQuery.data?.models ?? [])
-                        .filter(
-                          (model) =>
-                            model.tools && model.id !== (aiModel || assistantStatus?.model),
-                        )
-                        .map((model) => (
-                          <option key={model.id} value={model.id}>
-                            {model.name} · {model.providerID}
-                          </option>
-                        ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() =>
-                        void saveAssistantSettings({
-                          fallbackModel: aiFallbackModel || null,
-                        })
-                      }
-                      disabled={
-                        assistantSettings.isPending ||
-                        !assistantStatus?.enabled ||
-                        aiFallbackModel ===
-                          (assistantStatus?.fallbackModel ?? "")
-                      }
-                    >
-                      {assistantSettings.isPending ? "Saving…" : "Save fallback"}
-                    </button>
-                  </div>
-                  <p className="field-help">
-                    A recovery model for provider quota or outage. Morrow never
-                    switches silently; use the button below, then start a new
-                    conversation so the fresh OpenCode session uses it.
-                  </p>
-                  {aiFallbackModel &&
-                  aiFallbackModel !== (assistantStatus?.model ?? "") ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary mt-2"
-                      onClick={() =>
-                        void saveAssistantSettings({ model: aiFallbackModel })
-                      }
-                      disabled={assistantSettings.isPending}
-                    >
-                      Use fallback now
-                    </button>
-                  ) : null}
-                </div>
-
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => openAssistant()}
-                  >
-                    <Bot className="h-4 w-4" aria-hidden="true" />
-                    Open assistant
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => void assistantStatusQuery.refetch()}
-                  >
-                    Check connection
-                  </button>
-                </div>
-              </Panel>
-              <ProviderSection />
+              <HermesMcpPanel />
             </div>
           ) : null}
 

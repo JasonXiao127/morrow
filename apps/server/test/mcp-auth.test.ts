@@ -141,6 +141,72 @@ describe("internal MCP auth", () => {
     }
   });
 
+  it("carries clock and approvalUrl in model-facing text and enforces baseRev", async () => {
+    process.env["APP_URL"] = "https://morrow.example";
+    const app = await buildMcpApp({ db: database.sqlite });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          host: "app:3001",
+          authorization: "Bearer test-mcp-token-do-not-log",
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-11-25",
+        },
+        payload: {
+          jsonrpc: "2.0",
+          id: 20,
+          method: "tools/call",
+          params: { name, arguments: args },
+        },
+      });
+      const parsed = parseMcpBody(response.body) as {
+        result?: { content?: Array<{ text?: string }>; isError?: boolean };
+      };
+      return parsed.result ?? {};
+    };
+    try {
+      const created = await call("reminders_create", { title: "Clock test" });
+      const createdText = created.content?.[0]?.text ?? "";
+      expect(createdText).toContain('"clock"');
+      expect(createdText).toContain('"serverNowUtc"');
+      expect(createdText).toContain('"localDate"');
+      const taskId = /"id": "([^"]+)"/.exec(createdText)?.[1] as string;
+      expect(taskId).toBeTruthy();
+
+      const missingRev = await call("reminders_update", {
+        taskId,
+        patch: { title: "No rev" },
+      });
+      expect(missingRev.isError).toBe(true);
+      expect(missingRev.content?.[0]?.text ?? "").toContain("baseRev");
+
+      const stale = await call("reminders_update", {
+        taskId,
+        baseRev: 999,
+        patch: { title: "Stale" },
+      });
+      const staleText = stale.content?.[0]?.text ?? "";
+      expect(stale.isError).toBe(true);
+      expect(staleText).toContain("stale_revision");
+      expect(staleText).not.toContain("Clock test");
+
+      const proposed = await call("reminders_propose", {
+        summary: "One change",
+        operations: [{ kind: "create_task", input: { title: "Proposed" } }],
+        clientRequestId: "contract-propose-1",
+      });
+      const proposedText = proposed.content?.[0]?.text ?? "";
+      expect(proposedText).toContain(
+        "https://morrow.example/proposal/",
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
   it("supports the modern 2026-07-28 envelope and _meta session correlation", async () => {
     const app = await buildMcpApp({ db: database.sqlite });
     try {

@@ -15,7 +15,7 @@ import {
   useApplyProposal,
   useDismissProposal,
   useUndoProposal,
-} from "@/lib/assistant";
+} from "@/lib/proposals";
 import { cn } from "@/lib/utils";
 
 /**

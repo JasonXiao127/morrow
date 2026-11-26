@@ -4,7 +4,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import { Announcer } from "@/components/Announcer";
-import { AssistantPanel } from "@/components/AssistantPanel";
 import { BrandMark } from "@/components/BrandMark";
 import { CaptureSheet } from "@/components/CaptureSheet";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -140,8 +139,6 @@ export function App() {
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureListId, setCaptureListId] = useState<string | null>(null);
   const [captureSeed, setCaptureSeed] = useState<{ date?: string; title?: string }>({});
-  const [assistantOpen, setAssistantOpen] = useState(false);
-  const [assistantPrompt, setAssistantPrompt] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [conflict, setConflict] = useState<ConflictReport | null>(null);
@@ -236,6 +233,14 @@ export function App() {
     const handle = connectActivityStream({
       onEvent: (event) => {
         const kind = event.entity.kind;
+        // Proposals are owner-only and live outside the task query cache.
+        if (kind === "proposal" || event.type.startsWith("proposal.")) {
+          void queryClient.invalidateQueries({ queryKey: ["proposals"] });
+          void queryClient.invalidateQueries({
+            queryKey: ["proposal", event.entity.id],
+          });
+          return;
+        }
         const relevant =
           kind === "task" ||
           kind === "list" ||
@@ -365,7 +370,7 @@ export function App() {
 
       if (command || event.altKey || event.repeat) return;
       if (isEditableTarget(event.target)) return;
-      if (paletteOpen || captureOpen || assistantOpen || inspectorSheetOpen) return;
+      if (paletteOpen || captureOpen || inspectorSheetOpen) return;
 
       if (key === "n" || key === "c") {
         event.preventDefault();
@@ -419,7 +424,6 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    assistantOpen,
     captureOpen,
     complete,
     inspectorSheetOpen,
@@ -440,12 +444,6 @@ export function App() {
       setCaptureSeed(seed ?? {});
       setCaptureOpen(true);
     },
-    openAssistant: (prompt) => {
-      setAssistantPrompt(prompt ?? null);
-      setAssistantOpen(true);
-    },
-    assistantPrompt,
-    consumeAssistantPrompt: () => setAssistantPrompt(null),
     openPalette: () => setPaletteOpen(true),
     selectTask: (taskId) => {
       setSelectedTaskId(taskId);
@@ -552,18 +550,6 @@ export function App() {
             <TaskListSkeleton rows={3} />
           </div>
         ) : null}
-      </DialogFrame>
-
-      <DialogFrame
-        open={assistantOpen}
-        onOpenChange={setAssistantOpen}
-        title="Assistant"
-        description="Assistant. Optional; proposes changes for approval."
-        kind="sheet"
-      >
-        <div className="flex max-h-[inherit] min-h-0 flex-col bg-surface">
-          <AssistantPanel onClose={() => setAssistantOpen(false)} />
-        </div>
       </DialogFrame>
     </ShellActionsProvider>
   );

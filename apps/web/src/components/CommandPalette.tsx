@@ -5,6 +5,7 @@ import {
   CalendarClock,
   CalendarDays,
   Check,
+  ClipboardCheck,
   Clock3,
   Inbox,
   List,
@@ -92,7 +93,7 @@ export function CommandPalette({
   const { toggle } = useTheme();
   const { complete, snooze, skip } = useTaskActions();
   const undo = useUndoState();
-  const { selectedTaskId, openCapture, openAssistant } = useShell();
+  const { selectedTaskId, openCapture } = useShell();
   const selectedQuery = useTaskDetail(selectedTaskId);
   const selectedTask =
     selectedQuery.data ??
@@ -224,11 +225,11 @@ export function CommandPalette({
             </PaletteItem>
             {isOwner ? (
               <PaletteItem
-                icon={<Sparkles className="h-4 w-4" />}
-                value="go assistant"
-                onSelect={() => go(() => void navigate({ to: "/assistant" }))}
+                icon={<ClipboardCheck className="h-4 w-4" />}
+                value="go proposals proposal inbox approvals"
+                onSelect={() => go(() => void navigate({ to: "/proposals" }))}
               >
-                Assistant
+                Proposal inbox
               </PaletteItem>
             ) : null}
             <PaletteItem
@@ -257,47 +258,20 @@ export function CommandPalette({
               <kbd className="kbd ml-auto">N</kbd>
             </PaletteItem>
             {isOwner ? (
-              <>
-                <PaletteItem
-                  icon={<Sun className="h-4 w-4" />}
-                  value="ask assistant plan my day"
-                  onSelect={() =>
-                    go(() =>
-                      openAssistant(
-                        "Plan my day. Look at overdue, today, and unscheduled tasks. Propose a small plan; do not change anything yet.",
-                      ),
-                    )
-                  }
-                >
-                  Ask · Plan my day
-                </PaletteItem>
-                <PaletteItem
-                  icon={<Sparkles className="h-4 w-4" />}
-                  value="ask assistant overdue what is late"
-                  onSelect={() =>
-                    go(() =>
-                      openAssistant(
-                        "What is overdue? Summarize the tasks and suggest the smallest useful next step.",
-                      ),
-                    )
-                  }
-                >
-                  Ask · What’s overdue?
-                </PaletteItem>
-                <PaletteItem
-                  icon={<Inbox className="h-4 w-4" />}
-                  value="ask assistant triage inbox"
-                  onSelect={() =>
-                    go(() =>
-                      openAssistant(
-                        "Triage my inbox. Suggest a few concrete changes as a proposal; nothing should change until I approve.",
-                      ),
-                    )
-                  }
-                >
-                  Ask · Triage my inbox
-                </PaletteItem>
-              </>
+              <PaletteItem
+                icon={<Sparkles className="h-4 w-4" />}
+                value="plan my day propose schedule"
+                onSelect={() =>
+                  go(() =>
+                    void navigate({
+                      to: "/proposals",
+                      search: { plan: "1" },
+                    }),
+                  )
+                }
+              >
+                Plan my day
+              </PaletteItem>
             ) : null}
             <PaletteItem
               icon={<Check className="h-4 w-4" />}

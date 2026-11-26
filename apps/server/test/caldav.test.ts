@@ -939,13 +939,17 @@ describe("CalDAV collection management", () => {
     expect(mk.statusCode).toBe(201);
 
     const lists = await api("GET", "/api/lists");
-    expect(
-      (lists.json() as { lists: Array<{ id: string; name: string }> }).lists,
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ id: key, name: "CalDAV Created" }),
-      ]),
+    const created = (
+      lists.json() as {
+        lists: Array<{ id: string; name: string; caldav_slug?: string | null }>;
+      }
+    ).lists.find((row) => row.name === "CalDAV Created");
+    expect(created).toBeTruthy();
+    // ADR-03: the URL segment is a slug beside a UUID id, not the id itself.
+    expect(created!.id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
     );
+    expect(created!.caldav_slug).toBe(key);
 
     const home = await dav("PROPFIND", "/calendars/", {
       headers: { depth: "1" },
@@ -1017,7 +1021,7 @@ describe("CalDAV collection management", () => {
       .sort((a, b) => b.seq - a.seq)[0]?.seq;
     expect(seq).toBeDefined();
     const undo = await api("POST", `/api/activity/${seq}/undo`);
-    expect(undo.statusCode).toBe(200);
+    expect(undo.statusCode, undo.body).toBe(200);
     const restored = getDb()
       .prepare("SELECT list_id FROM tasks WHERE id = ?")
       .get(taskId) as { list_id: string | null };

@@ -58,6 +58,7 @@ interface ListRow {
   icon: string | null;
   sort_key: string;
   is_inbox: number | boolean;
+  caldav_slug: string | null;
   created_by: string | null;
   updated_by: string | null;
   rev: number;
@@ -321,6 +322,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       // client `isInbox` flag could create multiple inbox-mapped lists and
       // make the CalDAV inbox scope arbitrary.
       is_inbox: 0,
+      caldav_slug: null,
       created_by: "user",
       updated_by: "user",
       rev: 1,

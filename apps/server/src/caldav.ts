@@ -423,7 +423,7 @@ function allCollection(userId: string): CalDavCollection {
 function collectionsForUser(userId: string): CalDavCollection[] {
   const rows = getDb()
     .prepare(
-      `SELECT l.id, l.name, l.color, l.user_id,
+      `SELECT l.id, l.caldav_slug, l.name, l.color, l.user_id,
               CASE WHEN l.user_id = ? THEN 0 ELSE 1 END AS shared
          FROM lists l
         WHERE l.deleted_at IS NULL AND l.is_inbox = 0
@@ -435,15 +435,17 @@ function collectionsForUser(userId: string): CalDavCollection[] {
     )
     .all(userId, userId, userId) as Array<{
     id: string;
+    caldav_slug: string | null;
     name: string;
     color: string | null;
     user_id: string;
     shared: number;
   }>;
-  const lists = rows.map(
-    (row): CalDavCollection => ({
-      key: row.id,
-      path: collectionPath(row.id),
+  const lists = rows.map((row): CalDavCollection => {
+    const key = row.caldav_slug ?? row.id;
+    return {
+      key,
+      path: collectionPath(key),
       name: row.name,
       color: row.color,
       kind: "list",
@@ -451,8 +453,8 @@ function collectionsForUser(userId: string): CalDavCollection[] {
       ownerId: row.user_id,
       shared: row.shared === 1,
       viewerId: userId,
-    }),
-  );
+    };
+  });
   return [inboxCollection(userId), ...lists];
 }
 
@@ -463,21 +465,27 @@ function collectionByKey(
   if (key === LEGACY_COLLECTION) return allCollection(userId);
   if (key === INBOX_COLLECTION) return inboxCollection(userId);
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(key)) return null;
+  // Slug-backed collections resolve by slug; UUID lists (REST-created or new
+  // MKCALENDAR rows) resolve by id. Both are scoped to accessible lists, and
+  // the viewer's own rows win when two users share a slug.
   const row = getDb()
     .prepare(
-      `SELECT l.id, l.name, l.color, l.user_id,
+      `SELECT l.id, l.caldav_slug, l.name, l.color, l.user_id,
               CASE WHEN l.user_id = ? THEN 0 ELSE 1 END AS shared
          FROM lists l
-        WHERE l.id = ? AND l.deleted_at IS NULL AND l.is_inbox = 0
+        WHERE (l.caldav_slug = ? OR l.id = ?)
+          AND l.deleted_at IS NULL AND l.is_inbox = 0
           AND (l.user_id = ? OR EXISTS (
             SELECT 1 FROM list_members lm
              WHERE lm.list_id = l.id AND lm.user_id = ?
           ))
+        ORDER BY CASE WHEN l.user_id = ? THEN 0 ELSE 1 END, l.id ASC
         LIMIT 1`,
     )
-    .get(userId, key, userId, userId) as
+    .get(userId, key, key, userId, userId, userId) as
     | {
         id: string;
+        caldav_slug: string | null;
         name: string;
         color: string | null;
         user_id: string;
@@ -485,9 +493,10 @@ function collectionByKey(
       }
     | undefined;
   if (!row) return null;
+  const collectionKey = row.caldav_slug ?? row.id;
   return {
-    key: row.id,
-    path: collectionPath(row.id),
+    key: collectionKey,
+    path: collectionPath(collectionKey),
     name: row.name,
     color: row.color,
     kind: "list",
@@ -1833,24 +1842,31 @@ function inboxListRow(userId: string): { id: string } | null {
 function importTarget(user: CalendarUser, requested: string | null): ImportTarget | null {
   const db = getDb();
   let listId: string | null = null;
+  let collectionKey: string | null = null;
   if (requested !== null) {
     const row = db
       .prepare(
-        "SELECT id FROM lists WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+        `SELECT id, caldav_slug FROM lists
+          WHERE (id = ? OR caldav_slug = ?) AND deleted_at IS NULL
+          LIMIT 1`,
       )
-      .get(requested) as { id: string } | undefined;
+      .get(requested, requested) as
+      | { id: string; caldav_slug: string | null }
+      | undefined;
     // A missing list and an inaccessible list both return null so a member
     // cannot probe another account's list ids.
     if (!row || !canAccessList(user.id, row.id)) return null;
     listId = row.id;
+    collectionKey = row.caldav_slug ?? row.id;
   } else {
     listId = inboxListRow(user.id)?.id ?? null;
   }
+  const key = collectionKey ?? listId ?? INBOX_COLLECTION;
   return {
     listId,
     collection: {
-      key: listId ?? INBOX_COLLECTION,
-      path: collectionPath(listId ?? INBOX_COLLECTION),
+      key,
+      path: collectionPath(key),
       name: "ICS import",
       color: null,
       kind: listId ? "list" : "inbox",
@@ -2497,13 +2513,19 @@ function handleMkcalendar(
   if (key === LEGACY_COLLECTION || key === INBOX_COLLECTION) {
     return reply.code(405).send();
   }
-  // REST-created lists use UUID ids. Reserve UUID-shaped MKCALENDAR names so a
-  // member cannot probe whether another account owns a given id: foreign and
-  // non-existent UUIDs now get the same 405 instead of 405 vs 201.
+  // REST-created lists use UUID ids and MKCALENDAR never reuses a list id.
+  // The URL segment is a per-user slug stored beside the id (ADR-03), so a
+  // foreign account cannot probe list ids through this route.
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) {
     return reply.code(405).send();
   }
-  if (listRowById(key)) return reply.code(405).send();
+  const existing = getDb()
+    .prepare(
+      `SELECT 1 AS ok FROM lists
+        WHERE user_id = ? AND caldav_slug = ? AND deleted_at IS NULL`,
+    )
+    .get(user.id, key) as { ok: number } | undefined;
+  if (existing) return reply.code(405).send();
 
   const body = String(req.body ?? "");
   const name = (xmlTextProperty(body, "displayname") ?? key)
@@ -2513,21 +2535,22 @@ function handleMkcalendar(
   const colorRaw = xmlTextProperty(body, "calendar-color");
   const color = colorRaw ? colorRaw.slice(0, 32) : null;
   const now = nowIso();
+  const listId = newId();
 
   const tx = getDb().transaction(() => {
     getDb()
       .prepare(
         `INSERT INTO lists
-           (id, user_id, name, color, icon, sort_key, is_inbox,
+           (id, user_id, name, color, icon, sort_key, is_inbox, caldav_slug,
             created_by, updated_by, rev, created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, NULL, ?, 0, 'caldav', 'caldav', 1, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, NULL, ?, 0, ?, 'caldav', 'caldav', 1, ?, ?, NULL)`,
       )
-      .run(key, user.id, name, color, initialSortKey(), now, now);
-    const after = listRowById(key);
+      .run(listId, user.id, name, color, initialSortKey(), key, now, now);
+    const after = listRowById(listId);
     writeListActivity(
       user.id,
       "list.create",
-      key,
+      listId,
       null,
       after,
       `created list "${name}" via CalDAV`,

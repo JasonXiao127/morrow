@@ -2,13 +2,15 @@
  * v0.2 product surfaces: tags, subtasks, capture tokens, list sharing, and
  * CalDAV. These tests exercise the new routes through the real Fastify app.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import crypto from "node:crypto";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
+import { resolveAttachmentsDir } from "../src/attachments.js";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 
@@ -159,6 +161,18 @@ describe("tags and subtasks", () => {
     const download = await api("GET", `/api/attachments/${attachmentId}/download`);
     expect(download.statusCode).toBe(200);
     expect(download.body).toBe("attachment body");
+    const row = getDb()
+      .prepare("SELECT storage_path, sha256, bytes FROM attachments WHERE id = ?")
+      .get(attachmentId) as {
+      storage_path: string;
+      sha256: string;
+      bytes: number;
+    };
+    expect(row.bytes).toBe(Buffer.byteLength("attachment body"));
+    expect(row.sha256).toBe(
+      crypto.createHash("sha256").update("attachment body").digest("hex"),
+    );
+    expect(statSync(row.storage_path).mode & 0o777).toBe(0o600);
     const removed = await api("DELETE", `/api/attachments/${attachmentId}`);
     expect(removed.statusCode).toBe(200);
   });
@@ -189,6 +203,11 @@ describe("tags and subtasks", () => {
     expect((rejected.json() as { code?: string }).code).toBe(
       "attachment_too_large",
     );
+    // The stream aborted at the cap: no partial temp file or DB row remains.
+    const leftovers = readdirSync(resolveAttachmentsDir()).filter((name) =>
+      name.startsWith(".upload-"),
+    );
+    expect(leftovers).toEqual([]);
   });
 
   it("adds, completes, and removes a subtask", async () => {

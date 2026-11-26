@@ -5,9 +5,9 @@ Guidance for coding agents and orchestrators working on Morrow. Read this with
 `docs/ROADMAP.md`. Deep operator details live in `docs/RUNBOOK.md`; this file is
 the short map, the commands, and the invariants not to break.
 
-Morrow is a self-hosted reminders PWA (v0.3.0). The AI assistant is optional,
-beta, and owner-only. Core reminders, proposals, undo, offline use, push,
-CalDAV, capture, and backup/restore must work with AI off.
+Morrow is a self-hosted reminders PWA (v0.3.0). Hermes is an optional,
+owner-only MCP client. Core reminders, proposals, undo, offline use, push,
+CalDAV, capture, and backup/restore must work with no agent running.
 
 Phase 0 evidence and locked contracts live in `docs/PHASE-0-BASELINE.md`,
 `docs/adr/` (ADR-01–05), and `docs/PHASE-2-DELETION-MANIFEST.md`. Phase 1A and
@@ -20,16 +20,16 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
   scheduler and delivery ledger, Web Push + ntfy, JSON backup/restore, CalDAV +
   ICS, capture/email, and the internal MCP server on `:3001`.
 - `apps/web` — React 19 + Vite PWA. Today/Upcoming/Inbox/Calendar, lists,
-  TaskDetail, assistant panel, Settings, offline IndexedDB outbox, service
+  TaskDetail, proposal inbox, Settings → Hermes / MCP, offline IndexedDB outbox, service
   worker, SSE, and the delivery ledger. It talks only to same-origin `/api`.
 - `packages/shared` — time, recurrence, and reminder derivation (`rrule` +
   Temporal DST handling). Single source of truth for scheduling math.
 - `packages/db` — Drizzle schema, ordered migrations, DB open/upgrade and
   pre-migration snapshots.
-- `packages/agent` — OpenCode shim: client, session mapping, MCP tools, prompt,
-  policy, proposals, quotas, capture fallback, plan-my-day.
-- `config/` — committed OpenCode configs (`opencode.jsonc` production,
-  `opencode.harness.jsonc` local harness); no secrets.
+- `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
+  the 11 MCP tools. No chat runtime, model client, or provider catalog.
+- `integrations/hermes/` — pinned Hermes config example, `SOUL.md`, and the
+  opt-in `compose.hermes.yaml` loopback overlay; no secrets.
 - `deploy/` — env bootstrap, healthcheck, backup cron, agent harness scripts.
 - `compose.yaml` + `compose.*.yaml` — bundled Caddy, Tailscale Serve, external
   proxy, loopback, and dev overlays.
@@ -63,37 +63,36 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 877 tests: server 555, web 152, shared 80, db 45, agent
-  45. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 836 tests: server 546, web 142, shared 80, db 49, agent
+  19. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
 - A confirmed P0/P1 browser-QA finding is an open bug. Convert it into a failing
   automated test (or a tracked issue with an owner) before calling the QA pass
   complete; a QA report alone is not a release gate. Run `./e2e.sh` before
-  publishing a snapshot. The assistant ready-path browser test skips unless a
-  ready OpenCode sidecar is configured.
-- `pnpm e2e`, the OpenCode contract suite, and live model checks are manual and
-  need extra services. Never call a paid model provider in automated tests.
+  publishing a snapshot. The proposals/MCP browser pack runs with AI off.
+- `pnpm e2e` and the live Hermes smoke script are manual and need extra
+  services. Never call a paid model provider in automated tests.
 - Do not commit generated `dist/`, `data/`, `.env`, backups, or test artifacts.
 
 ## Key invariants
 
-- **AI-off is first-class.** Never make OpenCode, MCP, or a model required for
+- **AI-off is first-class.** Never make Hermes, MCP, or a model required for
   reminders, recurrence, scheduler, push, backup/restore, search, or the PWA.
   Blank `OPENCODE_URL` + `MCP_ENABLED=false` must remain a supported deployment.
 - **No autonomous delete.** There is no delete tool. Deletes and destructive
   changes are proposals that a user must approve; there is no silent delete
-  path for the assistant.
+  path for proposals or plan-my-day.
 - **Proposals are required for bulk or structural changes.** Any batch, delete,
   recurrence change, list move, or more-than-one-item change goes through
   `reminders_propose` / `POST /api/proposals/:id/apply`.
 - **Single-item writes have undo.** Create/update/complete/snooze/skip are
   audited and undoable. Preserve actor, session, before/after, batch ID, and
   summary in activity.
-- **The assistant is owner-only and workspace-global.** Members do not get
-  providers, global settings, MCP controls, backups, or the assistant. Do not
-  leak one account's assistant or activity into another.
+- **Hermes/MCP is owner-only and workspace-global.** Members do not get
+  tokens, proposals, global settings, backups, or MCP controls. Do not leak
+  one account's proposals or activity into another.
 - **`APP_URL` is the canonical origin** used for absolute links and default
   VAPID subject. Keep the browser origin, `APP_URL`, and `SITE_ADDRESS` (Caddy)
   consistent. Same-origin relative PWA/CalDAV/push URLs must keep working.
@@ -125,15 +124,15 @@ side effect of code changes. The local AI harness is documented in
   `proposals.ts`, `quotas.ts`, and `packages/agent/prompts/reminders.md`. MCP
   surface is `apps/server/src/mcp.ts`. Keep the 11-tool surface and its tests
   in sync; no delete/shell/file/web tools.
-- Provider/settings UI: `apps/server/src/providers.ts`,
-  `routesProviders.ts`, and the Settings page.
+- MCP admin UI: `apps/server/src/routesMcp.ts`, `apps/web/src/lib/mcp.ts`, and
+  the Settings → Hermes / MCP panel.
 - Operator procedures and limits: `docs/RUNBOOK.md`, `docs/SECURITY.md`,
   `docs/CALDAV.md`, `docs/AGENT.md`, `README.md`.
 
 ## Known limitations
 
-- The assistant is beta, owner-only, and single workspace-level configuration;
-  there are no per-user AI sessions, providers, or quotas.
+- Hermes is beta, owner-only, and workspace-global; there are no per-user MCP
+  tokens, sessions, or quotas.
 - Manual release gates are not all proven on this snapshot: real-device Web
   Push at scale, an age-encrypted restore drill, and physical-client CalDAV
   interop (`docs/CALDAV-INTEROP.md` is not run against real clients).

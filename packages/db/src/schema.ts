@@ -91,6 +91,7 @@ export const lists = sqliteTable(
     icon: text("icon"),
     sortKey: text("sort_key").notNull().default(""),
     isInbox: integer("is_inbox", { mode: "boolean" }).notNull().default(false),
+    caldavSlug: text("caldav_slug"),
     createdBy: text("created_by"),
     updatedBy: text("updated_by"),
     rev: integer("rev").notNull().default(1),
@@ -105,6 +106,9 @@ export const lists = sqliteTable(
     uniqueIndex("lists_user_inbox_unique")
       .on(t.userId)
       .where(sql`${t.isInbox} = 1 and ${t.deletedAt} is null`),
+    uniqueIndex("lists_user_caldav_slug_unique")
+      .on(t.userId, t.caldavSlug)
+      .where(sql`${t.caldavSlug} is not null and ${t.deletedAt} is null`),
     check("lists_rev_check", sql`${t.rev} >= 1`),
   ],
 );
@@ -465,6 +469,31 @@ export const captureTokens = sqliteTable(
     index("capture_tokens_user_idx").on(t.userId),
     index("capture_tokens_kind_idx").on(t.userId, t.kind),
     check("capture_tokens_kind_check", sql`${t.kind} in ('capture','caldav')`),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// MCP bearer tokens (owner-only, hashes at rest)
+// ---------------------------------------------------------------------------
+
+export const mcpTokens = sqliteTable(
+  "mcp_tokens",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    scopes: text("scopes").notNull().default("[]"),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at"),
+    lastUsedAt: text("last_used_at"),
+    revokedAt: text("revoked_at"),
+  },
+  (t) => [
+    uniqueIndex("mcp_tokens_hash_unique").on(t.tokenHash),
+    index("mcp_tokens_user_idx").on(t.userId),
   ],
 );
 

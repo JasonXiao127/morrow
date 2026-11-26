@@ -203,14 +203,25 @@ export function guardUrl(raw: string | URL, options: UrlGuardOptions = {}): URL 
 
 /**
  * Resolve every answer for the URL's host and reject the URL if any address is
- * disallowed. Call immediately before the request.
+ * disallowed. Returns the parsed URL plus the first validated address, which
+ * callers pin their socket lookup to so the name cannot be rebound between
+ * validation and connect.
  */
-export async function guardResolvedUrl(
+export async function resolveGuardedUrl(
   raw: string | URL,
   options: UrlGuardOptions = {},
-): Promise<URL> {
+): Promise<{ url: URL; address: string; family: 4 | 6 }> {
   const url = guardUrl(raw, options);
-  if (options.skipDns) return url;
+  if (options.skipDns) {
+    const literal = url.hostname.replace(/^\[|\]$/g, "");
+    if (net.isIP(literal)) {
+      return { url, address: literal, family: net.isIP(literal) as 4 | 6 };
+    }
+    throw new UrlGuardError(
+      "dns_failed",
+      `Host ${literal} requires DNS resolution.`,
+    );
+  }
 
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   let addresses: string[];
@@ -241,5 +252,43 @@ export async function guardResolvedUrl(
   for (const address of addresses) {
     assertClassAllowed(classifyHost(address), options);
   }
-  return url;
+  const address = addresses[0]!;
+  return { url, address, family: (net.isIP(address) || 4) as 4 | 6 };
+}
+
+/**
+ * Keep every answer for the URL's host and reject it if any address is
+ * disallowed.
+ */
+export async function guardResolvedUrl(
+  raw: string | URL,
+  options: UrlGuardOptions = {},
+): Promise<URL> {
+  return (await resolveGuardedUrl(raw, options)).url;
+}
+
+export type PinnedLookup = (
+  hostname: string,
+  options: { all?: boolean; family?: number | "IPv4" | "IPv6" },
+  callback: (
+    error: NodeJS.ErrnoException | null,
+    address: string | Array<{ address: string; family: number }>,
+    family?: number,
+  ) => void,
+) => void;
+
+/**
+ * A `net`/`tls` lookup that always returns the already-validated address. The
+ * hostname is ignored on purpose: a second DNS answer must never decide where
+ * the socket goes.
+ */
+export function pinnedLookupFor(address: string): PinnedLookup {
+  const family = net.isIP(address) || 4;
+  return (_hostname, options, callback) => {
+    if (options?.all) {
+      callback(null, [{ address, family }]);
+      return;
+    }
+    callback(null, address, family);
+  };
 }

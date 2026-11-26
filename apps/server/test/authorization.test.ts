@@ -87,8 +87,6 @@ beforeAll(async () => {
     "SECRETS_DIR",
     "BACKUP_DIR",
     "PROVIDER_OVERLAY_PATH",
-    "OPENCODE_URL",
-    "OPENCODE_PASSWORD",
     "REMINDERS_MCP_TOKEN",
   ]) {
     savedEnv[key] = process.env[key];
@@ -455,25 +453,10 @@ describe("global/admin route gates", () => {
       "/api/users",
       { username: "sneaky", password: "long-enough-password", timezone: "UTC" },
     ],
-    ["GET", "/api/providers"],
-    ["POST", "/api/providers", { kind: "custom" }],
-    ["PATCH", "/api/providers/x/rotate", { key: "sk-test" }],
-    ["DELETE", "/api/providers/x"],
-    ["POST", "/api/providers/x/test"],
-    ["POST", "/api/providers/x/discover-models"],
     ["GET", "/api/mcp/status"],
     ["PATCH", "/api/mcp", { enabled: false }],
     ["POST", "/api/mcp/tokens/rotate"],
     ["DELETE", "/api/mcp/tokens/x"],
-    ["GET", "/api/assistant/status"],
-    ["GET", "/api/model"],
-    ["POST", "/api/assistant/settings", { aiEnabled: false }],
-    ["POST", "/api/assistant/conversations", {}],
-    ["GET", "/api/assistant/conversations"],
-    ["GET", "/api/assistant/conversations/x/messages"],
-    ["POST", "/api/assistant/conversations/x/messages", { text: "hello" }],
-    ["POST", "/api/assistant/conversations/x/stop"],
-    ["GET", "/api/assistant/conversations/x/stream"],
     ["POST", "/api/assistant/plan-my-day", { timezone: "UTC" }],
     ["POST", "/api/assistant/undo", { batchId: "x" }],
     ["GET", "/api/proposals"],
@@ -493,26 +476,19 @@ describe("global/admin route gates", () => {
       expect(body["status"], `${method} ${url}`).toBe(403);
       expect(body["users"], `${method} ${url}`).toBeUndefined();
       expect(body["settings"], `${method} ${url}`).toBeUndefined();
-      expect(body["providers"], `${method} ${url}`).toBeUndefined();
       expect(body["runs"], `${method} ${url}`).toBeUndefined();
       expect(body["proposals"], `${method} ${url}`).toBeUndefined();
       expect(body["conversations"], `${method} ${url}`).toBeUndefined();
     }
   });
 
-  it("keeps deterministic capture available to members but gates capture AI", async () => {
+  it("keeps deterministic capture available to members", async () => {
     const deterministic = await api("POST", "/api/capture/parse", {
       cookie: memberCookie,
       payload: { text: "Member capture tomorrow at 9" },
     });
     expect(deterministic.statusCode).toBe(200);
-
-    const ai = await api("POST", "/api/capture/parse", {
-      cookie: memberCookie,
-      payload: { text: "Member capture tomorrow at 9", ai: true },
-    });
-    expect(ai.statusCode).toBe(403);
-    expect((ai.json() as { code: string }).code).toBe("owner_only");
+    expect((deterministic.json() as { title?: string }).title).toBeTruthy();
   });
 
   it("lets the owner reach each gated surface", async () => {
@@ -564,33 +540,6 @@ describe("global/admin route gates", () => {
     expect(imported.statusCode).toBe(200);
     expect((imported.json() as { dryRun: boolean }).dryRun).toBe(true);
 
-    const provider = await api("POST", "/api/providers", {
-      payload: {
-        kind: "custom",
-        providerId: "authz-acme",
-        baseUrl: "https://api.example.com/v1",
-        key: "sk-live-authz-1234567890",
-      },
-    });
-    expect(provider.statusCode).toBe(201);
-    const providerId = (provider.json() as { provider: { id: string } }).provider
-      .id;
-    const providerList = await api("GET", "/api/providers");
-    expect(providerList.statusCode).toBe(200);
-    const rotated = await api("PATCH", `/api/providers/${providerId}/rotate`, {
-      payload: { key: "sk-live-authz-0987654321" },
-    });
-    expect(rotated.statusCode).toBe(200);
-    const tested = await api("POST", `/api/providers/${providerId}/test`);
-    expect(tested.statusCode).toBe(200);
-    const discovered = await api(
-      "POST",
-      `/api/providers/${providerId}/discover-models`,
-    );
-    expect(discovered.statusCode).toBe(200);
-    const removed = await api("DELETE", `/api/providers/${providerId}`);
-    expect(removed.statusCode).toBe(200);
-
     const mcpStatus = await api("GET", "/api/mcp/status");
     expect(mcpStatus.statusCode).toBe(200);
     const mcpToggle = await api("PATCH", "/api/mcp", {
@@ -602,55 +551,6 @@ describe("global/admin route gates", () => {
     const tokenId = (rotatedMcp.json() as { tokenId: string }).tokenId;
     const revokedMcp = await api("DELETE", `/api/mcp/tokens/${tokenId}`);
     expect(revokedMcp.statusCode).toBe(200);
-
-    const assistantStatus = await api("GET", "/api/assistant/status");
-    expect(assistantStatus.statusCode).toBe(200);
-    const models = await api("GET", "/api/model");
-    expect(models.statusCode).toBe(200);
-    const assistantSettings = await api("POST", "/api/assistant/settings", {
-      payload: { aiEnabled: false },
-    });
-    expect(assistantSettings.statusCode).toBe(200);
-
-    const conversation = await api("POST", "/api/assistant/conversations", {
-      payload: { title: "Authz" },
-    });
-    expect(conversation.statusCode).toBe(201);
-    const conversationId = (
-      conversation.json() as { conversation: { id: string } }
-    ).conversation.id;
-    const conversationList = await api("GET", "/api/assistant/conversations");
-    expect(conversationList.statusCode).toBe(200);
-    const messages = await api(
-      "GET",
-      `/api/assistant/conversations/${conversationId}/messages`,
-    );
-    expect(messages.statusCode).toBe(200);
-    const prompt = await api(
-      "POST",
-      `/api/assistant/conversations/${conversationId}/messages`,
-      { payload: { text: "Owner prompt with assistant off" } },
-    );
-    // Owner passed the gate; AI-off returns the honest 503 instead of 403.
-    expect(prompt.statusCode).toBe(503);
-    expect((prompt.json() as { code: string }).code).toBe(
-      "agent_not_configured",
-    );
-    const captureAi = await api("POST", "/api/capture/parse", {
-      payload: { text: "Owner capture tomorrow", ai: true },
-    });
-    expect(captureAi.statusCode).toBe(503);
-    expect((captureAi.json() as { code: string }).code).toBe("ai_unavailable");
-    const stopped = await api(
-      "POST",
-      `/api/assistant/conversations/${conversationId}/stop`,
-    );
-    expect(stopped.statusCode).toBe(200);
-    const missingStream = await api(
-      "GET",
-      "/api/assistant/conversations/not-a-conversation/stream",
-    );
-    expect(missingStream.statusCode).toBe(404);
 
     const unscheduled = await api("POST", "/api/tasks", {
       payload: { id: newId(), title: "Authz plan task" },

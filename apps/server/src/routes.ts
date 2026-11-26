@@ -11,7 +11,7 @@
  *   GET  /api/bootstrap        user, settings, lists, tasks, serverTime,
  *                              maxRev, cursor, VAPID pubkey, agent stub
  *   GET  /healthz              liveness (no auth, no DB)
- *   GET  /readyz               internal: DB + scheduler + OpenCode
+ *   GET  /readyz               internal: DB + scheduler
  *
  * Cross-cutting (§5):
  * - Errors: application/problem+json {type,title,status,detail,code,traceId}.
@@ -120,41 +120,6 @@ import { readWorkspaceEpoch } from "./workspaceEpoch.js";
 
 const APP_VERSION = "0.3.0";
 
-/**
- * Honest agent flag for bootstrap (§7). The full OpenCode probe lives behind
- * GET /api/assistant/status (async, may bill); bootstrap only reports whether
- * the assistant can run: sidecar URL present AND ai.enabled not explicitly
- * off. Detailed connected/model/vision come from the assistant status route.
- */
-function honestAgentForBootstrap(
-  db: { prepare(sql: string): { get(...args: unknown[]): unknown } },
-  cfg: { opencodeUrl: string | null },
-): { enabled: boolean; connected: boolean } {
-  if (!cfg.opencodeUrl) {
-    return { enabled: false, connected: false };
-  }
-  try {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL")
-      .get("ai.enabled") as { value: string } | undefined;
-    if (row) {
-      try {
-        const parsed: unknown = JSON.parse(row.value);
-        if (parsed === false) {
-          return { enabled: false, connected: false };
-        }
-      } catch {
-        // Non-JSON legacy value: treat "false"/"0" as off.
-        if (row.value === "false" || row.value === "0") {
-          return { enabled: false, connected: false };
-        }
-      }
-    }
-  } catch {
-    // Settings read is best-effort; fall through to enabled.
-  }
-  return { enabled: true, connected: false };
-}
 
 /** Cookie name: __Host- prefix in secure contexts, plain fallback for http dev. */
 export function sessionCookieName(): string {
@@ -381,7 +346,7 @@ function readSettings(): Record<string, unknown> {
 
 /**
  * Workspace-global settings are owner-only reads too (Round 3). Members still
- * get their per-user preferences; ntfy/digest/provider/backup/MCP configuration
+ * get their per-user preferences; ntfy/digest/backup/MCP configuration
  * and reset advisories stay visible only to the owner. Writes were already
  * owner-gated in PATCH /api/settings.
  */
@@ -417,7 +382,29 @@ function visibleSettings(owner: boolean): Record<string, unknown> {
 // Route registration
 // ---------------------------------------------------------------------------
 
+/**
+ * Cache the built SPA entry at boot. Client-route fallbacks used to stat and
+ * read the file on every navigation; a fixed buffer also guarantees a request
+ * never observes a half-written index.html during a deploy.
+ */
+function loadSpaIndexHtml(): Buffer | null {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "..", "..", "..", "web", "dist", "index.html"),
+    path.resolve(process.cwd(), "apps", "web", "dist", "index.html"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
+    } catch {
+      // try the next candidate
+    }
+  }
+  return null;
+}
+
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
+  const spaIndexHtml = loadSpaIndexHtml();
   // ---- liveness (no auth, no DB) -----------------------------------------
   app.get("/healthz", async (_req, reply) => {
     return reply
@@ -506,41 +493,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       checks["scheduler"] = "fail";
     }
-    if (!cfg.opencodeUrl) {
-      checks["opencode"] = "disabled";
-    } else {
-      try {
-        const ctl = new AbortController();
-        const t = setTimeout(() => ctl.abort(), 2000);
-        try {
-          // The sidecar requires Basic auth (OPENCODE_PASSWORD). Without it
-          // the probe reports http-401 and looks broken; authenticate like
-          // the harness does (`curl -u opencode:$PASSWORD`). Match the
-          // canonical MORROW name and the file secret too.
-          const password =
-            readSecret("MORROW_OPENCODE_PASSWORD", "opencode_password", {
-              extraEnvKeys: ["OPENCODE_PASSWORD"],
-              preferEnv: true,
-            }) ?? "";
-          const headers: Record<string, string> = {};
-          if (password) {
-            headers["authorization"] =
-              "Basic " +
-              Buffer.from(`opencode:${password}`).toString("base64");
-          }
-          const res = await fetch(`${cfg.opencodeUrl}/api/info`, {
-            signal: ctl.signal,
-            headers,
-          });
-          checks["opencode"] = res.ok ? "ok" : `http-${res.status}`;
-        } finally {
-          clearTimeout(t);
-        }
-      } catch {
-        checks["opencode"] = "unreachable";
-      }
-    }
-    // OpenCode is optional (AI-off is first-class), but a scheduler that has
+    // A scheduler that has
     // stopped ticking means reminders are silently not being enqueued.
     const schedulerBroken =
       checks["scheduler"] === "stale" || checks["scheduler"] === "fail";
@@ -602,7 +555,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         cursor: currentCursor(),
         scheduler,
         lastBackup,
-        agent: { enabled: Boolean(cfg.opencodeUrl), connected: undefined },
+        agent: { enabled: false, connected: false },
       });
   });
 
@@ -1175,7 +1128,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // outbox so pre-restore mutations cannot land on restored rows.
       workspaceEpoch: readWorkspaceEpoch(db),
       vapidPublicKey: cfg.vapidPublicKey,
-      agent: honestAgentForBootstrap(db, cfg),
+      agent: { enabled: false, connected: false },
     });
   });
 
@@ -1913,20 +1866,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
             return reply.code(302).header("location", "/login").send();
           }
         }
-        // Serve PWA index.html for client routes (/today, /login, ...).
-        const here = path.dirname(fileURLToPath(import.meta.url));
-        const candidates = [
-          path.resolve(here, "..", "..", "..", "web", "dist", "index.html"),
-          path.resolve(process.cwd(), "apps", "web", "dist", "index.html"),
-        ];
-        for (const p of candidates) {
-          try {
-            if (fs.existsSync(p)) {
-              return reply.type("text/html").send(fs.readFileSync(p));
-            }
-          } catch {
-            // fall through to problem+json
-          }
+        // Serve the boot-cached PWA index.html for client routes (/today,
+        // /login, ...). The buffer is immutable, so a concurrent deploy cannot
+        // produce a mixed or partial document.
+        if (spaIndexHtml) {
+          return reply
+            .type("text/html")
+            .header("cache-control", "no-cache")
+            .send(spaIndexHtml);
         }
       }
     }
@@ -1951,14 +1898,6 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   }
   // M1-TASKS-END
 
-  // M4.1-PROVIDERS-BEGIN — provider credential management (API keys only).
-  // Self-contained append: routesProviders.ts owns validation, key storage,
-  // overlay rendering, SSRF probes, and audit; no M0–M4 logic above changes.
-  {
-    const { registerProviderRoutes } = await import("./routesProviders.js");
-    await registerProviderRoutes(app);
-  }
-  // M4.1-PROVIDERS-END
 }
 
 // M2-PUSH-BEGIN

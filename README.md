@@ -1,18 +1,19 @@
 # Morrow v0.3 — self-hosted reminders PWA
 
-Self-hosted reminders that keep up, with an optional assistant that proposes
+Self-hosted reminders that keep up, with an optional Hermes MCP integration that proposes
 and never surprises. List-first and useful with AI off: lists/tasks, due dates,
 recurrence, Today/Upcoming/Inbox/Calendar, tags, subtasks, attachments,
 capture, reminders with Web Push + ntfy, morning/weekly briefs, offline
 create/edit/complete/snooze/skip/delete, encrypted JSON backup/restore,
 multi-account support with shared lists, CalDAV + an iCalendar feed,
-email/Shortcuts capture, and an assistant that is honest about its state.
+email/Shortcuts capture, and an owner-only proposal inbox. Hermes is optional
+and never required for the reminder core.
 
 ## Public evaluation snapshot
 
 This repository is the first public evaluation snapshot at **v0.3.0** (see
 `package.json`). Treat it as reviewable self-hosted code, not a production-ready
-release. The AI assistant is optional, beta, and owner-only; reminders,
+release. Hermes is optional, beta, and owner-only; reminders,
 proposals, undo, offline use, push, CalDAV, capture, and backup/restore all work
 with AI off. The manual release gates below — real-device push, an age-encrypted
 restore drill, and a physical CalDAV client — are not all proven on this
@@ -22,7 +23,7 @@ snapshot. Licensed under the [MIT license](LICENSE). Start with
 
 ## Repository hygiene
 
-No `.env`, SQLite database, backup archive, attachment, or provider key file is
+No `.env`, SQLite database, backup archive, or attachment is
 tracked in this repository. `.gitignore` excludes `.env`, `data/`, `backups/`,
 `*.db`/`*.db-wal`/`*.db-shm`, `secrets/`, and generated build output;
 `.env.example` is the only environment template. A fresh clone creates a new
@@ -38,14 +39,12 @@ never commit that file.
    for a real domain use `SITE_ADDRESS=morrow.example.com` +
    `APP_URL=https://morrow.example.com`.
 2. `./deploy/init-env.sh` — generates 0600 `SESSION_SECRET`, `SETUP_TOKEN`,
-   `READYZ_TOKEN`, `OPENCODE_PASSWORD`, `REMINDERS_MCP_TOKEN`, local P-256
-   VAPID keys, sane `VAPID_SUBJECT`, host data dirs (0700), and ensures
-   `config/opencode.jsonc` exists (committed, no secrets). Never commit `.env`,
-   `data/`, or provider keys.
+   `READYZ_TOKEN`, `REMINDERS_MCP_TOKEN`, local P-256 VAPID keys, sane
+   `VAPID_SUBJECT`, and host data dirs (0700). Never commit `.env` or `data/`.
 3. `docker compose up -d --build` — Caddy (80/443) + app (3000, MCP 3001 on
-   the private `agent` network only) + OpenCode 2.2.5 sidecar (4096, never
-   published; `agent` is internal for MCP, `egress` is a dedicated outbound
-   network for cloud model inference). `docker compose config` stays valid.
+   the private `agent` network only). The default bundle never publishes
+   `:3001`; `compose.hermes.yaml` adds an opt-in loopback publish.
+   `docker compose config` stays valid.
 4. Open `$APP_URL`; with no users, `/` redirects to `/setup`. The shipped
    `.env.example` uses `SETUP_MODE=token`, so setup requires the generated
    `SETUP_TOKEN`. For a trusted LAN you may opt into `SETUP_MODE=open` before
@@ -65,7 +64,7 @@ never commit that file.
    Live restore enters a process-wide maintenance gate: mutating API calls get
    retryable `503` + `Retry-After`, `/readyz` reports `maintenance`, scheduler
    ticks drain, and the DB file is fsynced then atomically renamed before the
-   scheduler/assistant/MCP are rebound. Sessions, capture/CalDAV/MCP tokens,
+   scheduler/MCP are rebound. Sessions, capture/CalDAV/MCP tokens,
    proposals, operations, and SSE cursors are invalidated.
 8. Integrations (Settings → Integrations): create a **capture** token for
    Shortcuts/Siri/voice and point an email webhook at
@@ -75,11 +74,10 @@ never commit that file.
    and use that as the CalDAV password for Apple Calendar / Thunderbird /
    DAVx5; the calendar feed is `GET /api/calendar.ics?token=…` with the same
    CalDAV token. Capture and CalDAV credentials are not interchangeable.
-9. Assistant (optional, beta): connect a model (provider env vars or
-   `docker compose exec -it opencode opencode auth login`), select a
-   tool-capable model in Settings → AI. With AI off the reminders core is
-   fully useful; the agent only writes single items with undo and proposes
-   bulk/delete changes.
+9. Hermes (optional): mint a token in Settings → Hermes / MCP and load the
+   strict profile in `integrations/hermes/`. The in-app assistant and provider
+   UI were removed (ADR-02); `/proposals` is the review inbox. With no agent
+   running the reminders core is fully useful.
 
 ## Deployment front doors
 
@@ -103,9 +101,8 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
 
 ## Layout
 
-- `compose.yaml` — Caddy + app + OpenCode 2.2.5 (pinned image; internal
-  `agent` network for MCP plus a dedicated non-internal `egress` network for
-  provider inference; `providers/`-only secret mount).
+- `compose.yaml` — Caddy + app (internal `agent` network for MCP). No sidecar,
+  provider volumes, or egress network.
 - `compose.tailscale.yaml` / `compose.external.yaml` — production overlays
   that disable Caddy and publish the app on loopback for Tailscale Serve or
   another TLS proxy. `compose.loopback.yaml` keeps Caddy for other sites and
@@ -115,12 +112,11 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   add site blocks there for additional hostnames.
 - `Dockerfile.app` — multi-stage (`node:22-bookworm-slim`), frozen lockfile,
   fatal builds, non-root, only runtime files, `/healthz` healthcheck. Pin base
-  + Caddy + OpenCode images by digest before calling it production.
-- `deploy/` — `init-env.sh` (secrets, VAPID, dirs, prod config),
-  `healthcheck.sh`, `backup-cron.sh` (secondary snapshot), `harness.sh`
-  (local 2.2.5 sidecar on 4098, host networking, stub durable).
-- `config/opencode.jsonc` — production agent (committed, no secrets);
-  `config/opencode.harness.jsonc` — local harness (127.0.0.1:3001 MCP).
+  + Caddy images by digest before calling it production.
+- `deploy/` — `init-env.sh` (secrets, VAPID, dirs), `healthcheck.sh`, and
+  `backup-cron.sh` (secondary snapshot).
+- `integrations/hermes/` — strict MCP-only Hermes config and `SOUL.md`;
+  `compose.hermes.yaml` is the opt-in loopback overlay.
 - `apps/server` — Fastify + SQLite + scheduler + push/ntfy + backup + MCP
   :3001 + CalDAV/ICS + account/list sharing + capture/CalDAV tokens.
 - `apps/web` — React PWA (Today/Upcoming/Inbox/Calendar, tags, subtasks,
@@ -128,8 +124,8 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   control, offline outbox, SSE, delivery ledger).
 - `packages/shared` — time/recurrence/reminder derivation (DST via Temporal
   `compatible`, offset applied, timezone re-resolve).
-- `packages/agent` — OpenCode shim (MCP tools, policy, proposals, honest
-  errors + vision).
+- `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
+  the 11 MCP tools.
 - `docs/` — `ARCHITECTURE.md`, `API.md`, `MCP.md`, `AGENT.md`, `RUNBOOK.md`,
   `PWA.md`, `SECURITY.md`, `ROADMAP.md`.
 
@@ -140,30 +136,24 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (653 tests: server 399, web 131, shared 56, db 39, agent 28).
+- `pnpm test` — Vitest unit/integration (836 tests: server 546, web 142, shared 80, db 49, agent 19).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
   Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
   AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).
   Artifacts in `/tmp/morrow-playwright`.
-- `OPENCODE_URL=... pnpm --filter @morrow/agent contract` — pinned 2.2.5
-  sidecar contract (11 `reminders_*` tools, no shell/file/web).
+- `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs` — manual live Hermes
+  MCP gate (11 tools, clock, approval URL).
 - `docker compose config` — validate the bundle.
 - `docker compose -f compose.yaml -f compose.tailscale.yaml config` (or
   `compose.external.yaml`) — validate a non-Caddy front door.
-- `./deploy/healthcheck.sh` — probe `/healthz` + `/readyz` (OpenCode probe
-  uses Basic auth; `http-401` means missing `OPENCODE_PASSWORD`).
+- `./deploy/healthcheck.sh` — probe `/healthz` + `/readyz`.
 
 ## Local AI harness (optional)
 
-Field-test against a dedicated pinned OpenCode 2.2.5 sidecar without touching
-production: `config/opencode.harness.jsonc` + `./deploy/harness.sh`
-(`--status`/`--logs`/`--stop`), app on `:4605` with MCP on `127.0.0.1:3001`,
-smoke via `node deploy/harness-smoke.mjs` (“Say pong”, create/undo, forced
-error shows real provider message, survives reload), no-token stub via
-`node packages/agent/test/stub-provider.mjs` (durable across restarts). See
-`docs/AGENT.md` (“Local harness”) and `docs/RUNBOOK.md`. Never reuse the
-OpenChamber 2.2.4 server or `*-free` models for acceptance.
-
+The Hermes gate is manual: mint a token in Settings → Hermes / MCP, load
+`integrations/hermes/config.example.yaml`, and run
+`MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs`. It checks initialize,
+the exact 11 tools, and (with `HERMES_SMOKE_MUTATE=1`) a create and proposal.
 ## v0.3 scope and limits
 
 Shipped in v0.3:
@@ -178,7 +168,7 @@ Shipped in v0.3:
   timezone, and one-off all-day reminders fire at each member's own local
   wall-clock time; recurring series keep the owner's series anchor in v0.3.
   Each account can change its own timezone in Account settings. Global settings,
-  backups, users, providers, MCP, and the assistant are owner-only; members do
+  backups, users, MCP, and proposals are owner-only; members do
   not see another account's activity feed.
 - **Organisation:** tags, subtasks, priority editing, recurrence end
   (date/count), list colours, month calendar, search, command palette, trash.
@@ -208,7 +198,7 @@ Shipped in v0.3:
 Still intentionally not included:
 
 - **Full E2EE.** Server-side reminders, push, CalDAV, email ingestion, search,
-  and the AI assistant need readable task data. Encrypted backups are the
+  and proposal review need readable task data. Encrypted backups are the
   supported at-rest protection; whole-app E2EE would require moving scheduling
   and notifications to clients.
 - **Native mobile apps / Electron.** The installable PWA is the client.

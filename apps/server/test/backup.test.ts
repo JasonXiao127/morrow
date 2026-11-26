@@ -643,6 +643,28 @@ describe("M3 export ledger + retention", () => {
     }
   });
 
+  it("round-trips the CalDAV slug beside an unchanged list id", async () => {
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    try {
+      seedSecretsDb(sqlite as unknown as BackupDb);
+      const data = sampleData();
+      const listId = data.lists[0]!["id"] as string;
+      data.lists[0]!["caldav_slug"] = "roundtrip-slug";
+      const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+      await importBackup(bytes, {
+        db: sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      expect(
+        sqlite
+          .prepare("SELECT id, caldav_slug FROM lists WHERE id = ?")
+          .get(listId),
+      ).toEqual({ id: listId, caldav_slug: "roundtrip-slug" });
+    } finally {
+      close();
+    }
+  });
+
   it("dedupes two active Inboxes from a legacy backup and reparents their children", async () => {
     const { sqlite, close } = openDatabase({ path: ":memory:" });
     const db = sqlite as unknown as BackupDb;

@@ -11,7 +11,7 @@ ENV_FILE="${ENV_FILE:-$ROOT/.env}"
 
 # Host-side data root. Container paths under /data are mirrored here so
 # host-side tools and bind-mount deployments get the same layout. Compose's
-# named volumes are created/prepared by the `providers-init` service.
+# Compose owns the named app-data volume; this script prepares host mirrors.
 DATA_ROOT="${MORROW_DATA_DIR:-$ROOT/data}"
 case "$DATA_ROOT" in
   /*) ;;
@@ -37,7 +37,6 @@ rand_hex() { # $1 = bytes
 declare -A SECRETS=(
   [SESSION_SECRET]=32
   [SETUP_TOKEN]=32
-  [OPENCODE_PASSWORD]=24
   [REMINDERS_MCP_TOKEN]=32
   [READYZ_TOKEN]=32
 )
@@ -67,23 +66,9 @@ for key in "${!SECRETS[@]}"; do
   fi
 done
 
-# Canonical sidecar password. Copy an existing OPENCODE_PASSWORD so upgrades do
-# not rotate the sidecar credential; otherwise use the generated value.
-if [[ -z "$(get_val MORROW_OPENCODE_PASSWORD)" ]]; then
-  if [[ -n "$(get_val OPENCODE_PASSWORD)" ]]; then
-    set_val "MORROW_OPENCODE_PASSWORD" "$(get_val OPENCODE_PASSWORD)"
-    echo "Copied OPENCODE_PASSWORD to MORROW_OPENCODE_PASSWORD"
-  else
-    set_val "MORROW_OPENCODE_PASSWORD" "$(rand_hex 24)"
-    echo "Generated MORROW_OPENCODE_PASSWORD"
-  fi
-else
-  echo "Kept existing MORROW_OPENCODE_PASSWORD"
-fi
-
 # Map container paths (/data/...) to their host-side equivalents. Absolute
 # paths elsewhere are honoured as-is, so a host bind deployment can point
-# SECRETS_DIR / BACKUP_DIR / PROVIDER_OVERLAY_PATH at /srv or similar.
+# SECRETS_DIR / BACKUP_DIR at /srv or similar.
 host_path() {
   local p="${1%/}"
   case "$p" in
@@ -101,75 +86,15 @@ ensure_dir() {
 
 BACKUP_DIR_VAL="$(get_val BACKUP_DIR)"
 SECRETS_DIR_VAL="$(get_val SECRETS_DIR)"
-OVERLAY_PATH_VAL="$(get_val PROVIDER_OVERLAY_PATH)"
 [[ -n "$BACKUP_DIR_VAL" ]] || BACKUP_DIR_VAL=/data/backups
 [[ -n "$SECRETS_DIR_VAL" ]] || SECRETS_DIR_VAL=/data/secrets
-[[ -n "$OVERLAY_PATH_VAL" ]] || OVERLAY_PATH_VAL=/data/opencode-providers/global.json
 
 BACKUP_HOST="$(host_path "$BACKUP_DIR_VAL")"
 SECRETS_HOST="$(host_path "$SECRETS_DIR_VAL")"
-OVERLAY_HOST="$(host_path "$OVERLAY_PATH_VAL")"
-OVERLAY_DIR="$(dirname "$OVERLAY_HOST")"
 
-# 0700 directories; 0600 key files; 0644 overlay (references, not secrets).
+# 0700 directories; secrets stay 0600 in .env.
 ensure_dir "$BACKUP_HOST"
 ensure_dir "$SECRETS_HOST"
-ensure_dir "$SECRETS_HOST/providers"
-ensure_dir "$OVERLAY_DIR"
-
-if [[ ! -f "$OVERLAY_HOST" ]]; then
-  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {}\n}\n' \
-    > "$OVERLAY_HOST"
-fi
-chmod 0644 "$OVERLAY_HOST"
-find "$SECRETS_HOST/providers" -type f -name '*.key' -exec chmod 0600 {} +
-
-# Production agent config has no secrets, so a fresh clone must have it.
-# Compose mounts ./config/opencode.jsonc read-only at /workspace; without it
-# `docker compose up` fails. Keep it committed; only create a placeholder if
-# a packaging step stripped it.
-if [[ ! -f "$ROOT/config/opencode.jsonc" ]]; then
-  echo "Creating placeholder config/opencode.jsonc (committed in git; this is a fallback)"
-  mkdir -p "$ROOT/config"
-  cat > "$ROOT/config/opencode.jsonc" <<'JSON'
-{
-  "$schema": "https://opencode.ai/config.json",
-  "default_agent": "reminders",
-  "agents": {
-    "reminders": {
-      "description": "Self-hosted reminders assistant",
-      "mode": "primary",
-      "system": "{file:/workspace/prompts/reminders.md}",
-      "steps": 8,
-      "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" },
-        { "action": "morrow_reminders_*", "resource": "*", "effect": "allow" }
-      ]
-    }
-  },
-  "policies": [
-    { "action": "tool.use", "resource": "shell:*", "effect": "deny" },
-    { "action": "tool.use", "resource": "edit:*", "effect": "deny" },
-    { "action": "tool.use", "resource": "read:*", "effect": "deny" },
-    { "action": "tool.use", "resource": "webfetch:*", "effect": "deny" },
-    { "action": "tool.use", "resource": "websearch:*", "effect": "deny" }
-  ],
-  "mcp": {
-    "servers": {
-      "morrow": {
-        "type": "remote",
-        "url": "http://app:3001/mcp",
-        "oauth": false,
-        "codemode": false,
-        "protocol": "auto",
-        "headers": { "Authorization": "Bearer {env:REMINDERS_MCP_TOKEN}" },
-        "timeout": { "startup": 30000, "catalog": 30000, "execution": 30000 }
-      }
-    }
-  }
-}
-JSON
-fi
 
 # VAPID keys for Web Push. Generate locally with Node's crypto module so the
 # bootstrap never downloads and executes an unpinned npm package while .env is
@@ -206,5 +131,5 @@ if [[ -z "$(get_val VAPID_SUBJECT)" ]]; then
 fi
 
 chmod 600 "$ENV_FILE"
-echo "Prepared host data dirs under $DATA_ROOT (0700 dirs, 0600 keys, 0644 overlay)."
+echo "Prepared host data dirs under $DATA_ROOT (0700 dirs)."
 echo "Secrets are 0600 in $ENV_FILE. Next: docker compose up -d --build"

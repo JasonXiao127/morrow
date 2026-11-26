@@ -5,10 +5,6 @@ export interface ShellActions {
     listId?: string | null,
     seed?: { date?: string; title?: string },
   ) => void;
-  openAssistant: (prompt?: string) => void;
-  /** One-shot prompt set by the command palette; the assistant consumes it. */
-  assistantPrompt: string | null;
-  consumeAssistantPrompt: () => void;
   openPalette: () => void;
   selectTask: (taskId: string) => void;
   closeInspector: () => void;

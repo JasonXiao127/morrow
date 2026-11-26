@@ -7,7 +7,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
 import { ProposalCard } from "@/components/ProposalCard";
 import { TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
-import { proposalStateLabel } from "@/lib/assistant";
+import { proposalKeys, proposalStateLabel } from "@/lib/proposals";
 import { useAppData } from "@/lib/queries";
 
 /**
@@ -22,13 +22,13 @@ export function ProposalPage() {
   const { user } = useAppData();
   const isOwner = user?.role === "owner";
   const query = useQuery({
-    queryKey: ["proposal", proposalId],
+    queryKey: proposalKeys.detail(proposalId),
     queryFn: () => proposalsApi.get(proposalId),
     staleTime: 10_000,
-    // A generic assistant batch undo can change the proposal server-side
-    // without this page's own mutation; keep the state fresh.
+    // MCP tool calls and Apply/Dismiss from another tab can change the
+    // proposal server-side without this page's own mutation; keep it fresh.
     refetchInterval: 15_000,
-    // Proposals belong to the owner's assistant. Members who deep-link here
+    // Proposals belong to the workspace owner. Members who deep-link here
     // must not fire a guaranteed 403.
     enabled: isOwner,
     retry: (failureCount, error) => {
@@ -51,7 +51,7 @@ export function ProposalPage() {
         <PageHeader
           eyebrow={<span className="label-caps">Owner only</span>}
           title="Proposal"
-          description="Assistant proposals belong to the workspace owner and are not shared with member accounts."
+          description="Proposals belong to the workspace owner and are not shared with member accounts."
           actions={
             <Link to="/today" className="btn btn-secondary">
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
@@ -101,9 +101,9 @@ export function ProposalPage() {
             title="Proposal not found"
             description="It may have been dismissed, expired, or created on another device."
             actions={
-              <Link to="/assistant" className="btn btn-secondary">
+              <Link to="/proposals" className="btn btn-secondary">
                 <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-                Assistant
+                Proposal inbox
               </Link>
             }
           />
@@ -111,7 +111,7 @@ export function ProposalPage() {
             <EmptyState
               icon={<FileQuestion className="h-5 w-5" aria-hidden="true" />}
               title="No proposal here."
-              description="Ask the assistant for a fresh plan — nothing changes until you approve it."
+              description="Ask for a fresh deterministic plan — nothing changes until you approve it."
             />
           </div>
         </div>
@@ -124,9 +124,9 @@ export function ProposalPage() {
           title="Proposal didn’t load"
           description="Nothing on the server was changed."
           actions={
-            <Link to="/assistant" className="btn btn-secondary">
+            <Link to="/proposals" className="btn btn-secondary">
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-              Assistant
+              Proposal inbox
             </Link>
           }
         />
@@ -150,9 +150,9 @@ export function ProposalPage() {
         title={proposal.summary}
         description="Nothing changes until you apply it. Keep or drop items below, then decide."
         actions={
-          <Link to="/assistant" className="btn btn-secondary">
+          <Link to="/proposals" className="btn btn-secondary">
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-            Assistant
+            Proposal inbox
           </Link>
         }
       />
@@ -160,14 +160,14 @@ export function ProposalPage() {
         <ProposalCard proposal={proposal} />
       </div>
       <p className="mt-6 text-12 leading-relaxed text-muted">
-        The assistant is optional — lists, reminders, and push keep working
-        with AI off.{" "}
+        Proposals come from Hermes or the deterministic Plan my day. Lists,
+        reminders, and push keep working with AI off.{" "}
         <Link
           to="/settings"
-          search={{ section: "ai" }}
+          search={{ section: "mcp" }}
           className="font-semibold text-accent underline underline-offset-2"
         >
-          Settings → AI
+          Settings → Hermes / MCP
         </Link>
       </p>
     </div>

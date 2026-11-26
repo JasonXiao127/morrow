@@ -7,7 +7,7 @@
  *     pre-restore backup (and not lost to a torn copy);
  *   - a write attempted while maintenance is active gets 503 + Retry-After;
  *   - /readyz reports maintenance, not ready;
- *   - after the swap the scheduler, assistant and MCP are usable on the new DB;
+ *   - after the swap the scheduler and MCP are usable on the new DB;
  *   - sessions/capture tokens are invalidated, while the owner can log in and
  *     continue (login_reset_required is advisory).
  */
@@ -24,7 +24,6 @@ import {
   type BackupDb,
 } from "../src/backup.js";
 import { resetConfigCache } from "../src/config.js";
-import { getAssistant } from "../src/assistant.js";
 import { buildApp } from "../src/index.js";
 import {
   authenticateMcpToken,
@@ -196,8 +195,6 @@ describe("restore under load", () => {
 
     const oldScheduler = getActiveScheduler();
     const oldMcp = getActiveMcpServer();
-    const oldAssistant = getAssistant();
-    const oldStore = oldAssistant.store;
 
     let blockedStatus = 0;
     let blockedReadStatus = 0;
@@ -298,7 +295,7 @@ describe("restore under load", () => {
     expect(readyBody["status"]).toBe("maintenance");
     expect(result.maintenance.active).toBe(false);
     expect(result.maintenance.restarted).toEqual(
-      expect.arrayContaining(["assistant", "scheduler", "mcp"]),
+      expect.arrayContaining(["scheduler", "mcp"]),
     );
 
     // The pre-restore snapshot is the undo button and contains both writes.
@@ -344,8 +341,7 @@ describe("restore under load", () => {
     // Credentials backed out of the restore are not resurrected by MCP boot.
     expect(authenticateMcpToken(getDb(), MCP_TOKEN).ok).toBe(false);
 
-    // The owner can log in again and the scheduler/assistant/MCP run on the new
-    // handle.
+    // The owner can log in again and the scheduler/MCP run on the new handle.
     const login = await app.inject({
       method: "POST",
       url: "/api/login",
@@ -355,10 +351,10 @@ describe("restore under load", () => {
     cookie = cookieOf(login);
     const bootstrap = await api("GET", "/api/bootstrap");
     expect(bootstrap.statusCode).toBe(200);
-    // Provider routes captured a DB handle at registration; restore must not
+    // Proposal routes capture a DB handle at registration; restore must not
     // leave them pointing at the closed pre-swap connection.
-    const providers = await api("GET", "/api/providers");
-    expect(providers.statusCode).toBe(200);
+    const proposals = await api("GET", "/api/proposals");
+    expect(proposals.statusCode).toBe(200);
 
     const newScheduler = getActiveScheduler();
     expect(newScheduler).not.toBeNull();
@@ -370,17 +366,6 @@ describe("restore under load", () => {
       digests: false,
     });
     expect(tick.enqueued.deliveriesInserted).toBeGreaterThanOrEqual(1);
-
-    expect(getAssistant().store).not.toBe(oldStore);
-    const conversation = await getAssistant().createConversation({
-      title: "post-restore conversation",
-      createSession: false,
-    });
-    expect(
-      getAssistant()
-        .listConversations()
-        .some((row) => row.id === conversation.id),
-    ).toBe(true);
 
     const newMcp = getActiveMcpServer();
     expect(newMcp).not.toBeNull();

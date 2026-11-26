@@ -41,8 +41,9 @@ export function protectedSettingKey(key: string): ProtectedSetting | null {
   }
   if (key === "ai" || key.startsWith("ai.")) {
     return {
-      endpoint: "/api/assistant/settings",
-      reason: "Assistant settings are validated against the provider catalog.",
+      endpoint: null,
+      reason:
+        "In-app assistant settings were removed; use Settings → Hermes / MCP.",
     };
   }
   if (key === "mcp" || key.startsWith("mcp.")) {

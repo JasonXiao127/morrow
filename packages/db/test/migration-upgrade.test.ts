@@ -332,6 +332,155 @@ describe("inbox normalization migration", () => {
   });
 });
 
+describe("CalDAV slug migration", () => {
+  it("backfills legacy non-UUID ids and enforces unique live slugs per user", () => {
+    const dir = fs.mkdtempSync(path.join(root, "caldav-slug-"));
+    const dbPath = path.join(dir, "morrow.db");
+    const uuidList = "01900000-0000-7000-8000-0000000000b1";
+    const slugList = "work";
+
+    const legacy = openDatabase({
+      path: dbPath,
+      migrationsFolder: prefixFolder(20),
+    });
+    try {
+      legacy.sqlite
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, timezone, role, created_at, updated_at)
+           VALUES (?, 'owner', 'hash', 'UTC', 'owner', ?, ?)`,
+        )
+        .run(USER_ID, NOW, NOW);
+      const insert = legacy.sqlite.prepare(
+        `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, created_at, updated_at)
+         VALUES (?, ?, ?, '', 0, ?, ?)`,
+      );
+      insert.run(uuidList, USER_ID, "REST list", NOW, NOW);
+      insert.run(slugList, USER_ID, "Legacy Work", NOW, NOW);
+    } finally {
+      legacy.close();
+    }
+
+    const upgraded = openDatabase({ path: dbPath });
+    try {
+      const rows = upgraded.sqlite
+        .prepare("SELECT id, caldav_slug FROM lists ORDER BY id")
+        .all() as Array<{ id: string; caldav_slug: string | null }>;
+      expect(rows).toEqual([
+        { id: uuidList, caldav_slug: null },
+        { id: slugList, caldav_slug: "work" },
+      ]);
+      expect(() =>
+        upgraded.sqlite
+          .prepare(
+            `INSERT INTO lists
+               (id, user_id, name, sort_key, is_inbox, caldav_slug, created_at, updated_at)
+             VALUES ('01900000-0000-7000-8000-0000000000b2', ?, 'Duplicate', '', 0, 'work', ?, ?)`,
+          )
+          .run(USER_ID, NOW, NOW),
+      ).toThrow(/UNIQUE/);
+      // Soft-deleting the row frees the slug for reuse.
+      upgraded.sqlite
+        .prepare("UPDATE lists SET deleted_at = ? WHERE id = ?")
+        .run(NOW, slugList);
+      expect(() =>
+        upgraded.sqlite
+          .prepare(
+            `INSERT INTO lists
+               (id, user_id, name, sort_key, is_inbox, caldav_slug, created_at, updated_at)
+             VALUES ('01900000-0000-7000-8000-0000000000b3', ?, 'Reused', '', 0, 'work', ?, ?)`,
+          )
+          .run(USER_ID, NOW, NOW),
+      ).not.toThrow();
+    } finally {
+      upgraded.close();
+    }
+  });
+});
+
+describe("mcp token migration", () => {
+  it("moves the legacy settings array into mcp_tokens and preserves revocations", () => {
+    const dir = fs.mkdtempSync(path.join(root, "mcp-tokens-"));
+    const dbPath = path.join(dir, "morrow.db");
+    const legacy = openDatabase({
+      path: dbPath,
+      migrationsFolder: prefixFolder(21),
+    });
+    try {
+      legacy.sqlite
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, timezone, role, created_at, updated_at)
+           VALUES (?, 'owner', 'hash', 'UTC', 'owner', ?, ?)`,
+        )
+        .run(USER_ID, NOW, NOW);
+      legacy.sqlite
+        .prepare(
+          `INSERT INTO settings (key, value, rev, updated_at, deleted_at)
+           VALUES ('mcp.tokens.v1', ?, 1, ?, NULL)`,
+        )
+        .run(
+          JSON.stringify([
+            {
+              id: "primary",
+              name: "env",
+              tokenHash: "a".repeat(64),
+              scopes: ["read", "write"],
+              createdAt: NOW,
+              expiresAt: null,
+              lastUsedAt: null,
+              revokedAt: null,
+            },
+            {
+              id: "old",
+              name: "old",
+              tokenHash: "b".repeat(64),
+              scopes: ["read"],
+              createdAt: NOW,
+              expiresAt: null,
+              lastUsedAt: null,
+              revokedAt: NOW,
+            },
+          ]),
+          NOW,
+        );
+    } finally {
+      legacy.close();
+    }
+
+    const upgraded = openDatabase({ path: dbPath });
+    try {
+      const rows = upgraded.sqlite
+        .prepare("SELECT id, token_hash, scopes, revoked_at FROM mcp_tokens ORDER BY id")
+        .all() as Array<{
+        id: string;
+        token_hash: string;
+        scopes: string;
+        revoked_at: string | null;
+      }>;
+      expect(rows).toEqual([
+        {
+          id: "old",
+          token_hash: "b".repeat(64),
+          scopes: '["read"]',
+          revoked_at: NOW,
+        },
+        {
+          id: "primary",
+          token_hash: "a".repeat(64),
+          scopes: '["read","write"]',
+          revoked_at: null,
+        },
+      ]);
+      expect(
+        upgraded.sqlite
+          .prepare("SELECT 1 AS found FROM settings WHERE key = 'mcp.tokens.v1'")
+          .get(),
+      ).toBeUndefined();
+    } finally {
+      upgraded.close();
+    }
+  });
+});
+
 describe("migration failure rollback", () => {
   it("keeps the previous schema and core data when a migration fails", () => {
     const dir = fs.mkdtempSync(path.join(root, "bad-migration-"));

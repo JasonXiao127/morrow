@@ -1,43 +1,22 @@
+/**
+ * Proposal inbox hooks. The in-app chat is gone (ADR-02); this module keeps
+ * the deterministic plan, proposal review, apply/dismiss/undo, and the shared
+ * query keys. Hermes sends `${APP_URL}/proposal/<id>` links for approval.
+ */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import {
-  apiErrorMessage,
-  assistantApi,
-  proposalsApi,
-  type AssistantStatus,
-  type Proposal,
-} from "@/api";
-import { invalidateTaskQueries, queryKeys } from "./query";
+import { apiErrorMessage, proposalsApi, type Proposal } from "@/api";
+import { invalidateTaskQueries } from "./query";
 
-export const assistantKeys = {
-  status: ["assistant", "status"] as const,
-  models: ["assistant", "models"] as const,
-  proposals: (status: string) => ["proposals", status] as const,
+export const proposalKeys = {
+  list: (status: string) => ["proposals", status] as const,
+  detail: (id: string) => ["proposal", id] as const,
+  all: ["proposals"] as const,
 };
-
-export function useAssistantStatus(enabled = true) {
-  return useQuery({
-    queryKey: assistantKeys.status,
-    queryFn: () => assistantApi.status(),
-    staleTime: 15_000,
-    retry: false,
-    enabled,
-  });
-}
-
-export function useAssistantModels(enabled = true) {
-  return useQuery({
-    queryKey: assistantKeys.models,
-    queryFn: () => assistantApi.models(),
-    staleTime: 30_000,
-    retry: false,
-    enabled,
-  });
-}
 
 export function useProposals(status = "pending", enabled = true) {
   return useQuery({
-    queryKey: assistantKeys.proposals(status),
+    queryKey: proposalKeys.list(status),
     queryFn: () => proposalsApi.list({ status, limit: 50 }),
     staleTime: 10_000,
     refetchInterval: 30_000,
@@ -48,8 +27,18 @@ export function useProposals(status = "pending", enabled = true) {
   });
 }
 
-export function usePendingProposals() {
-  return useProposals("pending");
+export function usePendingProposals(enabled = true) {
+  return useProposals("pending", enabled);
+}
+
+export function useProposal(id: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: proposalKeys.detail(id ?? ""),
+    queryFn: () => proposalsApi.get(id as string),
+    staleTime: 10_000,
+    retry: false,
+    enabled: Boolean(id) && enabled,
+  });
 }
 
 export function useApplyProposal() {
@@ -72,9 +61,9 @@ export function useApplyProposal() {
     onSuccess: async (result, { proposal }) => {
       await Promise.all([
         invalidateTaskQueries(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["proposals"] }),
+        queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
         queryClient.invalidateQueries({
-          queryKey: ["proposal", proposal.id],
+          queryKey: proposalKeys.detail(proposal.id),
         }),
       ]);
       toast.success(
@@ -96,9 +85,9 @@ export function useDismissProposal() {
     mutationFn: (proposal: Proposal) => proposalsApi.dismiss(proposal.id),
     onSuccess: async (_result, proposal) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["proposals"] }),
+        queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
         queryClient.invalidateQueries({
-          queryKey: ["proposal", proposal.id],
+          queryKey: proposalKeys.detail(proposal.id),
         }),
       ]);
       toast("Proposal dismissed", {
@@ -116,9 +105,9 @@ export function useUndoProposal() {
     onSuccess: async (result, proposal) => {
       await Promise.all([
         invalidateTaskQueries(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["proposals"] }),
+        queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
         queryClient.invalidateQueries({
-          queryKey: ["proposal", proposal.id],
+          queryKey: proposalKeys.detail(proposal.id),
         }),
       ]);
       toast.success("Undone.", {
@@ -132,11 +121,11 @@ export function useUndoProposal() {
 export function usePlanMyDay() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { timezone?: string; conversationId?: string | null } = {}) =>
-      assistantApi.planMyDay(input),
+    mutationFn: (input: { timezone?: string } = {}) =>
+      proposalsApi.planMyDay(input),
     onSuccess: async (result) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["proposals"] }),
+        queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
         invalidateTaskQueries(queryClient),
       ]);
       if (!result.proposal) {
@@ -151,71 +140,13 @@ export function usePlanMyDay() {
   });
 }
 
-export function useAssistantSettings() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (patch: {
-      aiEnabled?: boolean;
-      model?: string | null;
-      fallbackModel?: string | null;
-    }) => assistantApi.updateSettings(patch),
-    onSuccess: async (result) => {
-      queryClient.setQueryData(assistantKeys.status, result);
-      await queryClient.invalidateQueries({ queryKey: assistantKeys.models });
-      toast.success("Assistant settings saved.", {
-        description:
-          result.status.status === "ready"
-            ? "Ready to chat."
-            : (result.status.message ?? "Status updated."),
-      });
-    },
-    onError: (error) => toast.error(apiErrorMessage(error)),
-  });
-}
-
-export function useUndoBatch() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (batchId: string) => assistantApi.undoBatch(batchId),
-    onSuccess: async (result) => {
-      await Promise.all([
-        invalidateTaskQueries(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["proposals"] }),
-      ]);
-      toast.success("Undone.", {
-        description: `${result.undone} change${result.undone === 1 ? "" : "s"} restored.`,
-      });
-    },
-    onError: (error) => toast.error(apiErrorMessage(error)),
-  });
-}
-
-export function statusLabel(status: AssistantStatus | undefined): string {
-  if (!status) return "Checking…";
-  if (status.status === "ready") return "Connected";
-  if (status.status === "disabled") return "Off · optional";
-  if (status.status === "not_configured") return "Off · optional";
-  if (status.status === "model_missing") return "Model needed";
-  if (status.status === "model_not_tool_capable") return "Model needs tools";
-  if (status.status === "unreachable") return "Sidecar offline";
-  if (status.status === "contract_mismatch") return "Version mismatch";
-  return status.status;
-}
-
-export function canChat(status: AssistantStatus | undefined): boolean {
-  return Boolean(status?.available && status.status === "ready");
-}
-
 /**
  * The server reuses `dismissed` after Undo all. A dismissed proposal that was
  * previously applied is not the same as one the user dismissed without
  * applying it.
  */
 export function isProposalUndone(proposal: Proposal): boolean {
-  return (
-    proposal.status === "dismissed" &&
-    proposal.appliedActivityId != null
-  );
+  return proposal.status === "dismissed" && proposal.appliedActivityId != null;
 }
 
 export function proposalStateLabel(proposal: Proposal): string {
@@ -235,5 +166,3 @@ export function proposalCardSummary(proposal: Proposal): string {
   }
   return proposal.summary;
 }
-
-export { queryKeys };

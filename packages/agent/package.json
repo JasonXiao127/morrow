@@ -19,15 +19,12 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "contract": "node dist/contract.js",
-    "stub": "node test/stub-provider.mjs"
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
     "@morrow/db": "workspace:*",
     "@morrow/shared": "workspace:*",
-    "@opencode/client": "2.2.5",
     "zod": "^4.2.0"
   },
   "devDependencies": {

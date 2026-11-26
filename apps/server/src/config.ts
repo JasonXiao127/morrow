@@ -122,7 +122,6 @@ export interface ServerConfig {
   setupToken: string | null;
   setupTokenFile: string;
   vapidPublicKey: string | null;
-  opencodeUrl: string | null;
   readyzToken: string | null;
   sessionIdleSeconds: number;
   sessionAbsoluteSeconds: number;
@@ -187,7 +186,6 @@ export function loadConfig(): ServerConfig {
     readSecret("VAPID_PUBLIC_KEY", "vapid_public_key", { secretsDir }) ?? null;
   const readyzToken =
     readSecret("READYZ_TOKEN", "readyz_token", { secretsDir }) ?? null;
-  const opencodeUrl = process.env["OPENCODE_URL"] ?? null;
   const isSecureCookies =
     appUrl.startsWith("https://") || nodeEnv === "production";
 
@@ -205,7 +203,6 @@ export function loadConfig(): ServerConfig {
     setupToken,
     setupTokenFile: path.join(secretsDir, "setup_token"),
     vapidPublicKey,
-    opencodeUrl,
     readyzToken,
     sessionIdleSeconds: 7 * 24 * 3600,
     sessionAbsoluteSeconds: 30 * 24 * 3600,

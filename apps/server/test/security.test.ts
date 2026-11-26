@@ -755,28 +755,6 @@ describe("formerly pending on M1–M4 (now covered)", () => {
       ).toBe(false);
     }
 
-    // End-to-end at the HTTP layer: with AI off, a prompt carrying the same
-    // injection is refused before any model (or tool) runs, and nothing
-    // executes.
-    const conversation = await app.inject({
-      method: "POST",
-      url: "/api/assistant/conversations",
-      headers: { cookie },
-      payload: { title: "canary" },
-    });
-    expect(conversation.statusCode).toBe(201);
-    const conversationId = (conversation.json() as { conversation: { id: string } })
-      .conversation.id;
-    const prompted = await app.inject({
-      method: "POST",
-      url: `/api/assistant/conversations/${conversationId}/messages`,
-      headers: { cookie },
-      payload: { text: canary },
-    });
-    expect(prompted.statusCode).toBe(503);
-    expect(prompted.headers["content-type"]).toContain(
-      "application/problem+json",
-    );
   });
 });
 
@@ -1078,29 +1056,6 @@ describe("step-up gates", () => {
     expect(badNtfy.statusCode).toBe(400);
   });
 
-  it("requires step-up for POST /api/assistant/settings", async () => {
-    const { app } = await freshApp();
-    const cookie = await setupAndLogin(app);
-
-    const denied = await app.inject({
-      method: "POST",
-      url: "/api/assistant/settings",
-      headers: { cookie },
-      payload: { aiEnabled: false },
-    });
-    expect(denied.statusCode).toBe(403);
-    expect(denied.json().code).toBe("step_up_required");
-
-    await stepUp(app, cookie);
-    const allowed = await app.inject({
-      method: "POST",
-      url: "/api/assistant/settings",
-      headers: { cookie },
-      payload: { aiEnabled: false },
-    });
-    expect(allowed.statusCode).toBe(200);
-  });
-
   it("requires step-up for CalDAV token creation (persistent credential)", async () => {
     const { app } = await freshApp();
     const cookie = await setupAndLogin(app);
@@ -1219,97 +1174,5 @@ describe("step-up gates", () => {
     expect(deniedDownload.statusCode).toBe(200);
   });
 
-  it("requires step-up for provider test + discover (authenticated probes)", async () => {
-    const { app } = await freshApp();
-    const cookie = await setupAndLogin(app);
-    await stepUp(app, cookie);
 
-    // Connect a provider (mutation: already step-up gated).
-    const created = await app.inject({
-      method: "POST",
-      url: "/api/providers",
-      headers: { cookie },
-      payload: {
-        kind: "custom",
-        providerId: "acme",
-        baseUrl: "https://api.example.com/v1",
-        key: "sk-live-1234567890abcdef",
-      },
-    });
-    expect(created.statusCode).toBe(201);
-    const id = (created.json() as { provider: { id: string } }).provider.id;
-
-    // Fresh session without step-up: log out and back in via a second login
-    // is heavyweight; instead expire the step-up stamp directly.
-    const { getDb } = await import("@morrow/db");
-    getDb()
-      .prepare("UPDATE sessions SET step_up_at = ?")
-      .run("2000-01-01T00:00:00.000Z");
-
-    for (const url of [
-      `/api/providers/${id}/test`,
-      `/api/providers/${id}/discover-models`,
-    ]) {
-      const denied = await app.inject({
-        method: "POST",
-        url,
-        headers: { cookie },
-      });
-      expect(denied.statusCode).toBe(403);
-      expect(denied.json().code).toBe("step_up_required");
-    }
-
-    await stepUp(app, cookie);
-    const tested = await app.inject({
-      method: "POST",
-      url: `/api/providers/${id}/test`,
-      headers: { cookie },
-    });
-    // The probe runs (DNS may fail in the sandbox; the gate passed either
-    // way) and never echoes the key.
-    expect(tested.statusCode).toBe(200);
-    expect(JSON.stringify(tested.json())).not.toContain("sk-live-1234567890abcdef");
-    const discovered = await app.inject({
-      method: "POST",
-      url: `/api/providers/${id}/discover-models`,
-      headers: { cookie },
-    });
-    expect(discovered.statusCode).toBe(200);
-  });
-
-  it("keeps the provider overlayPath absolute without leaking key material", async () => {
-    const { app } = await freshApp();
-    const cookie = await setupAndLogin(app);
-    await stepUp(app, cookie);
-    const key = "sk-live-overlay-path-canary-9876";
-    const created = await app.inject({
-      method: "POST",
-      url: "/api/providers",
-      headers: { cookie },
-      payload: {
-        kind: "custom",
-        providerId: "overlay-path",
-        baseUrl: "https://api.example.com/v1",
-        key,
-      },
-    });
-    expect(created.statusCode).toBe(201);
-
-    const res = await app.inject({
-      method: "GET",
-      url: "/api/providers",
-      headers: { cookie },
-    });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as {
-      overlay?: { path?: string; present?: boolean };
-    };
-    const overlayPath = body.overlay?.path ?? "";
-    // Operators need the absolute overlay location to mount/inspect it; it
-    // must remain outside SECRETS_DIR and never contain credential material.
-    expect(path.isAbsolute(overlayPath)).toBe(true);
-    expect(overlayPath).not.toContain(key);
-    expect(overlayPath).not.toContain(process.env["SECRETS_DIR"] ?? "\0");
-    expect(JSON.stringify(body)).not.toContain(key);
-  });
 });

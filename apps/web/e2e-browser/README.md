@@ -40,8 +40,8 @@ test.use({ expectedStatuses: [401, 403, 404, 409, 412, 413, 428] });
 ## Workflow-pack map
 
 The 10 packs are mapped onto the current six specs plus the offline pack. The
-sixth spec is still named `assistant.spec.ts` until Phase 2 replaces the chat
-surface with the proposal inbox and renames it `proposals-mcp.spec.ts`.
+sixth spec is `proposals-mcp.spec.ts`: the proposal inbox, `/assistant`
+redirect, deterministic Plan my day, and the owner-only Hermes / MCP panel.
 
 | Pack | Spec(s) | Notes |
 |---|---|---|
@@ -53,7 +53,7 @@ surface with the proposal inbox and renames it `proposals-mcp.spec.ts`.
 | 6. Search + command palette | `core.spec.ts`, `product.spec.ts` | list/task navigation; palette entry points |
 | 7. Offline + conflict stop | `offline-conflict.spec.ts` | queued edit loses to 412; Keep mine / Discard |
 | 8. Mobile layout + keyboard | `mobile.spec.ts` | 390px tabs/FAB, skip link, no horizontal overflow |
-| 9. AI-off / assistant boundary | `assistant.spec.ts` | Phase 2 → `proposals-mcp.spec.ts` |
+| 9. AI-off / proposal + MCP boundary | `proposals-mcp.spec.ts` | honest AI-off, `/assistant` redirect, plan/apply/undo/dismiss, token mint |
 | 10. API-vs-UI parity + error boundaries | oracles in all specs | `oracles.ts` + `expectApiUiTaskParity` |
 
 ## Commands

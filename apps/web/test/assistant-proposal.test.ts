@@ -4,7 +4,7 @@ import {
   isProposalUndone,
   proposalCardSummary,
   proposalStateLabel,
-} from "../src/lib/assistant.js";
+} from "../src/lib/proposals.js";
 
 function proposal(overrides: Partial<Proposal> = {}): Proposal {
   return {

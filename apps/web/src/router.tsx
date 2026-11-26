@@ -6,7 +6,6 @@ import { Toaster, toast } from "sonner";
 import { ApiError } from "@/api";
 import { App, ShellSkeleton } from "@/App";
 import { ErrorPage, NotFoundPage } from "@/pages/ErrorPages";
-import { AssistantPage } from "@/pages/AssistantPage";
 import { CalendarPage } from "@/pages/CalendarPage";
 import { InboxPage } from "@/pages/InboxPage";
 import { InstallPage } from "@/pages/InstallPage";
@@ -14,6 +13,7 @@ import { ListPage } from "@/pages/ListPage";
 import { ListsPage } from "@/pages/ListsPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { ProposalPage } from "@/pages/ProposalPage";
+import { ProposalsPage } from "@/pages/ProposalsPage";
 import { RecentlyDeletedPage } from "@/pages/RecentlyDeletedPage";
 import { SessionExpiredPage } from "@/pages/SessionExpiredPage";
 import { SettingsPage } from "@/pages/SettingsPage";
@@ -246,10 +246,25 @@ const tagRoute = createRoute({
   },
 });
 
+const proposalsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/proposals",
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { plan?: string } => ({
+    plan: typeof search["plan"] === "string" ? search["plan"] : undefined,
+  }),
+  component: ProposalsPage,
+});
+
+// Old chat links keep working (ADR-02): the inbox is the only conversation
+// surface left, and Hermes sends /proposal/:id links directly.
 const assistantRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/assistant",
-  component: AssistantPage,
+  beforeLoad: () => {
+    throw redirect({ to: "/proposals", replace: true });
+  },
 });
 
 const proposalRoute = createRoute({
@@ -296,6 +311,7 @@ const routeTree = rootRoute.addChildren([
     listRoute,
     taskRoute,
     tagRoute,
+    proposalsRoute,
     assistantRoute,
     proposalRoute,
     settingsRoute,

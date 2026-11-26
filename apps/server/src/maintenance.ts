@@ -67,9 +67,13 @@ export function endMaintenance(): void {
   startedAt = null;
 }
 
-/** Count one in-flight mutating request so a restore can drain it. */
-export function enterWrite(): void {
+/** Count one in-flight request so a restore can drain it. */
+export function enterWrite(): boolean {
+  // Close the race between the onRequest maintenance check and the counter:
+  // once a restore has begun, no new request may enter the drain set.
+  if (active) return false;
   activeWrites += 1;
+  return true;
 }
 
 export function leaveWrite(): void {

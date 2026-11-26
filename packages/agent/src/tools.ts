@@ -13,6 +13,7 @@ import {
   nowIso,
   startOfWallDate,
   wallDateInZone,
+  wallTimeInZone,
 } from "@morrow/shared";
 import { z } from "zod";
 import {
@@ -28,7 +29,12 @@ import {
 } from "./policy.js";
 import { createProposal } from "./proposals.js";
 import { TaskStore } from "./store.js";
-import { activitySnapshot, toTaskView, untrustedBlock } from "./util.js";
+import {
+  activitySnapshot,
+  hashPayload,
+  toTaskView,
+  untrustedBlock,
+} from "./util.js";
 
 export const MCP_TOOL_NAMES = [
   "reminders_list",
@@ -72,8 +78,11 @@ export function requiredScope(tool: McpToolName): "read" | "write" | "propose" {
 const utcIso = z
   .string()
   .regex(
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
-    "expected UTC ISO with milliseconds",
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/,
+    "expected UTC ISO (optional milliseconds)",
+  )
+  .transform((value) =>
+    value.includes(".") ? value : value.replace(/Z$/, ".000Z"),
   );
 const wallDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "expected YYYY-MM-DD");
 const wallDateTime = z
@@ -198,30 +207,43 @@ const searchSchema = z.object({
 });
 const listsSchema = z.object({});
 const daySchema = z.object({ date: wallDate.optional() });
-const createSchema = taskInputSchema;
+const clientRequestId = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:-]+$/, "expected a stable request id");
+const createSchema = taskInputSchema
+  .extend({ clientRequestId: clientRequestId.optional() })
+  .strict();
 const updateSchema = z.object({
   taskId: z.string().min(1).max(64),
   patch: taskPatchSchema,
-  baseRev: z.number().int().positive().optional(),
+  baseRev: z.number().int().positive(),
+  clientRequestId: clientRequestId.optional(),
 });
 const completeSchema = z.object({
   taskId: z.string().min(1).max(64),
   occurrenceKey: z.string().min(1).max(64).optional(),
-  baseRev: z.number().int().positive().optional(),
+  baseRev: z.number().int().positive(),
+  clientRequestId: clientRequestId.optional(),
 });
 const snoozeSchema = z.object({
   taskId: z.string().min(1).max(64),
   until: utcIso,
-  baseRev: z.number().int().positive().optional(),
+  baseRev: z.number().int().positive(),
+  clientRequestId: clientRequestId.optional(),
 });
 const skipSchema = z.object({
   taskId: z.string().min(1).max(64),
   occurrenceKey: z.string().min(1).max(64).optional(),
-  baseRev: z.number().int().positive().optional(),
+  baseRev: z.number().int().positive(),
+  clientRequestId: clientRequestId.optional(),
 });
 const proposeSchema = z.object({
   summary: z.string().trim().min(1).max(500),
   operations: z.array(operationSchema).min(1).max(MAX_PROPOSAL_OPERATIONS),
+  clientRequestId: clientRequestId.optional(),
 });
 
 export interface ToolResult {
@@ -258,9 +280,9 @@ function extractSessionId(ctx: unknown): string | null {
   return header && header.trim() ? header : null;
 }
 
-function conversationIdFor(ctx: McpToolContext): string | null {
-  if (!ctx.sessionId) return null;
-  return ctx.store.conversationBySession(ctx.sessionId)?.id ?? null;
+function conversationIdFor(_ctx: McpToolContext): string | null {
+  // The in-app chat is gone; MCP writes are not attached to a conversation.
+  return null;
 }
 
 function audit(
@@ -317,6 +339,57 @@ function readResult(data: unknown): ToolResult {
   };
 }
 
+function mcpOperationId(
+  ctx: McpToolContext,
+  tool: McpToolName,
+  clientRequestId: string,
+): string {
+  return `mcp:${ctx.store.getUser().id}:${tool}:${clientRequestId}`;
+}
+
+function replayOperation(
+  ctx: McpToolContext,
+  opId: string | null,
+  payloadHash: string,
+): ToolResult | null {
+  if (!opId) return null;
+  const row = ctx.store.db
+    .prepare(
+      "SELECT kind, payload_hash, result_json FROM operations WHERE op_id = ?",
+    )
+    .get(opId) as
+    | { kind: string; payload_hash: string | null; result_json: string }
+    | undefined;
+  if (!row) return null;
+  if (row.payload_hash !== payloadHash) {
+    throw new AgentError(
+      "idempotency_conflict",
+      "clientRequestId was already used with a different payload.",
+      409,
+    );
+  }
+  const data = JSON.parse(row.result_json) as unknown;
+  return readResult(data);
+}
+
+function storeOperation(
+  ctx: McpToolContext,
+  opId: string | null,
+  kind: string,
+  entityId: string,
+  payloadHash: string,
+  data: unknown,
+): void {
+  if (!opId) return;
+  ctx.store.db
+    .prepare(
+      `INSERT INTO operations
+         (op_id, kind, entity_id, base_rev, payload_hash, result_json, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+    )
+    .run(opId, kind, entityId, payloadHash, JSON.stringify(data), nowIso());
+}
+
 export function normalizeProposalOperations(
   operations: Array<Record<string, unknown>>,
 ): ProposalOperation[] {
@@ -329,7 +402,7 @@ export function normalizeProposalOperations(
   });
 }
 
-export async function callTool(
+async function callToolInner(
   ctx: McpToolContext,
   name: McpToolName,
   args: unknown,
@@ -419,7 +492,16 @@ export async function callTool(
     }
 
     if (name === "reminders_create") {
-      const input = createSchema.parse(args);
+      const parsedInput = createSchema.parse(args);
+      const { clientRequestId: requestId, ...input } = parsedInput;
+      const payloadHash = hashPayload(input);
+      const opId = requestId
+        ? mcpOperationId(ctx, "reminders_create", requestId)
+        : null;
+      // Idempotency runs before the quota check: a retry must not consume a
+      // second write budget, and the stored row is returned instead.
+      const replay = replayOperation(ctx, opId, payloadHash);
+      if (replay) return replay;
       if (input.rrule && !input.dtstartLocal) {
         throw new AgentError(
           "invalid_recurrence",
@@ -430,11 +512,13 @@ export async function callTool(
       assertImmediateAllowed("create_task");
       ctx.quotas.checkWrite(sessionKey);
       const batchId = newId();
-      const task = ctx.store.transaction(() => {
+      let createdTask: import("./types.js").TaskView | null = null;
+      const data = ctx.store.transaction(() => {
         const created = ctx.store.createTask({
           ...input,
           timezone: input.timezone ?? timezoneValue,
         });
+        createdTask = created;
         const row = ctx.store.getTaskRow(created.id);
         audit(ctx, {
           action: "task.create",
@@ -445,20 +529,26 @@ export async function callTool(
           summary: `Created “${created.title}” via assistant`,
           batchId,
         });
-        return created;
+        const resultData = {
+          task: agentTask(created),
+          undo: { batchId },
+          policy: "immediate",
+        };
+        storeOperation(ctx, opId, "mcp_create", created.id, payloadHash, resultData);
+        return resultData;
       });
       emitWrite(ctx, conversationIdFor(ctx), {
         action: "task.create",
-        taskId: task.id,
-        title: task.title,
+        taskId: createdTask!.id,
+        title: createdTask!.title,
         batchId,
         undoable: true,
-        summary: `Created “${task.title}”`,
+        summary: `Created “${createdTask!.title}”`,
       });
       return {
         ok: true,
-        data: { task: task ? agentTask(task) : null, undo: { batchId }, policy: "immediate" },
-        untrusted: untrustedBlock({ task: task ? agentTask(task) : null }),
+        data,
+        untrusted: untrustedBlock(data),
       };
     }
 
@@ -634,27 +724,59 @@ export async function callTool(
       const operations = normalizeProposalOperations(
         input.operations as Array<Record<string, unknown>>,
       );
+      const payloadHash = hashPayload({
+        summary: input.summary,
+        operations,
+      });
+      const opId = input.clientRequestId
+        ? mcpOperationId(ctx, "reminders_propose", input.clientRequestId)
+        : null;
+      const replay = replayOperation(ctx, opId, payloadHash);
+      if (replay) return replay;
       validateOperations(operations);
       const conversationId = conversationIdFor(ctx);
       const pending = ctx.store.pendingProposalOperations(conversationId);
       ctx.quotas.checkProposalOps(sessionKey, operations.length, pending);
-      const proposal = createProposal(ctx.store, {
-        conversationId,
-        summary: input.summary,
-        operations,
-      });
-      const batchId = newId();
-      audit(ctx, {
-        action: "proposal.create",
-        entityType: "proposal",
-        entityId: proposal.id,
-        before: null,
-        after: {
-          summary: proposal.summary,
-          operationCount: proposal.operations.length,
-        },
-        summary: `Proposed ${proposal.operations.length} change(s): ${proposal.summary}`,
-        batchId,
+      const { proposal, data } = ctx.store.transaction(() => {
+        const created = createProposal(ctx.store, {
+          conversationId,
+          summary: input.summary,
+          operations,
+        });
+        const batchId = newId();
+        audit(ctx, {
+          action: "proposal.create",
+          entityType: "proposal",
+          entityId: created.id,
+          before: null,
+          after: {
+            summary: created.summary,
+            operationCount: created.operations.length,
+          },
+          summary: `Proposed ${created.operations.length} change(s): ${created.summary}`,
+          batchId,
+        });
+        const approvalUrl = ctx.appUrl
+          ? `${ctx.appUrl.replace(/\/+$/, "")}/proposal/${created.id}`
+          : `/proposal/${created.id}`;
+        const resultData = {
+          proposalId: created.id,
+          summary: created.summary,
+          operationCount: created.operations.length,
+          expiresAt: created.expiresAt,
+          preview: created.preview,
+          approvalUrl,
+          policy: "proposal",
+        };
+        storeOperation(
+          ctx,
+          opId,
+          "mcp.propose",
+          created.id,
+          payloadHash,
+          resultData,
+        );
+        return { proposal: created, data: resultData };
       });
       ctx.emit?.({
         type: "proposal.created",
@@ -664,18 +786,13 @@ export async function callTool(
           summary: proposal.summary,
           operationCount: proposal.operations.length,
           preview: proposal.preview,
+          approvalUrl: data.approvalUrl,
         },
       });
       return {
         ok: true,
-        data: {
-          proposalId: proposal.id,
-          summary: proposal.summary,
-          operationCount: proposal.operations.length,
-          expiresAt: proposal.expiresAt,
-          preview: proposal.preview,
-          policy: "proposal",
-        },
+        data,
+        untrusted: untrustedBlock(data),
       };
     }
 
@@ -712,6 +829,34 @@ export async function callTool(
       },
     };
   }
+}
+
+/**
+ * Public tool entry. Every successful response carries the server clock inside
+ * the model-facing untrusted block (not only in `data`) so a model never has to
+ * infer "now" from a stale prompt.
+ */
+export async function callTool(
+  ctx: McpToolContext,
+  name: McpToolName,
+  args: unknown,
+): Promise<ToolResult> {
+  const result = await callToolInner(ctx, name, args);
+  if (!result.ok) return result;
+  const now = ctx.now ?? new Date();
+  const timezone = ctx.store.timezone();
+  const clock = {
+    serverNowUtc: now.toISOString(),
+    timezone,
+    localDate: wallDateInZone(now, timezone),
+    localTime: wallTimeInZone(now, timezone),
+  };
+  const base = result.data;
+  const data =
+    base && typeof base === "object" && !Array.isArray(base)
+      ? { ...(base as Record<string, unknown>), clock }
+      : { result: base ?? null, clock };
+  return { ...result, data, untrusted: untrustedBlock(data) };
 }
 
 export function toolResultToCallResult(result: ToolResult): {
@@ -763,34 +908,37 @@ const toolConfigs: Record<
   },
   reminders_create: {
     description:
-      "Create one task immediately, with undo. For multiple creates, or any delete/recurrence/list-move, use reminders_propose.",
+      "Create one task immediately, with undo. Required: title. Optional clientRequestId (max 128 chars) makes retries idempotent. For multiple creates, or any delete/recurrence/list-move, use reminders_propose.",
     schema: createSchema,
     readOnly: false,
   },
   reminders_update: {
     description:
-      "Update one task's ordinary fields immediately, with undo. Recurrence changes, list moves, and cancelling are rejected; use reminders_propose.",
+      "Update one task's ordinary fields immediately, with undo. Required: taskId, baseRev (the task's current rev), and patch. Recurrence changes, list moves, and cancelling are rejected; use reminders_propose.",
     schema: updateSchema,
     readOnly: false,
   },
   reminders_complete: {
-    description: "Complete one task/occurrence immediately, with undo.",
+    description:
+      "Complete one task/occurrence immediately, with undo. Required: taskId and baseRev (current rev); optional occurrenceKey and clientRequestId.",
     schema: completeSchema,
     readOnly: false,
   },
   reminders_snooze: {
-    description: "Snooze one task until a UTC instant immediately, with undo.",
+    description:
+      "Snooze one task until a UTC instant immediately, with undo. Required: taskId, until, and baseRev; optional clientRequestId.",
     schema: snoozeSchema,
     readOnly: false,
   },
   reminders_skip: {
-    description: "Skip one recurring occurrence immediately, with undo.",
+    description:
+      "Skip one recurring occurrence immediately, with undo. Required: taskId and baseRev; optional occurrenceKey and clientRequestId.",
     schema: skipSchema,
     readOnly: false,
   },
   reminders_propose: {
     description:
-      "Propose a batch of 1-20 changes for user approval. Required for deletes, recurrence changes, list moves, and any multi-item change. Nothing changes until the user applies it.",
+      "Propose a batch of 1-20 changes for user approval. Required for deletes, recurrence changes, list moves, and any multi-item change. Returns approvalUrl plus a clientRequestId-safe replay; retries with the same clientRequestId do not duplicate the proposal.",
     schema: proposeSchema,
     readOnly: false,
   },
@@ -822,6 +970,28 @@ export function registerRemindersTools(
           name,
           args,
         );
+        // Clock and any server-generated links must be inside the
+        // model-facing text, not only in structured data. Rebuild the
+        // nonce-delimited block after adding them.
+        if (result.ok) {
+          const now = new Date();
+          const timezone = base.store.timezone();
+          const clock = {
+            serverNowUtc: now.toISOString(),
+            timezone,
+            localDate: wallDateInZone(now, timezone),
+            localTime: wallTimeInZone(now, timezone),
+          };
+          const current =
+            result.data &&
+            typeof result.data === "object" &&
+            !Array.isArray(result.data)
+              ? (result.data as Record<string, unknown>)
+              : { result: result.data ?? null };
+          const data = { ...current, clock };
+          result.data = data;
+          result.untrusted = untrustedBlock(data);
+        }
         return toolResultToCallResult(result);
       },
     );

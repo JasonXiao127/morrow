@@ -9,7 +9,9 @@
  * NTFY_TOKEN and is never stored in SQLite, settings responses, or backups.
  * HTTPS is required unless NTFY_ALLOW_HTTP=1 (for a trusted LAN instance).
  */
-import { UrlGuardError, guardResolvedUrl, guardUrl } from "./urlGuard.js";
+import http from "node:http";
+import https from "node:https";
+import { UrlGuardError, guardUrl, pinnedLookupFor, resolveGuardedUrl } from "./urlGuard.js";
 import { readSecret } from "./config.js";
 import type { BetterDb } from "@morrow/db";
 
@@ -115,23 +117,29 @@ function ntfyUrl(config: NtfyConfig): URL {
 export async function sendNtfy(
   config: NtfyConfig,
   message: NtfyMessage,
-  options: { timeoutMs?: number } = {},
+  options: {
+    timeoutMs?: number;
+    /** Injected for the DNS-rebinding test. */
+    resolveHost?: (host: string) => Promise<string[]>;
+  } = {},
 ): Promise<{ ok: boolean; statusCode?: number; error?: string }> {
   const timeoutMs = options.timeoutMs ?? 5_000;
   let url: URL;
+  let address: string;
   try {
     url = ntfyUrl(config);
-    // Recheck DNS immediately before the request: the URL was validated when it
-    // was saved, and a hostname can resolve somewhere else later. Metadata and
-    // reserved targets stay blocked even with NTFY_ALLOW_PRIVATE=1.
+    // Resolve and validate exactly once, then pin the socket lookup to that
+    // answer. A rebinding DNS server cannot move the connection afterwards.
     const { allowPrivate } = ntfyPolicy();
-    await guardResolvedUrl(url, { allowHttp: true, allowPrivate });
+    const target = await resolveGuardedUrl(url, {
+      allowHttp: true,
+      allowPrivate,
+      ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
+    });
+    address = target.address;
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "invalid ntfy URL" };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
   const headers: Record<string, string> = {
     Title: message.title.slice(0, 200),
     Priority: String(message.priority ?? config.priority),
@@ -141,31 +149,69 @@ export async function sendNtfy(
   if (message.url) headers["Click"] = message.url;
   const token = readNtfyToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
+  const body = message.body.slice(0, 4000);
   try {
-    const response = await fetch(url, {
-      method: "POST",
+    const statusCode = await postPinned(
+      url,
+      address,
       headers,
-      body: message.body.slice(0, 4000),
-      signal: controller.signal,
-      redirect: "error",
-    });
-    if (!response.ok) {
+      body,
+      timeoutMs,
+    );
+    if (statusCode < 200 || statusCode >= 300) {
       return {
         ok: false,
-        statusCode: response.status,
-        error: `ntfy responded ${response.status}`,
+        statusCode,
+        error: `ntfy responded ${statusCode}`,
       };
     }
-    return { ok: true, statusCode: response.status };
+    return { ok: true, statusCode };
   } catch (err) {
     const messageText =
-      err instanceof DOMException && err.name === "AbortError"
+      err instanceof Error && err.name === "AbortError"
         ? "ntfy request timed out"
         : err instanceof Error
           ? err.message
           : "ntfy request failed";
     return { ok: false, error: messageText };
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+/** POST to the validated URL while the socket connects to the pinned IP. */
+function postPinned(
+  url: URL,
+  address: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const secure = url.protocol === "https:";
+    const transport = secure ? https : http;
+    const request = transport.request(
+      {
+        hostname: url.hostname,
+        port: url.port || (secure ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          ...headers,
+          "Content-Length": String(Buffer.byteLength(body)),
+        },
+        lookup: pinnedLookupFor(address),
+        ...(secure ? { servername: url.hostname } : {}),
+      },
+      (response) => {
+        response.resume();
+        resolve(response.statusCode ?? 0);
+      },
+    );
+    request.setTimeout(timeoutMs, () => {
+      const timeout = new Error("ntfy request timed out");
+      timeout.name = "AbortError";
+      request.destroy(timeout);
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
 }
