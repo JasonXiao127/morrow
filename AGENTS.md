@@ -51,6 +51,7 @@ pnpm install
 pnpm typecheck      # all workspaces
 pnpm test           # Vitest unit/integration, no network or paid models
 pnpm build          # all workspaces (server, web PWA, shared, db, domain, agent)
+pnpm drill:restore  # age-encrypted export/tamper/restore gate (needs build)
 pnpm e2e            # Docker + Node API + Playwright; not part of CI
 ./e2e.sh
 ./scripts/qa-personas.sh   # five isolated exploratory personas (bug-finder)

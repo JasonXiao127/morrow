@@ -185,6 +185,13 @@ Run this before you need it. It uses the same endpoints the UI uses and proves
 export → dry-run → tamper rejection → import → reverse. The session must have a
 fresh step-up (`POST /api/auth/password`) for every import, including dry-run.
 
+For the age-encrypted path, `pnpm drill:restore` starts a throwaway server,
+generates an identity, and runs 20 checks: encrypted export, decrypting
+dry-run, ciphertext tamper rejection, missing-identity fail-closed, mutate →
+restore, pre-restore snapshot, and session revocation. It needs `pnpm build`
+and never touches a real database. The curl drill below covers the plaintext
+and reverse-restore path against a deployed host.
+
 ```sh
 BASE=https://morrow.example.com
 JAR=/tmp/morrow.cookies

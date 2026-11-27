@@ -8,6 +8,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
+    "drill:restore": "node scripts/restore-drill.mjs",
     "dev": "docker compose -f compose.yaml -f compose.dev.yaml up --build",
     "e2e": "./e2e.sh"
   },

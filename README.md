@@ -18,8 +18,9 @@ release. Hermes is optional, beta, and owner-only by default; setting
 `MCP_TENANCY=per_user` gives each account its own bearer and proposal inbox.
 Reminders, proposals, undo, offline use, push, CalDAV, capture, and
 backup/restore all work with AI off. The manual release gates below —
-real-device push, an age-encrypted restore drill, and a physical CalDAV client —
-are not all proven on this snapshot. Licensed under the [MIT license](LICENSE). Start with
+real-device push and physical CalDAV client interop — are not proven on this
+snapshot; the age-encrypted restore drill is automated (`pnpm drill:restore`).
+Licensed under the [MIT license](LICENSE). Start with
 [`AGENTS.md`](AGENTS.md) for the code map and invariants and
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for non-binding candidate work.
 
@@ -62,7 +63,9 @@ never commit that file.
    `BACKUP_AGE_RECIPIENT` for real age-encrypted `.json.age` exports and
    `BACKUP_AGE_IDENTITY` (or `SECRETS_DIR/backup_age_identity`) to restore
    them. `deploy/backup-cron.sh` is only a secondary SQLite snapshot
-   (stopgap). Run a restore drill: export → wipe temp DB → import → verify.
+   (stopgap). Run `pnpm drill:restore` for the repeatable age-encrypted
+   export → mutate → restore drill (20 checks on a fresh temp DB), or do the
+   plaintext curl drill in `docs/RUNBOOK.md` against a real host.
    Live restore enters a process-wide maintenance gate: mutating API calls get
    retryable `503` + `Retry-After`, `/readyz` reports `maintenance`, scheduler
    ticks drain, and the DB file is fsynced then atomically renamed before the
@@ -240,10 +243,12 @@ Still intentionally not included:
 Core must be true before tagging: due-date/all-day/offset/timezone reminders
 arm and fire (scheduler tests + `reminder-arming.test.ts`); fresh clone boots
 via Docker without baked secrets; one real device receives a push ≤30s late
-(manual, locked phone); an age-encrypted restore drill succeeds on a temp DB;
+(manual, locked phone); `pnpm drill:restore` passes (age-encrypted export,
+tamper/no-identity rejection, mutate → restore, pre-restore snapshot);
 CalDAV discovery + VTODO task round-trip works in a real client (the VEVENT
 feed remains read-only); offline capture syncs; JSON round-trip + nightly run
 in `/api/backup/runs`; `pnpm typecheck`,
 `pnpm test`, Playwright green; docs match the app; a11y (keyboard-only, focus
 trap/return, 44px targets, 200% zoom) and device matrix recorded. Tag only when
-the manual device push, encrypted restore, and CalDAV client drills are proven.
+the manual device push and CalDAV client drills are proven; the encrypted
+restore drill is automated.

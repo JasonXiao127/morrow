@@ -149,9 +149,10 @@ existing overlay is retained, and `docs/MCP.md` records the verification and
 the agent-network alternative.
 
 **Still not changed:** third-party GitHub Actions remain on mutable major tags
-(a P3 supply-chain hardening, not a release blocker). Dense calendar task chips
-remain smaller than 44px; the day capture target and subtask controls are now
-44px, but the month grid is still a compact pointer-first surface.
+(a P3 supply-chain hardening, not a release blocker; addressed in Phase 7).
+Dense calendar task chips remain smaller than 44px; the day capture target and
+subtask controls are now 44px, but the month grid is still a compact
+pointer-first surface.
 
 ## Gate 5 checklist
 

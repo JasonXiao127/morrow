@@ -18,7 +18,7 @@ Status vocabulary:
 | Core reminders, lists, recurrence, Today/Upcoming/Inbox/Calendar | Shipped | Works with AI off; timezone/DST handling in `packages/shared`. |
 | Web Push + ntfy, quiet hours, briefs, delivery ledger | Shipped | Real-device push remains a manual release gate. |
 | Offline create/edit/complete/snooze/skip/delete outbox | Shipped | Stops on conflict; no CRDT merge. |
-| JSON backup/restore, retention, pre-restore snapshots | Shipped | Age-encrypted export exists; encrypted restore drill is not proven on this snapshot. |
+| JSON backup/restore, retention, pre-restore snapshots | Shipped | Age-encrypted export and a repeatable local restore drill (`pnpm drill:restore`); off-host restore to new hardware remains a manual gate. |
 | Multi-account, owner/member roles, shared lists | Shipped | Hermes/MCP, proposals, global settings, and backups are owner-only. |
 | Tags, subtasks, attachments, priority, search, trash | Shipped | Attachments are outside JSON backups. |
 | Capture tokens, email webhook, PWA share target | Shipped | Deterministic parser; AI-assisted capture is not shipped. |
@@ -29,9 +29,10 @@ Status vocabulary:
 | Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only by default; `MCP_TENANCY=per_user` opts into isolated member tokens/proposals (ADR-06). No autonomous delete. |
 | Per-user MCP and proposal tenancy (opt-in) | Beta | ADR-06, migration `0024`; owner-only unchanged by default. Immediate MCP batch undo and per-user provider config are not included. |
 
-Manual gates still open: real-device push, an age-encrypted restore drill, and a
-physical CalDAV client round-trip. See the README "Release gate" section and
-`docs/RUNBOOK.md`.
+Manual gates still open: real-device push and a physical CalDAV client
+round-trip. The age-encrypted restore drill is automated;
+see [`docs/PHASE-7-REPORT.md`](PHASE-7-REPORT.md). See the README "Release gate"
+section and `docs/RUNBOOK.md`.
 
 ## Candidate work, prioritized
 
@@ -40,9 +41,10 @@ correctness come before new surface area.
 
 ### P1 — Prove and harden the existing product
 
-1. **Release-gate drills.** Run and record real-device push, an encrypted
-   backup → wipe → restore drill, and CalDAV discovery/round-trip in a physical
-   client. Turn the honest checklists into repeatable evidence.
+1. **Release-gate drills.** The age-encrypted restore drill is automated in
+   `scripts/restore-drill.mjs` (`pnpm drill:restore`). Still manual: real-device
+   push at scale, an off-host restore to new hardware, and a physical CalDAV
+   client round-trip; record each as repeatable evidence.
 2. **Per-user MCP and proposals isolation.** Implemented behind
    `MCP_TENANCY=per_user` (ADR-06): owner-bound tokens, `proposals.user_id`,
    per-user quotas, and per-user proposal SSE, with the owner-only default
