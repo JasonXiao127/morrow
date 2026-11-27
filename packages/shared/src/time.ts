@@ -383,6 +383,45 @@ export function wallTimeInZone(
   return wallDateTimeInZone(instant, timezone).slice(11);
 }
 
+const dayFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function dayFormatter(timezone: string): Intl.DateTimeFormat {
+  const cached = dayFormatters.get(timezone);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  dayFormatters.set(timezone, formatter);
+  return formatter;
+}
+
+/** Local calendar date of a UTC instant in `timezone`. */
+export function dayKeyInTz(instantIso: string, timezone: string): string | null {
+  const ms = Date.parse(instantIso);
+  if (Number.isNaN(ms)) return null;
+  try {
+    return dayFormatter(timezone).format(new Date(ms));
+  } catch {
+    return dayFormatter("UTC").format(new Date(ms));
+  }
+}
+
+/** Today's local calendar date in `timezone`. */
+export function todayKeyInTz(
+  timezone: string,
+  now: Date = new Date(),
+): WallDate {
+  try {
+    return dayFormatter(timezone).format(now);
+  } catch {
+    return dayFormatter("UTC").format(now);
+  }
+}
+
+
 /** Timed tasks use the UTC instant as their completion/occurrence key. */
 export function timedOccurrenceKey(instant: InstantInput): UtcIso {
   return toUtcIso(instant);

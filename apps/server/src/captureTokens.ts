@@ -21,6 +21,7 @@ import {
 } from "@morrow/shared";
 import { authenticateRequest, isStepUpFresh, sha256Hex } from "./auth.js";
 import { checkIdempotencyKey, publishAfterCommit, writeActivityTx } from "./httpSupport.js";
+import { taskMutationService } from "./taskWrites.js";
 import { parseCapture } from "./captureParse.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
 
@@ -313,29 +314,7 @@ function createCapturedTask(
         }
       }
     }
-    db.prepare(
-      `INSERT INTO tasks
-         (id, user_id, list_id, title, notes, ical_uid, caldav_href,
-          status, priority, due_at,
-          due_date, all_day, timezone, remind_at, reminder_time_local,
-          remind_offset_minutes, snoozed_until, dtstart_local,
-          next_occurrence_at, next_occurrence_local, occurrence_seq, rrule,
-          recurrence_until_utc, recurrence_until_date, recurrence_count,
-          wkst, recurrence_mode, clamp_policy, series_ended_at,
-          missed_count, completed_at, sort_key, created_by, updated_by,
-          rev, created_at, updated_at, deleted_at)
-       VALUES (@id, @user_id, @list_id, @title, @notes, @ical_uid,
-               @caldav_href, @status, @priority,
-               @due_at, @due_date, @all_day, @timezone, @remind_at,
-               @reminder_time_local, @remind_offset_minutes,
-               @snoozed_until, @dtstart_local, @next_occurrence_at,
-               @next_occurrence_local, @occurrence_seq, @rrule,
-               @recurrence_until_utc, @recurrence_until_date,
-               @recurrence_count, @wkst, @recurrence_mode, @clamp_policy,
-               @series_ended_at, @missed_count, @completed_at, @sort_key,
-               @created_by, @updated_by, @rev, @created_at, @updated_at,
-               @deleted_at)`,
-    ).run(row);
+    taskMutationService.insertRow(row);
     db.prepare("UPDATE capture_tokens SET last_used_at = ? WHERE id = ?").run(
       now,
       token.id,

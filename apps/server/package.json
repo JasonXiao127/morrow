@@ -24,6 +24,7 @@
     "@modelcontextprotocol/server": "^2.4.0",
     "@morrow/agent": "workspace:^",
     "@morrow/db": "workspace:*",
+    "@morrow/domain": "workspace:*",
     "@morrow/shared": "workspace:*",
     "@node-rs/argon2": "^1.8.0",
     "age-encryption": "0.3.1",
@@ -35,6 +36,7 @@
   "devDependencies": {
     "@types/node": "^22.20.5",
     "@types/web-push": "^3.6.4",
+    "drizzle-orm": "^0.45.4",
     "typescript": "^5.6.3",
     "vitest": "^3.2.4"
   }

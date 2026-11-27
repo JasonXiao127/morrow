@@ -55,14 +55,20 @@ offline, and backup work without the sidecar.
   (“Next … · N devices · Last sent …”), TaskDetail reminder control
   (at-due / -10m / -1h / custom offset + all-day time).
 - **Scheduler + time:** `packages/shared` owns time/recurrence/reminder
-  derivation. `rrule` generates floating locals from `dtstart_local`; Temporal
-  `compatible` resolves DST (gap 02:30→03:30, fold first 01:30). Timed:
+  derivation and the deterministic capture parser. `rrule` generates floating
+  locals from `dtstart_local`; Temporal `compatible` resolves DST (gap
+  02:30→03:30, fold first 01:30). Timed:
   `remind_at = dueAt + offset`; all-day: `dueDate + reminder_time_local`
   (default 09:00) in task/user timezone → UTC + offset; recurring: first
   occurrence → `next_occurrence_at` (real instant even for all-day) +
   `remind_at = occurrence + offset`. Edits recompute and cancel stale pending
   deliveries; timezone changes re-resolve; the scheduler also has due-date
   fallbacks for legacy rows.
+- **Task write path:** `packages/domain` owns task row persistence, access
+  SQL, delivery cancellation, activity/completion rows, and undo. REST,
+  CalDAV, capture, scheduler, timezone rebase, and the agent store all call it
+  with an explicit database handle. A source guard test rejects a task
+  INSERT/UPDATE/DELETE anywhere else except the allowlisted backup restore.
 
 ## Data flow
 
@@ -71,10 +77,10 @@ Browser → TLS front door (Caddy / Tailscale Serve / external proxy) → App
 enqueue due (including `due_at`/`due_date` fallbacks) → claim (lease/token) →
 send (outside TX, mark `sent` only with claim token) → ledger activity. Backup
 tick (same lease, daily): `runBackupNow()` → JSON + retention + `/api/backup/runs`.
-Assistant: browser → app (`/api/assistant/*`, `/api/proposals`, `/api/model`)
-→ shim → sidecar (`/api/event` subscribe, `session.prompt`, `session.wait`) →
-MCP tools (`reminders_*`) → TaskStore (same validation/audit/policy as REST)
-→ SSE fan-out to browser. No OpenCode URL/password/provider keys in the browser.
+Assistant/Hermes: Hermes → app `/mcp` (MCP streamable HTTP) →
+`TaskStore`/`packages/domain` → activity + SSE fan-out to the PWA. Proposals
+are applied by the owner through `/api/proposals/:id/apply`; there is no
+in-app chat runtime, model catalog, or provider credential in the browser.
 
 ## Database upgrades
 

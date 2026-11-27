@@ -92,6 +92,12 @@ import {
   xmlEscape,
   xmlTextProperty,
 } from "./caldavXml.js";
+import {
+  encodeHrefPath,
+  hrefPath,
+  normalizeHref,
+  parseDavPath,
+} from "./caldavHref.js";
 import { utcTimezone } from "./vtimezone.js";
 import {
   changesSinceCollection,
@@ -908,62 +914,6 @@ function applyCategories(
 // Href / ETag / preconditions
 // ---------------------------------------------------------------------------
 
-function encodeHrefPath(href: string): string {
-  return href.split("/").map((segment) => encodeURIComponent(segment)).join("/");
-}
-
-/**
- * Parse `/calendars/<collection>/<href>` from the `/caldav/*` wildcard.
- * `home` means the calendar-home collection itself.
- */
-function parseDavPath(
-  normalized: string,
-): { collectionKey: string; href: string | null } | "home" | null {
-  if (normalized === "/calendars" || normalized === "/calendars/") {
-    return "home";
-  }
-  if (!normalized.startsWith("/calendars/")) return null;
-  const rest = normalized.slice("/calendars/".length);
-  if (!rest) return "home";
-  const slash = rest.indexOf("/");
-  const collectionKey = slash < 0 ? rest : rest.slice(0, slash);
-  if (!collectionKey) return null;
-  if (slash < 0) return { collectionKey, href: null };
-  const raw = rest.slice(slash + 1);
-  if (raw === "") return { collectionKey, href: null };
-  const href = normalizeHref(raw);
-  return href ? { collectionKey, href } : null;
-}
-
-/**
- * Accept client-chosen relative resource paths (not just UUIDs). Reject
- * traversal, control characters, empty segments, and over-long paths.
- */
-function normalizeHref(raw: string): string | null {
-  let value = raw;
-  try {
-    value = decodeURIComponent(value);
-  } catch {
-    return null;
-  }
-  value = value.replace(/^\/+/, "").replace(/\/+$/, "");
-  if (!value || value.length > 512) return null;
-  const segments = value.split("/");
-  for (const segment of segments) {
-    if (
-      segment === "" ||
-      segment === "." ||
-      segment === ".." ||
-      segment.length > 128 ||
-      segment.includes("\\") ||
-      /[\u0000-\u001f\u007f]/.test(segment)
-    ) {
-      return null;
-    }
-  }
-  return segments.join("/");
-}
-
 /**
  * Legacy compatibility: a top-level `<uuid>.ics` href still becomes that UUID
  * task id, matching the pre-Round-4 endpoint. Custom/non-UUID paths use a
@@ -1577,11 +1527,7 @@ function isExdateException(row: StoredException): boolean {
  * an update for it (not just a tombstone for the exception).
  */
 function touchBaseForExdateChange(taskId: string, now: string): void {
-  getDb()
-    .prepare(
-      "UPDATE tasks SET rev = rev + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-    )
-    .run(now, taskId);
+  taskMutationService.bumpRev(taskId, now);
 }
 
 /**
@@ -2272,19 +2218,6 @@ function collectionResourceBlock(
 // REPORT
 // ---------------------------------------------------------------------------
 
-function hrefPath(raw: string): string {
-  let value = raw.trim();
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      value = new URL(value).pathname;
-    } catch {
-      return "";
-    }
-  }
-  const cut = value.search(/[?#]/);
-  return cut >= 0 ? value.slice(0, cut) : value;
-}
-
 function syncResourceBlock(
   collection: CalDavCollection,
   task: CalTask,
@@ -2683,9 +2616,7 @@ function handleCollectionDelete(
 
   const tx = db.transaction(() => {
     // Mirror REST list delete: member tasks survive as Inbox tasks.
-    db.prepare(
-      "UPDATE tasks SET list_id = NULL, rev = rev + 1, updated_at = ? WHERE list_id = ?",
-    ).run(now, listId);
+    taskMutationService.unlinkList(listId, now);
     cancelPendingDeliveriesForTaskIds(db, memberTaskIds, new Date(now));
     db.prepare(
       `UPDATE lists

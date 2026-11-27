@@ -293,6 +293,31 @@ export const BACKUP_TABLE_ALLOWLIST = {
 } as const satisfies Record<BackupTableKey, readonly string[]>;
 
 /**
+ * Columns that exist in Drizzle but are deliberately not exported. Every
+ * schema column must be either in BACKUP_TABLE_ALLOWLIST or here with a
+ * reason; the schema-parity test fails on a silent new column.
+ */
+export const BACKUP_EXCLUDED_COLUMNS = {
+  conversations: [
+    {
+      column: "last_error_code",
+      reason: "provider/runtime error codes are operational metadata, not user data",
+    },
+    {
+      column: "last_error_message",
+      reason: "provider error text can contain endpoint or credential fragments",
+    },
+    {
+      column: "last_error_at",
+      reason: "operational timestamp; not needed to restore reminder state",
+    },
+  ],
+} as const satisfies Record<
+  string,
+  readonly { column: string; reason: string }[]
+>;
+
+/**
  * Settings are key/value JSON. Unknown keys are intentionally not exported
  * until they are reviewed; this is an allowlist, not a denylist.
  */

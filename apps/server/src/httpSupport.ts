@@ -16,6 +16,7 @@
 import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
+import { writeActivityTx as writeDomainActivityTx } from "@morrow/domain";
 import { etagForRev, nowIso, parseIfMatch, problem } from "@morrow/shared";
 import { preconditionRequired, sendProblem } from "./errors.js";
 import { publishLatestActivity } from "./sse.js";
@@ -240,26 +241,7 @@ export function writeActivityTx(opts: {
   summary: string;
   actor?: string;
 }): void {
-  getDb()
-    .prepare(
-      `INSERT INTO activity
-         (batch_id, op_id, actor, actor_id, action, entity_type,
-          entity_id, before_json, after_json, summary, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      opts.batchId,
-      opts.opId,
-      opts.actor ?? "user",
-      opts.actorId,
-      opts.action,
-      opts.entityType,
-      opts.entityId,
-      JSON.stringify(opts.before ?? null),
-      JSON.stringify(opts.after ?? null),
-      opts.summary,
-      nowIso(),
-    );
+  writeDomainActivityTx(getDb(), opts);
 }
 
 /** M2 SSE fan-out hook, called after a successful commit. */

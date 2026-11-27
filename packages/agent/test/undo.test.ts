@@ -202,6 +202,12 @@ describe("agent batch completion undo", () => {
 
       const undone = undoActivityBatch(ctx.store, batchId, USER_ID);
       expect(undone.undone).toBe(1);
+      const undoAction = database.sqlite
+        .prepare(
+          "SELECT action FROM activity WHERE batch_id = ? AND action = 'task.complete.undo' LIMIT 1",
+        )
+        .get(undone.batchId) as { action: string } | undefined;
+      expect(undoAction?.action).toBe("task.complete.undo");
       const reopened = taskRow(database);
       expect(reopened["status"]).toBe("open");
       expect(reopened["completed_at"]).toBeNull();

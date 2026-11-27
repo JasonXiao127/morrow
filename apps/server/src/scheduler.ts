@@ -74,6 +74,7 @@ import { maybeSendDigests } from "./digests.js";
 import { readNtfyConfig } from "./ntfy.js";
 import { TASK_ACCESS_SQL } from "./access.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
+import { updateTaskRow } from "@morrow/domain";
 import { isMaintenanceActive } from "./maintenance.js";
 import { pruneChanges } from "./caldavSync.js";
 import {
@@ -236,6 +237,7 @@ interface TaskRow {
   wkst: string | null;
   recurrence_mode: string;
   clamp_policy: string;
+  series_ended_at: string | null;
   missed_count: number;
   rev: number;
   updated_at: string;
@@ -1021,12 +1023,16 @@ function processRecurringTask(
         ),
       );
     }
-    db.prepare(
-      `UPDATE tasks
-       SET next_occurrence_at = NULL, next_occurrence_local = NULL,
-           series_ended_at = ?, rev = rev + 1, updated_at = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-    ).run(ctx.nowIso, ctx.nowIso, task.id);
+    updateTaskRow(
+      db,
+      task.id,
+      {
+        next_occurrence_at: null,
+        next_occurrence_local: null,
+        series_ended_at: ctx.nowIso,
+      },
+      { updatedAt: ctx.nowIso, requireLive: true },
+    );
     return result;
   }
 
@@ -1198,24 +1204,21 @@ function processRecurringTask(
       reminderTimeLocal: task.reminder_time_local,
     }),
   });
-  db.prepare(
-    `UPDATE tasks
-     SET next_occurrence_at = ?, next_occurrence_local = ?, remind_at = ?,
-         occurrence_seq = COALESCE(?, occurrence_seq),
-         missed_count = missed_count + ?,
-         series_ended_at = CASE WHEN ? IS NULL THEN ? ELSE series_ended_at END,
-         rev = rev + 1, updated_at = ?
-     WHERE id = ? AND deleted_at IS NULL`,
-  ).run(
-    rearm.nextOccurrenceAt,
-    rearm.nextOccurrenceLocal,
-    rearm.remindAt,
-    rearm.occurrenceSeq,
-    result.missed,
-    rearm.nextOccurrenceAt,
-    ctx.nowIso,
-    ctx.nowIso,
+  updateTaskRow(
+      db,
     task.id,
+    {
+      next_occurrence_at: rearm.nextOccurrenceAt,
+      next_occurrence_local: rearm.nextOccurrenceLocal,
+      remind_at: rearm.remindAt,
+      occurrence_seq: rearm.occurrenceSeq ?? task.occurrence_seq,
+      missed_count: task.missed_count + result.missed,
+      series_ended_at:
+        rearm.nextOccurrenceAt === null
+          ? ctx.nowIso
+          : task.series_ended_at,
+    },
+    { updatedAt: ctx.nowIso, requireLive: true },
   );
 
   return result;
@@ -1351,22 +1354,20 @@ function processOneOffTask(
     return result;
   }
 
-  db.prepare(
-    `UPDATE tasks
-     SET next_occurrence_at = CASE WHEN ? THEN NULL ELSE next_occurrence_at END,
-         next_occurrence_local = CASE WHEN ? THEN NULL ELSE next_occurrence_local END,
-         remind_at = CASE WHEN ? THEN NULL ELSE remind_at END,
-         occurrence_seq = occurrence_seq + ?,
-         rev = rev + 1, updated_at = ?
-     WHERE id = ? AND deleted_at IS NULL`,
-  ).run(
-    hasNextSource ? 1 : 0,
-    hasNextSource ? 1 : 0,
-    clearRemind ? 1 : 0,
-    // One occurrence, regardless of how many recipient rows it produced.
-    result.deliveries > 0 ? 1 : 0,
-    ctx.nowIso,
+  updateTaskRow(
+      db,
     task.id,
+    {
+      next_occurrence_at: hasNextSource ? null : task.next_occurrence_at,
+      next_occurrence_local: hasNextSource
+        ? null
+        : task.next_occurrence_local,
+      remind_at: clearRemind ? null : task.remind_at,
+      // One occurrence, regardless of how many recipient rows it produced.
+      occurrence_seq:
+        task.occurrence_seq + (result.deliveries > 0 ? 1 : 0),
+    },
+    { updatedAt: ctx.nowIso, requireLive: true },
   );
 
   return result;
@@ -1445,11 +1446,12 @@ function processRecurringRemindAt(
   // offset after the first fire. The delivery unique key already prevents a
   // second push for this occurrence.
   if (!task.rrule || !task.next_occurrence_at) {
-    db.prepare(
-      `UPDATE tasks
-       SET remind_at = NULL, rev = rev + 1, updated_at = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-    ).run(ctx.nowIso, task.id);
+    updateTaskRow(
+      db,
+      task.id,
+      { remind_at: null },
+      { updatedAt: ctx.nowIso, requireLive: true },
+    );
   }
 
   return result;
@@ -1531,28 +1533,23 @@ function processSnooze(
     ended = rearm.nextOccurrenceAt === null;
   }
 
-  db.prepare(
-    `UPDATE tasks
-     SET snoozed_until = NULL,
-         remind_at = ?,
-         next_occurrence_at = CASE WHEN ? THEN ? ELSE next_occurrence_at END,
-         next_occurrence_local = CASE WHEN ? THEN ? ELSE next_occurrence_local END,
-         occurrence_seq = CASE WHEN ? THEN ? ELSE occurrence_seq END,
-         series_ended_at = CASE WHEN ? THEN ? ELSE series_ended_at END,
-         rev = rev + 1, updated_at = ?
-     WHERE id = ? AND deleted_at IS NULL`,
-  ).run(
-    remindAt,
-    advance && !ended ? 1 : 0,
-    nextAt,
-    advance && !ended ? 1 : 0,
-    nextLocal,
-    advance && !ended ? 1 : 0,
-    nextSeq,
-    ended ? 1 : 0,
-    ctx.nowIso,
-    ctx.nowIso,
+  updateTaskRow(
+      db,
     task.id,
+    {
+      snoozed_until: null,
+      remind_at: remindAt,
+      next_occurrence_at:
+        advance && !ended ? nextAt : task.next_occurrence_at,
+      next_occurrence_local:
+        advance && !ended ? nextLocal : task.next_occurrence_local,
+      occurrence_seq:
+        advance && !ended
+          ? (nextSeq ?? task.occurrence_seq)
+          : task.occurrence_seq,
+      series_ended_at: ended ? ctx.nowIso : task.series_ended_at,
+    },
+    { updatedAt: ctx.nowIso, requireLive: true },
   );
 
   const occurrenceKey = `snooze:${until}`;
@@ -1623,10 +1620,12 @@ function processTask(
       // Backfill the real resolved instant so the next tick uses the fast
       // UTC path, then process as a due recurring boundary.
       try {
-        db.prepare(
-          `UPDATE tasks SET next_occurrence_at = ?, rev = rev + 1, updated_at = ?
-           WHERE id = ? AND deleted_at IS NULL`,
-        ).run(storedInstant, ctx.nowIso, task.id);
+        updateTaskRow(
+      db,
+          task.id,
+          { next_occurrence_at: storedInstant },
+          { updatedAt: ctx.nowIso, requireLive: true },
+        );
         const armed: TaskRow = {
           ...task,
           next_occurrence_at: storedInstant,

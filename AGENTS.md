@@ -22,10 +22,15 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 - `apps/web` — React 19 + Vite PWA. Today/Upcoming/Inbox/Calendar, lists,
   TaskDetail, proposal inbox, Settings → Hermes / MCP, offline IndexedDB outbox, service
   worker, SSE, and the delivery ledger. It talks only to same-origin `/api`.
-- `packages/shared` — time, recurrence, and reminder derivation (`rrule` +
-  Temporal DST handling). Single source of truth for scheduling math.
+- `packages/shared` — time, recurrence, reminder derivation, and the
+  deterministic capture parser. Single source of truth for scheduling math.
 - `packages/db` — Drizzle schema, ordered migrations, DB open/upgrade and
   pre-migration snapshots.
+- `packages/domain` — the shared task write path: task INSERT/UPDATE/DELETE,
+  access SQL, delivery cancellation, activity, completion rows, undo, and
+  snapshot restore. Depends only on `@morrow/db` + `@morrow/shared`; every
+  function takes an explicit DB handle. REST, CalDAV, capture, scheduler,
+  timezone rebase, and the agent store all write through it.
 - `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
   the 11 MCP tools. No chat runtime, model client, or provider catalog.
 - `integrations/hermes/` — pinned Hermes config example, `SOUL.md`, and the
@@ -44,7 +49,7 @@ Run from the repository root. Node 22 and pnpm 9.12.3 match CI.
 pnpm install
 pnpm typecheck      # all workspaces
 pnpm test           # Vitest unit/integration, no network or paid models
-pnpm build          # all workspaces (server, web PWA, shared, db, agent)
+pnpm build          # all workspaces (server, web PWA, shared, db, domain, agent)
 pnpm e2e            # Docker + Node API + Playwright; not part of CI
 ./e2e.sh
 docker compose config
@@ -63,8 +68,8 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 836 tests: server 546, web 142, shared 80, db 49, agent
-  19. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 850 tests: server 557, web 142, shared 80, db 49, agent
+  19, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
@@ -113,9 +118,15 @@ side effect of code changes. The local AI harness is documented in
 - Domain routes and validation: `apps/server/src/routes.ts`, `tasks.ts`,
   `lists.ts`, `tags.ts`, `subtasks.ts`, `attachments.ts`. Access checks belong
   in `access.ts` / `authz.ts`.
+- Task writes, completions, delivery cancellation, activity, and undo:
+  `packages/domain/src/taskWrites.ts`, `activity.ts`, `undo.ts`,
+  `deliveries.ts`, and `access.ts`. Do not add task INSERT/UPDATE/DELETE SQL
+  outside this package (backup restore is the only exception).
 - Schema and migrations: `packages/db/src/schema.ts` plus a new file in
   `packages/db/migrations/`.
-- Time/recurrence/reminder math: `packages/shared/src/`.
+- Time/recurrence/reminder math: `packages/shared/src/`. The deterministic
+  capture parser is `packages/shared/src/capture.ts`; the route lives in
+  `apps/server/src/captureParse.ts`.
 - Scheduler, delivery, backup, CalDAV, capture: the matching module in
   `apps/server/src/`; update `docs/API.md` and tests.
 - PWA pages and UI: `apps/web/src/pages/`, shared client code in

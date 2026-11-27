@@ -22,6 +22,8 @@ import {
   resolveWallTime,
 } from "@morrow/shared";
 import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
+import { deletePendingDeliveriesForTask } from "./deliveries.js";
+import { taskMutationService } from "./taskWrites.js";
 
 interface RebaseRow {
   id: string;
@@ -116,19 +118,16 @@ export function applyUserTimezone(
         continue;
       }
 
-      db.prepare(
-        `UPDATE tasks
-            SET next_occurrence_at = ?, remind_at = ?,
-                rev = rev + 1, updated_at = ?
-          WHERE id = ?`,
-      ).run(nextAt, remindAt, now, row.id);
-      const cleared = db
-        .prepare(
-          `DELETE FROM deliveries
-            WHERE task_id = ? AND status IN ('pending', 'retry')`,
-        )
-        .run(row.id);
-      clearedDeliveries += cleared.changes;
+      taskMutationService.updateRow(
+        row.id,
+        {
+          next_occurrence_at: nextAt,
+          remind_at: remindAt,
+        },
+        { updatedAt: now },
+      );
+      const cleared = deletePendingDeliveriesForTask(getDb(), row.id);
+      clearedDeliveries += cleared;
       changedTasks += 1;
 
       writeActivityTx({

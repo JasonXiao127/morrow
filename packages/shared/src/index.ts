@@ -21,6 +21,7 @@ import type { ClampPolicy, RecurrenceMode } from "./recurrence.js";
 export * from "./time.js";
 export * from "./recurrence.js";
 export * from "./reminders.js";
+export * from "./capture.js";
 
 // ---------------------------------------------------------------------------
 // IDs / timestamps (§3 conventions)

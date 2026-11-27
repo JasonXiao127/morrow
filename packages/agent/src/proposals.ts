@@ -566,7 +566,10 @@ export function undoProposal(
     }
     const rows = store
       .activityForBatch(originalBatchId)
-      .filter((row) => !String(row["action"] ?? "").startsWith("undo."))
+      .filter((row) => {
+        const action = String(row["action"] ?? "");
+        return !action.startsWith("undo.") && !action.endsWith(".undo");
+      })
       .reverse();
     if (rows.length === 0) {
       throw new AgentError("undo_unavailable", "No applied activity was found.", 409);
@@ -588,7 +591,7 @@ export function undoProposal(
               actor: "user",
               actorId,
               batchId: undoBatchId,
-              action: "undo.task.create",
+              action: "task.create.undo",
               entityType: "task",
               entityId: createdId,
               before: activitySnapshot(live, null),
@@ -627,7 +630,7 @@ export function undoProposal(
         actor: "user",
         actorId,
         batchId: undoBatchId,
-        action: `undo.${action || "task.update"}`,
+        action: `${action || "task.update"}.undo`,
         entityType: "task",
         entityId,
         before: activitySnapshot(currentRow, null),
@@ -656,7 +659,10 @@ export function undoActivityBatch(
   return store.transaction(() => {
     const rows = store
       .activityForBatch(batchId)
-      .filter((row) => !String(row["action"] ?? "").startsWith("undo."))
+      .filter((row) => {
+        const action = String(row["action"] ?? "");
+        return !action.startsWith("undo.") && !action.endsWith(".undo");
+      })
       .reverse();
     if (rows.length === 0) {
       throw new AgentError("undo_unavailable", "Nothing to undo for this batch.", 404);
@@ -678,7 +684,7 @@ export function undoActivityBatch(
               actor: "user",
               actorId,
               batchId: undoBatchId,
-              action: "undo.task.create",
+              action: "task.create.undo",
               entityType: "task",
               entityId: createdId,
               before: activitySnapshot(live, null),
@@ -716,7 +722,7 @@ export function undoActivityBatch(
           actor: "user",
           actorId,
           batchId: undoBatchId,
-          action: `undo.${action || "task.update"}`,
+          action: `${action || "task.update"}.undo`,
           entityType: "task",
           entityId,
           before: activitySnapshot(current, null),

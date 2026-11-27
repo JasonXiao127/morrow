@@ -49,6 +49,7 @@ import {
   writeActivityTx as writeActivityTxShared,
   type ConflictCurrent,
 } from "./httpSupport.js";
+import { taskMutationService } from "./taskWrites.js";
 
 interface ListRow {
   id: string;
@@ -547,9 +548,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           .prepare("SELECT id FROM tasks WHERE list_id = ?")
           .all(id) as Array<{ id: string }>
       ).map((task) => task.id);
-      getDb()
-        .prepare("UPDATE tasks SET list_id = NULL, rev = rev + 1, updated_at = ? WHERE list_id = ?")
-        .run(now, id);
+      taskMutationService.unlinkList(id, now);
       // Members lose access when the list is deleted; their queued reminders
       // must not be sent after the tasks fall back to the owner's Inbox.
       cancelPendingDeliveriesForTaskIds(getDb(), memberTaskIds, new Date(now));

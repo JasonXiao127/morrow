@@ -24,6 +24,7 @@
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
     "@morrow/db": "workspace:*",
+    "@morrow/domain": "workspace:*",
     "@morrow/shared": "workspace:*",
     "zod": "^4.2.0"
   },

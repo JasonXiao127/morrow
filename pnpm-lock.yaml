@@ -47,6 +47,9 @@ importers:
       '@morrow/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@morrow/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@morrow/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -75,6 +78,9 @@ importers:
       '@types/web-push':
         specifier: ^3.6.4
         version: 3.6.4
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)
       typescript:
         specifier: ^5.6.3
         version: 5.9.3
@@ -211,6 +217,9 @@ importers:
       '@morrow/db':
         specifier: workspace:*
         version: link:../db
+      '@morrow/domain':
+        specifier: workspace:*
+        version: link:../domain
       '@morrow/shared':
         specifier: workspace:*
         version: link:../shared
@@ -246,6 +255,25 @@ importers:
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.5)(jiti@2.7.0)(jsdom@31.0.0(@noble/hashes@2.4.0))(lightningcss@1.33.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1)
+
+  packages/domain:
+    dependencies:
+      '@morrow/db':
+        specifier: workspace:*
+        version: link:../db
+      '@morrow/shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      '@types/node':
+        specifier: ^22.20.5
+        version: 22.20.5
       typescript:
         specifier: ^5.9.3
         version: 5.9.3

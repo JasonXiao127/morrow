@@ -21,10 +21,10 @@ Status vocabulary:
 | JSON backup/restore, retention, pre-restore snapshots | Shipped | Age-encrypted export exists; encrypted restore drill is not proven on this snapshot. |
 | Multi-account, owner/member roles, shared lists | Shipped | Assistant, providers, global settings, and backups are owner-only. |
 | Tags, subtasks, attachments, priority, search, trash | Shipped | Attachments are outside JSON backups. |
-| Capture tokens, email webhook, PWA share target | Shipped | Deterministic parser with an optional model fallback. |
+| Capture tokens, email webhook, PWA share target | Shipped | Deterministic parser; AI-assisted capture is not shipped. |
 | CalDAV VTODO + read-only VEVENT feed, ICS import | Beta | Implementation is broad; physical-client interop is not yet proven (`docs/CALDAV-INTEROP.md`). |
 | Tailscale Serve / external proxy / loopback front doors | Beta | Compose overlays exist; not every front door has been exercised on real hardware. |
-| AI assistant, proposals, undo, plan-my-day | Beta | Optional and owner-only; workspace-global session/config; no autonomous delete. |
+| Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only; workspace-global token, no autonomous delete. |
 
 Manual gates still open: real-device push, an age-encrypted restore drill, and a
 physical CalDAV client round-trip. See the README "Release gate" section and
@@ -40,10 +40,9 @@ correctness come before new surface area.
 1. **Release-gate drills.** Run and record real-device push, an encrypted
    backup → wipe → restore drill, and CalDAV discovery/round-trip in a physical
    client. Turn the honest checklists into repeatable evidence.
-2. **Per-user AI sessions and isolation.** Replace the workspace-global
-   assistant configuration with per-owner/per-user sessions, retaining the
-   owner-only default until isolation is proven. Keep provider keys and quotas
-   separated.
+2. **Per-user MCP and proposals isolation.** Replace the workspace-global
+   owner token with per-user MCP tokens, `proposals.user_id`, scoped quotas, and
+   per-user activity, keeping the owner-only default until isolation is proven.
 3. **Cost and usage controls.** Beyond the current per-run/per-minute quotas,
    add visible token/cost accounting, per-user or per-workspace budgets, and
    clear warnings before a provider bill surprises an operator.
@@ -62,7 +61,7 @@ correctness come before new surface area.
 7. **Scheduling depth.** More recurrence editing affordances, smarter
    rescheduling suggestions, and calendar views beyond the current month grid.
 
-### P2 — Assistant latency and approval ergonomics
+### P2 — Hermes approval ergonomics
 
 - **Context snapshot without a 12th tool.** Inject a compact lists/today/next-7d
   snapshot into the first prompt instead of adding
@@ -75,12 +74,11 @@ correctness come before new surface area.
   single batch operation with a shared undo batch and task provenance
   (`owner`, `capture`, `caldav`, `email`). Do not relax the immediate-write
   invariant until that design has policy, undo, and injection tests.
-- **AI run metrics.** Record latency, tokens, tool calls, and taint state with
-  the existing text timestamps; use the data to decide whether a
-  `DirectProviderDriver` is worth a second runtime. Do not duplicate the
-  `proposals` table with `ai_proposals`.
-- **Per-turn MCP auth.** Only revisit if OpenCode exposes a per-turn MCP header
-  channel or a small proxy is added. The pinned remote-MCP config is static.
+- **MCP run metrics.** Record latency, tool calls, proposal outcomes, and taint
+  state with the existing text timestamps.
+- **Per-turn MCP auth.** Only revisit if a future Hermes transport exposes a
+  per-turn MCP header channel or a small proxy is added. The pinned remote-MCP
+  config is static.
 
 ### P3 — Clients and reach
 

@@ -8,6 +8,17 @@
  */
 import type { BetterDb } from "@morrow/db";
 import {
+  insertTaskRow,
+  updateTaskRow,
+  softDeleteTaskRow,
+  restoreTaskRowFields,
+  insertTaskCompletion,
+  softDeleteTaskCompletion,
+  deletePendingDeliveriesForTask,
+  cancelPendingDeliveriesForTask,
+  recordActivity,
+} from "@morrow/domain";
+import {
   assertValidRecurrence,
   deriveReminder,
   hasReminderIntent,
@@ -684,12 +695,7 @@ export class TaskStore {
       values["next_occurrence_local"] = first.nextLocal;
       values["occurrence_seq"] = first.seq;
     }
-    const columns = Object.keys(values);
-    this.db
-      .prepare(
-        `INSERT INTO tasks (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`,
-      )
-      .run(...columns.map((column) => values[column]));
+    insertTaskRow(this.db, values);
     const row = this.getTaskRow(id);
     if (!row) throw new AgentError("write_failed", "Task was not persisted.", 500);
     return toTaskView(row);
@@ -816,8 +822,7 @@ export class TaskStore {
         );
       }
     }
-    const sets: string[] = [];
-    const args: unknown[] = [];
+    const fields: Record<string, unknown> = {};
     for (const [key, column] of Object.entries(UPDATE_COLUMN_MAP) as Array<
       [keyof TaskUpdateInput, string]
     >) {
@@ -832,14 +837,16 @@ export class TaskStore {
         continue;
       }
       const value = patch[key];
-      sets.push(`${column} = ?`);
-      args.push(key === "allDay" ? bool(value as boolean) : value ?? null);
+      fields[column] =
+        key === "allDay" ? bool(value as boolean) : value ?? null;
     }
     // Always bump rev even when only reminder fields change.
     const now = nowIso();
-    sets.push("rev = rev + 1", "updated_at = ?", `updated_by = '${this.actor}'`);
-    args.push(now, id);
-    this.db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...args);
+    updateTaskRow(this.db, id, fields, {
+      bumpRev: true,
+      updatedAt: now,
+      updatedBy: this.actor,
+    });
 
     // Recompute armed reminders when the schedule changes. Explicit remindAt
     // (including null) wins; otherwise due instant + offset. Timezone changes
@@ -1014,11 +1021,17 @@ export class TaskStore {
             }
           }
         }
-        this.db
-          .prepare(
-            `UPDATE tasks SET remind_at = ?, next_occurrence_at = ?, next_occurrence_local = ?, occurrence_seq = ?, updated_at = ? WHERE id = ?`,
-          )
-          .run(finalRemind, finalNextAt, finalNextLocal, finalSeq, nowIso(), id);
+        updateTaskRow(
+          this.db,
+          id,
+          {
+            remind_at: finalRemind,
+            next_occurrence_at: finalNextAt,
+            next_occurrence_local: finalNextLocal,
+            occurrence_seq: finalSeq,
+          },
+          { bumpRev: false, updatedAt: nowIso() },
+        );
       }
     }
     if (scheduleTouched) this.cancelPendingDeliveries(id);
@@ -1154,11 +1167,16 @@ export class TaskStore {
     const row = this.getTaskRow(id);
     if (!row) return;
     if (!row["rrule"] || !row["dtstart_local"]) {
-      this.db
-        .prepare(
-          "UPDATE tasks SET next_occurrence_at = NULL, next_occurrence_local = NULL, occurrence_seq = 0 WHERE id = ?",
-        )
-        .run(id);
+      updateTaskRow(
+        this.db,
+        id,
+        {
+          next_occurrence_at: null,
+          next_occurrence_local: null,
+          occurrence_seq: 0,
+        },
+        { bumpRev: false },
+      );
       return;
     }
     const first = this.firstOccurrenceFromValues(row, this.timezoneFor(row));
@@ -1169,11 +1187,16 @@ export class TaskStore {
         400,
       );
     }
-    this.db
-      .prepare(
-        "UPDATE tasks SET next_occurrence_at = ?, next_occurrence_local = ?, occurrence_seq = ? WHERE id = ?",
-      )
-      .run(first.nextAt, first.nextLocal, first.seq, id);
+    updateTaskRow(
+      this.db,
+      id,
+      {
+        next_occurrence_at: first.nextAt,
+        next_occurrence_local: first.nextLocal,
+        occurrence_seq: first.seq,
+      },
+      { bumpRev: false },
+    );
   }
 
   private assertWritable(
@@ -1211,21 +1234,15 @@ export class TaskStore {
     status: "completed" | "skipped",
     now: string,
   ): Record<string, unknown> | null {
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO task_completions
-           (id, task_id, occurrence_key, status, completed_at, source, rev, created_at)
-         VALUES (?, ?, ?, ?, ?, 'user', 1, ?)`,
-      )
-      .run(newId(), taskId, occurrenceKey, status, now, now);
-    return (
-      (this.db
-        .prepare(
-          "SELECT * FROM task_completions WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL",
-        )
-        .get(taskId, occurrenceKey) as Record<string, unknown> | undefined) ??
-      null
-    );
+    const completion = insertTaskCompletion(this.db, {
+      taskId,
+      occurrenceKey,
+      status,
+      at: now,
+      source: "user",
+      now,
+    });
+    return completion as unknown as Record<string, unknown> | null;
   }
 
   /**
@@ -1235,42 +1252,7 @@ export class TaskStore {
    */
   private cancelLostAccessDeliveries(taskId: string): void {
     try {
-      this.db
-        .prepare(
-          `UPDATE deliveries
-              SET status = 'skipped', next_attempt_at = NULL,
-                  claim_token = NULL, lease_until = NULL,
-                  last_error = 'recipient no longer has task access',
-                  updated_at = ?, rev = rev + 1
-            WHERE task_id = ?
-              AND status IN ('pending', 'retry')
-              AND channel = 'webpush'
-              AND subscription_id <> ''
-              AND NOT EXISTS (
-                SELECT 1 FROM tasks t
-                  JOIN push_subscriptions s
-                    ON s.id = deliveries.subscription_id
-                 WHERE t.id = deliveries.task_id
-                   AND (
-                     s.user_id = t.user_id
-                     OR (t.list_id IS NOT NULL AND (
-                       EXISTS (
-                         SELECT 1 FROM lists lo
-                          WHERE lo.id = t.list_id AND lo.user_id = s.user_id
-                            AND lo.deleted_at IS NULL
-                       )
-                       OR EXISTS (
-                         SELECT 1 FROM list_members lm
-                           JOIN lists l ON l.id = lm.list_id
-                          WHERE lm.list_id = t.list_id
-                            AND lm.user_id = s.user_id
-                            AND l.deleted_at IS NULL
-                       )
-                     ))
-                   )
-              )`,
-        )
-        .run(nowIso(), taskId);
+      cancelPendingDeliveriesForTask(this.db, taskId);
     } catch {
       // Delivery lifecycle is best-effort from the agent boundary.
     }
@@ -1278,11 +1260,7 @@ export class TaskStore {
 
   private cancelPendingDeliveries(taskId: string): void {
     try {
-      this.db
-        .prepare(
-          "DELETE FROM deliveries WHERE task_id = ? AND status IN ('pending','retry')",
-        )
-        .run(taskId);
+      deletePendingDeliveriesForTask(this.db, taskId);
     } catch {
       // Delivery lifecycle is best-effort from the agent boundary.
     }
@@ -1321,22 +1299,30 @@ export class TaskStore {
     const input = this.recurrenceInput(row, userTz);
     if (!input) {
       if (reason === "complete") {
-        this.db
-          .prepare(
-            `UPDATE tasks SET status = 'done', completed_at = ?, remind_at = NULL,
-               next_occurrence_at = NULL, next_occurrence_local = NULL,
-               rev = rev + 1,
-               updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
-          )
-          .run(now, now, row.id);
+        updateTaskRow(
+          this.db,
+          row.id,
+          {
+            status: "done",
+            completed_at: now,
+            remind_at: null,
+            next_occurrence_at: null,
+            next_occurrence_local: null,
+          },
+          { bumpRev: true, updatedAt: now, updatedBy: this.actor },
+        );
       } else {
-        this.db
-          .prepare(
-            `UPDATE tasks SET status = 'cancelled', remind_at = NULL,
-               next_occurrence_at = NULL, next_occurrence_local = NULL,
-               rev = rev + 1, updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
-          )
-          .run(now, row.id);
+        updateTaskRow(
+          this.db,
+          row.id,
+          {
+            status: "cancelled",
+            remind_at: null,
+            next_occurrence_at: null,
+            next_occurrence_local: null,
+          },
+          { bumpRev: true, updatedAt: now, updatedBy: this.actor },
+        );
       }
       return;
     }
@@ -1371,31 +1357,34 @@ export class TaskStore {
         }),
       });
       if (!rearm.nextOccurrenceAt) {
-        this.db
-          .prepare(
-            `UPDATE tasks SET status = 'done', completed_at = ?, series_ended_at = ?,
-               next_occurrence_at = NULL, next_occurrence_local = NULL,
-               remind_at = NULL,
-               rev = rev + 1, updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
-          )
-          .run(now, now, now, row.id);
+        updateTaskRow(
+          this.db,
+          row.id,
+          {
+            status: "done",
+            completed_at: now,
+            series_ended_at: now,
+            next_occurrence_at: null,
+            next_occurrence_local: null,
+            remind_at: null,
+          },
+          { bumpRev: true, updatedAt: now, updatedBy: this.actor },
+        );
         return;
       }
-      this.db
-        .prepare(
-          `UPDATE tasks SET next_occurrence_at = ?, next_occurrence_local = ?,
-             remind_at = ?, occurrence_seq = ?, completed_at = ?, rev = rev + 1,
-             updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
-        )
-        .run(
-          rearm.nextOccurrenceAt,
-          rearm.nextOccurrenceLocal,
-          rearm.remindAt,
-          rearm.occurrenceSeq ?? Number(row["occurrence_seq"] ?? 0),
-          now,
-          now,
-          row.id,
-        );
+      updateTaskRow(
+        this.db,
+        row.id,
+        {
+          next_occurrence_at: rearm.nextOccurrenceAt,
+          next_occurrence_local: rearm.nextOccurrenceLocal,
+          remind_at: rearm.remindAt,
+          occurrence_seq:
+            rearm.occurrenceSeq ?? Number(row["occurrence_seq"] ?? 0),
+          completed_at: now,
+        },
+        { bumpRev: true, updatedAt: now, updatedBy: this.actor },
+      );
     } catch {
       // A stored rule that no longer parses must not strand completion; keep
       // the task open and let the user repair the recurrence.
@@ -1418,11 +1407,11 @@ export class TaskStore {
       );
     }
     const now = nowIso();
-    this.db
-      .prepare(
-        `UPDATE tasks SET deleted_at = ?, rev = rev + 1, updated_at = ?, updated_by = '${this.actor}' WHERE id = ?`,
-      )
-      .run(now, now, id);
+    softDeleteTaskRow(this.db, id, {
+      deletedAt: now,
+      updatedAt: now,
+      updatedBy: this.actor,
+    });
     this.cancelPendingDeliveries(id);
     const after = this.getTaskRow(id);
     if (!after) throw new AgentError("write_failed", "Task was not persisted.", 500);
@@ -1501,15 +1490,9 @@ export class TaskStore {
       }
       columns.push(column);
     }
-    const assignments = columns.map((column) => `"${column}" = ?`);
-    assignments.push("rev = rev + 1", "updated_at = ?");
-    this.db
-      .prepare(`UPDATE tasks SET ${assignments.join(", ")} WHERE id = ?`)
-      .run(
-        ...columns.map((column) => row[column] ?? null),
-        nowIso(),
-        id,
-      );
+    const restorable: Record<string, unknown> = {};
+    for (const column of columns) restorable[column] = row[column] ?? null;
+    restoreTaskRowFields(this.db, id, restorable, nowIso());
   }
 
   softDeleteCompletion(id: string, expectedTaskId?: string): void {
@@ -1540,41 +1523,22 @@ export class TaskStore {
         404,
       );
     }
-    this.db
-      .prepare(
-        `UPDATE task_completions
-            SET deleted_at = ?, rev = rev + 1
-          WHERE id = ?${expectedTaskId === undefined ? "" : " AND task_id = ?"}`,
-      )
-      .run(
-        nowIso(),
-        id,
-        ...(expectedTaskId === undefined ? [] : [expectedTaskId]),
-      );
+    softDeleteTaskCompletion(this.db, id, nowIso(), expectedTaskId);
   }
 
   insertActivity(entry: ActivityWrite & { actor: string; actorId: string }): number {
-    const result = this.db
-      .prepare(
-        `INSERT INTO activity
-           (batch_id, op_id, actor, actor_id, action, entity_type, entity_id,
-            before_json, after_json, summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        entry.batchId ?? null,
-        entry.opId ?? null,
-        entry.actor,
-        entry.actorId,
-        entry.action,
-        entry.entityType,
-        entry.entityId,
-        entry.before == null ? null : JSON.stringify(entry.before),
-        entry.after == null ? null : JSON.stringify(entry.after),
-        entry.summary,
-        nowIso(),
-      );
-    return Number(result.lastInsertRowid);
+    return recordActivity(this.db, {
+      batchId: entry.batchId ?? null,
+      opId: entry.opId ?? null,
+      actor: entry.actor,
+      actorId: entry.actorId,
+      action: entry.action,
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      before: entry.before,
+      after: entry.after,
+      summary: entry.summary,
+    });
   }
 
   activityForBatch(batchId: string): Array<Record<string, unknown>> {

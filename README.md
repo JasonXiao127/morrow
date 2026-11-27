@@ -123,7 +123,11 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   attachments, capture, TaskDetail with reminder offset/recurrence-end
   control, offline outbox, SSE, delivery ledger).
 - `packages/shared` — time/recurrence/reminder derivation (DST via Temporal
-  `compatible`, offset applied, timezone re-resolve).
+  `compatible`, offset applied, timezone re-resolve) and the deterministic
+  capture parser.
+- `packages/domain` — the shared write path: task row persistence, access,
+  delivery cancellation, activity, undo, and snapshot restore. Every writer
+  (REST, CalDAV, capture, scheduler, agent store) goes through it.
 - `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
   the 11 MCP tools.
 - `docs/` — `ARCHITECTURE.md`, `API.md`, `MCP.md`, `AGENT.md`, `RUNBOOK.md`,
@@ -136,7 +140,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (836 tests: server 546, web 142, shared 80, db 49, agent 19).
+- `pnpm test` — Vitest unit/integration (850 tests: server 557, web 142, shared 80, db 49, agent 19, domain 3).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
   Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
   AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).
