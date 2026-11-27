@@ -47,7 +47,7 @@ export interface TaskPersistInput {
   completion?: TaskCompletionInput | null;
   opId?: string | null;
   /** Extra statements that must commit/rollback with the task row. */
-  txWork?: () => void;
+  txWork?: (persistedAfter: TaskRow) => void;
 }
 
 export interface TaskPersistResult {
@@ -150,6 +150,9 @@ const TASK_UNDO_WRITABLE = new Set<string>([
 ]);
 
 const SAFE_COLUMN_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** SQLite computes these; they can appear in SELECT * snapshots but never be written. */
+const TASK_GENERATED_COLUMNS = new Set<string>(["sort_day_key", "sort_ts"]);
 
 /** Full row in undo snapshots, minus identity/ownership/clock columns. */
 const TASK_FULL_UNDO_PROTECTED = new Set<string>([
@@ -310,6 +313,7 @@ export function restoreTaskRowFields(
 ): void {
   const columns: string[] = [];
   for (const column of Object.keys(snapshot)) {
+    if (TASK_GENERATED_COLUMNS.has(column)) continue;
     if (!TASK_UNDO_WRITABLE.has(column) || !SAFE_COLUMN_RE.test(column)) {
       throw new Error(
         `Undo snapshot contains a non-undoable task column: ${column.slice(0, 64)}`,
@@ -342,6 +346,7 @@ export function restoreTaskRowSnapshot(
 ): Record<string, unknown> {
   const columns: string[] = [];
   for (const column of Object.keys(snapshot)) {
+    if (TASK_GENERATED_COLUMNS.has(column)) continue;
     if (TASK_FULL_UNDO_PROTECTED.has(column) || column === "deleted_at") {
       continue;
     }
@@ -517,6 +522,7 @@ export class TaskMutationService {
     const db = this.resolveDb();
     const now = nowIso();
     const taskId = input.after.id;
+    let persistedAfter: TaskRow = input.after;
     const tx = db.transaction(() => {
       if (input.mode === "create") {
         const values = Object.fromEntries(
@@ -556,24 +562,28 @@ export class TaskMutationService {
           now,
         });
       }
+      // Generated view columns are computed by SQLite; return the stored row
+      // so every API response and idempotency replay has the same shape.
+      persistedAfter =
+        (readTaskRow(db, taskId) as unknown as TaskRow | null) ?? input.after;
       const activityAfter =
         input.activityAfter ??
         (input.completion
           ? {
-              ...input.after,
+              ...persistedAfter,
               completion: getTaskCompletionRow(
                 db,
                 taskId,
                 input.completion.key,
               ),
             }
-          : input.after);
+          : persistedAfter);
       if ((input.deliveryPolicy ?? "none") === "all") {
         deletePendingDeliveriesForTask(db, taskId);
       } else if (input.deliveryPolicy === "lost-access") {
         cancelPendingDeliveriesForTask(db, taskId, new Date(now));
       }
-      input.txWork?.();
+      input.txWork?.(persistedAfter);
       writeActivityTx(db, {
         batchId: `task-write-${taskId}-${now}`,
         opId: input.opId ?? null,
@@ -590,12 +600,12 @@ export class TaskMutationService {
     tx();
     return {
       before: input.before,
-      after: input.after,
+      after: persistedAfter,
       event: {
         type: input.eventType,
         entityKind: "task",
         entityId: taskId,
-        rev: input.after.rev,
+        rev: persistedAfter.rev,
       },
     };
   }

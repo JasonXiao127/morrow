@@ -283,6 +283,33 @@ describe("backup format", () => {
     expect(verified.errors).toEqual([]);
   });
 
+  it("accepts every legacy schemaVersion (1, 2, and 3)", () => {
+    for (const schemaVersion of [1, 2, 3]) {
+      const data = sampleData();
+      delete data.listMembers;
+      delete data.tags;
+      delete data.taskTags;
+      delete data.subtasks;
+      delete data.taskRecurrenceExceptions;
+      delete (data.settings as Record<string, unknown>)["vapidPrivateKey"];
+      const payload: BackupPayload = {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        exportedAt: NOW,
+        appVersion: BACKUP_APP_VERSION,
+        schemaVersion,
+        data,
+      };
+      const bytes = serializeBackupDocument({
+        ...payload,
+        sha256: sha256Hex(serializeBackupPayload(payload)),
+      });
+      const verified = verifyBackupBytes(bytes);
+      expect(verified.ok, `schemaVersion ${schemaVersion}`).toBe(true);
+      expect(verified.errors).toEqual([]);
+    }
+  });
+
   it("caps activity in JSON backups to the newest rows", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-activity-"));
     const handle = openDatabase({ path: path.join(dir, "morrow.db") });

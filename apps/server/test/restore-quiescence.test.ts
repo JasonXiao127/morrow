@@ -1,7 +1,7 @@
 /**
- * Phase 1B-2: a live restore closes SSE streams and pauses the poller before
- * the SQLite handle is closed. No request may hit the closed handle, and a
- * client can reconnect cleanly afterwards.
+ * Phase 1B-2: a live restore closes SSE streams before the SQLite handle is
+ * closed. No request may hit the closed handle, and a client can reconnect
+ * cleanly afterwards.
  */
 import fs from "node:fs";
 import http from "node:http";

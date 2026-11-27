@@ -1,8 +1,9 @@
 # Phase 4 — cached CalDAV ETag (implemented item)
 
-Only the benchmark-gated CalDAV item is implemented in this slice. Task-view
-keyset pagination, FTS5, delta bootstrap, pure SSE fan-out, and `user_settings`
-remain open.
+The benchmark-gated CalDAV item is implemented in this slice. Task-view
+keyset pagination and pure SSE fan-out are implemented separately in
+`docs/PHASE-4-REPORT.md`; FTS5, delta bootstrap, and `user_settings` remain
+intentionally unbuilt.
 
 ## Change
 
@@ -38,8 +39,9 @@ Existing CalDAV ETag tests still pass, including:
 
 ## Not implemented
 
-- Derived `sort_day_key` / `sort_ts` + keyset task-view pagination (the 50k
-  `all` view was 162.84 ms p95 against a 150 ms target).
 - FTS5 and lightweight bootstrap were not breached and remain intentionally
   unbuilt.
-- Pure post-commit SSE fan-out depends on Phase 3 and is open.
+- `user_settings` remains an independent product decision, not a performance
+  gate.
+- Task-view keyset pagination and pure post-commit SSE fan-out are in
+  `docs/PHASE-4-REPORT.md`.

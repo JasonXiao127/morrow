@@ -8,6 +8,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { getDb } from "@morrow/db";
+import { recordActivity } from "@morrow/domain";
 import {
   initialSortKey,
   newId,
@@ -86,22 +87,16 @@ function activity(
   summary: string,
 ): void {
   try {
-    getDb()
-      .prepare(
-        `INSERT INTO activity
-           (actor, actor_id, action, entity_type, entity_id, before_json,
-            after_json, summary, created_at)
-         VALUES ('user', ?, ?, 'subtask', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        userId,
-        action,
-        entityId,
-        JSON.stringify(before ?? null),
-        JSON.stringify(after ?? null),
-        summary,
-        nowIso(),
-      );
+    recordActivity(getDb(), {
+      actor: "user",
+      actorId: userId,
+      action,
+      entityType: "subtask",
+      entityId,
+      before,
+      after,
+      summary,
+    });
   } catch {
     // Best-effort audit.
   }

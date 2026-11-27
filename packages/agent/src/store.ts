@@ -1478,6 +1478,8 @@ export class TaskStore {
     const columns: string[] = [];
     for (const column of Object.keys(row)) {
       if (TASK_PROTECTED_UNDO_COLUMNS.has(column)) continue;
+      // SQLite-generated view columns may appear in SELECT * snapshots.
+      if (column === "sort_day_key" || column === "sort_ts") continue;
       if (
         !TASK_UNDO_WRITABLE_COLUMNS.has(column) ||
         !SAFE_COLUMN_RE.test(column)

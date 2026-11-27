@@ -87,6 +87,23 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+type ActivitySeqPublisher = (seq: number) => void;
+
+let activityPublisher: ActivitySeqPublisher | null = null;
+
+/**
+ * Register the post-commit event hook. The domain package stays transport
+ * agnostic; the app server binds this to its SSE bus. The callback runs in a
+ * microtask, after the synchronous better-sqlite3 transaction has committed
+ * (or rolled back). The server re-reads the row by seq, so a rolled-back write
+ * publishes nothing.
+ */
+export function setActivityPublisher(
+  publisher: ActivitySeqPublisher | null,
+): void {
+  activityPublisher = publisher;
+}
+
 /**
  * Append an activity row. Returns the new `seq` cursor.
  * Timestamps use UTC ISO with fixed milliseconds (§3).
@@ -126,7 +143,18 @@ export function recordActivity(
       input.summary ?? null,
       createdAt,
     );
-  return Number(info.lastInsertRowid);
+  const seq = Number(info.lastInsertRowid);
+  if (activityPublisher) {
+    const publisher = activityPublisher;
+    queueMicrotask(() => {
+      try {
+        publisher(seq);
+      } catch {
+        // Event delivery is best-effort; the API write already committed.
+      }
+    });
+  }
+  return seq;
 }
 
 /** Compatibility helper for writers that already own their batch timestamp. */

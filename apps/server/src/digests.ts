@@ -7,6 +7,7 @@
  * sends after a restart. Both Web Push and ntfy are attempted when enabled.
  */
 import type { BetterDb } from "@morrow/db";
+import { recordActivity } from "@morrow/domain";
 import {
   addWallDays,
   isValidTimeZone,
@@ -379,20 +380,16 @@ function recordBriefActivity(
   channels: { webpush: number; ntfy: boolean },
 ): void {
   try {
-    db.prepare(
-      `INSERT INTO activity
-         (batch_id, actor, actor_id, action, entity_type, entity_id, after_json,
-          summary, created_at)
-       VALUES (?, 'scheduler', ?, ?, 'brief', ?, ?, ?, ?)`,
-    ).run(
-      newId(),
-      userId,
+    recordActivity(db, {
+      batchId: newId(),
+      actor: "scheduler",
+      actorId: userId,
       action,
-      newId(),
-      JSON.stringify({ channels, body: brief.body.slice(0, 1000) }),
-      `${brief.title} sent (${channels.webpush} push, ntfy ${channels.ntfy ? "yes" : "no"})`,
-      nowIso(),
-    );
+      entityType: "brief",
+      entityId: newId(),
+      after: { channels, body: brief.body.slice(0, 1000) },
+      summary: `${brief.title} sent (${channels.webpush} push, ntfy ${channels.ntfy ? "yes" : "no"})`,
+    });
   } catch {
     // Best-effort audit.
   }

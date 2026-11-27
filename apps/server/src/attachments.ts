@@ -14,6 +14,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
+import { recordActivity } from "@morrow/domain";
 import { newId, nowIso } from "@morrow/shared";
 import { canAccessTask } from "./access.js";
 import { requireAuth } from "./authz.js";
@@ -141,22 +142,16 @@ function audit(
   summary: string,
 ): void {
   try {
-    getDb()
-      .prepare(
-        `INSERT INTO activity
-           (actor, actor_id, action, entity_type, entity_id, before_json,
-            after_json, summary, created_at)
-         VALUES ('user', ?, ?, 'attachment', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        userId,
-        action,
-        id,
-        JSON.stringify(before ?? null),
-        JSON.stringify(after ?? null),
-        summary,
-        nowIso(),
-      );
+    recordActivity(getDb(), {
+      actor: "user",
+      actorId: userId,
+      action,
+      entityType: "attachment",
+      entityId: id,
+      before,
+      after,
+      summary,
+    });
   } catch {
     // Audit is best-effort.
   }

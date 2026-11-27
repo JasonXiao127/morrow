@@ -23,6 +23,7 @@ Status vocabulary:
 | Tags, subtasks, attachments, priority, search, trash | Shipped | Attachments are outside JSON backups. |
 | Capture tokens, email webhook, PWA share target | Shipped | Deterministic parser; AI-assisted capture is not shipped. |
 | CalDAV VTODO + read-only VEVENT feed, ICS import | Beta | Implementation is broad; physical-client interop is not yet proven (`docs/CALDAV-INTEROP.md`). |
+| Derived task views, keyset pagination, cached CalDAV ETag, post-commit SSE | Shipped | Benchmark evidence in `docs/PHASE-4-REPORT.md`; FTS5 and delta bootstrap were not breached. |
 | Tailscale Serve / external proxy / loopback front doors | Beta | Compose overlays exist; not every front door has been exercised on real hardware. |
 | Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only; workspace-global token, no autonomous delete. |
 

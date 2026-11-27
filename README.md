@@ -140,7 +140,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (850 tests: server 557, web 142, shared 80, db 49, agent 19, domain 3).
+- `pnpm test` — Vitest unit/integration (854 tests: server 559, web 142, shared 80, db 51, agent 19, domain 3).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
   Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
   AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).

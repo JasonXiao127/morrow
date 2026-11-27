@@ -1,0 +1,90 @@
+{
+  "schema": "morrow.bench-baseline.v1",
+  "generatedAt": "2026-11-27T01:40:23.666Z",
+  "startedAt": "2026-11-27T01:39:54.698Z",
+  "baselineCommit": "f8cb09024d08f7d7cbb7075afef565db59a64958",
+  "baselineShort": "f8cb090",
+  "environment": {
+    "node": "v24.22.0",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "totalMemoryMiB": 14991,
+    "appMemLimit": "compose.yaml app service: 1g",
+    "logLevel": "error",
+    "mcp": "disabled",
+    "nodeEnv": "test"
+  },
+  "methodology": {
+    "transport": "localhost HTTP, keep-alive fetch, accept-encoding: identity",
+    "latency": "nearest-rank p50/p95/p99 over sequential requests after warmup",
+    "samples": 8,
+    "warmup": 1,
+    "caps": {
+      "tasks50k": "20 samples",
+      "caldav1k": "15 samples",
+      "caldav5k": "10 samples"
+    },
+    "rss": "VmHWM from /proc/<server pid>/status (monotonic process high-water mark)",
+    "searchQuery": "needle (leading-wildcard LIKE scan over title/notes)",
+    "taskViewLimit": 50,
+    "backupPayload": "canonical Morrow backup document, one 1200-task array with large notes",
+    "note": "scheduler tick runs every 15s in the same process; each scenario uses a fresh temp DB and server"
+  },
+  "results": {
+    "caldav": {
+      "collections": [
+        {
+          "vtodos": 1000,
+          "name": "caldav/1000",
+          "samples": 8,
+          "p50": 10.606,
+          "p95": 13.081,
+          "p99": 13.081,
+          "min": 10.087,
+          "max": 13.081,
+          "mean": 10.993,
+          "unit": "ms",
+          "latencyMs": [
+            13.08,
+            11.33,
+            10.92,
+            11.5,
+            10.61,
+            10.27,
+            10.14,
+            10.09
+          ],
+          "bodyBytes": 353045
+        },
+        {
+          "vtodos": 5000,
+          "name": "caldav/5000",
+          "samples": 8,
+          "p50": 40.557,
+          "p95": 77.394,
+          "p99": 77.394,
+          "min": 37.222,
+          "max": 77.394,
+          "mean": 46.845,
+          "unit": "ms",
+          "latencyMs": [
+            77.39,
+            54.8,
+            42.95,
+            43.35,
+            40.26,
+            40.56,
+            37.22,
+            38.23
+          ],
+          "bodyBytes": 1765045
+        }
+      ],
+      "serverRss": {
+        "vmRssMiB": 3191.051,
+        "vmHwmMiB": 3215.871
+      }
+    }
+  }
+}

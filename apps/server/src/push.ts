@@ -27,6 +27,7 @@
 import crypto from "node:crypto";
 import https from "node:https";
 import { type BetterDb } from "@morrow/db";
+import { recordActivity } from "@morrow/domain";
 import {
   endOfWallDateExclusive,
   isValidTimeZone,
@@ -638,17 +639,15 @@ export function disableSubscription(
            updated_at = ?, rev = rev + 1
        WHERE id = ?`,
     ).run(toUtcIso(now), subscriptionId);
-    db.prepare(
-      `INSERT INTO activity
-         (actor, action, entity_type, entity_id, after_json, summary, created_at)
-       VALUES ('scheduler', 'push.subscription_disabled', 'push_subscription', ?,
-               ?, ?, ?)`,
-    ).run(
-      subscriptionId,
-      JSON.stringify({ reason: reason.slice(0, 300), enabled: false }),
-      `Push subscription disabled: ${reason.slice(0, 160)}`,
-      toUtcIso(now),
-    );
+    recordActivity(db, {
+      actor: "scheduler",
+      action: "push.subscription_disabled",
+      entityType: "push_subscription",
+      entityId: subscriptionId,
+      after: { reason: reason.slice(0, 300), enabled: false },
+      summary: `Push subscription disabled: ${reason.slice(0, 160)}`,
+      createdAt: toUtcIso(now),
+    });
   } catch {
     // Subscription deletion is best-effort; the delivery is already terminal.
   }

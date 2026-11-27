@@ -184,6 +184,37 @@ export const tasks = sqliteTable(
     missedCount: integer("missed_count").notNull().default(0),
     completedAt: text("completed_at"),
     sortKey: text("sort_key").notNull().default(""),
+    /**
+     * Phase 4 derived view columns. SQLite evaluates these on read from the
+     * scheduling columns, so every writer (REST, CalDAV, scheduler, agent,
+     * backup restore, seed scripts) is consistent without extra triggers.
+     *
+     * `sort_day_key` is the wall-date key for all-day and date-only tasks;
+     * null means the row is ordered by an instant instead. `sort_ts` is the
+     * ordering instant in epoch milliseconds, or a large sentinel when the
+     * task has no date at all (so NULL-like rows sort last).
+     */
+    sortDayKey: text("sort_day_key").generatedAlwaysAs(sql`CASE
+      WHEN all_day = 1 AND rrule IS NOT NULL AND next_occurrence_local IS NOT NULL
+        THEN substr(next_occurrence_local, 1, 10)
+      WHEN all_day = 1 AND due_date IS NOT NULL
+        THEN substr(due_date, 1, 10)
+      WHEN next_occurrence_at IS NULL AND due_at IS NULL AND due_date IS NOT NULL
+        THEN substr(due_date, 1, 10)
+      ELSE NULL
+    END`),
+    sortTs: integer("sort_ts").generatedAlwaysAs(sql`CASE
+      WHEN all_day = 1 AND rrule IS NOT NULL AND next_occurrence_local IS NOT NULL
+        AND unixepoch(substr(next_occurrence_local, 1, 10) || 'T00:00:00Z', 'subsec') IS NOT NULL
+        THEN CAST(unixepoch(substr(next_occurrence_local, 1, 10) || 'T00:00:00Z', 'subsec') * 1000 AS INTEGER)
+      WHEN next_occurrence_at IS NOT NULL AND unixepoch(next_occurrence_at, 'subsec') IS NOT NULL
+        THEN CAST(unixepoch(next_occurrence_at, 'subsec') * 1000 AS INTEGER)
+      WHEN due_at IS NOT NULL AND unixepoch(due_at, 'subsec') IS NOT NULL
+        THEN CAST(unixepoch(due_at, 'subsec') * 1000 AS INTEGER)
+      WHEN due_date IS NOT NULL AND unixepoch(substr(due_date, 1, 10) || 'T00:00:00Z', 'subsec') IS NOT NULL
+        THEN CAST(unixepoch(substr(due_date, 1, 10) || 'T00:00:00Z', 'subsec') * 1000 AS INTEGER)
+      ELSE 8000000000000000
+    END`),
     createdBy: text("created_by"),
     updatedBy: text("updated_by"),
     rev: integer("rev").notNull().default(1),
@@ -196,6 +227,9 @@ export const tasks = sqliteTable(
     index("tasks_next_occurrence_idx").on(t.nextOccurrenceAt),
     index("tasks_remind_at_idx").on(t.remindAt),
     index("tasks_list_sort_idx").on(t.listId, t.sortKey),
+    index("tasks_view_sort_idx")
+      .on(t.sortTs, sql`${t.title} COLLATE NOCASE`, t.id)
+      .where(sql`${t.deletedAt} is null`),
     index("tasks_due_at_idx").on(t.dueAt),
     index("tasks_updated_at_idx").on(t.updatedAt),
     // Scheduler due-scan coverage. The all-day/legacy-rrule fallbacks are

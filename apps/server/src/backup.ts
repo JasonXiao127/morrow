@@ -298,6 +298,16 @@ export const BACKUP_TABLE_ALLOWLIST = {
  * reason; the schema-parity test fails on a silent new column.
  */
 export const BACKUP_EXCLUDED_COLUMNS = {
+  tasks: [
+    {
+      column: "sort_day_key",
+      reason: "generated view key; SQLite recomputes it on restore",
+    },
+    {
+      column: "sort_ts",
+      reason: "generated ordering instant; SQLite recomputes it on restore",
+    },
+  ],
   conversations: [
     {
       column: "last_error_code",

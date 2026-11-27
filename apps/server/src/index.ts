@@ -21,6 +21,7 @@ import fastifyStatic from "@fastify/static";
 import swagger from "@fastify/swagger";
 import Fastify from "fastify";
 import { closeDb, getDb, initSchema, migrationStatus } from "@morrow/db";
+import { setActivityPublisher } from "@morrow/domain";
 import { problem } from "@morrow/shared";
 import {
   countUsers,
@@ -37,7 +38,11 @@ import {
 import { backupMemoryWarning, resolveBackupMaxBytes } from "./backup.js";
 import { sendProblem } from "./errors.js";
 import { buildLoggerOptions } from "./logging.js";
-import { publishLatestActivity } from "./sse.js";
+import {
+  connectedSseClients,
+  publishActivitySeq,
+  publishLatestActivity,
+} from "./sse.js";
 import {
   MAINTENANCE_RETRY_AFTER_SECONDS,
   enterWrite,
@@ -125,6 +130,14 @@ export async function buildApp() {
   );
   ensureOwnerRole();
   await initAuth();
+
+  // Post-commit SSE fan-out. The domain write path calls this in a microtask
+  // after the SQLite transaction settles; a rolled-back row is skipped because
+  // publishActivitySeq re-reads it by seq.
+  setActivityPublisher((seq) => {
+    if (connectedSseClients() === 0) return;
+    publishActivitySeq(seq);
+  });
 
   await app.register(cookie);
   await app.register(helmet, {

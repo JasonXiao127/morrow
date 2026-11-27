@@ -64,11 +64,17 @@ offline, and backup work without the sidecar.
   `remind_at = occurrence + offset`. Edits recompute and cancel stale pending
   deliveries; timezone changes re-resolve; the scheduler also has due-date
   fallbacks for legacy rows.
+- **Task view ordering:** generated `tasks.sort_day_key` / `sort_ts` columns
+  (migration 0023) keep Today/Upcoming/Inbox filters and keyset pagination
+  consistent for every writer. `GET /api/tasks` accepts legacy numeric offset
+  cursors and returns opaque keyset tokens.
 - **Task write path:** `packages/domain` owns task row persistence, access
   SQL, delivery cancellation, activity/completion rows, and undo. REST,
   CalDAV, capture, scheduler, timezone rebase, and the agent store all call it
   with an explicit database handle. A source guard test rejects a task
   INSERT/UPDATE/DELETE anywhere else except the allowlisted backup restore.
+- **SSE:** every activity insert publishes its exact row after commit; there
+  is no 1s catch-up poll. `Last-Event-ID` replay and the heartbeat remain.
 
 ## Data flow
 

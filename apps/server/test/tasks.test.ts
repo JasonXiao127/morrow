@@ -910,6 +910,13 @@ describe("views + pagination", () => {
     expect(secondBody.next).toBeNull();
     expect(secondBody.nextCursor).toBeNull();
     expect(secondBody.hasMore).toBe(false);
+
+    const invalid = await api(
+      "GET",
+      `/api/tasks?view=all&listId=${listId}&limit=2&cursor=not-a-cursor`,
+    );
+    expect(invalid.statusCode).toBe(400);
+    expect((invalid.json() as { code?: string }).code).toBe("invalid_cursor");
   });
 
   it("filters, orders, and pages 500 tasks in SQL (one query per page)", async () => {
@@ -986,7 +993,8 @@ describe("views + pagination", () => {
         next?: string | null;
       };
       expect(firstBody.items?.map((t) => t.id)).toEqual(expected.slice(0, 20));
-      expect(firstBody.next).toBe("20");
+      expect(typeof firstBody.next).toBe("string");
+      expect(firstBody.next).not.toBe("20");
 
       const second = await api(
         "GET",
@@ -1002,19 +1010,32 @@ describe("views + pagination", () => {
       expect(secondBody.items?.map((t) => t.id)).toEqual(
         expected.slice(20, 40),
       );
-      expect(secondBody.next).toBe("40");
+      expect(typeof secondBody.next).toBe("string");
+      expect(secondBody.next).not.toBe("40");
       expect(secondBody.hasMore).toBe(true);
       expect(secondBody.items?.some((t) => t.id === expected[0])).toBe(false);
+
+      // Legacy numeric cursors remain offsets over the same stable order.
+      const legacy = await api(
+        "GET",
+        `/api/tasks?view=upcoming&listId=${listId}&limit=20&cursor=20`,
+      );
+      expect(legacy.statusCode).toBe(200);
+      const legacyBody = legacy.json() as { items?: Array<{ id: string }> };
+      expect(legacyBody.items?.map((t) => t.id)).toEqual(
+        expected.slice(20, 40),
+      );
     } finally {
       mutable.prepare = originalPrepare;
     }
     // One tasks SELECT per page request: no per-row queries and no full-table
     // materialisation followed by JS sorting.
-    expect(taskListQueries).toBe(2);
+    expect(taskListQueries).toBe(3);
     expect(taskListSql).toContain("list_id = ?");
     expect(taskListSql).toContain("LIMIT ? OFFSET ?");
-    expect(taskListSql).toContain("morrow_task_day_key");
-    expect(taskListSql).toContain("morrow_task_sort_ms");
+    expect(taskListSql).toContain("ORDER BY t.sort_ts");
+    expect(taskListSql).toContain("t.sort_day_key");
+    expect(taskListSql).not.toContain("morrow_task_day_key");
   });
 });
 

@@ -11,10 +11,10 @@
  * - Heartbeat comment every 20s (inside the plan's 15–25s window).
  * - `Last-Event-ID` (or `?lastEventId=`) replays `activity` rows in seq order;
  *   without it we start at the current MAX(seq) and send only a hello cursor.
- * - A 1s DB catch-up poll runs alongside the in-process publish bus. The bus
- *   gives immediate delivery for scheduler writes; the poll guarantees that
- *   activity written by other code (including future M1 routes) reaches
- *   clients even when it does not know about the bus. `lastSeq` dedupes both.
+ * - Every activity insert publishes its exact row after commit. The domain
+ *   write path schedules a microtask; the server re-reads the row by seq and
+ *   fans it out, so a rolled-back transaction publishes nothing. There is no
+ *   periodic DB catch-up poll. `lastSeq` deduplicates replay and live frames.
  * - Writes go through `reply.raw.write()` so Node frames chunked encoding
  *   itself. Never write to the socket directly.
  */
@@ -26,7 +26,6 @@ import { sendProblem } from "./errors.js";
 import { TASK_ACCESS_SQL } from "./access.js";
 
 const HEARTBEAT_MS = 20_000;
-const POLL_MS = 1_000;
 const REPLAY_BATCH = 200;
 const REPLAY_MAX = 5_000;
 
@@ -210,8 +209,8 @@ export function activityEnvelope(row: ActivityEventRow): SseEnvelope {
 
 /**
  * Publish rows committed by the scheduler (or any other in-process writer).
- * Rows are silently ignored for clients that already received them from the
- * catch-up poll, which keeps the at-least-once bus harmless.
+ * Rows are silently ignored for clients that already received them from
+ * replay or an earlier publish, which keeps the at-least-once bus harmless.
  */
 export function publishActivity(rows: ActivityEventRow[]): void {
   if (rows.length === 0) return;
@@ -250,7 +249,27 @@ export function publishLatestActivity(
       .get(entityType, entityId) as ActivityEventRow | undefined;
     if (row) publishActivity([row]);
   } catch {
-    // Best effort: the shared poller still catches the row.
+    // Best effort: explicit callers tolerate a closed or swapping handle.
+  }
+}
+
+/**
+ * Publish one exact activity row by seq. Used by the domain post-commit hook;
+ * if the surrounding transaction rolled back, the seq does not exist and this
+ * is a no-op.
+ */
+export function publishActivitySeq(seq: number): void {
+  try {
+    const row = getDb()
+      .prepare(
+        `SELECT seq, batch_id, actor, actor_id, action, entity_type, entity_id,
+                before_json, after_json, summary, created_at
+           FROM activity WHERE seq = ?`,
+      )
+      .get(seq) as ActivityEventRow | undefined;
+    if (row) publishActivity([row]);
+  } catch {
+    // Best effort: a restore may be swapping the handle.
   }
 }
 
@@ -280,15 +299,11 @@ export function invalidateSseClients(): number {
 }
 
 /**
- * Stop the shared poller and close every stream before a live restore closes
- * the SQLite handle. Clients reconnect without a stale cursor afterwards; the
- * maintenance gate keeps new streams out until the database is live again.
+ * Close every stream before a live restore closes the SQLite handle. Clients
+ * reconnect without a stale cursor afterwards; the maintenance gate keeps new
+ * streams out until the database is live again.
  */
 export function pauseSseAndCloseClients(): number {
-  if (poller) {
-    clearInterval(poller);
-    poller = null;
-  }
   return invalidateSseClients();
 }
 
@@ -405,53 +420,6 @@ function maxActivitySeq(): number {
   }
 }
 
-/**
- * One poller for every open stream.
- *
- * Each connection used to run its own 1s query, so N tabs meant N queries per
- * second against SQLite. The shared tick asks once from the lowest client
- * cursor and fans the rows out, keeping per-client visibility filtering.
- */
-let poller: ReturnType<typeof setInterval> | null = null;
-
-function pollOnce(): void {
-  if (clients.size === 0) return;
-  let cursor = Number.POSITIVE_INFINITY;
-  for (const client of clients) {
-    if (client.lastSeq < cursor) cursor = client.lastSeq;
-  }
-  if (!Number.isFinite(cursor)) return;
-  let rows: ActivityEventRow[];
-  try {
-    rows = loadActivityRows(cursor, REPLAY_BATCH);
-  } catch {
-    return;
-  }
-  if (rows.length === 0) return;
-  for (const client of clients) {
-    for (const row of rows) {
-      if (row.seq <= client.lastSeq) continue;
-      if (client.userId && !activityVisibleTo(row, client.userId)) {
-        client.lastSeq = row.seq;
-        continue;
-      }
-      client.send(row);
-    }
-  }
-}
-
-function ensurePoller(): void {
-  if (poller) return;
-  poller = setInterval(pollOnce, POLL_MS);
-  poller.unref?.();
-}
-
-function stopPollerIfIdle(): void {
-  if (!poller || clients.size > 0) return;
-  clearInterval(poller);
-  poller = null;
-}
-
 export async function sseHandler(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -522,8 +490,8 @@ export async function sseHandler(
       if (closed) return;
       try {
         writeRaw(res, formatActivity(row));
-        // Keep the poll cursor in sync with the publish bus; otherwise the
-        // 1s catch-up poll would emit the same row a second time.
+        // Keep the replay cursor in sync with the publish bus so a
+        // reconnecting client does not receive the row twice.
         lastSeq = Math.max(lastSeq, row.seq);
       } catch {
         close();
@@ -537,7 +505,6 @@ export async function sseHandler(
     closed = true;
     if (heartbeat) clearInterval(heartbeat);
     clients.delete(client);
-    stopPollerIfIdle();
     releaseSseSlot(slotUser);
     try {
       res.end();
@@ -587,7 +554,7 @@ export async function sseHandler(
         rows = loadActivityRows(lastSeq);
       }
     } catch {
-      // Replay is best-effort; the poll catches up below.
+      // Replay is best-effort; live writes publish after commit.
     }
   }
 
@@ -603,8 +570,4 @@ export async function sseHandler(
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
 
-  // Immediate bus publish covers the common path; the shared poll closes the
-  // gap for activity written without the bus and after a transient publish
-  // failure.
-  ensurePoller();
 }

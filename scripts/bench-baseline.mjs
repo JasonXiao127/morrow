@@ -9,7 +9,7 @@
  *   node scripts/bench-baseline.mjs
  *   node scripts/bench-baseline.mjs --out docs/bench-baseline.json
  *   node scripts/bench-baseline.mjs --quick            # 1k/5k, fewer samples
- *   node scripts/bench-baseline.mjs --only tasks,search
+ *   node scripts/bench-baseline.mjs --only tasks,search,sse
  *   node scripts/bench-baseline.mjs --keep             # keep temp dirs for inspection
  *
  * Requirements:
@@ -22,6 +22,7 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import zlib from "node:zlib";
 import net from "node:net";
 import os from "node:os";
@@ -49,6 +50,8 @@ const DEFAULTS = {
   tasks: [5000, 50000],
   caldav: [1000, 5000],
   backupSizes: [25 * MIB, 128 * MIB],
+  sseClients: 100,
+  sseSamples: 20,
 };
 
 let requestTimeoutMs = 300_000;
@@ -63,6 +66,8 @@ function parseArgs(argv) {
     taskSizes: null,
     caldavSizes: null,
     backupSizes: null,
+    sseClients: null,
+    sseSamples: null,
     requestTimeoutMs: 300_000,
   };
   const numberList = (raw) =>
@@ -80,10 +85,12 @@ function parseArgs(argv) {
     else if (arg === "--tasks-sizes") opts.taskSizes = numberList(argv[++i]);
     else if (arg === "--caldav-sizes") opts.caldavSizes = numberList(argv[++i]);
     else if (arg === "--backup-sizes") opts.backupSizes = numberList(argv[++i]);
+    else if (arg === "--sse-clients") opts.sseClients = Number.parseInt(argv[++i], 10);
+    else if (arg === "--sse-samples") opts.sseSamples = Number.parseInt(argv[++i], 10);
     else if (arg === "--request-timeout-ms") opts.requestTimeoutMs = Number.parseInt(argv[++i], 10);
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        "node scripts/bench-baseline.mjs [--out FILE] [--quick] [--only tasks,caldav,backup,login] [--samples N] [--tasks-sizes 5000,50000] [--caldav-sizes 1000,5000] [--backup-sizes 25,128] [--keep]",
+        "node scripts/bench-baseline.mjs [--out FILE] [--quick] [--only tasks,caldav,backup,login,sse] [--samples N] [--tasks-sizes 5000,50000] [--caldav-sizes 1000,5000] [--backup-sizes 25,128] [--sse-clients 100] [--sse-samples 20] [--keep]",
       );
       process.exit(0);
     } else {
@@ -243,10 +250,11 @@ class CookieJar {
 }
 
 class Server {
-  constructor({ dir, backupMaxMb = null, nodeEnv = "test" }) {
+  constructor({ dir, backupMaxMb = null, nodeEnv = "test", extraEnv = {} }) {
     this.dir = dir;
     this.backupMaxMb = backupMaxMb;
     this.nodeEnv = nodeEnv;
+    this.extraEnv = extraEnv;
     this.proc = null;
     this.port = null;
     this.url = null;
@@ -273,6 +281,7 @@ class Server {
       LOG_LEVEL: "error",
       TZ: "UTC",
       ...(this.backupMaxMb ? { BACKUP_MAX_MB: String(this.backupMaxMb) } : {}),
+      ...this.extraEnv,
     };
     fs.mkdirSync(env.SECRETS_DIR, { recursive: true, mode: 0o700 });
     fs.mkdirSync(env.BACKUP_DIR, { recursive: true, mode: 0o700 });
@@ -877,6 +886,107 @@ async function runLoginScenario({ keep }) {
   return { owner16, hash16 };
 }
 
+function openSseStream(url, cookie) {
+  let buffer = "";
+  const waiters = new Set();
+  const request = http.get(
+    `${url}/api/events`,
+    { headers: { cookie, accept: "text/event-stream" } },
+    (response) => {
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => {
+        buffer += chunk;
+        for (const waiter of [...waiters]) {
+          if (buffer.includes(waiter.needle)) {
+            waiters.delete(waiter);
+            waiter.resolve(performance.now());
+          }
+        }
+      });
+    },
+  );
+  request.on("error", () => {
+    // close() from the scenario is expected
+  });
+  return {
+    waitFor(needle, timeoutMs = 15_000) {
+      if (buffer.includes(needle)) return Promise.resolve(performance.now());
+      return new Promise((resolve, reject) => {
+        const waiter = { needle, resolve };
+        waiters.add(waiter);
+        const timer = setTimeout(() => {
+          waiters.delete(waiter);
+          reject(new Error(`SSE stream did not receive ${needle}`));
+        }, timeoutMs);
+        timer.unref?.();
+        const wrapped = (at) => {
+          clearTimeout(timer);
+          resolve(at);
+        };
+        waiter.resolve = wrapped;
+      });
+    },
+    close() {
+      request.destroy();
+    },
+  };
+}
+
+async function runSseScenario({ clients, samples, keep }) {
+  const dir = makeTempDir("sse");
+  const server = new Server({
+    dir,
+    extraEnv: {
+      SSE_MAX_CONNECTIONS: String(clients + 20),
+      SSE_MAX_CONNECTIONS_PER_USER: String(clients + 20),
+    },
+  });
+  const streams = [];
+  try {
+    await server.start();
+    await server.setup();
+    log(`opening ${clients} SSE streams`);
+    for (let i = 0; i < clients; i += 1) {
+      streams.push(openSseStream(server.url, server.jar.header()));
+    }
+    await Promise.all(streams.map((stream) => stream.waitFor("event: hello")));
+
+    const latencies = [];
+    const perSampleMax = [];
+    for (let sample = 0; sample < samples; sample += 1) {
+      const title = `sse-${process.pid}-${sample}-${Date.now()}`;
+      const waiters = streams.map((stream) => stream.waitFor(title));
+      const started = performance.now();
+      const response = await server.request("POST", "/api/tasks", {
+        json: { title },
+      });
+      if (response.status !== 201) {
+        throw new Error(`SSE write failed: ${response.status} ${response.text}`);
+      }
+      const received = await Promise.all(waiters);
+      const sampleLatencies = received.map((at) => at - started);
+      latencies.push(...sampleLatencies);
+      perSampleMax.push(Math.max(...sampleLatencies));
+      log(
+        `sse ${sample + 1}/${samples}: max=${round(Math.max(...sampleLatencies))}ms`,
+      );
+    }
+    const summary = latencySummary(latencies);
+    return {
+      clients,
+      samples,
+      events: latencies.length,
+      latency: summary,
+      perSampleMax: latencySummary(perSampleMax),
+      serverRss: server.rss(),
+    };
+  } finally {
+    for (const stream of streams) stream.close();
+    await server.stop();
+    if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function buildReport({ startedAt, results, opts }) {
   return {
     schema: "morrow.bench-baseline.v1",
@@ -984,6 +1094,15 @@ async function main() {
       keep: opts.keep,
       samples: opts.samples,
       warmup: opts.warmup,
+    });
+  }
+
+  if (wants("sse")) {
+    log("--- sse fan-out scenario ---");
+    results.sse = await runSseScenario({
+      clients: opts.sseClients ?? DEFAULTS.sseClients,
+      samples: opts.sseSamples ?? DEFAULTS.sseSamples,
+      keep: opts.keep,
     });
   }
 

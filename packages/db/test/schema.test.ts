@@ -147,7 +147,7 @@ describe("SQLite client pragmas and schema", () => {
     for (const model of models) {
       const config = getTableConfig(model);
       const actual = (
-        handle.sqlite.pragma(`table_info("${config.name}")`) as Array<{
+        handle.sqlite.pragma(`table_xinfo("${config.name}")`) as Array<{
           name: string;
         }>
       )
@@ -175,6 +175,64 @@ describe("SQLite client pragmas and schema", () => {
         "tasks_collection_caldav_href_unique",
       ]),
     );
+  });
+
+  it("derives task view sort columns for timed, all-day, and undated tasks", () => {
+    insertCoreRows();
+    const now = new Date().toISOString();
+    handle.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, due_at, all_day, created_at, updated_at)
+         VALUES (?, ?, 'Timed', '2026-11-02T09:30:00.000Z', 0, ?, ?)`,
+      )
+      .run("01900000-0000-7000-8000-0000000000b1", USER_ID, now, now);
+    handle.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, due_date, all_day, created_at, updated_at)
+         VALUES (?, ?, 'All day', '2026-11-03', 1, ?, ?)`,
+      )
+      .run("01900000-0000-7000-8000-0000000000b2", USER_ID, now, now);
+    handle.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, created_at, updated_at)
+         VALUES (?, ?, 'Undated', ?, ?)`,
+      )
+      .run("01900000-0000-7000-8000-0000000000b3", USER_ID, now, now);
+
+    const rows = handle.sqlite
+      .prepare(
+        `SELECT id, sort_day_key, sort_ts FROM tasks
+          WHERE id IN (?, ?, ?) ORDER BY id`,
+      )
+      .all(
+        "01900000-0000-7000-8000-0000000000b1",
+        "01900000-0000-7000-8000-0000000000b2",
+        "01900000-0000-7000-8000-0000000000b3",
+      ) as Array<{
+      id: string;
+      sort_day_key: string | null;
+      sort_ts: number;
+    }>;
+    expect(rows[0]).toMatchObject({
+      sort_day_key: null,
+      sort_ts: Date.parse("2026-11-02T09:30:00.000Z"),
+    });
+    expect(rows[1]).toMatchObject({
+      sort_day_key: "2026-11-03",
+      sort_ts: Date.parse("2026-11-03T00:00:00.000Z"),
+    });
+    expect(rows[2]).toMatchObject({
+      sort_day_key: null,
+      sort_ts: 8_000_000_000_000_000,
+    });
+
+    const indexes = (
+      handle.sqlite.pragma(`index_list("tasks")`) as Array<{ name: string }>
+    ).map((index) => index.name);
+    expect(indexes).toContain("tasks_view_sort_idx");
   });
 
   it("installs the v0.3 recurrence exception and move-journal objects", () => {
