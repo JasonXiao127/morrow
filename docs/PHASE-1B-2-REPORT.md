@@ -80,7 +80,8 @@ docker compose config (default, tailscale, external, loopback, dev, hermes) exit
 ## Not in this slice
 
 - Phase 3 domain consolidation.
-- Phase 4 keyset pagination and cached CalDAV ETag (the two benchmark-gated
-  items), FTS5, delta bootstrap, and `user_settings`.
+- Phase 4 task-view keyset pagination (the CalDAV ETag cache is implemented;
+  see `docs/PHASE-4-CALDAV-CACHE.md`), FTS5, delta bootstrap, and
+  `user_settings`.
 - Phase 5B chaos run and Phase 5C exploratory runner are added but the live
   multi-hour run has not been executed.
