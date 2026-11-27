@@ -1,0 +1,62 @@
+{
+  "schema": "morrow.bench-baseline.v1",
+  "generatedAt": "2026-11-27T00:04:06.922Z",
+  "startedAt": "2026-11-27T00:04:00.623Z",
+  "baselineCommit": "383b51716294eef8f3b88b65e9ae38b2772731bb",
+  "baselineShort": "383b517",
+  "environment": {
+    "node": "v24.22.0",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "totalMemoryMiB": 14991,
+    "appMemLimit": "compose.yaml app service: 1g",
+    "logLevel": "error",
+    "mcp": "disabled",
+    "nodeEnv": "test"
+  },
+  "methodology": {
+    "transport": "localhost HTTP, keep-alive fetch, accept-encoding: identity",
+    "latency": "nearest-rank p50/p95/p99 over sequential requests after warmup",
+    "samples": 3,
+    "warmup": 3,
+    "caps": {
+      "tasks50k": "20 samples",
+      "caldav1k": "15 samples",
+      "caldav5k": "10 samples"
+    },
+    "rss": "VmHWM from /proc/<server pid>/status (monotonic process high-water mark)",
+    "searchQuery": "needle (leading-wildcard LIKE scan over title/notes)",
+    "taskViewLimit": 50,
+    "backupPayload": "canonical Morrow backup document, one 1200-task array with large notes",
+    "note": "scheduler tick runs every 15s in the same process; each scenario uses a fresh temp DB and server"
+  },
+  "results": {
+    "caldav": {
+      "collections": [
+        {
+          "vtodos": 1000,
+          "name": "caldav/1000",
+          "samples": 3,
+          "p50": 11.621,
+          "p95": 11.985,
+          "p99": 11.985,
+          "min": 10.717,
+          "max": 11.985,
+          "mean": 11.441,
+          "unit": "ms",
+          "latencyMs": [
+            11.98,
+            11.62,
+            10.72
+          ],
+          "bodyBytes": 353045
+        }
+      ],
+      "serverRss": {
+        "vmRssMiB": 764.051,
+        "vmHwmMiB": 764.051
+      }
+    }
+  }
+}
