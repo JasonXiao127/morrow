@@ -2,8 +2,9 @@
 
 - **Plan:** `docs/EXECUTION-PLAN.md` v5.1
 - **Base:** `2887b48` (Phase 0 report)
-- **Status:** Phase 1A complete; Phase 5A harness complete. Phase 1B and the
-  rest of Phase 5 are not started.
+- **Status:** Phase 1A complete; Phase 5A harness complete. Phase 1B and
+  Phase 5B/5C were not started at the time of this report; both are now
+  recorded in `docs/PHASE-5-REPORT.md`.
 - **Verification:** 877 tests green; all five Compose overlays valid; full
   `./e2e.sh` pass (28 API + 8 browser tests).
 

@@ -3,12 +3,14 @@
  * Phase 5C exploratory runner (thin Playwright ARIA harness).
  *
  *   QA_BASE=http://127.0.0.1:4591 E2E_PASSWORD=... \
- *     node scripts/qa-explore.mjs [persona]
+ *     node scripts/qa-explore.mjs "Flaky Commuter"
  *
- * This is a bug-finder, never a release oracle. It uses only six constrained
- * actions (click, fill, select, press, goto, finish), a 30–40 step budget, and
- * saves a trace, ARIA snapshot, screenshot, console/network log, and action
- * JSON under /tmp/morrow-qa/<run-id>/ when a step fails.
+ * This is a bug-finder, never a release oracle. The action space is deliberately
+ * six operations (click, fill, select, press, goto, finish); each persona only
+ * changes the weighting and the values it enters. A 30–40 step budget applies.
+ * On any console error, page error, 5xx, or unexpected 4xx it saves a trace,
+ * ARIA snapshot, screenshot, console/network log, and action JSON under
+ * /tmp/morrow-qa/<run-id>/.
  *
  * A cheap model can be plugged in later by replacing chooseAction(); CI and
  * `pnpm test` never call a paid model.
@@ -20,7 +22,7 @@ import { createRequire } from "node:module";
 const requireFromWeb = createRequire(
   path.join(process.cwd(), "apps", "web", "package.json"),
 );
-const { chromium } = requireFromWeb("playwright");
+const { chromium } = requireFromWeb("@playwright/test");
 
 const base = (process.env["QA_BASE"] ?? "http://127.0.0.1:4591").replace(/\/+$/, "");
 const password = process.env["E2E_PASSWORD"] ?? "e2e-password-12345";
@@ -32,44 +34,170 @@ const personas = [
   "Keyboard-Only User",
 ];
 const persona = process.argv[2] ?? personas[0];
+if (!personas.includes(persona)) {
+  console.error(`unknown persona: ${persona}`);
+  process.exit(2);
+}
+const steps = Math.min(40, Math.max(30, Number(process.env["QA_STEPS"] ?? 40)));
 const runId = new Date().toISOString().replace(/[:.]/g, "-");
 const outDir = path.join("/tmp/morrow-qa", runId);
-const routes = ["/today", "/upcoming", "/inbox", "/lists", "/proposals", "/settings"];
+const routes = [
+  "/today",
+  "/upcoming",
+  "/inbox",
+  "/lists",
+  "/proposals",
+  "/settings",
+  "/trash",
+  "/calendar",
+];
+const nosyRoutes = ["/settings", "/proposals", "/trash", "/install", "/assistant"];
+const allowedStatuses = new Set([401, 403, 404, 409, 410, 412, 413, 428]);
+
+function pick(values) {
+  return values[Math.floor(Math.random() * values.length)];
+}
 
 function chooseAction(step) {
-  if (step > 28) return { action: "finish" };
+  if (step >= steps - 2) return { action: "finish" };
   const roll = Math.random();
-  if (roll < 0.32) return { action: "click" };
-  if (roll < 0.5) return { action: "fill" };
-  if (roll < 0.58) return { action: "select" };
-  if (roll < 0.72) return { action: "press", key: "Enter" };
-  return { action: "goto", route: routes[Math.floor(Math.random() * routes.length)] };
+  if (persona === "Impatient Double-Clicker") {
+    if (roll < 0.55) return { action: "click", double: true };
+    if (roll < 0.72) return { action: "press", key: "Enter" };
+    if (roll < 0.88) return { action: "goto", route: pick(routes) };
+    return { action: "click" };
+  }
+  if (persona === "Flaky Commuter") {
+    if (roll < 0.34) return { action: "click", offline: true };
+    if (roll < 0.54) return { action: "goto", route: pick(routes) };
+    if (roll < 0.7) return { action: "press", key: "Enter" };
+    if (roll < 0.84) return { action: "select" };
+    return { action: "fill" };
+  }
+  if (persona === "Boundary Fuzzer") {
+    if (roll < 0.48) return { action: "fill" };
+    if (roll < 0.64) return { action: "press", key: pick(["Enter", "Escape", "Tab"]) };
+    if (roll < 0.8) return { action: "select" };
+    return { action: "goto", route: pick(routes) };
+  }
+  if (persona === "Nosy Member") {
+    if (roll < 0.36) return { action: "goto", route: pick(nosyRoutes) };
+    if (roll < 0.7) return { action: "click" };
+    if (roll < 0.86) return { action: "press", key: pick(["Tab", "Enter"]) };
+    return { action: "select" };
+  }
+  // Keyboard-Only User
+  if (roll < 0.68) {
+    return {
+      action: "press",
+      key: pick(["Tab", "Tab", "Tab", "Shift+Tab", "Enter", "Escape", "Space"]),
+    };
+  }
+  if (roll < 0.86) return { action: "goto", route: pick(routes) };
+  return { action: "press", key: "Enter" };
+}
+
+function fillValue() {
+  if (persona === "Boundary Fuzzer") {
+    return pick([
+      "x".repeat(2_000),
+      "   ",
+      "<script>alert(1)</script>",
+      "🔥".repeat(50),
+      "-".repeat(20),
+      "",
+    ]);
+  }
+  if (persona === "Impatient Double-Clicker") return "ab";
+  return "Chaos " + Math.random().toString(36).slice(2, 8);
 }
 
 const actions = [];
 const consoleLog = [];
 const networkLog = [];
+const consoleErrors = [];
+const pageErrors = [];
+const serverErrors = [];
+const unexpectedStatuses = [];
+let offlineWindow = false;
+
+function statusFromConsole(text) {
+  const match = /status of (\d{3})/i.exec(text);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
 const browser = await chromium.launch();
 const context = await browser.newContext();
+await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
 const page = await context.newPage();
-page.on("console", (message) => consoleLog.push(`${message.type()}: ${message.text()}`));
+page.on("console", (message) => {
+  const text = message.text();
+  consoleLog.push(`${message.type()}: ${text}`);
+  if (message.type() !== "error") return;
+  const status = statusFromConsole(text);
+  if (status !== null && allowedStatuses.has(status)) return;
+  if (offlineWindow && /net::ERR_/.test(text)) return;
+  consoleErrors.push(`${text} (${message.location().url})`);
+});
+page.on("pageerror", (error) => {
+  pageErrors.push(error.message);
+  consoleLog.push(`pageerror: ${error.message}`);
+});
 page.on("requestfailed", (request) =>
   networkLog.push(`${request.method()} ${request.url()} failed`),
 );
 page.on("response", (response) => {
-  if (response.status() >= 400) networkLog.push(`${response.status()} ${response.url()}`);
+  const status = response.status();
+  if (status >= 500) {
+    serverErrors.push(`${status} ${response.url()}`);
+  } else if (status >= 400 && !allowedStatuses.has(status)) {
+    unexpectedStatuses.push(`${status} ${response.url()}`);
+  }
+  if (status >= 400) networkLog.push(`${status} ${response.url()}`);
 });
 
+async function toggleOffline(run) {
+  offlineWindow = true;
+  try {
+    await run();
+  } finally {
+    try {
+      await context.setOffline(false);
+    } catch {
+      // ignore
+    }
+    await page.waitForTimeout(150);
+    offlineWindow = false;
+  }
+}
+
 try {
+  const setup = await page.request.get(`${base}/api/setup/status`);
+  if (setup.ok()) {
+    const status = await setup.json();
+    if (status.setupRequired) {
+      const created = await page.request.post(`${base}/api/setup`, {
+        data: { password, timezone: "UTC" },
+      });
+      if (created.status() !== 201 && created.status() !== 409) {
+        throw new Error(`setup failed: ${created.status()}`);
+      }
+    }
+  }
+
   await page.goto(`${base}/login`, { waitUntil: "domcontentloaded" });
   const passwordInput = page.locator("#login-password");
   if (await passwordInput.isVisible().catch(() => false)) {
     await passwordInput.fill(password);
     await page.keyboard.press("Enter");
+    await page
+      .getByRole("heading", { level: 1, name: "Today" })
+      .waitFor({ timeout: 15_000 });
+  } else {
+    await page.waitForTimeout(300);
   }
-  await page.waitForLoadState("networkidle").catch(() => {});
 
-  for (let step = 0; step < 40; step += 1) {
+  for (let step = 0; step < steps; step += 1) {
     const choice = chooseAction(step);
     actions.push({ step, ...choice });
     if (choice.action === "finish") break;
@@ -92,20 +220,34 @@ try {
     if (count === 0) continue;
     const target = candidates.nth(Math.floor(Math.random() * count));
     if (choice.action === "fill") {
-      const value =
-        persona === "Boundary Fuzzer"
-          ? "x".repeat(2_000)
-          : "Chaos " + Math.random().toString(36).slice(2, 8);
-      await target.fill(value).catch(() => {});
+      await target.fill(fillValue()).catch(() => {});
     } else if (choice.action === "select") {
       const options = target.locator("option");
       const optionCount = await options.count();
       if (optionCount > 1) {
         await target.selectOption({ index: 1 }).catch(() => {});
       }
+    } else if (choice.double) {
+      await target.dblclick({ timeout: 2_000 }).catch(() => {});
+    } else if (choice.offline) {
+      await toggleOffline(async () => {
+        await context.setOffline(true);
+        await target.click({ timeout: 2_000 }).catch(() => {});
+      });
     } else {
       await target.click({ timeout: 2_000 }).catch(() => {});
     }
+  }
+
+  await page.waitForTimeout(300);
+  const issues = [
+    ...consoleErrors.map((text) => `console: ${text}`),
+    ...pageErrors.map((text) => `pageerror: ${text}`),
+    ...serverErrors.map((text) => `5xx: ${text}`),
+    ...unexpectedStatuses.map((text) => `4xx: ${text}`),
+  ];
+  if (issues.length > 0) {
+    throw new Error(issues.join("\n"));
   }
 } catch (error) {
   fs.mkdirSync(outDir, { recursive: true });
@@ -128,6 +270,7 @@ try {
   process.exit(1);
 }
 
+await context.tracing.stop().catch(() => {});
 await browser.close();
 console.log(
   `qa-explore: ${persona} finished ${actions.length} steps; no failure artifact written`,

@@ -15,6 +15,20 @@ import {
 
 export const DEFAULT_EXPECTED_STATUSES = [401, 403, 404, 412, 413, 428];
 
+// A deliberate browser offline toggle aborts in-flight fetches/SSE. Chromium
+// reports those as `net::ERR_*` console errors, which are expected browser
+// noise rather than application errors. Specs bracket the toggle with these
+// helpers; every other console error still fails the oracle.
+let offlineWindowDepth = 0;
+
+export function beginOfflineWindow(): void {
+  offlineWindowDepth += 1;
+}
+
+export function endOfflineWindow(): void {
+  offlineWindowDepth = Math.max(0, offlineWindowDepth - 1);
+}
+
 export interface OracleOptions {
   expectedStatuses: number[];
 }
@@ -38,11 +52,13 @@ export function installOracles(
   const onConsole = (message: ConsoleMessage): void => {
     if (message.type() !== "error") return;
     const text = message.text();
+    if (offlineWindowDepth > 0 && /net::ERR_/.test(text)) return;
     const status = expectedStatusFromConsole(text);
     // Chromium logs a console error for a deliberate 4xx fetch. The allowlist
     // is exactly for those checks; real JS errors still fail.
     if (status !== null && expected.has(status)) return;
-    consoleErrors.push(text);
+    const location = message.location().url;
+    consoleErrors.push(location ? `${text} (${location})` : text);
   };
   const onPageError = (error: Error): void => {
     pageErrors.push(error.message);

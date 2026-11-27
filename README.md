@@ -145,6 +145,12 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
   AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).
   Artifacts in `/tmp/morrow-playwright`.
+- `QA_CHAOS=1 npx playwright test --config=playwright.config.ts
+  e2e-browser/chaos-state-machine.spec.ts --project=desktop` (from `apps/web`)
+  — 200 seeded 15-step state-machine sequences; uses a fresh temp DB.
+- `./scripts/qa-personas.sh` — five exploratory personas against isolated
+  server/DB/port pairs. This is a bug-finder, not a release oracle; artifacts
+  are written under `/tmp/morrow-qa/` only on failure.
 - `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs` — manual live Hermes
   MCP gate (11 tools, clock, approval URL).
 - `docker compose config` — validate the bundle.

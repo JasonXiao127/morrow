@@ -52,6 +52,7 @@ pnpm test           # Vitest unit/integration, no network or paid models
 pnpm build          # all workspaces (server, web PWA, shared, db, domain, agent)
 pnpm e2e            # Docker + Node API + Playwright; not part of CI
 ./e2e.sh
+./scripts/qa-personas.sh   # five isolated exploratory personas (bug-finder)
 docker compose config
 docker compose -f compose.yaml -f compose.tailscale.yaml config
 docker compose -f compose.yaml -f compose.external.yaml config
@@ -77,6 +78,8 @@ side effect of code changes. The local AI harness is documented in
   automated test (or a tracked issue with an owner) before calling the QA pass
   complete; a QA report alone is not a release gate. Run `./e2e.sh` before
   publishing a snapshot. The proposals/MCP browser pack runs with AI off.
+  `QA_CHAOS=1 npx playwright test e2e-browser/chaos-state-machine.spec.ts
+  --project=desktop` (from `apps/web`) runs the 200-sequence fuzzer.
 - `pnpm e2e` and the live Hermes smoke script are manual and need extra
   services. Never call a paid model provider in automated tests.
 - Do not commit generated `dist/`, `data/`, `.env`, backups, or test artifacts.

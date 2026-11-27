@@ -1,16 +1,25 @@
 /**
  * Phase 5B: deterministic state-machine chaos.
  *
- * 200 seeded 15-step sequences over create/edit/complete/snooze/delete/reload/
- * offline toggles and concurrent API writes. After every successful write the
- * task rev must be monotonic, and sampled sequences are checked against the
- * rendered task page.
+ * 200 seeded 15-step sequences over create/edit/complete/snooze/skip/delete/
+ * undo/reload/offline toggles and concurrent API writes. After every
+ * successful write the task rev must be monotonic, and sampled sequences are
+ * checked against the rendered task page.
  */
 import { expect, test } from "./fixtures";
 import { ensureAuth } from "./auth";
+import { beginOfflineWindow, endOfflineWindow } from "./oracles";
 
 const RUNS = Number(process.env["QA_CHAOS_RUNS"] ?? "200");
 const SEED = Number(process.env["QA_SEED"] ?? "20261126");
+
+// Undo can legitimately lose a race (404/409) and deleted tasks answer 410.
+test.use({ expectedStatuses: [401, 403, 404, 409, 410, 412, 413, 428] });
+// Browser offline emulation plus a Workbox NetworkOnly passthrough can leave a
+// fetch pending for minutes; that stalls the next cold load and is not a
+// state-machine defect. The dedicated offline-conflict pack owns service-worker
+// offline behavior; chaos runs the shell without it.
+test.use({ serviceWorkers: "block" });
 
 function rng(seed: number): () => number {
   let state = seed >>> 0;
@@ -20,10 +29,11 @@ function rng(seed: number): () => number {
   };
 }
 
-function newId(): string {
-  // UUIDv7-shaped; the server accepts any UUID.
+function newId(random: () => number): string {
+  // UUIDv7-shaped; the server accepts any UUID. Draw from the seeded RNG so a
+  // failing run is reproducible.
   const bytes = Array.from({ length: 16 }, () =>
-    Math.floor(Math.random() * 256),
+    Math.floor(random() * 256),
   );
   bytes[6] = (bytes[6]! & 0x0f) | 0x70;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
@@ -36,14 +46,51 @@ interface TaskState {
   title: string;
   rev: number;
   open: boolean;
+  deleted: boolean;
+}
+
+const GONE_STATUSES = new Set([404, 410]);
+
+// The server's global limiter is 2000 requests/minute outside production (and
+// 300 in production). A 200-sequence run generates roughly 35 requests per
+// sequence, so the step delay keeps the whole run below the limiter while still
+// exercising 429 retry for route-level buckets.
+const STEP_DELAY_MS = 150;
+let lastStepAt = Date.now();
+
+async function paceStep(page: import("@playwright/test").Page): Promise<void> {
+  const wait = STEP_DELAY_MS - (Date.now() - lastStepAt);
+  if (wait > 0) await page.waitForTimeout(wait);
+  lastStepAt = Date.now();
+}
+
+type RequestOptions = NonNullable<
+  Parameters<import("@playwright/test").APIRequestContext["fetch"]>[1]
+>;
+
+async function api(
+  page: import("@playwright/test").Page,
+  method: string,
+  path: string,
+  options: RequestOptions = {},
+) {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await page.request.fetch(path, { ...options, method });
+    if (response.status() !== 429 || attempt >= 3) return response;
+    const retryAfter = Number.parseInt(
+      response.headers()["retry-after"] ?? "1",
+      10,
+    );
+    await page.waitForTimeout(Math.max(500, retryAfter * 1_000));
+  }
 }
 
 async function getTask(
   page: import("@playwright/test").Page,
   id: string,
 ): Promise<TaskState | null> {
-  const response = await page.request.get(`/api/tasks/${id}`);
-  if (response.status() === 404) return null;
+  const response = await api(page, "GET", `/api/tasks/${id}`);
+  if (GONE_STATUSES.has(response.status())) return null;
   expect(response.ok()).toBe(true);
   const body = (await response.json()) as {
     id: string;
@@ -56,6 +103,7 @@ async function getTask(
     title: body.title,
     rev: body.rev,
     open: body.status === "open",
+    deleted: false,
   };
 }
 
@@ -64,7 +112,7 @@ async function patch(
   task: TaskState,
   title: string,
 ): Promise<TaskState | null> {
-  const response = await page.request.patch(`/api/tasks/${task.id}`, {
+  const response = await api(page, "PATCH", `/api/tasks/${task.id}`, {
     headers: { "if-match": `"rev-${task.rev}"` },
     data: { title },
   });
@@ -73,11 +121,68 @@ async function patch(
     if (!current) return null;
     return patch(page, current, title);
   }
-  expect([200, 404]).toContain(response.status());
-  if (response.status() === 404) return null;
+  if (GONE_STATUSES.has(response.status())) return null;
+  expect(response.status()).toBe(200);
   const body = (await response.json()) as { rev: number };
   expect(body.rev).toBeGreaterThan(task.rev);
   return { ...task, title, rev: body.rev };
+}
+
+interface MutationResult {
+  status: number;
+  body: { rev?: number; status?: string } | null;
+}
+
+async function mutate(
+  page: import("@playwright/test").Page,
+  task: TaskState,
+  path: string,
+  data: Record<string, unknown> = {},
+): Promise<MutationResult> {
+  const response = await api(page, "POST", `/api/tasks/${task.id}${path}`, {
+    headers: { "if-match": `"rev-${task.rev}"` },
+    data,
+  });
+  if (response.status() === 200) {
+    return { status: 200, body: (await response.json()) as { rev?: number } };
+  }
+  return { status: response.status(), body: null };
+}
+
+interface ActivityRow {
+  seq: number;
+  entityId?: string | null;
+  action?: string | null;
+}
+
+/**
+ * Undo the newest reversible activity for this task. A 404/409 is a legal
+ * state-machine outcome (already undone, or no longer reversible); anything
+ * else must be a clean 200 after which the task is re-read as the oracle.
+ */
+async function undoLatest(
+  page: import("@playwright/test").Page,
+  task: TaskState,
+): Promise<TaskState> {
+  const history = await api(page, "GET", "/api/activity?order=desc&limit=200");
+  expect(history.status()).toBe(200);
+  const rows = ((await history.json()) as { activities?: ActivityRow[] })
+    .activities ?? [];
+  const row = rows.find(
+    (entry) =>
+      entry.entityId === task.id &&
+      !String(entry.action ?? "").endsWith(".undo"),
+  );
+  if (!row) return task;
+
+  const undo = await api(page, "POST", `/api/activity/${row.seq}/undo`, {
+    data: {},
+  });
+  if (undo.status() === 404 || undo.status() === 409) return task;
+  expect(undo.status()).toBe(200);
+
+  const restored = await getTask(page, task.id);
+  return restored ?? { ...task, deleted: true, open: false };
 }
 
 test.skip(
@@ -88,13 +193,14 @@ test.skip(
 test("chaos: 200 seeded state-machine sequences stay consistent", async ({
   page,
 }) => {
-  test.setTimeout(600_000);
+  test.setTimeout(1_800_000);
   await ensureAuth(page);
   const random = rng(SEED);
 
   for (let run = 0; run < RUNS; run += 1) {
-    const id = newId();
-    const created = await page.request.post("/api/tasks", {
+    await paceStep(page);
+    const id = newId(random);
+    const created = await api(page, "POST", "/api/tasks", {
       data: { id, title: `Chaos ${run}` },
     });
     expect(created.status()).toBe(201);
@@ -103,71 +209,120 @@ test("chaos: 200 seeded state-machine sequences stay consistent", async ({
       title: `Chaos ${run}`,
       rev: ((await created.json()) as { rev: number }).rev,
       open: true,
+      deleted: false,
     };
 
     for (let step = 0; step < 15; step += 1) {
-      const action = Math.floor(random() * 8);
+      await paceStep(page);
+      const action = Math.floor(random() * 10);
+
+      if (task.deleted && action !== 5 && action !== 6 && action !== 7) {
+        // A deleted task rejects writes with 404/410. Only undo, reload, and an
+        // offline flap are meaningful until it is restored.
+        continue;
+      }
+
       if (action === 0) {
         task = (await patch(page, task, `Chaos ${run}.${step}`)) ?? task;
       } else if (action === 1 && task.open) {
-        const response = await page.request.post(
-          `/api/tasks/${task.id}/complete`,
-          { headers: { "if-match": `"rev-${task.rev}"` }, data: {} },
-        );
-        if (response.status() === 200) {
-          const body = (await response.json()) as { rev?: number };
-          if (typeof body.rev === "number") {
-            expect(body.rev).toBeGreaterThan(task.rev);
-            task = { ...task, rev: body.rev, open: false };
-          }
+        const result = await mutate(page, task, "/complete");
+        if (result.status === 200) {
+          expect(result.body?.rev).toBeGreaterThan(task.rev);
+          task = {
+            ...task,
+            rev: result.body?.rev ?? task.rev,
+            open: result.body?.status === "open",
+          };
+        } else {
+          expect(GONE_STATUSES.has(result.status)).toBe(true);
+          task = { ...task, deleted: true, open: false };
         }
       } else if (action === 2 && task.open) {
-        const response = await page.request.post(`/api/tasks/${task.id}/snooze`, {
-          headers: { "if-match": `"rev-${task.rev}"` },
-          data: { until: new Date(Date.now() + 3_600_000).toISOString() },
+        const result = await mutate(page, task, "/snooze", {
+          until: new Date(Date.now() + 3_600_000).toISOString(),
         });
-        if (response.status() === 200) {
-          const body = (await response.json()) as { rev: number };
-          expect(body.rev).toBeGreaterThan(task.rev);
-          task = { ...task, rev: body.rev };
+        if (result.status === 200) {
+          expect(result.body?.rev).toBeGreaterThan(task.rev);
+          task = {
+            ...task,
+            rev: result.body?.rev ?? task.rev,
+            open: result.body?.status === "open",
+          };
+        } else if (result.status !== 409) {
+          expect(GONE_STATUSES.has(result.status)).toBe(true);
+          task = { ...task, deleted: true, open: false };
         }
-      } else if (action === 3) {
-        const response = await page.request.delete(`/api/tasks/${task.id}`, {
-          headers: { "if-match": `"rev-${task.rev}"` },
-        });
-        if (response.status() === 200) {
-          task = { ...task, open: false, rev: task.rev + 1 };
+      } else if (action === 3 && task.open) {
+        const result = await mutate(page, task, "/skip");
+        if (result.status === 200) {
+          expect(result.body?.rev).toBeGreaterThan(task.rev);
+          task = {
+            ...task,
+            rev: result.body?.rev ?? task.rev,
+            open: result.body?.status === "open",
+          };
+        } else if (result.status !== 409) {
+          expect(GONE_STATUSES.has(result.status)).toBe(true);
+          task = { ...task, deleted: true, open: false };
         }
       } else if (action === 4) {
+        const response = await api(page, "DELETE", `/api/tasks/${task.id}`, {
+          headers: { "if-match": `"rev-${task.rev}"` },
+        });
+        if (response.status() === 412) {
+          const current = await getTask(page, task.id);
+          task = current ?? { ...task, deleted: true, open: false };
+        } else if (GONE_STATUSES.has(response.status())) {
+          task = { ...task, deleted: true, open: false };
+        } else {
+          expect(response.status()).toBe(200);
+          const body = (await response.json()) as { rev: number };
+          expect(body.rev).toBeGreaterThan(task.rev);
+          task = { ...task, deleted: true, open: false, rev: body.rev };
+        }
+      } else if (action === 5) {
+        task = await undoLatest(page, task);
+      } else if (action === 6) {
         await page.goto("/today");
         await expect(
           page.getByRole("heading", { level: 1, name: "Today" }),
         ).toBeVisible();
-      } else if (action === 5) {
+      } else if (action === 7) {
+        beginOfflineWindow();
         await page.context().setOffline(true);
+        await page.waitForTimeout(25);
         await page.context().setOffline(false);
-      } else if (action === 6) {
+        await page.waitForTimeout(100);
+        endOfflineWindow();
+      } else if (action === 8) {
         const current = await getTask(page, task.id);
-        if (!current) break;
-        expect(current.rev).toBeGreaterThanOrEqual(task.rev);
-        task = current;
+        if (!current) {
+          task = { ...task, deleted: true, open: false };
+        } else {
+          expect(current.rev).toBeGreaterThanOrEqual(task.rev);
+          task = current;
+        }
       } else {
-        // Concurrent API bump: another request changes the title out of band.
+        // Concurrent API bump: another writer changes the title out of band.
         const current = await getTask(page, task.id);
         if (current) {
           task = (await patch(page, current, `Bump ${run}.${step}`)) ?? current;
+        } else {
+          task = { ...task, deleted: true, open: false };
         }
       }
     }
 
-    const final = await getTask(page, task.id);
-    if (final) {
-      expect(final.rev).toBeGreaterThanOrEqual(task.rev);
-      if (run % 25 === 0) {
-        await page.goto(`/tasks/${task.id}`);
-        await expect(page.getByText(final.title, { exact: false }).first()).toBeVisible({
-          timeout: 10_000,
-        });
+    if (!task.deleted) {
+      const final = await getTask(page, task.id);
+      if (final) {
+        expect(final.rev).toBeGreaterThanOrEqual(task.rev);
+        if (run % 25 === 0) {
+          await page.goto(`/tasks/${task.id}`);
+          await expect(
+            page.getByText(final.title, { exact: false }).first(),
+          ).toBeVisible({ timeout: 10_000 });
+        }
       }
     }
   }
