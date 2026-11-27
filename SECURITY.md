@@ -16,7 +16,7 @@ steps, and impact. Avoid including real user data or credentials.
 ## Do not post secrets
 
 Never put `.env` contents, session or setup tokens, capture/CalDAV/MCP tokens,
-provider API keys, database files, or backup archives in issues, pull requests,
+API keys, database files, or backup archives in issues, pull requests,
 screenshots, or logs. Redact them before sharing.
 
 ## Scope

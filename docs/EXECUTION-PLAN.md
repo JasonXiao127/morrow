@@ -1,9 +1,15 @@
 # Morrow Master Execution Plan (v5.1 — Final)
 
+> **Historical plan (superseded).** This file records the Phase 0 baseline and
+> the remediation sequence that was executed. The baseline commit and test
+> counts below are not the current tree. Phases 0–5 are complete; see
+> [`docs/PHASE-5-REPORT.md`](PHASE-5-REPORT.md) and [`AGENTS.md`](../AGENTS.md)
+> for the current state and commands.
+
 **Repository:** `/home/jason/projects/opencode-web-reminders-app`  
 **Baseline commit:** `767b44b`  
 **Baseline suite:** 856 tests passing — server 536, web 152, shared 80, db 43, agent 45  
-**Status:** Locked and execution-ready
+**Status:** Historical — executed. Do not treat the baseline numbers as current.
 
 > **How to use this file**
 > - Treat this file as the source of truth for the remediation sequence.

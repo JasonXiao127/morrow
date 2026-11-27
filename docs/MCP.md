@@ -7,8 +7,8 @@ and digests. The default compose file never publishes `:3001`; use
 
 ## Authentication
 
-- Owner-only (ADR-01). Members never receive provider, global, MCP, backup, or
-  assistant access.
+- Owner-only (ADR-01). Members never receive global settings, MCP controls,
+  backups, proposals, or agent access.
 - Tokens live in `mcp_tokens` as SHA-256 hashes only (migration `0022`). The
   plaintext is returned once at mint time.
 - `MCP_ENABLED=true` with zero tokens starts the listener and returns `401` on
@@ -31,7 +31,10 @@ and digests. The default compose file never publishes `:3001`; use
 - The default compose publishes no `:3001` port. `compose.hermes.yaml` adds
   `127.0.0.1:${MORROW_MCP_PORT:-3001}:3001` for a host-run Hermes. A
   Docker-hosted Hermes should attach to the `agent` network and call
-  `http://app:3001/mcp`; add `app` to `MCP_ALLOWED_HOSTS`.
+  `http://app:3001/mcp`; add `app` to `MCP_ALLOWED_HOSTS`. The loopback
+  publish was verified on Docker 29.10 against the agent-bound listener;
+  agent-network attachment remains the stricter option because it publishes no
+  port.
 
 ## Tools
 

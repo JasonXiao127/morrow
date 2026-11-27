@@ -19,12 +19,12 @@ Status vocabulary:
 | Web Push + ntfy, quiet hours, briefs, delivery ledger | Shipped | Real-device push remains a manual release gate. |
 | Offline create/edit/complete/snooze/skip/delete outbox | Shipped | Stops on conflict; no CRDT merge. |
 | JSON backup/restore, retention, pre-restore snapshots | Shipped | Age-encrypted export exists; encrypted restore drill is not proven on this snapshot. |
-| Multi-account, owner/member roles, shared lists | Shipped | Assistant, providers, global settings, and backups are owner-only. |
+| Multi-account, owner/member roles, shared lists | Shipped | Hermes/MCP, proposals, global settings, and backups are owner-only. |
 | Tags, subtasks, attachments, priority, search, trash | Shipped | Attachments are outside JSON backups. |
 | Capture tokens, email webhook, PWA share target | Shipped | Deterministic parser; AI-assisted capture is not shipped. |
 | CalDAV VTODO + read-only VEVENT feed, ICS import | Beta | Implementation is broad; physical-client interop is not yet proven (`docs/CALDAV-INTEROP.md`). |
 | Derived task views, keyset pagination, cached CalDAV ETag, post-commit SSE | Shipped | Benchmark evidence in `docs/PHASE-4-REPORT.md`; FTS5 and delta bootstrap were not breached. |
-| Browser QA: deterministic packs, 200-sequence chaos fuzzer, exploratory personas | Shipped | Evidence in `docs/PHASE-5-REPORT.md`; exploratory personas are a bug-finder, not a release oracle. |
+| Browser QA: deterministic packs, 200-sequence chaos fuzzer, exploratory personas | Shipped | Evidence and post-phase audit fixes in `docs/PHASE-5-REPORT.md`; exploratory personas are a bug-finder, not a release oracle. |
 | Tailscale Serve / external proxy / loopback front doors | Beta | Compose overlays exist; not every front door has been exercised on real hardware. |
 | Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only; workspace-global token, no autonomous delete. |
 
@@ -47,7 +47,7 @@ correctness come before new surface area.
    per-user activity, keeping the owner-only default until isolation is proven.
 3. **Cost and usage controls.** Beyond the current per-run/per-minute quotas,
    add visible token/cost accounting, per-user or per-workspace budgets, and
-   clear warnings before a provider bill surprises an operator.
+   clear warnings before an upstream model bill surprises an operator.
 4. **CalDAV physical-client interop.** Exercise Apple Calendar, Thunderbird, and
    DAVx5 against the documented matrix, then fix the gaps that only real clients
    reveal.
@@ -55,7 +55,7 @@ correctness come before new surface area.
 ### P2 — Reminder ergonomics
 
 5. **More reminder tools.** Strengthen tags, subtasks, and list management as
-   first-class assistant tools (still proposal-gated for bulk/structural
+   first-class agent tools (still proposal-gated for bulk/structural
    changes), with matching UI and tests.
 6. **Proactive planning.** Move beyond on-demand plan-my-day to opt-in
    proactive planning (suggesting a day/week, flagging overdue work) while
@@ -103,6 +103,6 @@ correctness come before new surface area.
 ## How to propose a change
 
 Open an issue with the problem, the user-visible behavior, the security and
-AI-off impact, and the tests you expect. Read [`AGENTS.md`](AGENTS.md) and
-[`CONTRIBUTING.md`](CONTRIBUTING.md) before sending a patch. Preserve the
+AI-off impact, and the tests you expect. Read [`AGENTS.md`](../AGENTS.md) and
+[`CONTRIBUTING.md`](../CONTRIBUTING.md) before sending a patch. Preserve the
 proposal/approval and undo invariants and keep the manual-gate language honest.

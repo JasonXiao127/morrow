@@ -1,17 +1,12 @@
 # Security
 
-> Phase 2 removed the OpenCode sidecar, in-app assistant, provider credential
-> API/UI, and provider overlay. Provider sections below are historical and no
-> longer describe a shipped surface. MCP tokens now live in `mcp_tokens`.
-
 v0.3 security model: atomic first-run claim (setup token in the shipped
 `.env.example`; open only by explicit opt-in), Argon2id logins with
 `__Host-` Strict cookies, Origin + `Sec-Fetch-Site` CSRF checks, step-up for
 destructive actions, hashed scoped MCP bearer tokens on an isolated listener,
-0600 provider API-key files with fingerprint-only metadata, allowlisted
-exact-byte backups with a typed-confirm restore, strict CSP/HSTS, 0600 file
-secrets, non-root app user, and redacted logs. `docs/RUNBOOK.md` has the
-operator procedures; this file states the controls and their exact limits.
+allowlisted exact-byte backups with a typed-confirm restore, strict CSP/HSTS,
+0600 file secrets, non-root app user, and redacted logs. `docs/RUNBOOK.md` has
+the operator procedures; this file states the controls and their exact limits.
 
 ## First-run setup
 
@@ -110,7 +105,6 @@ Required for:
 | `POST /api/capture/tokens` with `kind: "caldav"` | mint a persistent read/write CalDAV credential |
 | `POST /api/mcp/tokens/rotate` | issue a new MCP bearer |
 | `DELETE /api/mcp/tokens/:id` | revoke an MCP bearer |
-| `POST /api/providers`, `PATCH /api/providers/:id`, `PATCH /api/providers/:id/rotate`, `DELETE /api/providers/:id`, `POST /api/providers/:id/test`, `POST /api/providers/:id/discover-models` | connect, edit, rotate, remove, probe, or discover models for a provider key |
 
 Applying a restore additionally requires the typed body field
 `confirm: "RESTORE"`. A pre-restore backup is written before the live swap.
@@ -119,18 +113,25 @@ rather than step-up.
 
 ## MCP bearer tokens
 
-The MCP listener is a separate Fastify instance on **:3001**, reachable only on
-the Docker `agent` network. It is never published in `compose.yaml`, never
-proxied by Caddy, and is not part of the app’s `/api` surface. If
-`REMINDERS_MCP_TOKEN` is absent, the listener is not started (AI-off); if
-`MCP_ENABLED=false` or the DB kill switch is off, it does not start or answers
-`503` before authentication.
+The MCP listener is a separate Fastify instance on **:3001**. It is never
+published by default, never proxied by Caddy, and is not part of the app’s
+`/api` surface. `MCP_HOST` binds the listener (the app's static `agent`-network
+address in Compose; loopback when unset). `compose.hermes.yaml` adds an opt-in
+loopback publish; a Docker-hosted Hermes can attach to `morrow_agent` and use
+`http://app:3001/mcp` instead.
 
-- Bearer only: `Authorization: Bearer <token>`. The plaintext is stored only in
-  `.env`/`SECRETS_DIR/reminders_mcp_token` (0600). SQLite stores a SHA-256 hash
-  plus id, name, scopes, `createdAt`, `expiresAt`, `lastUsedAt`, and
-  `revokedAt` under the `mcp.tokens.v1` setting. Authentication compares every
-  stored hash in constant time and checks revocation/expiry.
+`MCP_ENABLED=false` never starts the listener. With MCP enabled and zero
+tokens, the listener starts and returns `401` until the owner mints one. The
+DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
+
+- Bearer only: `Authorization: Bearer <token>`. Tokens live in the
+  `mcp_tokens` table as SHA-256 hashes plus id, name, scopes, `createdAt`,
+  `expiresAt`, `lastUsedAt`, and `revokedAt`; plaintext is returned once at
+  mint time and never stored. Authentication compares stored hashes in
+  constant time and checks revocation/expiry.
+- `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap from `.env` or
+  `SECRETS_DIR/reminders_mcp_token` (0600). A revoked bootstrap token is never
+  resurrected by a restart; a live restore clears `mcp_tokens`.
 - Scopes: `read`, `write`, `propose`. Tool mapping:
   - `read`: `reminders_list`, `reminders_get`, `reminders_search`,
     `reminders_lists`, `reminders_day`
@@ -140,202 +141,21 @@ proxied by Caddy, and is not part of the app’s `/api` surface. If
 - There are exactly 11 tools and **no delete tool**. Deletion exists only as a
   proposal operation that requires user approval in the app.
 - Rotation (`POST /api/mcp/tokens/rotate`, step-up) returns the new plaintext
-  once, revokes every live token including the env-bootstrapped `primary`, and
-  stores only the new hash. A restart with an old `REMINDERS_MCP_TOKEN` cannot
-  resurrect a revoked primary; update the sidecar env and restart it. Revoking
-  individually is `DELETE /api/mcp/tokens/:id`; `GET /api/mcp/status` lists
-  metadata without hashes.
-- Kill switches: env `MCP_ENABLED=false` (requires app restart, and prevents
-  listener start) or `PATCH /api/mcp {"enabled":false}` (immediate DB setting,
-  step-up required). Disabled means `503` before bearer validation; existing
-  tokens remain revocable.
-- Transport hardening: `MCP_ALLOWED_HOSTS` host allowlist and Origin host check,
-  256 KiB body cap, 120 requests/minute per token, 240/minute per IP, and
-  per-session quotas of 30 tool calls/minute, 10 writes/run, 20 proposal
-  operations (pending included). Task text is wrapped as untrusted data; the
-  sidecar has no shell/file/web tools by construction.
+  once and revokes every previous live token, including the env bootstrap;
+  update Hermes's bearer header.
+  Revoking individually is `DELETE /api/mcp/tokens/:id`; `GET /api/mcp/status`
+  lists metadata without hashes.
+- Kill switches: env `MCP_ENABLED=false` (prevents listener start on the next
+  app start) or `PATCH /api/mcp {"enabled":false}` (immediate DB setting,
+  step-up required). Existing tokens remain revocable.
+- Transport hardening: `MCP_ALLOWED_HOSTS` host allowlist and Origin host
+  check, 256 KiB body cap, 120 requests/minute per token, 240/minute per IP,
+  and per-session quotas of 30 tool calls/minute, 10 writes/run, 20 proposal
+  operations (pending included). Task text is wrapped as untrusted data;
+  Morrow exposes no shell, file, web, or browser tool. Hermes applies its own
+  `agent.disabled_toolsets` profile.
 - Admin endpoints (`/api/mcp/*`) use the session cookie; mutations require
   step-up. The MCP listener itself accepts only the bearer.
-
-## AI provider credentials (M4.1)
-
-Morrow owns provider metadata and a key file; the OpenCode sidecar owns all
-model traffic. No app route calls a model. API keys are stored in a 0600 file,
-not in SQLite, and are never returned, logged, audited, or included in a JSON
-backup.
-
-### Storage and write path
-
-| Item | Location | Mode | Contents |
-|---|---|---|---|
-| Provider key | `SECRETS_DIR/providers/<providerId>.key` | 0600 | the plaintext API key |
-| Key directory | `SECRETS_DIR/providers/` | 0700 | keys only; excluded from backups |
-| Overlay | `PROVIDER_OVERLAY_PATH` (default `/data/opencode-providers/global.json`) | 0644 | references only: `{file:/data/secrets/providers/<id>.key}` |
-| Credential row | SQLite `provider_credentials` | DB file mode | metadata, SHA-256 `key_fingerprint`, `key_last4`, base URL, models, header names/values, test state |
-| Audit row | SQLite `activity` (`entity_type = provider`) | DB file mode | secret-free public projection before/after |
-
-The key is **not** application-encrypted. The boundary is filesystem
-permissions, the app-data volume, container access, and host disk encryption.
-Treat a volume snapshot or host disk image as key-bearing even though JSON
-backups are not.
-
-Writes use a temp file in the key directory → `fsync` → `rename` → directory
-`fsync`, then `chmod 0600`. A crash cannot leave a partial key at the canonical
-path. Keys are 1–4096 characters and may not contain control characters or line
-breaks. A whole `{env:NAME}` or `{file:/absolute/path}` key input is resolved
-once at write time and then stored in the key file; the overlay still carries
-only the app-owned `{file:...}` reference.
-
-SQLite is metadata-only: `provider_id` (unique among live rows), label, kind,
-base URL, `models_json`, `npm_pkg`, `headers_json`, `key_last4`,
-`key_fingerprint`, enabled/test state, `rev`, timestamps, and `deleted_at`.
-`inspectProviderKey` compares the on-disk file with the stored fingerprint on
-every list/render. A missing or mismatched key marks the provider `degraded` and
-omits it from the overlay rather than emitting an unreadable `{file:...}`
-reference. It also computes a `modeWide` flag when group/other bits are set, but
-that flag is diagnostic only; check `stat` during an audit. Hand-editing or
-deleting a key does not crash the list; rotate the key to recover.
-
-Header values are stored as supplied and rendered into the overlay. If a header
-is itself a credential, put a `{env:NAME}` or `{file:PATH}` reference there;
-only a whole-reference API key is resolved at write time, while header
-references are resolved by the app for probes and by the sidecar at config load
-(its env/file view must match).
-
-The sidecar must read `SECRETS_DIR/providers` at the **same absolute path**.
-The bundled compose runs the sidecar as 10001 with `cap_drop: [ALL]`,
-`no-new-privileges`, a read-only root filesystem and a writable
-`opencode-home` volume; `providers-init` owns the provider, secret and sidecar
-home/config/data/state/cache volumes. If you run the sidecar as a different
-UID, align ownership of the provider directory; otherwise OpenCode sees a
-missing key. Never widen a key to 0644; fix the mount or UID instead. The
-overlay file is 0644 because it contains references, not secrets.
-
-The bundled `opencode-secrets` volume mounts only the `providers/` subpath at
-the same absolute path (`/data/secrets/providers`, read-only). The sidecar
-sees provider keys for model traffic and nothing else: VAPID, backup HMAC,
-MCP, setup, session, and readyz secrets stay app-only. Keep provider keys at
-`SECRETS_DIR/providers` so `{file:/data/secrets/providers/<id>.key}` resolves
-unchanged. Do not widen the sidecar to `/data/secrets`.
-
-### Masking and responses
-
-- `GET /api/providers` exposes `keyPresent`, `keyLast4`, `headerNames`, and test
-  state. It never exposes the key, its path, the fingerprint, header values, or
-  the sidecar credential.
-- `POST`/`PATCH` responses use the same public provider projection; `DELETE`
-  returns only `{ ok, clearedModel }`. `test`/`discover` return probe results and
-  the projection; a probe result contains no key or authorization header.
-- Errors and logs never include the key. Keys are not in JSON responses, SSE,
-  `localStorage`, service-worker caches, or activity snapshots.
-- Provider create/update/rotate/delete, test, and discover need the session
-  cookie plus a fresh step-up (10 minutes). CSRF checks apply to every unsafe
-  `/api` request, and the SSRF gate covers both probe paths.
-
-### SSRF guard
-
-Every provider probe (`test`, `discover-models`) runs through the app's guard
-before any request:
-
-- `https://` is required by default. Plain `http://` is accepted only when
-  `ALLOW_PRIVATE_PROVIDER_URLS=true` **and** the host classifies as private,
-  loopback, or link-local. This is the Ollama/LM Studio path.
-- Cloud metadata is always blocked: `169.254.169.254`, `100.100.100.200`,
-  `fd00:ec2::254`, `metadata.google.internal`, and `metadata`.
-- Multicast/reserved-range addresses (`224.0.0.0/4`, `ff00::/8`), URL
-  credentials, and malformed URLs are rejected. A URL may not carry a
-  username/password; keys belong in the key field.
-- DNS is resolved immediately before each probe. Every resolved address is
-  classified; private/loopback/link-local answers reject the probe unless the
-  private flag is on, while metadata and reserved answers reject even with the
-  flag. Single-label Docker service names are treated as private.
-- Requests are `GET {baseUrl}/models`, follow no redirects
-  (`redirect: "error"`), and time out after 5 seconds. Discovery caps the
-  response body at 1 MiB and the model list at 500; `test` reads only the
-  status and cancels the body. Neither sends a model prompt.
-- IPv4-mapped IPv6 is classified through its IPv4 form, so
-  `::ffff:169.254.169.254` is metadata and `::ffff:10.0.0.1` is private.
-
-The DNS answer is not pinned to the socket; a determined DNS-rebinding host can
-still race the check (a pinned dispatcher is a future hardening pass). The
-probes are owner-only admin actions and return no model output, which limits
-the exposure. The guard protects **app-originated probes only**: the sidecar
-dials the `baseURL` in the overlay itself. Provider configuration is therefore
-admin-trusted, and the sidecar's network placement is the control for model
-traffic: compose keeps MCP/app on the internal `agent` network and attaches the
-sidecar to a dedicated non-internal `egress` network. The app and Caddy are not
-on `egress`, and 4096/3001 stay unpublished.
-
-`ALLOW_PRIVATE_PROVIDER_URLS=true` is process-wide and deliberately weakens the
-probe guard. Enable it only when the app and sidecar are on a trusted network,
-when local models are wanted, and with host-firewall rules that keep the model
-server off the public internet. It does not unblock metadata or reserved
-addresses, and it does not change the sidecar's egress.
-
-### Backup exclusion
-
-- `provider_credentials` is in `BACKUP_EXCLUDED_TABLES` and is not in the table
-  allowlist. The JSON payload therefore has no fingerprint, `key_last4`, base
-  URL, header values, or provider row.
-- `SECRETS_DIR/providers` is outside the backup format. `exportBackup` refuses
-  a `BACKUP_DIR` that equals, contains, or is contained by `SECRETS_DIR`
-  (`BACKUP_DIR must not overlap SECRETS_DIR`), so a directory walk cannot pick
-  up keys.
-- `PROVIDER_BACKUP_CANARY_MARKERS` (`provider_credentials`,
-  `key_fingerprint`, `key_last4`) plus `findBackupSecretLeaks` make an
-  accidental future inclusion fail tests and diagnostics. The provider test
-  also asserts the exported bytes contain no key material, marker, or
-  fingerprint.
-- `activity` **is** backed up, so provider audit snapshots must stay
-  secret-free. They use `PublicProvider`, which contains only masked or public
-  fields; never add the key or fingerprint to an audit payload.
-- Volume snapshots and host disk images are not JSON backups and do include
-  `SECRETS_DIR/providers`. Protect them like credentials, and rotate keys that
-  may have been in a snapshot you no longer trust.
-
-### Audit shapes
-
-Provider mutations call `recordActivity` with `actor: "user"`, the owner's
-`actorId`, `entityType: "provider"`, `entityId` = the credential row id
-(`pcr_…`), `before`/`after` = `PublicProvider` or `null`, and a short summary:
-
-| Action | Before | After | Summary |
-|---|---|---|---|
-| `provider.create` | `null` | new projection | `Connected <kind> provider <providerId>` |
-| `provider.rotate` | old projection | new projection | `Rotated the key for <providerId> (last4 XXXX)` |
-| `provider.delete` | old projection | `null` | `Removed provider <providerId> and its key file` |
-| `provider.test` | `null` | current projection | `Tested <providerId>: <code>` |
-| `provider.discover_models` | `null` | current projection | `Discovered N model(s) for <providerId>` |
-
-`PublicProvider` carries `providerId`, label, kind, base URL, models,
-`headerNames`, `keyPresent`, `keyLast4`, `status`, `statusMessage`, `enabled`,
-test timestamps/state, `rev`, and timestamps. It does not carry the key,
-fingerprint, key path, header values, or sidecar credential. The audit write is
-best-effort; a failed audit insert does not roll back the provider change, so
-rely on the activity row when present and on `rev`/test state otherwise.
-
-### Rotation, deletion, and compromise
-
-Use **Settings → AI → Providers → Rotate key**, or
-`PATCH /api/providers/:id/rotate` with a new key and fresh step-up. The new key
-overwrites the file atomically, `last_test_*` resets, `rev` increments, and the
-overlay re-renders. Then test, and revoke the old key at the provider. For a
-suspected compromise, revoke at the provider **first**, rotate in Morrow, test,
-and inspect `activity` for unexpected `provider.*` rows.
-
-Deleting a provider soft-deletes the row, deletes the key file, re-renders the
-overlay, and clears `ai.model` if the selected model belonged to that provider.
-A later rotate or re-add can reuse the `providerId`. A leftover key file after
-a failed delete is not referenced by the overlay; rotate overwrites it. If a
-delete cannot remove the file (permissions), remove it from the app container
-as UID 10001 or fix the mount; do not leave it world-readable.
-
-`PROVIDERS_ENABLED=false` is a write freeze: create/rotate/delete/discover
-return `503 providers_disabled` before any key write, while list/test keep
-working. It does **not** stop the sidecar from using an existing overlay. To
-stop model traffic, turn the assistant off (`ai.enabled=false`), blank
-`OPENCODE_URL`, or stop the sidecar. To stop MCP tools, use the MCP kill switch
-separately.
 
 ## Backup format, allowlist, and integrity
 
@@ -354,9 +174,9 @@ database:
   `push_subscriptions` (endpoint/p256dh/auth), `capture_tokens`,
   `attachments` (bytes and metadata), `caldav_changes`, `deliveries`,
   `agent_messages`, `proposals`, `backup_runs`, `scheduler_state`,
-  `provider_credentials`, `operations`, `sqlite_sequence`,
-  `__drizzle_migrations`, VAPID private key, HMAC key, setup/MCP/OpenCode
-  credentials, and provider key files under `SECRETS_DIR/providers`.
+  legacy `provider_credentials`, `operations`, `sqlite_sequence`,
+  `__drizzle_migrations`, VAPID private key, HMAC key, and setup/MCP
+  credentials.
   Secret-like settings keys are rejected by the validator even if someone adds
   them to the allowlist. Attachment bytes live outside JSON backups; back up
   `ATTACHMENTS_DIR` at the volume level.
@@ -398,7 +218,7 @@ running scheduler tick, checkpoints/closes the live handle, applies to a temp DB
 with `integrity_check`/`foreign_key_check` inside the transaction, fsyncs it,
 and atomically renames it over the live path (old `-wal`/`-shm` are removed on
 both sides). It then reopens and re-verifies the live DB, rebinds the
-scheduler/assistant/MCP, clears scheduler leases/`sending` deliveries, revokes
+scheduler/MCP, clears scheduler leases/`sending` deliveries, revokes
 all sessions, invalidates capture/CalDAV/MCP credentials, proposals and
 `operations`, closes SSE streams so stale cursors cannot replay, and sets
 `login_reset_required`/`push_resubscribe_required`. While the gate is active
@@ -430,10 +250,6 @@ protected for 7 days so the undo button survives a crowded day.
 | Multipart fields | 10 fields, 1 file, 1 KiB field size, 100-byte field name |
 | Push payload | 2,048 bytes (strictly < 2 KiB) |
 | MCP request body | 256 KiB |
-| Provider key | 1–4,096 characters, no control characters/CRLF |
-| Provider headers | 20 headers, 2,000 characters per value |
-| Provider models | 500 per provider |
-| Provider probe | `GET /models`, 5 s timeout, no redirects, 1 MiB response cap |
 | Settings value | 100,000 characters per value |
 | Static JSON body (default Fastify) | 1 MiB; only the import route raises it |
 
@@ -519,12 +335,6 @@ then the env fallback. This covers `SETUP_TOKEN`, `VAPID_*`, `READYZ_TOKEN`,
 `BACKUP_HMAC_KEY`, `BACKUP_AGE_IDENTITY`, `NTFY_TOKEN`, and
 `REMINDERS_MCP_TOKEN`. A file inside `BACKUP_DIR` is refused.
 
-The OpenCode password is deliberately **env-first**:
-`MORROW_OPENCODE_PASSWORD` > `OPENCODE_PASSWORD` >
-`SECRETS_DIR/opencode_password`. Compose gives the same env value to the app and
-the sidecar, so a file-first preference could make the two disagree after a
-rotation. `/readyz` and `@morrow/agent` use the same order.
-
 Web Push custom-relay send-time DNS checks (`guardResolvedUrl`) narrow, but do
 not fully close, the check-then-connect rebinding window: `web-push` opens its
 own socket. Keep `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT` off unless the relay is
@@ -550,19 +360,7 @@ pins both configurations.
 | `SETUP_TOKEN` | `.env` or `SECRETS_DIR/setup_token` | Used only with `SETUP_MODE=token`. Replace before setup and restart; after setup it is inert (`409`). Lost pre-setup token: generate a new one. |
 | `SESSION_SECRET` | `.env` | Generated 0600 for deployment hygiene, but v0.1 auth does not sign/encrypt session tokens with it. Rotating it alone does **not** revoke sessions; use session revoke/reset-password. |
 | Owner password | Argon2 hash in `users` | `sg docker -c 'docker compose exec -T app node apps/server/dist/reset-password.js --user owner "<new>"'` (omit `--user` for the default owner); hashes the named account and revokes only that account's sessions. Prefer piping the password on stdin with `-`. |
-| `OPENCODE_PASSWORD` | `.env` | Change, restart `opencode` (and any client using basic auth). No app restart required. |
-| `REMINDERS_MCP_TOKEN` | `.env` / `SECRETS_DIR/reminders_mcp_token` | Prefer `POST /api/mcp/tokens/rotate` with step-up; copy the one-time plaintext into `.env`, restart the sidecar. Rotation revokes the old primary. If editing env directly and restarting the app, the primary hash is replaced unless already revoked. |
-
-`OPENCODE_PASSWORD` and `REMINDERS_MCP_TOKEN` reach the sidecar through its
-environment. That means `docker inspect` and `/proc/1/environ` show them to
-anyone with Docker/root access, which is already root-equivalent on the host.
-The sidecar mounts no host files and its OpenCode policy denies shell, file,
-web, and search tools, so a prompt-injected assistant cannot read the
-environment itself. A wrapper entrypoint reading a 0600 file would remove the
-`docker inspect` copy but not the process environment. Do not replace the
-static MCP token with a per-turn HMAC token until OpenCode exposes a per-turn
-MCP header channel; the pinned 2.2.5 config loads one static header at startup.
-| Provider API keys | `SECRETS_DIR/providers/<providerId>.key` | `PATCH /api/providers/:id/rotate` with fresh step-up (Settings → Rotate key); revoke the old key at the provider, test, and confirm the overlay. Deleting the provider removes the file. JSON backups exclude keys; volume snapshots do not. |
+| `REMINDERS_MCP_TOKEN` | `.env` / `SECRETS_DIR/reminders_mcp_token` | Prefer `POST /api/mcp/tokens/rotate` with step-up; copy the one-time plaintext into Hermes. Rotation revokes every previous live token. If editing env directly and restarting the app, the primary hash is replaced unless already revoked. |
 | VAPID key pair | `.env` / `SECRETS_DIR/vapid_*` | Generate a new pair, restart the app, then remove/re-enable push on every device. Existing `PushSubscription`s were created with the old applicationServerKey; launch resync reuses them, so it cannot repair a VAPID rotation by itself. Old subscriptions are disabled on 401/403/410. |
 | `BACKUP_HMAC_KEY` | env or `SECRETS_DIR/backup_hmac_key` | New exports use the new key. Keep the old key for the retention window to verify old backups; without it old HMACs show `unchecked` but SHA/canonical checks still apply. Never store the key inside `BACKUP_DIR`. |
 | `READYZ_TOKEN` | env or `SECRETS_DIR/readyz_token` | Change, restart, update the monitor’s `X-Readyz-Token`. Removing it makes `/readyz` open. |
@@ -570,13 +368,11 @@ MCP header channel; the pinned 2.2.5 config loads one static header at startup.
 
 Suspected compromise checklist: take the instance off the public edge or set
 `MCP_ENABLED=false`; revoke MCP tokens and sessions; reset the owner password;
-revoke and rotate provider keys at the provider, then rotate/delete them in
-Morrow and inspect the overlay for unknown `providerId` entries; rotate
-OpenCode/VAPID/HMAC/READYZ secrets; inspect `activity` and `backup_runs`; verify
-compose has no published `3001`/`4096` and no Docker socket mount; rebuild from
-pinned digests; then re-run the restore drill and
-`apps/server/test/headers.test.ts` before re-exposing. Backup exports deliberately
-omit credentials, so never add them back to “make restore easier.”
+rotate VAPID/HMAC/READYZ secrets; inspect `activity` and `backup_runs`; verify
+Compose publishes no `3001` and has no Docker socket mount; rebuild from pinned
+digests; then re-run the restore drill and
+`apps/server/test/headers.test.ts` before re-exposing. Backup exports
+deliberately omit secrets, so never add them back to “make restore easier.”
 
 ## v0.3 surfaces
 
@@ -586,13 +382,13 @@ omit credentials, so never add them back to “make restore easier.”
   lists, tags, attachments, push devices, capture tokens, and CalDAV tokens,
   but global/admin surfaces are owner-only. Members receive `403
   owner_only` from: all `/api/backup/*` routes; `GET /api/diagnostics`;
-  `PATCH /api/settings`; `GET/POST /api/users`; all `/api/providers*`; all
-  `/api/mcp*`; assistant status/model/settings/conversations/messages/stream/
-  plan/capture-AI/undo; all `/api/proposals*`; and `POST /api/ntfy/test`. This
+  `PATCH /api/settings`; `GET/POST /api/users`; all `/api/mcp*`;
+  `/api/assistant/plan-my-day`; `/api/assistant/undo`; all
+  `/api/proposals*`; and `POST /api/ntfy/test`. This
   is server-enforced, not just hidden in the UI. Members also do not receive
-  workspace-global `ntfy`/`digest` or AI/backup/MCP settings in bootstrap or
-  `GET /api/settings`; per-user preferences remain readable. Per-user AI/MCP
-  sessions are a later phase.
+  workspace-global `ntfy`/`digest` or backup/MCP settings in bootstrap or
+  `GET /api/settings`; per-user preferences remain readable. Per-user MCP
+  tokens are a later phase.
 - **Capture tokens (kind `capture`):** 192-bit random tokens, SHA-256 at rest,
   shown once, revocable per token. They can create one parsed task or email
   task; they cannot read the task database and cannot authenticate CalDAV.

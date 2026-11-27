@@ -1,6 +1,6 @@
 # Agent (Hermes)
 
-The assistant is optional and owner-only. Morrow's tasks, recurrence,
+The agent is optional and owner-only. Morrow's tasks, recurrence,
 scheduler, push, backup, restore, and CalDAV work with no agent running.
 `packages/agent` is the shared task store, proposal engine, plan-my-day, quota
 policy, and MCP tool surface. It no longer contains an OpenCode client, chat

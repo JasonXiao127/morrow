@@ -169,7 +169,7 @@ install and never reloads the page by itself.
 ## Offline scope
 
 Queued mutations: **create**, **update** (ordinary task fields), **complete**,
-**snooze**, **skip**, and **delete**. Settings, proposals, assistant runs, list
+**snooze**, **skip**, and **delete**. Settings, proposals, list
 moves, and recurrence changes still require a connection. The UI marks queued
 tasks as pending sync instead of pretending they reached the server.
 
@@ -204,7 +204,7 @@ tasks as pending sync instead of pretending they reached the server.
 - Offline reads: the app shell and the last bootstrap/task cache are available
   as a read-only snapshot. `/api/*`, `/events`, `/healthz`, and `/readyz` are
   `NetworkOnly` in the service worker; authenticated API responses and 401s are
-  never cached. The assistant, proposals, and settings are online-only.
+  never cached. Proposals and settings are online-only.
 - Sign-out clears local caches and the outbox (per the Settings security note),
   so do not sign out with unsynced work unless you intend to discard it.
 

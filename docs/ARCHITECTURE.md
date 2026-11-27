@@ -2,24 +2,20 @@
 
 TLS front door (bundled Caddy by default; Tailscale Serve or an external proxy
 via compose overlays) → App server :3000 (REST + SSE + static PWA, SQLite +
-scheduler + Web Push + JSON backup, internal MCP :3001) ←
-OpenCode sidecar :4096 over the private `agent` network, with a separate
-non-internal `egress` network for provider inference. The `packages/agent`
-shim owns the OpenCode client, prompts, policy, quotas, and event fan-out. The
-PWA is list-first (Today/Upcoming/Inbox + lists) with an assistant panel and
-command palette, never a chat home. AI-off is first-class: reminders, push,
-offline, and backup work without the sidecar.
+scheduler + Web Push + JSON backup, internal MCP :3001). Hermes is an optional
+external MCP client; it is never required for reminders, recurrence, push,
+offline use, or backup. The PWA is list-first (Today/Upcoming/Inbox + lists)
+with a proposal inbox and command palette, never a chat home.
 
 ## Components
 
 - **TLS front door:** bundled Caddy is the default (ports 80/443, reverse
   proxy to `app:3000`, `flush_interval -1` + no `encode` on SSE
-  (`/api/events`, assistant stream), CSP/HSTS/nosniff/referrer-policy matching
-  the app helmet policy). `compose.tailscale.yaml` serves the app over a
-  private `*.ts.net` certificate with Caddy disabled; `compose.external.yaml`
-  publishes the app on loopback for nginx/Traefik/host Caddy. In every mode
-  the app sees an exact `TRUST_PROXY` hop list and `APP_URL` is the canonical
-  origin.
+  (`/api/events`), CSP/HSTS/nosniff/referrer-policy matching the app helmet
+  policy). `compose.tailscale.yaml` serves the app over a private `*.ts.net`
+  certificate with Caddy disabled; `compose.external.yaml` publishes the app
+  on loopback for nginx/Traefik/host Caddy. In every mode the app sees an
+  exact `TRUST_PROXY` hop list and `APP_URL` is the canonical origin.
 - **App server (Node 22 + Fastify + better-sqlite3):** owns auth (open
   first-run claim or optional setup token, Argon2id, Strict cookies, CSRF,
   step-up), domain data (lists/tasks with ETag
@@ -29,14 +25,14 @@ offline, and backup work without the sidecar.
   JSON backup/restore (allowlist, SHA-256/HMAC, 14/8/6 retention, nightly via
   scheduler lease, temp-DB restore), static PWA, SSE, and the internal MCP
   server (`:3001`, agent-network only, bearer token, Host/Origin allowlist).
-- **OpenCode sidecar (pinned `ghcr.io/anomalyco/opencode:2.2.5`):** `serve`
-  on `:4096`, private `agent` network for MCP, separate non-internal `egress`
-  network for cloud provider traffic, Basic auth, no published port. Gets only
-  the app's `reminders_*` MCP tools (deny-by-default permissions + deny
-  policies for shell/edit/read/webfetch/websearch). Config from
-  `config/opencode.jsonc` (prod, `/workspace`) or harness config; providers
-  via overlay + `SECRETS_DIR/providers/*.key` (0600, same absolute path in
-  both containers). AI-off: blank `OPENCODE_URL` + `MCP_ENABLED=false`.
+  There is no model client, provider catalog, or in-app conversation store.
+- **Hermes (optional external MCP client):** owner-only and reactive. Hermes
+  owns conversation; Morrow owns reminders, recurrence/DST, quiet hours,
+  delivery, and digests. It talks to `:3001` over the internal `agent` network
+  (or the opt-in loopback publish in `compose.hermes.yaml`) and gets exactly
+  the 11 `reminders_*` tools. The strict profile and `SOUL.md` live in
+  `integrations/hermes/`; there is no delete, shell, file, web, or browser
+  tool. `MCP_ENABLED=false` is a supported deployment with no MCP listener.
 - **Product modules (v0.2+):** `tags`, `subtasks`, `attachments`, `captureTokens`
   (Shortcuts/email webhook), `caldav` (VEVENT feed + VTODO CalDAV collection),
   `ntfy`, and `digests` (morning/weekly briefs). `access.ts` is the single
@@ -48,11 +44,11 @@ offline, and backup work without the sidecar.
   bootstrap uses the same idempotent helper, and restore dedupes legacy backups
   that predate the invariant.
 - **PWA (React 19 + Vite + TanStack):** installable desktop/mobile, offline
-  shell (precached), IndexedDB outbox (create/complete/snooze only, FIFO, Web
-  Locks, replay before bootstrap), TanStack Query persistence, push service
-  worker (`showNotification`, `notificationclick` deep link, `deliveryId`
-  dedupe, Badging API), SSE with `Last-Event-ID` replay, delivery ledger
-  (“Next … · N devices · Last sent …”), TaskDetail reminder control
+  shell (precached), IndexedDB outbox (create/update/complete/snooze/skip/delete,
+  FIFO, Web Locks, replay before bootstrap), TanStack Query persistence, push
+  service worker (`showNotification`, `notificationclick` deep link,
+  `deliveryId` dedupe, Badging API), SSE with `Last-Event-ID` replay, delivery
+  ledger (“Next … · N devices · Last sent …”), TaskDetail reminder control
   (at-due / -10m / -1h / custom offset + all-day time).
 - **Scheduler + time:** `packages/shared` owns time/recurrence/reminder
   derivation and the deterministic capture parser. `rrule` generates floating
@@ -83,7 +79,7 @@ Browser → TLS front door (Caddy / Tailscale Serve / external proxy) → App
 enqueue due (including `due_at`/`due_date` fallbacks) → claim (lease/token) →
 send (outside TX, mark `sent` only with claim token) → ledger activity. Backup
 tick (same lease, daily): `runBackupNow()` → JSON + retention + `/api/backup/runs`.
-Assistant/Hermes: Hermes → app `/mcp` (MCP streamable HTTP) →
+Hermes (optional) → app `/mcp` (MCP Streamable HTTP) →
 `TaskStore`/`packages/domain` → activity + SSE fan-out to the PWA. Proposals
 are applied by the owner through `/api/proposals/:id/apply`; there is no
 in-app chat runtime, model catalog, or provider credential in the browser.
@@ -118,8 +114,8 @@ in-app chat runtime, model catalog, or provider credential in the browser.
   `(entity_id, action, seq)` index, so latest-history/undo does not scan the
   whole log.
 - Operational logs are bounded by the same daily retention pass: terminal
-  deliveries 90 days, idempotency operations 7 days, assistant messages 90
-  days, terminal proposals 30 days, and expired/revoked sessions 30 days.
+  deliveries 90 days, idempotency operations 7 days, legacy agent messages
+  90 days, terminal proposals 30 days, and expired/revoked sessions 30 days.
   Core reminder data is never pruned.
 - The backup upload/restore cap is `BACKUP_MAX_MB` (default 25, range 1–128);
   raise it for a long-lived workspace whose core JSON export legitimately
@@ -133,9 +129,10 @@ in-app chat runtime, model catalog, or provider credential in the browser.
 
 ## Deployment
 
-`compose.yaml`: Caddy + app (`/data` volume, `MCP_HOST` on agent IP, non-root)
-+ OpenCode (workspace + prompts read-only, providers overlay + keys read-only
-subpath, config/data/state/cache volumes). `compose.tailscale.yaml` and
+`compose.yaml`: Caddy + app (`/data` volume, `MCP_HOST` on the app's static
+`agent` address, non-root). It has no sidecar, provider volumes, or egress
+network. `compose.hermes.yaml` is the opt-in MCP exposure (loopback publish or
+Docker `agent`-network attachment). `compose.tailscale.yaml` and
 `compose.external.yaml` disable Caddy and publish the app on
 `127.0.0.1:${MORROW_LOOPBACK_PORT:-3300}` for a private Tailscale or external
 TLS front door. `compose.dev.yaml` exposes :3100 by default

@@ -35,7 +35,8 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
   the 11 MCP tools. No chat runtime, model client, or provider catalog.
 - `integrations/hermes/` — pinned Hermes config example, `SOUL.md`, and the
   opt-in `compose.hermes.yaml` loopback overlay; no secrets.
-- `deploy/` — env bootstrap, healthcheck, backup cron, agent harness scripts.
+- `deploy/` — env bootstrap, healthcheck, backup cron, and image pin/upgrade
+  scripts.
 - `compose.yaml` + `compose.*.yaml` — bundled Caddy, Tailscale Serve, external
   proxy, loopback, and dev overlays.
 - `docs/` — architecture, API, MCP, agent, PWA, CalDAV, security, runbook,
@@ -69,8 +70,8 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 854 tests: server 559, web 142, shared 80, db 51, agent
-  19, domain 3. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 864 tests: server 566, web 144, shared 80, db 51, agent
+  20, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.

@@ -1,6 +1,6 @@
 # API (v0.3 contract: v0.1 §5 + product surfaces)
 
-Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` concurrency, `Idempotency-Key` replay, `application/problem+json` errors, and an SSE envelope `{v:1,id,type,at,entity,data}` with `Last-Event-ID` replay; see also `/healthz` (liveness) and `/readyz` (DB, scheduler, OpenCode with Basic auth probe). `/readyz` answers `503 {status:"maintenance"}` while a live restore holds the maintenance gate.
+Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` concurrency, `Idempotency-Key` replay, `application/problem+json` errors, and an SSE envelope `{v:1,id,type,at,entity,data}` with `Last-Event-ID` replay; see also `/healthz` (liveness) and `/readyz` (DB, schema, scheduler). `/readyz` answers `503 {status:"maintenance"}` while a live restore holds the maintenance gate.
 
 ## Concurrency & idempotency
 
@@ -19,247 +19,18 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   advanced. Offline clients should keep the original occurrence key and key
   on a `412` retry; a `409` means the payload changed and needs a new key.
 
-## Assistant (M4)
+## Proposals and deterministic planning
 
-- `GET /api/assistant/status` — optional sidecar status; `enabled`, `available`,
-  `connected`, `status`, `model`, `message`, version/pin.
-- `GET /api/model` — proxies the sidecar model catalog for Settings → AI,
-  including `capabilities.tools`; the browser never receives the sidecar URL or
-  credential.
-- `POST /api/assistant/settings` — `{ aiEnabled?, model? }`; validates the model
-  supports tools and any requested variant.
-- `POST /api/assistant/conversations`, `GET .../:id/messages`,
-  `POST .../:id/messages` (202 enqueue), `GET .../:id/stream` (fetch/ReadableStream
-  SSE), `POST .../:id/stop`.
-- `POST /api/capture/parse` — M1 deterministic parser; M4 `ai: true` or
-  `mode: "auto"|"model"` adds a validated one-shot model fallback.
-- `POST /api/assistant/plan-my-day` — deterministic proposal.
+- `POST /api/assistant/plan-my-day` — deterministic proposal (owner-only).
 - `GET /api/proposals?status=pending`, `GET /api/proposals/:id`,
   `POST /api/proposals/:id/apply` (selected operations, payload/base-rev checks,
   atomic), `POST /api/proposals/:id/dismiss`, `POST /api/proposals/:id/undo`.
-- `POST /api/assistant/undo` — undo one immediate tool batch.
-
-Assistant SSE envelope mirrors the main SSE contract:
-`{v:1,id,type,at,data}` with `retry`, heartbeat, snapshot, and `Last-Event-ID`
-replay from an in-memory ring plus transcript resync after reconnect.
-
-## Providers (M4.1)
-
-Provider endpoints manage API-key providers for the assistant. The session
-cookie authenticates every call; create, update, rotate, and delete additionally
-need a fresh step-up (`POST /api/auth/password`, 10 minutes). The plaintext key
-is accepted once, written to `SECRETS_DIR/providers/<providerId>.key` (0600),
-and never returned, logged, or audited. Responses expose only `keyLast4`.
-
-No provider route calls a model. `test` and `discover-models` are the only
-outbound requests; both are bounded `GET {baseUrl}/models` probes through the
-SSRF guard.
-
-| Method | Path | Step-up | Result |
-|---|---|---|---|
-| `GET` | `/api/providers` | no | masked providers, presets, OAuth note, overlay state |
-| `POST` | `/api/providers` | yes | `201 { provider }` |
-| `PATCH` | `/api/providers/:id` | yes | `{ provider }`; update label/baseUrl/models/headers/enabled, optional `key` |
-| `PATCH` | `/api/providers/:id/rotate` | yes | `{ provider }`; body `{ key }` only |
-| `DELETE` | `/api/providers/:id` | yes | `{ ok: true, clearedModel }` |
-| `POST` | `/api/providers/:id/test` | yes | `{ provider, test }` |
-| `POST` | `/api/providers/:id/discover-models` | yes | `{ provider, discovery, saved }` |
-
-`:id` accepts either the row id (`pcr_<24 hex>`) or the stable `providerId`
-(for example `openai`).
-
-### `GET /api/providers`
-
-```json
-{
-  "enabled": true,
-  "overlayPath": "/data/opencode-providers/global.json",
-  "providers": [
-    {
-      "id": "pcr_0123456789abcdef01234567",
-      "providerId": "openai",
-      "label": "OpenAI",
-      "kind": "preset",
-      "baseUrl": "https://api.openai.com/v1",
-      "models": [{ "id": "gpt-4.1-mini", "name": "GPT-4.1 mini" }],
-      "npm": null,
-      "headerNames": ["X-Team"],
-      "keyPresent": true,
-      "keyLast4": "1234",
-      "status": "ready",
-      "statusMessage": null,
-      "enabled": true,
-      "lastTestAt": "2026-11-02T12:00:00.000Z",
-      "lastTestOk": true,
-      "lastError": null,
-      "rev": 3,
-      "createdAt": "2026-11-02T11:00:00.000Z",
-      "updatedAt": "2026-11-02T12:00:00.000Z"
-    }
-  ],
-  "presets": [
-    {
-      "id": "openai",
-      "label": "OpenAI",
-      "baseUrl": "https://api.openai.com/v1",
-      "npm": null,
-      "requiresKey": true,
-      "local": false,
-      "custom": false
-    }
-  ],
-  "oauth": {
-    "cliOnly": true,
-    "providers": ["ChatGPT Plus/Pro (OpenAI OAuth)", "GitHub Copilot", "GitLab Duo"],
-    "message": "Subscription OAuth sign-in stays in the OpenCode CLI. Run `docker compose exec opencode opencode auth login`; Morrow manages API-key providers only."
-  },
-  "overlay": { "path": "/data/opencode-providers/global.json", "present": true }
-}
-```
-
-`status` is `ready` (last test passed), `degraded` (key missing/tampered or last
-test failed), `untested`, or `disabled`. The server does not expose a separate
-`connected` boolean; clients derive it from `status`/`keyPresent`. `headerNames`
-are names only; header values, the key path, and the fingerprint are never
-returned. `keyLast4` is `null` for keyless local/custom providers. The top-level
-`enabled` is the provider write switch (`PROVIDERS_ENABLED`), not `ai.enabled`.
-
-### Request bodies
-
-`POST /api/providers` (strict; unknown fields are rejected):
-
-| Field | Rules |
-|---|---|
-| `kind` | required, `"preset"` or `"custom"` |
-| `preset` | preset id; required in practice for `kind: "preset"` unless `providerId` names it |
-| `providerId` | optional slug, `^[a-z0-9][a-z0-9._-]{0,63}$`; must equal the preset id for non-custom presets; defaults to `custom` for the custom shape |
-| `label` | optional, at most 100 characters |
-| `baseUrl` | optional for presets (prefilled), required for custom; absolute `http(s)`, at most 2048 characters, no URL credentials |
-| `models` | array of strings or `{ id, name? }`, at most 500, or an OpenCode-style `{ modelId: { name } }` map |
-| `key` | optional string 1–4096 characters, no control characters or line breaks; required for presets with `requiresKey` |
-| `headers` | optional flat object, at most 20; names `[A-Za-z0-9-]{1,64}`; values at most 2000 characters, no CRLF; `host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `keep-alive`, `proxy-authorization` blocked |
-| `npm` | optional; only `@ai-sdk/openai-compatible` is accepted |
-
-A key may be a whole `{env:NAME}` or `{file:/absolute/path}` reference; it is
-resolved once at write time and stored in the key file. `{env:}`/`{file:}` in
-`baseUrl` and header values remain as references in the row and overlay; the
-app resolves them only for probes, and the sidecar resolves them when it loads
-the overlay.
-
-Provider updates use `POST /api/providers` for create, `PATCH /api/providers/:id`
-for label/baseUrl/models/headers/enabled (and an optional `key`), and
-`PATCH /api/providers/:id/rotate` to replace only the key. All three require a
-fresh step-up. A disabled provider stays in the database but is omitted from
-the overlay. `PATCH /api/providers/:id/rotate` accepts exactly `{ "key": "..." }`.
-
-`DELETE` is a soft delete (`deleted_at`, `enabled = 0`, `rev + 1`), removes the
-key file, and clears `ai.model` when the selected model is owned by that
-provider (`providerId` or `providerId/...`); `clearedModel` is the old value or
-`null`. A deleted `providerId` can be connected again.
-
-### Test and discovery
-
-`POST /api/providers/:id/test` returns HTTP 200 for a completed probe even when
-the probe failed; inspect `test.ok`/`test.code`. The row's `lastTestAt`,
-`lastTestOk`, `lastError`, and `rev` are updated. A missing or tampered key is a
-probe result (`test.code = key_unavailable`), not an HTTP 409; the provider is
-marked `degraded` and omitted from the overlay.
-
-```json
-{
-  "provider": { "providerId": "openai", "status": "ready" },
-  "test": {
-    "ok": true,
-    "code": "ok",
-    "httpStatus": 200,
-    "message": null,
-    "latencyMs": 84,
-    "checkedAt": "2026-11-02T12:00:00.000Z"
-  }
-}
-```
-
-`POST /api/providers/:id/discover-models` returns `{ provider, discovery,
-saved }`. `discovery.models` is an array of `{ id, name? }`, sorted and capped
-at 500. `saved` is true only when `discovery.ok` and at least one model was
-found; the list is persisted and the overlay re-rendered. A completed probe is
-still HTTP 200 when `ok` is false.
-
-Probe mapping (5 s timeout, no redirects, GET only; discovery caps the body at
-1 MiB):
-
-| Upstream / failure | `ok` | `code` | Meaning |
-|---|---|---|---|
-| 2xx | true | `ok` | key accepted / endpoint reachable |
-| 401 | false | `invalid_key` | key rejected |
-| 403 | false | `forbidden` | key lacks permission |
-| 404, 405 | true | `endpoint_missing` | host reachable but no `GET /models` |
-| 429 | false | `rate_limited` | provider throttled the probe |
-| 5xx | false | `provider_error` | provider-side failure |
-| other HTTP | false | `http_error` | unexpected status |
-| timeout | false | `timeout` | no answer within 5 s |
-| network/redirect | false | `unreachable` | connection failed; redirects are not followed |
-| HTTPS private/loopback (flag off) | false | `private_address` | SSRF guard |
-| metadata endpoint | false | `blocked_metadata_url` | always blocked |
-| `http://` without the private flag | false | `https_required` | use HTTPS or enable the local flag |
-| bad URL/DNS | false | `invalid_base_url`, `dns_failed`, `blocked_url` | validation |
-| discovery: provider listed no models | true | `empty` | reachable, nothing to save |
-| discovery: non-JSON or oversized body | false | `invalid_response`, `response_too_large` | parse/size failure |
-
-A provider-side 429 is **not** an HTTP 429 from Morrow; it is a probe result in
-the JSON body. The Settings panel aborts a probe after 25 s.
-
-### Errors, step-up, and limits
-
-Errors are `application/problem+json` with `type`, `title`, `status`, `detail`,
-`code`, and `traceId`.
-
-| Status | `code` | When |
-|---|---|---|
-| 400 | `invalid_request` | Zod shape failure (unknown field, bad type, too long) |
-| 400 | `invalid_provider_id`, `unknown_preset` | bad slug or preset |
-| 400 | `base_url_required`, `invalid_base_url`, `https_required` | missing/malformed/insecure URL |
-| 400 | `private_address`, `blocked_metadata_url`, `blocked_url` | SSRF/DNS rejection at create/rotate |
-| 400 | `invalid_key`, `key_required` | key shape/required preset |
-| 400 | `invalid_models`, `invalid_headers`, `invalid_npm` | list/header/package validation |
-| 400 | `missing_env_reference`, `invalid_file_reference`, `missing_file_reference` | `{env:}`/`{file:}` resolution |
-| 401 | `unauthorized` | no/expired session cookie |
-| 401 | `step_up_failed` | wrong password on `POST /api/auth/password` |
-| 403 | `csrf` | Origin/`Sec-Fetch-Site` mismatch |
-| 403 | `step_up_required` | fresh password confirmation missing/stale |
-| 404 | `not_found`, `provider_not_found` | unknown row/provider id |
-| 409 | `provider_exists` | a live row already uses that `providerId` |
-| 412 | `stale_revision` | standard If-Match guard; not used by provider routes |
-| 428 | `precondition_required` | standard missing-If-Match guard; not emitted by provider routes today |
-| 429 | `rate_limited` | app-wide 300 requests/minute per IP; `Retry-After` |
-| 500 | `internal_error` | unexpected failure (detail is redacted) |
-| 503 | `providers_disabled` | `PROVIDERS_ENABLED=false` on a write |
-
-`428` is not a step-up response; step-up is `403 step_up_required` (or
-`401 step_up_failed` for a bad password). Provider routes do not require
-`If-Match` today, so 428 is listed for the shared `/api` vocabulary and future
-revision guards.
-
-Step-up is `POST /api/auth/password {password}`. A wrong password is
-`401 step_up_failed`; a stale/missing stamp is `403 step_up_required`. Create,
-update, rotate, delete, `test`, and `discover-models` all require step-up. The
-provider routes add no separate limiter; the global `@fastify/rate-limit`
-bucket applies.
-
-### Kill switch
-
-`PROVIDERS_ENABLED=false` (read at app start; restart to change) makes
-`POST /api/providers`, `PATCH /api/providers/:id`, `PATCH .../rotate`,
-`DELETE`, `POST .../test`, and `POST .../discover-models` return
-`503 providers_disabled` before touching the key or DB. `GET /api/providers`
-keeps working. The overlay is
-not removed and the sidecar may keep using it; this is a change freeze, not an
-AI-off switch. For AI-off, use `ai.enabled=false` or blank `OPENCODE_URL` (see
-`docs/AGENT.md`).
-
-If the overlay write fails, the credential row is still saved; the next
-mutation or app start retries, and `GET /api/providers` reports
-`overlay.present: false`.
+- `POST /api/assistant/undo` — undo one immediate MCP tool batch (owner-only).
+- `POST /api/capture/parse` — deterministic parser. `ai: true` returns
+  `503 ai_unavailable`; there is no model fallback.
+- There is no chat runtime, model catalog, provider credential API, or
+  in-app conversation store. Hermes is an external MCP client; see
+  [`docs/MCP.md`](MCP.md).
 
 ## v0.3 product surfaces
 
@@ -299,19 +70,19 @@ mutation or app start retries, and `GET /api/providers` reports
 - List/task access is owner-or-member; shared-list reminders fan out to every
   member's push devices, resolved in each recipient's own timezone.
 - Global/admin routes are owner-only (`403 owner_only`): `/api/backup/*`,
-  `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, `/api/providers*`,
-  `/api/mcp*`, `/api/assistant/*`, `/api/model`, `/api/proposals*`, and
+  `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, `/api/mcp*`,
+  `/api/assistant/plan-my-day`, `/api/assistant/undo`, `/api/proposals*`, and
   `/api/ntfy/test`.
 - `GET /api/settings` and `GET /api/bootstrap` hide workspace-global
-  notification settings (`ntfy`, `digest`) plus AI/provider/backup/MCP keys
-  from members. Per-user preferences (`theme`, `quietHours`, `timezone`, …)
-  remain readable; every settings write is owner-only. Account timezone is the
-  exception: members change their own through `PATCH /api/me`.
-- `PATCH /api/settings` writes non-secret preferences only. Assistant and MCP
-  configuration, internal sync state, and reset advisories are rejected with
-  `403 protected_setting` and named endpoint: use `POST /api/assistant/settings`
-  or `/api/mcp`. `timezone`, `quietHours`, `digest` and `ntfy` are validated on
-  write, including the ntfy URL against the same SSRF guard the sender uses.
+  notification settings (`ntfy`, `digest`), backup and MCP control state, and
+  secret-like keys from members. Per-user preferences (`theme`, `quietHours`,
+  `timezone`, …) remain readable; every settings write is owner-only. Account
+  timezone is the exception: members change their own through `PATCH /api/me`.
+- `PATCH /api/settings` writes non-secret preferences only. MCP configuration,
+  internal sync state, and reset advisories are rejected with
+  `403 protected_setting` and a named endpoint: use `/api/mcp`. `timezone`,
+  `quietHours`, `digest` and `ntfy` are validated on write, including the ntfy
+  URL against the same SSRF guard the sender uses.
 - During a live restore, every other `/api` request (including a second
   `POST /api/backup/import` and an import dry run, `?dryRun=1`) returns `503`
   problem+json with code `maintenance` and `Retry-After: 5`. `GET /readyz`
@@ -411,4 +182,4 @@ mutation or app start retries, and `GET /api/providers` reports
   sessions and invalidates capture/CalDAV/MCP credentials, proposals,
   `operations`, pending deliveries/leases, and live SSE cursors; clients must
   re-bootstrap. The response includes `maintenance.restarted`
-  (`scheduler`, `assistant`, `mcp` where those consumers were running).
+  (`scheduler`, `mcp` where those consumers were running).

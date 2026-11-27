@@ -140,7 +140,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (854 tests: server 559, web 142, shared 80, db 51, agent 19, domain 3).
+- `pnpm test` — Vitest unit/integration (864 tests: server 566, web 144, shared 80, db 51, agent 20, domain 3).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
   Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
   AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).
@@ -158,7 +158,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   `compose.external.yaml`) — validate a non-Caddy front door.
 - `./deploy/healthcheck.sh` — probe `/healthz` + `/readyz`.
 
-## Local AI harness (optional)
+## Hermes MCP gate (optional)
 
 The Hermes gate is manual: mint a token in Settings → Hermes / MCP, load
 `integrations/hermes/config.example.yaml`, and run
