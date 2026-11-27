@@ -387,8 +387,12 @@ deliberately omit secrets, so never add them back to “make restore easier.”
   `/api/proposals*`; and `POST /api/ntfy/test`. This
   is server-enforced, not just hidden in the UI. Members also do not receive
   workspace-global `ntfy`/`digest` or backup/MCP settings in bootstrap or
-  `GET /api/settings`; per-user preferences remain readable. Per-user MCP
-  tokens are a later phase.
+  `GET /api/settings`; per-user preferences remain readable. With
+  `MCP_TENANCY=per_user` (ADR-06), members may instead mint their own MCP
+  bearer and use `/api/mcp/status`, `/api/mcp/tokens/*`,
+  `/api/proposals*`, and `/api/assistant/plan-my-day`; each call is scoped to
+  the authenticated account, and every other owner-only route above still
+  returns `403 owner_only`. The default remains `owner`.
 - **Capture tokens (kind `capture`):** 192-bit random tokens, SHA-256 at rest,
   shown once, revocable per token. They can create one parsed task or email
   task; they cannot read the task database and cannot authenticate CalDAV.

@@ -2,7 +2,9 @@
 
 > **Historical plan (superseded).** This file records the Phase 0 baseline and
 > the remediation sequence that was executed. The baseline commit and test
-> counts below are not the current tree. Phases 0–5 are complete; see
+> counts below are not the current tree. Phases 0–5 are complete; the opt-in
+> per-user MCP/proposal work is recorded in
+> [`docs/PHASE-6-REPORT.md`](PHASE-6-REPORT.md). See
 > [`docs/PHASE-5-REPORT.md`](PHASE-5-REPORT.md) and [`AGENTS.md`](../AGENTS.md)
 > for the current state and commands.
 

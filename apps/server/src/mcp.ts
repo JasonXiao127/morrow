@@ -40,6 +40,7 @@ const MCP_HTTP_PER_IP_PER_MINUTE = 240;
 
 export interface McpTokenRecord {
   id: string;
+  userId: string;
   name: string;
   tokenHash: string;
   scopes: Array<"read" | "write" | "propose">;
@@ -51,7 +52,23 @@ export interface McpTokenRecord {
 
 export interface McpAuth {
   tokenId: string;
+  userId: string;
   scopes: string[];
+}
+
+/**
+ * Owner-only is the shipped default (ADR-01). `per_user` opts a workspace into
+ * ADR-06: members mint their own bearer, and every tool call acts as that
+ * member. Anything other than the exact opt-in value stays restrictive.
+ */
+export type McpTenancy = "owner" | "per_user";
+
+export function mcpTenancyMode(
+  env: NodeJS.ProcessEnv = process.env,
+): McpTenancy {
+  return (env["MCP_TENANCY"] ?? "").trim().toLowerCase() === "per_user"
+    ? "per_user"
+    : "owner";
 }
 
 interface AuthenticatedRequest extends FastifyRequest {
@@ -85,17 +102,19 @@ function parseScopes(raw: unknown): McpTokenRecord["scopes"] {
   );
 }
 
-function readTokens(db: BetterDb): McpTokenRecord[] {
+function readTokens(db: BetterDb, userId?: string): McpTokenRecord[] {
   try {
     const rows = db
       .prepare(
-        `SELECT id, name, token_hash, scopes, created_at, expires_at,
+        `SELECT id, user_id, name, token_hash, scopes, created_at, expires_at,
                 last_used_at, revoked_at
            FROM mcp_tokens
+          ${userId ? "WHERE user_id = ?" : ""}
           ORDER BY created_at ASC, id ASC`,
       )
-      .all() as Array<{
+      .all(...(userId ? [userId] : [])) as Array<{
       id: string;
+      user_id: string;
       name: string;
       token_hash: string;
       scopes: string;
@@ -106,6 +125,7 @@ function readTokens(db: BetterDb): McpTokenRecord[] {
     }>;
     return rows.map((row) => ({
       id: row.id,
+      userId: row.user_id,
       name: row.name,
       tokenHash: row.token_hash,
       scopes: parseScopes(row.scopes),
@@ -242,7 +262,11 @@ export function authenticateMcpToken(
   }
   return {
     ok: true,
-    auth: { tokenId: match.id, scopes: [...match.scopes] },
+    auth: {
+      tokenId: match.id,
+      userId: match.userId,
+      scopes: [...match.scopes],
+    },
   };
 }
 
@@ -250,15 +274,16 @@ export function rotateMcpToken(
   db: BetterDb = getDb(),
   name = "rotated",
   scopes: Array<"read" | "write" | "propose"> = ["read", "write", "propose"],
+  userId: string | null = ownerIdFor(db),
 ): { token: string; record: McpTokenRecord } {
   const token = randomToken(32);
   const now = new Date().toISOString();
-  const ownerId = ownerIdFor(db);
-  if (!ownerId) {
-    throw new Error("MCP tokens require an owner account.");
+  if (!userId) {
+    throw new Error("MCP tokens require an account.");
   }
   const record: McpTokenRecord = {
     id: `tok_${randomToken(9)}`,
+    userId,
     name,
     tokenHash: hashToken(token),
     scopes,
@@ -268,11 +293,12 @@ export function rotateMcpToken(
     revokedAt: null,
   };
   const rotate = (): void => {
-    // Rotation revokes every previous live token, including the env bootstrap
-    // token. A restart with an old env cannot silently restore it.
+    // Rotation revokes that user's previous live tokens, including the env
+    // bootstrap token. A restart with an old env cannot silently restore it.
+    // Other users' bearers are never touched.
     db.prepare(
-      "UPDATE mcp_tokens SET revoked_at = ? WHERE revoked_at IS NULL",
-    ).run(now);
+      "UPDATE mcp_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+    ).run(now, userId);
     db.prepare(
       `INSERT INTO mcp_tokens
          (id, user_id, name, token_hash, scopes, created_at, expires_at,
@@ -280,7 +306,7 @@ export function rotateMcpToken(
        VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
     ).run(
       record.id,
-      ownerId,
+      userId,
       record.name,
       record.tokenHash,
       JSON.stringify(record.scopes),
@@ -292,30 +318,61 @@ export function rotateMcpToken(
   return { token, record };
 }
 
-/** Revoke every live bearer, e.g. after a password change or reset. */
-export function revokeAllMcpTokens(db: BetterDb = getDb()): number {
-  const info = db
-    .prepare("UPDATE mcp_tokens SET revoked_at = ? WHERE revoked_at IS NULL")
-    .run(new Date().toISOString());
+/**
+ * Revoke every live bearer, or only one user's. Password changes and resets
+ * pass the affected user; an owner-wide lockout may omit it.
+ */
+export function revokeAllMcpTokens(
+  db: BetterDb = getDb(),
+  userId?: string,
+): number {
+  const now = new Date().toISOString();
+  const info = userId
+    ? db
+        .prepare(
+          "UPDATE mcp_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .run(now, userId)
+    : db
+        .prepare(
+          "UPDATE mcp_tokens SET revoked_at = ? WHERE revoked_at IS NULL",
+        )
+        .run(now);
   return Number(info.changes);
 }
 
-export function revokeMcpToken(db: BetterDb, id: string): boolean {
-  const info = db
-    .prepare(
-      "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-    )
-    .run(new Date().toISOString(), id);
+export function revokeMcpToken(
+  db: BetterDb,
+  id: string,
+  userId?: string,
+): boolean {
+  const now = new Date().toISOString();
+  const info = userId
+    ? db
+        .prepare(
+          "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+        )
+        .run(now, id, userId)
+    : db
+        .prepare(
+          "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        )
+        .run(now, id);
   return Number(info.changes) > 0;
 }
 
-export function mcpStatus(db: BetterDb = getDb()): {
+export function mcpStatus(
+  db: BetterDb = getDb(),
+  userId?: string,
+): {
   enabled: boolean;
+  tenancy: McpTenancy;
   tokens: Array<Omit<McpTokenRecord, "tokenHash">>;
 } {
   return {
     enabled: mcpGloballyEnabled(db),
-    tokens: readTokens(db).map(({ tokenHash, ...rest }) => {
+    tenancy: mcpTenancyMode(),
+    tokens: readTokens(db, userId).map(({ tokenHash, ...rest }) => {
       void tokenHash;
       return rest;
     }),
@@ -404,7 +461,7 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
     (ctx) => {
       const auth = authFromInfo(ctx.authInfo);
       return createRemindersMcpServer({
-        store: new TaskStore(db, ownerUserId(db) ?? undefined),
+        store: new TaskStore(db, auth.userId),
         quotas,
         auth,
         actorId: auth.tokenId,
@@ -504,7 +561,11 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
       token: "",
       clientId: auth.tokenId,
       scopes: auth.scopes,
-      extra: { tokenId: auth.tokenId, scopes: auth.scopes },
+      extra: {
+        tokenId: auth.tokenId,
+        userId: auth.userId,
+        scopes: auth.scopes,
+      },
     };
     await nodeHandler(req.raw, reply.raw, req.body);
   });
@@ -527,8 +588,9 @@ function authFromInfo(
     typeof extra["tokenId"] === "string"
       ? extra["tokenId"]
       : info?.clientId ?? "mcp";
+  const userId = typeof extra["userId"] === "string" ? extra["userId"] : "";
   const scopes = Array.isArray(info?.scopes) ? info.scopes.map(String) : [];
-  return { tokenId, scopes };
+  return { tokenId, userId, scopes };
 }
 
 export interface StartMcpOptions extends McpServerOptions {

@@ -110,10 +110,14 @@ export function SettingsPage() {
   const requestedSection = new URLSearchParams(searchString).get("section");
   const section: SettingsSection = resolveSection(requestedSection);
 
-  const { user, settings } = useAppData();
+  const { user, settings, bootstrap } = useAppData();
   const isOwner = user?.role === "owner";
+  const perUserMcp = bootstrap?.mcpTenancy === "per_user";
   const visibleSections = SECTIONS.filter(
-    (item) => isOwner || !OWNER_ONLY_SECTIONS.has(item.id),
+    (item) =>
+      isOwner ||
+      !OWNER_ONLY_SECTIONS.has(item.id) ||
+      (item.id === "mcp" && perUserMcp),
   );
   const queryClient = useQueryClient();
   const updateSettings = useUpdateSettings();
@@ -429,7 +433,9 @@ export function SettingsPage() {
         </nav>
 
         <div className="min-w-0">
-          {!isOwner && OWNER_ONLY_SECTIONS.has(section) ? (
+          {!isOwner &&
+          OWNER_ONLY_SECTIONS.has(section) &&
+          !(section === "mcp" && perUserMcp) ? (
             <OwnerOnlyNotice
               title={
                 section === "mcp"
@@ -587,7 +593,7 @@ export function SettingsPage() {
             </div>
           ) : null}
 
-          {isOwner && section === "mcp" ? (
+          {section === "mcp" && (isOwner || perUserMcp) ? (
             <div className="space-y-4">
               <div>
                 <h2 className="serif text-22">Hermes / MCP</h2>
@@ -596,7 +602,7 @@ export function SettingsPage() {
                   keep working with MCP disabled and no AI runtime.
                 </p>
               </div>
-              <HermesMcpPanel />
+              <HermesMcpPanel isOwner={isOwner} />
             </div>
           ) : null}
 

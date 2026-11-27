@@ -56,8 +56,8 @@ exactly those after `pnpm install --frozen-lockfile`.
 
 ## Test matrix
 
-- **Unit/integration (CI):** 864 tests today — server 566, web 144, shared 80,
-  db 51, agent 20, domain 3. Add tests next to the code you change. Server
+- **Unit/integration (CI):** 874 tests today — server 572, web 144, shared 80,
+  db 53, agent 22, domain 3. Add tests next to the code you change. Server
   tests use `apps/server/test/helpers.ts` for temp DBs and app instances.
 - **Invariant coverage:** task writes/undo, authorization, restore, reminder
   arming, offline outbox, CalDAV, MCP policy/proposals, and the domain write

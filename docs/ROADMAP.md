@@ -26,7 +26,8 @@ Status vocabulary:
 | Derived task views, keyset pagination, cached CalDAV ETag, post-commit SSE | Shipped | Benchmark evidence in `docs/PHASE-4-REPORT.md`; FTS5 and delta bootstrap were not breached. |
 | Browser QA: deterministic packs, 200-sequence chaos fuzzer, exploratory personas | Shipped | Evidence and post-phase audit fixes in `docs/PHASE-5-REPORT.md`; exploratory personas are a bug-finder, not a release oracle. |
 | Tailscale Serve / external proxy / loopback front doors | Beta | Compose overlays exist; not every front door has been exercised on real hardware. |
-| Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only; workspace-global token, no autonomous delete. |
+| Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only by default; `MCP_TENANCY=per_user` opts into isolated member tokens/proposals (ADR-06). No autonomous delete. |
+| Per-user MCP and proposal tenancy (opt-in) | Beta | ADR-06, migration `0024`; owner-only unchanged by default. Immediate MCP batch undo and per-user provider config are not included. |
 
 Manual gates still open: real-device push, an age-encrypted restore drill, and a
 physical CalDAV client round-trip. See the README "Release gate" section and
@@ -42,9 +43,11 @@ correctness come before new surface area.
 1. **Release-gate drills.** Run and record real-device push, an encrypted
    backup → wipe → restore drill, and CalDAV discovery/round-trip in a physical
    client. Turn the honest checklists into repeatable evidence.
-2. **Per-user MCP and proposals isolation.** Replace the workspace-global
-   owner token with per-user MCP tokens, `proposals.user_id`, scoped quotas, and
-   per-user activity, keeping the owner-only default until isolation is proven.
+2. **Per-user MCP and proposals isolation.** Implemented behind
+   `MCP_TENANCY=per_user` (ADR-06): owner-bound tokens, `proposals.user_id`,
+   per-user quotas, and per-user proposal SSE, with the owner-only default
+   unchanged. Remaining: provenance for immediate-write batch undo and an
+   explicit owner review policy for member proposals.
 3. **Cost and usage controls.** Beyond the current per-run/per-minute quotas,
    add visible token/cost accounting, per-user or per-workspace budgets, and
    clear warnings before an upstream model bill surprises an operator.

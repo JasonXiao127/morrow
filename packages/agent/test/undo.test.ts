@@ -51,7 +51,11 @@ function toolContext(database: MorrowDatabase): McpToolContext {
   return {
     store: new TaskStore(database.sqlite),
     quotas: new QuotaTracker(),
-    auth: { tokenId: "primary", scopes: ["read", "write", "propose"] },
+    auth: {
+      tokenId: "primary",
+      userId: USER_ID,
+      scopes: ["read", "write", "propose"],
+    },
     sessionId: "opencode-session-undo",
     actorId: "assistant",
     now: new Date(NOW),

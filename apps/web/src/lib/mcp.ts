@@ -1,9 +1,10 @@
 /**
- * Owner-only Hermes / MCP administration (ADR-01, ADR-05).
+ * Hermes / MCP administration (ADR-01, ADR-06).
  *
  * The server exposes `/api/mcp*` without the removed assistant service. Tokens
  * are write-only: the plaintext is returned once by rotate, stored only as a
- * SHA-256 hash, and never echoed by status.
+ * SHA-256 hash, and never echoed by status. In per-user mode a member manages
+ * their own bearer; the listener kill switch remains owner-only.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -21,6 +22,7 @@ export interface McpToken {
 
 export interface McpStatus {
   enabled: boolean;
+  tenancy: "owner" | "per_user";
   tokens: McpToken[];
 }
 

@@ -721,6 +721,14 @@ export const proposals = sqliteTable(
   "proposals",
   {
     id: text("id").primaryKey(),
+    /**
+     * Proposing user (ADR-06). Nullable for pre-0024 rows; the migration
+     * backfills them to the owner, and the store only reads rows owned by the
+     * authenticated principal.
+     */
+    userId: text("user_id").references(() => users.id, {
+      onDelete: "cascade",
+    }),
     conversationId: text("conversation_id").references(
       () => agentConversations.id,
       { onDelete: "set null" },
@@ -743,6 +751,11 @@ export const proposals = sqliteTable(
   },
   (t) => [
     index("proposals_status_expires_idx").on(t.status, t.expiresAt),
+    index("proposals_user_status_expires_idx").on(
+      t.userId,
+      t.status,
+      t.expiresAt,
+    ),
     index("proposals_conversation_idx").on(t.conversationId),
     check(
       "proposals_status_check",

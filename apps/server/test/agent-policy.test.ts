@@ -70,10 +70,15 @@ function toolContext(
   sessionId = "opencode-session-1",
   quotas = new QuotaTracker(),
 ): McpToolContext {
+  const store = new TaskStore(database.sqlite);
   return {
-    store: new TaskStore(database.sqlite),
+    store,
     quotas,
-    auth: { tokenId: "primary", scopes: ["read", "write", "propose"] },
+    auth: {
+      tokenId: "primary",
+      userId: store.getUser().id,
+      scopes: ["read", "write", "propose"],
+    },
     sessionId,
     actorId: "assistant",
     now: new Date("2026-11-02T12:00:00.000Z"),

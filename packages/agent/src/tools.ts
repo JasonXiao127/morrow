@@ -414,7 +414,9 @@ async function callToolInner(
       },
     };
   }
-  const sessionKey = ctx.sessionId ?? `token:${ctx.auth.tokenId}`;
+  const sessionKey = ctx.auth.userId
+    ? `user:${ctx.auth.userId}`
+    : (ctx.sessionId ?? `token:${ctx.auth.tokenId}`);
   try {
     ctx.quotas.checkToolCall(sessionKey);
     const now = ctx.now ?? new Date();

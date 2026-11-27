@@ -19,8 +19,9 @@ import { useAppData } from "@/lib/queries";
 export function ProposalPage() {
   const { proposalId } = useParams({ from: "/_app/proposal/$proposalId" });
   const navigate = useNavigate();
-  const { user } = useAppData();
+  const { user, bootstrap } = useAppData();
   const isOwner = user?.role === "owner";
+  const canUseProposals = isOwner || bootstrap?.mcpTenancy === "per_user";
   const query = useQuery({
     queryKey: proposalKeys.detail(proposalId),
     queryFn: () => proposalsApi.get(proposalId),
@@ -28,9 +29,9 @@ export function ProposalPage() {
     // MCP tool calls and Apply/Dismiss from another tab can change the
     // proposal server-side without this page's own mutation; keep it fresh.
     refetchInterval: 15_000,
-    // Proposals belong to the workspace owner. Members who deep-link here
-    // must not fire a guaranteed 403.
-    enabled: isOwner,
+    // In the default owner-only mode, a member deep link must not fire a
+    // guaranteed 403. Per-user mode allows the proposing account only.
+    enabled: canUseProposals,
     retry: (failureCount, error) => {
       if (isApiError(error) && error.status < 500) return false;
       return failureCount < 1;
@@ -45,7 +46,7 @@ export function ProposalPage() {
     }
   }, [navigate, query.error]);
 
-  if (!isOwner) {
+  if (!canUseProposals) {
     return (
       <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader

@@ -70,8 +70,8 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 864 tests: server 566, web 144, shared 80, db 51, agent
-  20, domain 3. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 874 tests: server 572, web 144, shared 80, db 53, agent
+  22, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
@@ -146,8 +146,9 @@ side effect of code changes. The local AI harness is documented in
 
 ## Known limitations
 
-- Hermes is beta, owner-only, and workspace-global; there are no per-user MCP
-  tokens, sessions, or quotas.
+- Hermes is beta. Owner-only remains the default; `MCP_TENANCY=per_user` gives
+  each account its own MCP token, quotas, and proposal inbox. There is still no
+  per-user provider/model configuration or per-user Hermes conversation store.
 - Manual release gates are not all proven on this snapshot: real-device Web
   Push at scale, an age-encrypted restore drill, and physical-client CalDAV
   interop (`docs/CALDAV-INTEROP.md` is not run against real clients).

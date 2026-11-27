@@ -1,9 +1,10 @@
 /**
  * Proposal inbox, deterministic plan-my-day, and batch undo (ADR-02).
  *
- * These routes are owner-only and no longer depend on the removed in-app
- * assistant service. They read and write through the same TaskStore and
- * proposal engine the MCP surface uses.
+ * These routes read and write through the same TaskStore and proposal engine
+ * the MCP surface uses. The default is owner-only (ADR-01); with
+ * `MCP_TENANCY=per_user` (ADR-06) every authenticated user sees and approves
+ * only proposals they created.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -15,7 +16,6 @@ import {
   dismissProposal,
   getProposalWithPreview,
   listProposalsWithPreview,
-  ownerUserId,
   TaskStore,
   undoActivityBatch,
   undoProposal,
@@ -23,6 +23,7 @@ import {
 import { getDb } from "@morrow/db";
 import { authenticateRequest, isOwner } from "./auth.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
+import { mcpTenancyMode } from "./mcp.js";
 import { publishLatestActivity } from "./sse.js";
 
 const applySchema = z.object({
@@ -44,6 +45,28 @@ const undoBatchSchema = z.object({
   batchId: z.string().min(1).max(64),
 });
 
+function requireProposalUser(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): ReturnType<typeof authenticateRequest> {
+  const auth = authenticateRequest(req);
+  if (!auth) {
+    unauthorized(req, reply);
+    return null;
+  }
+  if (!isOwner(auth.user) && mcpTenancyMode() !== "per_user") {
+    forbidden(
+      req,
+      reply,
+      "owner_only",
+      "Only the workspace owner can use proposals.",
+    );
+    return null;
+  }
+  return auth;
+}
+
+/** Owner-only: immediate MCP batch undo has no per-user provenance yet. */
 function requireOwner(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -58,7 +81,7 @@ function requireOwner(
       req,
       reply,
       "owner_only",
-      "Only the workspace owner can use proposals.",
+      "Only the workspace owner can undo immediate assistant writes.",
     );
     return null;
   }
@@ -92,8 +115,8 @@ function problemFromError(
   throw error;
 }
 
-function ownerStore(): TaskStore {
-  return new TaskStore(getDb(), ownerUserId(getDb()) ?? undefined);
+function userStore(userId: string): TaskStore {
+  return new TaskStore(getDb(), userId);
 }
 
 export async function registerProposalRoutes(
@@ -101,13 +124,13 @@ export async function registerProposalRoutes(
 ): Promise<void> {
   // ---- deterministic plan-my-day ------------------------------------------
   app.post("/api/assistant/plan-my-day", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireProposalUser(req, reply);
     if (!auth) return;
     const parsed = planSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       return badRequest(req, reply, "Check the plan request.", "invalid_request");
     }
-    const store = ownerStore();
+    const store = userStore(auth.user.id);
     const plan = buildPlanMyDay(store, {
       timezone: parsed.data.timezone?.trim() || undefined,
     });
@@ -129,7 +152,7 @@ export async function registerProposalRoutes(
 
   // ---- proposals inbox -----------------------------------------------------
   app.get("/api/proposals", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireProposalUser(req, reply);
     if (!auth) return;
     const query = req.query as {
       status?: string;
@@ -139,7 +162,7 @@ export async function registerProposalRoutes(
     const limit = query.limit ? Number.parseInt(query.limit, 10) : 20;
     const status =
       query.status === "all" ? undefined : (query.status ?? "pending");
-    const store = ownerStore();
+    const store = userStore(auth.user.id);
     store.expireProposals();
     return reply.send({
       proposals: listProposalsWithPreview(store, {
@@ -151,11 +174,11 @@ export async function registerProposalRoutes(
   });
 
   app.get("/api/proposals/:id", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireProposalUser(req, reply);
     if (!auth) return;
     const id = (req.params as { id?: string }).id;
     if (!id) return notFound(req, reply);
-    const store = ownerStore();
+    const store = userStore(auth.user.id);
     store.expireProposals();
     const proposal = getProposalWithPreview(store, id);
     if (!proposal) {
@@ -168,7 +191,7 @@ export async function registerProposalRoutes(
   });
 
   app.post("/api/proposals/:id/apply", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireProposalUser(req, reply);
     if (!auth) return;
     const id = (req.params as { id?: string }).id;
     if (!id) return notFound(req, reply);
@@ -181,7 +204,7 @@ export async function registerProposalRoutes(
         "invalid_request",
       );
     }
-    const store = ownerStore();
+    const store = userStore(auth.user.id);
     try {
       const result = applyProposal(store.withActor("user"), id, {
         actorId: auth.user.id,
@@ -198,11 +221,11 @@ export async function registerProposalRoutes(
   });
 
   app.post("/api/proposals/:id/dismiss", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireProposalUser(req, reply);
     if (!auth) return;
     const id = (req.params as { id?: string }).id;
     if (!id) return notFound(req, reply);
-    const store = ownerStore();
+    const store = userStore(auth.user.id);
     try {
       const user = store.getUser();
       const proposal = dismissProposal(store, id, user.id);
@@ -214,11 +237,11 @@ export async function registerProposalRoutes(
   });
 
   app.post("/api/proposals/:id/undo", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireProposalUser(req, reply);
     if (!auth) return;
     const id = (req.params as { id?: string }).id;
     if (!id) return notFound(req, reply);
-    const store = ownerStore();
+    const store = userStore(auth.user.id);
     try {
       const user = store.getUser();
       const result = undoProposal(store, id, user.id);
@@ -236,7 +259,9 @@ export async function registerProposalRoutes(
     if (!parsed.success) {
       return badRequest(req, reply, "Check the undo request.", "invalid_request");
     }
-    const store = ownerStore();
+    // Owner-only on purpose: an immediate MCP batch has no owner column, so
+    // scoping it to a member would need provenance that does not exist yet.
+    const store = userStore(auth.user.id);
     try {
       const user = store.getUser();
       return reply.send(undoActivityBatch(store, parsed.data.batchId, user.id));

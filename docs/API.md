@@ -21,11 +21,20 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 
 ## Proposals and deterministic planning
 
-- `POST /api/assistant/plan-my-day` — deterministic proposal (owner-only).
+- `POST /api/assistant/plan-my-day` — deterministic proposal. Owner-only by
+  default; with `MCP_TENANCY=per_user` any authenticated user plans from their
+  own tasks.
 - `GET /api/proposals?status=pending`, `GET /api/proposals/:id`,
   `POST /api/proposals/:id/apply` (selected operations, payload/base-rev checks,
   atomic), `POST /api/proposals/:id/dismiss`, `POST /api/proposals/:id/undo`.
-- `POST /api/assistant/undo` — undo one immediate MCP tool batch (owner-only).
+  Rows are scoped to `proposals.user_id`; a foreign id returns `404`. The
+  default owner-only mode keeps the previous `403 owner_only` matrix.
+- `POST /api/assistant/undo` — undo one immediate MCP tool batch (owner-only,
+  including in per-user mode).
+- `GET /api/mcp/status` → `{ enabled, tenancy, tokens }`; token metadata never
+  includes a hash. `PATCH /api/mcp` is the owner-only kill switch.
+  `POST /api/mcp/tokens/rotate` and `DELETE /api/mcp/tokens/:id` act on the
+  caller's tokens; the owner may revoke any workspace token.
 - `POST /api/capture/parse` — deterministic parser. `ai: true` returns
   `503 ai_unavailable`; there is no model fallback.
 - There is no chat runtime, model catalog, provider credential API, or
@@ -70,14 +79,18 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - List/task access is owner-or-member; shared-list reminders fan out to every
   member's push devices, resolved in each recipient's own timezone.
 - Global/admin routes are owner-only (`403 owner_only`): `/api/backup/*`,
-  `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, `/api/mcp*`,
-  `/api/assistant/plan-my-day`, `/api/assistant/undo`, `/api/proposals*`, and
-  `/api/ntfy/test`.
+  `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, `PATCH /api/mcp`,
+  `/api/assistant/undo`, and `/api/ntfy/test`. With the default
+  `MCP_TENANCY=owner`, `/api/mcp/status`, `/api/mcp/tokens/*`,
+  `/api/assistant/plan-my-day`, and `/api/proposals*` are owner-only too; in
+  `per_user` they are scoped to the authenticated account (ADR-06).
 - `GET /api/settings` and `GET /api/bootstrap` hide workspace-global
   notification settings (`ntfy`, `digest`), backup and MCP control state, and
-  secret-like keys from members. Per-user preferences (`theme`, `quietHours`,
-  `timezone`, …) remain readable; every settings write is owner-only. Account
-  timezone is the exception: members change their own through `PATCH /api/me`.
+  secret-like keys from members. `GET /api/bootstrap` still returns the
+  non-secret `mcpTenancy` mode so the client can show the right surfaces.
+  Per-user preferences (`theme`, `quietHours`, `timezone`, …) remain readable;
+  every settings write is owner-only. Account timezone is the exception:
+  members change their own through `PATCH /api/me`.
 - `PATCH /api/settings` writes non-secret preferences only. MCP configuration,
   internal sync state, and reset advisories are rejected with
   `403 protected_setting` and a named endpoint: use `/api/mcp`. `timezone`,

@@ -1585,15 +1585,17 @@ export class TaskStore {
     const id = newId();
     const now = nowIso();
     const payloadHash = hashPayload(input.operations);
+    const userId = this.getUser().id;
     this.db
       .prepare(
         `INSERT INTO proposals
-           (id, conversation_id, summary, operations_json, base_rev, payload_hash,
-            expires_at, status, rev, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?)`,
+           (id, user_id, conversation_id, summary, operations_json, base_rev,
+            payload_hash, expires_at, status, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?)`,
       )
       .run(
         id,
+        userId,
         input.conversationId,
         input.summary,
         JSON.stringify(input.operations),
@@ -1611,8 +1613,12 @@ export class TaskStore {
   getProposalRow(id: string): Record<string, unknown> | null {
     return (
       (this.db
-        .prepare("SELECT * FROM proposals WHERE id = ? AND deleted_at IS NULL")
-        .get(id) as Record<string, unknown> | undefined) ?? null
+        .prepare(
+          `SELECT * FROM proposals
+            WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+        )
+        .get(id, this.getUser().id) as Record<string, unknown> | undefined) ??
+      null
     );
   }
 
@@ -1622,8 +1628,8 @@ export class TaskStore {
   }
 
   listProposals(opts: { status?: string; conversationId?: string; limit?: number } = {}): ProposalRecord[] {
-    const where = ["deleted_at IS NULL"];
-    const args: unknown[] = [];
+    const where = ["deleted_at IS NULL", "user_id = ?"];
+    const args: unknown[] = [this.getUser().id];
     if (opts.status) {
       where.push("status = ?");
       args.push(opts.status);
@@ -1643,17 +1649,23 @@ export class TaskStore {
   }
 
   pendingProposalOperations(conversationId: string | null): number {
+    const userId = this.getUser().id;
     if (!conversationId) {
       const row = this.db
-        .prepare("SELECT operations_json FROM proposals WHERE status = 'pending' AND deleted_at IS NULL")
-        .all() as Array<{ operations_json: string }>;
+        .prepare(
+          `SELECT operations_json FROM proposals
+            WHERE user_id = ? AND status = 'pending' AND deleted_at IS NULL`,
+        )
+        .all(userId) as Array<{ operations_json: string }>;
       return row.reduce((sum, item) => sum + jsonLength(item.operations_json), 0);
     }
     const rows = this.db
       .prepare(
-        "SELECT operations_json FROM proposals WHERE conversation_id = ? AND status = 'pending' AND deleted_at IS NULL",
+        `SELECT operations_json FROM proposals
+          WHERE user_id = ? AND conversation_id = ?
+            AND status = 'pending' AND deleted_at IS NULL`,
       )
-      .all(conversationId) as Array<{ operations_json: string }>;
+      .all(userId, conversationId) as Array<{ operations_json: string }>;
     return rows.reduce((sum, item) => sum + jsonLength(item.operations_json), 0);
   }
 
@@ -1677,7 +1689,8 @@ export class TaskStore {
       .prepare(
         `UPDATE proposals SET status = ?, applied_rev = COALESCE(?, applied_rev),
            applied_activity_id = COALESCE(?, applied_activity_id),
-           rev = rev + 1, updated_at = ? WHERE id = ?`,
+           rev = rev + 1, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
       )
       .run(
         status,
@@ -1685,6 +1698,7 @@ export class TaskStore {
         appliedActivityId ?? null,
         nowIso(),
         id,
+        this.getUser().id,
       );
   }
 }
@@ -1711,6 +1725,7 @@ export function toProposal(row: Record<string, unknown>): ProposalRecord {
   const operations = parseOperations(String(row["operations_json"] ?? "[]"));
   return {
     id: String(row["id"]),
+    userId: (row["user_id"] as string | null | undefined) ?? null,
     conversationId:
       (row["conversation_id"] as string | null | undefined) ?? null,
     summary: String(row["summary"] ?? ""),

@@ -14,13 +14,14 @@ import { useAppData } from "@/lib/queries";
  * `/assistant` chat route redirects to this page.
  */
 export function ProposalsPage() {
-  const { user } = useAppData();
+  const { user, bootstrap } = useAppData();
   const isOwner = user?.role === "owner";
+  const canUseProposals = isOwner || bootstrap?.mcpTenancy === "per_user";
   const zone = user?.timezone ?? undefined;
   const navigate = useNavigate();
   const search = useSearch({ from: "/_app/proposals" });
   const plan = usePlanMyDay();
-  const proposalsQuery = useProposals("pending", isOwner);
+  const proposalsQuery = useProposals("pending", canUseProposals);
   const pending = proposalsQuery.data?.proposals ?? [];
   const ranCommandPlan = useRef(false);
 
@@ -49,7 +50,7 @@ export function ProposalsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search.plan]);
 
-  if (!isOwner) {
+  if (!canUseProposals) {
     return (
       <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader

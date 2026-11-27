@@ -163,6 +163,8 @@ export interface ProposalPreview {
 
 export interface ProposalRecord {
   id: string;
+  /** Proposing user; null only for pre-0024 rows that had no owner to inherit. */
+  userId: string | null;
   conversationId: string | null;
   summary: string;
   operations: ProposalOperation[];
@@ -190,6 +192,8 @@ export interface WriteResult<T> {
 
 export interface McpAuthContext {
   tokenId: string;
+  /** The user this bearer acts as. Never inferred from role at call time. */
+  userId: string;
   scopes: string[];
 }
 

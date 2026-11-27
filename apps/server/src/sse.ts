@@ -64,7 +64,7 @@ interface SseClient {
  * stream scopes user actions by actor_id and scheduler/system actions by the
  * entity they touched. A row that cannot be attributed is not broadcast.
  */
-function activityVisibleTo(row: ActivityEventRow, userId: string): boolean {
+export function activityVisibleTo(row: ActivityEventRow, userId: string): boolean {
   if (row.actor_id === userId) return true;
   const db = getDb();
   try {
@@ -150,14 +150,17 @@ function activityVisibleTo(row: ActivityEventRow, userId: string): boolean {
     if (row.entity_type === "brief") {
       return row.actor_id === userId;
     }
-    if (row.entity_type === "proposal") {
-      // Owner-only (ADR-01); members never see proposal activity.
-      const owner = db
+    if (row.entity_type === "proposal" && row.entity_id) {
+      // Per-user (ADR-06): only the proposing account sees its proposal
+      // activity. In the default owner-only mode this is equivalent to the
+      // old owner check because every proposal belongs to the owner.
+      const proposal = db
         .prepare(
-          "SELECT 1 AS ok FROM users WHERE id = ? AND role = 'owner' AND deleted_at IS NULL",
+          `SELECT 1 AS ok FROM proposals
+            WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
         )
-        .get(userId) as { ok: number } | undefined;
-      return Boolean(owner);
+        .get(row.entity_id, userId) as { ok: number } | undefined;
+      return Boolean(proposal);
     }
   } catch {
     return false;

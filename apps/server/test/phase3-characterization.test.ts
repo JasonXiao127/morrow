@@ -296,7 +296,11 @@ describe("Phase 3 path parity", () => {
     const ctx = {
       store,
       quotas: new QuotaTracker(),
-      auth: { tokenId: "primary", scopes: ["read", "write", "propose"] },
+      auth: {
+        tokenId: "primary",
+        userId: store.getUser().id,
+        scopes: ["read", "write", "propose"],
+      },
       sessionId: "phase3-characterization",
       actorId: "assistant",
       now: new Date(),

@@ -7,17 +7,22 @@ and digests. The default compose file never publishes `:3001`; use
 
 ## Authentication
 
-- Owner-only (ADR-01). Members never receive global settings, MCP controls,
-  backups, proposals, or agent access.
+- Owner-only by default (ADR-01). Members never receive global settings, MCP
+  controls, backups, proposals, or agent access.
+- `MCP_TENANCY=per_user` opts into ADR-06: a member mints a bearer that acts as
+  that member, sees only their own token metadata and proposals, and cannot
+  reach the owner's tasks, proposals, or SSE proposal events. The global kill
+  switch stays owner-only; invalid values fall back to `owner`.
 - Tokens live in `mcp_tokens` as SHA-256 hashes only (migration `0022`). The
-  plaintext is returned once at mint time.
+  plaintext is returned once at mint time. Every row carries the owning user.
 - `MCP_ENABLED=true` with zero tokens starts the listener and returns `401` on
-  `/mcp`; the owner mints a token in **Settings → Hermes / MCP** and it works
-  immediately without a restart.
+  `/mcp`; an allowed user mints a token in **Settings → Hermes / MCP** and it
+  works immediately without a restart.
 - `MCP_ENABLED=false` never starts the listener. That is the supported AI-off
   deployment.
-- `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap. A revoked token is
-  never resurrected by a restart, and a live restore clears `mcp_tokens`.
+- `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap for the workspace
+  owner. A revoked token is never resurrected by a restart, and a live restore
+  clears `mcp_tokens`.
 
 ## Transport and hardening
 

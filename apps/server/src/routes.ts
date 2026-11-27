@@ -69,7 +69,7 @@ import {
   protectedSettingKey,
   validateSettingValue,
 } from "./settingsGuards.js";
-import { revokeAllMcpTokens } from "./mcp.js";
+import { mcpTenancyMode, revokeAllMcpTokens } from "./mcp.js";
 import { applyUserTimezone } from "./timezoneRebase.js";
 import {
   etagForRev,
@@ -759,9 +759,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         db.prepare(
           "UPDATE capture_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
         ).run(now, auth.user.id);
-        // A compromised MCP bearer must not survive the owner's lockout
-        // action. MCP is workspace-global, so a member reset stays scoped.
-        if (auth.user.role === "owner") revokeAllMcpTokens(db);
+        // A compromised MCP bearer must not survive a password change. The
+        // revocation is scoped to this account; another user's bearer (or the
+        // owner's, when a member resets) is untouched.
+        revokeAllMcpTokens(db, auth.user.id);
       });
       tx();
       confirmStepUp(auth.session.id);
@@ -1051,6 +1052,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // outbox so pre-restore mutations cannot land on restored rows.
       workspaceEpoch: readWorkspaceEpoch(db),
       vapidPublicKey: cfg.vapidPublicKey,
+      // Lets the client show the per-user Hermes panel without probing an
+      // owner-only endpoint. Default "owner" keeps members on the old UI.
+      mcpTenancy: mcpTenancyMode(),
       agent: { enabled: false, connected: false },
     });
   });

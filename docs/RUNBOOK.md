@@ -608,13 +608,29 @@ credential API, or sidecar.
 
 ### Mint, rotate, revoke
 
-1. Sign in as owner and refresh step-up (`POST /api/auth/password`).
+1. Sign in and refresh step-up (`POST /api/auth/password`).
 2. Open **Settings → Hermes / MCP**.
 3. Mint/rotate returns the plaintext token once; only a SHA-256 hash is stored.
    Copy it into Hermes's `morrow` MCP header.
 4. Revoke a token independently in the same panel, or `DELETE
    /api/mcp/tokens/:id`. `GET /api/mcp/status` lists metadata without hashes.
 5. A live restore clears `mcp_tokens`; mint a new token and update Hermes.
+
+### Per-user mode
+
+`MCP_TENANCY=per_user` (ADR-06) opts members into their own bearer and inbox:
+
+```sh
+# .env
+MCP_TENANCY=per_user
+```
+
+Then restart the app. A member signs in, opens **Settings → Hermes / MCP**, and
+mints a token; it acts as that member only. The owner still controls the global
+listener kill switch and can revoke any token, but cannot read a member's
+proposals. Any other value, including a typo, keeps the owner-only default.
+Immediate MCP batch undo (`/api/assistant/undo`) remains owner-only; proposal
+undo is available to the proposing account.
 
 ### Host-run Hermes
 

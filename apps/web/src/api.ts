@@ -179,6 +179,8 @@ export interface BootstrapData {
   vapidPublicKey?: string | null;
   agentStatus?: AgentStatus | null;
   agent?: AgentStatus | null;
+  /** `per_user` opts members into their own MCP token and proposal inbox. */
+  mcpTenancy?: "owner" | "per_user";
 }
 
 export interface ProblemDetails {

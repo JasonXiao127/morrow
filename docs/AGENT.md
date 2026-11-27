@@ -1,6 +1,7 @@
 # Agent (Hermes)
 
-The agent is optional and owner-only. Morrow's tasks, recurrence,
+The agent is optional and owner-only by default (`MCP_TENANCY=per_user` gives
+each account its own bearer and proposal inbox). Morrow's tasks, recurrence,
 scheduler, push, backup, restore, and CalDAV work with no agent running.
 `packages/agent` is the shared task store, proposal engine, plan-my-day, quota
 policy, and MCP tool surface. It no longer contains an OpenCode client, chat
@@ -27,11 +28,16 @@ runtime, provider catalog, or in-app conversation store.
 
 ## Token and settings
 
-- Settings → Hermes / MCP is owner-only and step-up protected.
+- Settings → Hermes / MCP is owner-only by default and step-up protected.
+  `MCP_TENANCY=per_user` (ADR-06) lets each member mint a token and see only
+  their own token metadata and proposals; the listener kill switch and the
+  immediate-batch undo route stay owner-only.
 - Mint/rotate returns plaintext once; only SHA-256 hashes live in
-  `mcp_tokens`. Revoke is per token. `MCP_ENABLED=false` stops the listener.
-- `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap. A revoked token is
-  not resurrected on restart; a live restore clears `mcp_tokens`.
+  `mcp_tokens`. Revoke is per token and scoped to the account; the owner keeps
+  an administrative roster. `MCP_ENABLED=false` stops the listener.
+- `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap for the owner. A
+  revoked token is not resurrected on restart; a live restore clears
+  `mcp_tokens`.
 
 ## Tools and policy
 

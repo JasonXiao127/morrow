@@ -487,10 +487,15 @@ describe("hard purge boundary", () => {
  */
 describe("assistant write undo", () => {
   function agentContext(): McpToolContext {
+    const store = new TaskStore(getDb());
     return {
-      store: new TaskStore(getDb()),
+      store,
       quotas: new QuotaTracker(),
-      auth: { tokenId: "primary", scopes: ["read", "write", "propose"] },
+      auth: {
+        tokenId: "primary",
+        userId: store.getUser().id,
+        scopes: ["read", "write", "propose"],
+      },
       sessionId: "opencode-session-cross",
       actorId: "assistant",
       now: new Date(),

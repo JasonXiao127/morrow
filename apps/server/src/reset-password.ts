@@ -167,9 +167,9 @@ export async function runResetPassword(
     db.prepare(
       "UPDATE capture_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
     ).run(now, target!.id);
-    // MCP bearers are workspace-global. Revoke them only when the reset
-    // targets the owner, so resetting a member does not disturb the owner.
-    if (target!.role === "owner") revokeAllMcpTokens(db);
+    // Revoke the reset account's MCP bearers. Per-user modes must not let an
+    // old bearer survive a password reset; other accounts are untouched.
+    revokeAllMcpTokens(db, target!.id);
   });
   tx();
   stdout.write(

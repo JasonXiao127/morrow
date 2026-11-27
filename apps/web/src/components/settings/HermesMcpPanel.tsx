@@ -95,7 +95,7 @@ function McpTokenList({
   );
 }
 
-export function HermesMcpPanel() {
+export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   const statusQuery = useMcpStatus();
   const toggle = useToggleMcp();
   const rotate = useRotateMcpToken();
@@ -187,20 +187,26 @@ export function HermesMcpPanel() {
                   MCP listener enabled
                 </p>
                 <p className="mt-0.5 text-12 leading-relaxed text-muted">
-                  A kill switch for new MCP requests. A deployment-level{" "}
-                  <code className="mono text-12">MCP_ENABLED=false</code> always
-                  wins, and revoking tokens never touches your reminders.
+                  {isOwner
+                    ? "A kill switch for new MCP requests. A deployment-level MCP_ENABLED=false always wins, and revoking tokens never touches your reminders."
+                    : "Workspace-wide switch. The owner controls it; your token stops working when the listener is off."}
                 </p>
               </div>
-              <Switch.Root
-                checked={Boolean(status?.enabled)}
-                disabled={toggle.isPending}
-                onCheckedChange={(checked) => void toggleListener(checked)}
-                aria-label="Enable MCP listener"
-                className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
-              >
-                <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
-              </Switch.Root>
+              {isOwner ? (
+                <Switch.Root
+                  checked={Boolean(status?.enabled)}
+                  disabled={toggle.isPending}
+                  onCheckedChange={(checked) => void toggleListener(checked)}
+                  aria-label="Enable MCP listener"
+                  className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
+                >
+                  <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
+                </Switch.Root>
+              ) : (
+                <StatusPill tone={status?.enabled ? "success" : "muted"}>
+                  {status?.enabled ? "on" : "off"}
+                </StatusPill>
+              )}
             </div>
             <div className="mt-3">
               <Row
@@ -216,7 +222,14 @@ export function HermesMcpPanel() {
                 label="Tool surface"
                 value={`${MCP_TOOL_NAMES.length} reminders_* tools · propose-only for bulk changes`}
               />
-              <Row label="Owner" value="Workspace owner only" />
+              <Row
+                label="Scope"
+                value={
+                  isOwner
+                    ? "This account; members are isolated"
+                    : "This account only"
+                }
+              />
             </div>
           </div>
 
@@ -257,7 +270,7 @@ export function HermesMcpPanel() {
               </button>
             </div>
             <p className="mt-1 text-12 leading-relaxed text-muted">
-              Rotating revokes every live token, including a{" "}
+              Rotating revokes every live token for this account, including a{" "}
               <code className="mono text-12">REMINDERS_MCP_TOKEN</code>{" "}
               bootstrap. Existing Hermes configs must be updated.
             </p>

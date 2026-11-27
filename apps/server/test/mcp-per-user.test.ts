@@ -1,0 +1,366 @@
+/**
+ * ADR-06 per-user tenancy (opt-in).
+ *
+ * The shipped default stays owner-only (ADR-01); `MCP_TENANCY=per_user` lets a
+ * member mint a bearer and act as themselves. These tests drive the real app
+ * and the real MCP listener so the isolation is proven at both surfaces.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { FastifyInstance } from "fastify";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { closeDb, getDb } from "@morrow/db";
+import { buildApp } from "../src/index.js";
+import { buildMcpApp, mcpTenancyMode } from "../src/mcp.js";
+import { activityVisibleTo } from "../src/sse.js";
+import { resetConfigCache } from "../src/config.js";
+
+const OWNER_PASSWORD = "owner-password-per-user-tenancy-01";
+const MEMBER_PASSWORD = "member-password-per-user-tenancy-01";
+const SETUP_TOKEN = "test-setup-token-per-user-01";
+
+let dir = "";
+let app: FastifyInstance;
+let mcp: FastifyInstance;
+let ownerCookie = "";
+let memberCookie = "";
+let ownerId = "";
+let memberId = "";
+const savedEnv: Record<string, string | undefined> = {};
+
+function cookieOf(res: { headers: Record<string, unknown> }): string {
+  const raw = res.headers["set-cookie"];
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  expect(first).toBeTruthy();
+  return String(first).split(";")[0] as string;
+}
+
+async function api(
+  method: string,
+  url: string,
+  opts: { cookie?: string; payload?: unknown } = {},
+) {
+  return app.inject({
+    method: method as "GET",
+    url,
+    headers: { cookie: opts.cookie ?? ownerCookie },
+    payload: opts.payload,
+  });
+}
+
+async function stepUp(cookie: string, password: string): Promise<void> {
+  const res = await api("POST", "/api/auth/password", {
+    cookie,
+    payload: { password },
+  });
+  expect(res.statusCode).toBe(200);
+}
+
+function parseMcpBody(body: string): unknown {
+  if (body.trim().startsWith("{")) return JSON.parse(body) as unknown;
+  const data = body
+    .split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim())
+    .join("");
+  return JSON.parse(data) as unknown;
+}
+
+async function mcpCall(
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ isError?: boolean; text: string }> {
+  const response = await mcp.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: {
+      host: "app:3001",
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    payload: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    },
+  });
+  expect(response.statusCode).toBe(200);
+  const parsed = parseMcpBody(response.body) as {
+    result?: { content?: Array<{ text?: string }>; isError?: boolean };
+  };
+  return {
+    isError: parsed.result?.isError,
+    text: parsed.result?.content?.[0]?.text ?? "",
+  };
+}
+
+async function mintToken(cookie: string, password: string): Promise<string> {
+  await stepUp(cookie, password);
+  const res = await api("POST", "/api/mcp/tokens/rotate", { cookie });
+  expect(res.statusCode).toBe(200);
+  return (res.json() as { token: string }).token;
+}
+
+beforeAll(async () => {
+  for (const key of [
+    "DATABASE_PATH",
+    "SETUP_TOKEN",
+    "APP_URL",
+    "SECRETS_DIR",
+    "BACKUP_DIR",
+    "REMINDERS_MCP_TOKEN",
+    "MCP_ENABLED",
+    "MCP_TENANCY",
+  ]) {
+    savedEnv[key] = process.env[key];
+  }
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-per-user-"));
+  process.env["DATABASE_PATH"] = path.join(dir, "morrow.db");
+  process.env["SETUP_TOKEN"] = SETUP_TOKEN;
+  process.env["APP_URL"] = "http://localhost:3000";
+  process.env["SECRETS_DIR"] = path.join(dir, "secrets");
+  process.env["BACKUP_DIR"] = path.join(dir, "backups");
+  process.env["MCP_TENANCY"] = "per_user";
+  delete process.env["REMINDERS_MCP_TOKEN"];
+  delete process.env["MCP_ENABLED"];
+  fs.mkdirSync(process.env["SECRETS_DIR"]!, { recursive: true });
+  resetConfigCache();
+  closeDb();
+  app = await buildApp();
+
+  const setup = await app.inject({
+    method: "POST",
+    url: "/api/setup",
+    payload: {
+      token: SETUP_TOKEN,
+      password: OWNER_PASSWORD,
+      timezone: "UTC",
+    },
+  });
+  expect(setup.statusCode).toBe(201);
+  ownerCookie = cookieOf(setup);
+  ownerId = (setup.json() as { user: { id: string } }).user.id;
+
+  await stepUp(ownerCookie, OWNER_PASSWORD);
+  const member = await api("POST", "/api/users", {
+    payload: {
+      username: "member",
+      password: MEMBER_PASSWORD,
+      timezone: "UTC",
+    },
+  });
+  expect(member.statusCode).toBe(201);
+  memberId = (member.json() as { user: { id: string } }).user.id;
+
+  const login = await app.inject({
+    method: "POST",
+    url: "/api/login",
+    payload: { username: "member", password: MEMBER_PASSWORD },
+  });
+  expect(login.statusCode).toBe(200);
+  memberCookie = cookieOf(login);
+
+  mcp = await buildMcpApp({
+    db: getDb(),
+    bootstrapEnvToken: false,
+  });
+});
+
+afterAll(async () => {
+  await mcp?.close();
+  await app?.close();
+  closeDb();
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  resetConfigCache();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("per-user MCP tenancy", () => {
+  it("lets a member manage a token without exposing the owner's", async () => {
+    const before = await api("GET", "/api/mcp/status", {
+      cookie: memberCookie,
+    });
+    expect(before.statusCode).toBe(200);
+    const beforeBody = before.json() as {
+      tenancy: string;
+      tokens: Array<{ id: string }>;
+    };
+    expect(beforeBody.tenancy).toBe("per_user");
+    expect(beforeBody.tokens).toEqual([]);
+
+    await stepUp(memberCookie, MEMBER_PASSWORD);
+    const rotated = await api("POST", "/api/mcp/tokens/rotate", {
+      cookie: memberCookie,
+    });
+    expect(rotated.statusCode).toBe(200);
+    const memberTokenId = (rotated.json() as { tokenId: string }).tokenId;
+
+    const ownerRotated = await api("POST", "/api/mcp/tokens/rotate", {
+      cookie: ownerCookie,
+    });
+    expect(ownerRotated.statusCode).toBe(200);
+    const ownerTokenId = (ownerRotated.json() as { tokenId: string }).tokenId;
+
+    const memberStatus = await api("GET", "/api/mcp/status", {
+      cookie: memberCookie,
+    });
+    const memberTokens = (
+      memberStatus.json() as { tokens: Array<{ id: string; userId: string }> }
+    ).tokens;
+    expect(memberTokens.map((token) => token.id)).toEqual([memberTokenId]);
+    expect(memberTokens[0]?.userId).toBe(memberId);
+
+    // The owner keeps the administrative roster; neither response contains a
+    // hash or plaintext.
+    const ownerStatus = await api("GET", "/api/mcp/status");
+    const ownerBody = ownerStatus.json() as {
+      tokens: Array<{ id: string; userId: string; tokenHash?: string }>;
+    };
+    expect(ownerBody.tokens.map((token) => token.id)).toContain(ownerTokenId);
+    expect(ownerBody.tokens.map((token) => token.id)).toContain(memberTokenId);
+    expect(JSON.stringify(ownerBody)).not.toContain("tokenHash");
+
+    // A member cannot revoke another account's bearer; the owner can.
+    await stepUp(memberCookie, MEMBER_PASSWORD);
+    const crossRevoke = await api("DELETE", `/api/mcp/tokens/${ownerTokenId}`, {
+      cookie: memberCookie,
+    });
+    expect(crossRevoke.statusCode).toBe(200);
+    expect((crossRevoke.json() as { revoked: boolean }).revoked).toBe(false);
+
+    await stepUp(ownerCookie, OWNER_PASSWORD);
+    const adminRevoke = await api("DELETE", `/api/mcp/tokens/${memberTokenId}`, {
+      cookie: ownerCookie,
+    });
+    expect((adminRevoke.json() as { revoked: boolean }).revoked).toBe(true);
+  });
+
+  it("acts as the token's own user on every MCP tool call", async () => {
+    const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
+    const ownerToken = await mintToken(ownerCookie, OWNER_PASSWORD);
+
+    const created = await mcpCall(memberToken, "reminders_create", {
+      title: "Member-only task",
+    });
+    expect(created.isError).toBeFalsy();
+    const taskId = /"id": "([^"]+)"/.exec(created.text)?.[1] as string;
+    expect(taskId).toBeTruthy();
+
+    const memberRead = await api("GET", `/api/tasks/${taskId}`, {
+      cookie: memberCookie,
+    });
+    expect(memberRead.statusCode).toBe(200);
+    expect((memberRead.json() as { title: string }).title).toBe(
+      "Member-only task",
+    );
+
+    const ownerRead = await api("GET", `/api/tasks/${taskId}`);
+    expect([403, 404]).toContain(ownerRead.statusCode);
+
+    const agentRead = await mcpCall(ownerToken, "reminders_get", { taskId });
+    expect(agentRead.isError).toBe(true);
+    expect(agentRead.text).not.toContain("Member-only task");
+  });
+
+  it("keeps a member's proposals invisible to the owner", async () => {
+    const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
+
+    const proposed = await mcpCall(memberToken, "reminders_propose", {
+      summary: "Member plan",
+      operations: [
+        {
+          kind: "create_task",
+          input: { title: "Member proposal task" },
+        },
+      ],
+    });
+    expect(proposed.isError).toBeFalsy();
+    const proposalId = /\/proposal\/([0-9a-zA-Z-]+)/.exec(
+      proposed.text,
+    )?.[1] as string;
+    expect(proposalId).toBeTruthy();
+
+    const memberList = await api("GET", "/api/proposals?status=all", {
+      cookie: memberCookie,
+    });
+    expect(memberList.statusCode).toBe(200);
+    const memberRows = (
+      memberList.json() as { proposals: Array<{ id: string; userId: string }> }
+    ).proposals;
+    expect(memberRows.map((row) => row.id)).toContain(proposalId);
+    expect(memberRows.find((row) => row.id === proposalId)?.userId).toBe(
+      memberId,
+    );
+
+    const ownerList = await api("GET", "/api/proposals?status=all");
+    expect(ownerList.statusCode).toBe(200);
+    expect(
+      (ownerList.json() as { proposals: Array<{ id: string }> }).proposals.map(
+        (row) => row.id,
+      ),
+    ).not.toContain(proposalId);
+
+    const ownerDetail = await api("GET", `/api/proposals/${proposalId}`);
+    expect(ownerDetail.statusCode).toBe(404);
+
+    const memberDetail = await api("GET", `/api/proposals/${proposalId}`, {
+      cookie: memberCookie,
+    });
+    expect(memberDetail.statusCode).toBe(200);
+  });
+
+  it("keeps the global kill switch owner-only", async () => {
+    await stepUp(memberCookie, MEMBER_PASSWORD);
+    const denied = await api("PATCH", "/api/mcp", {
+      cookie: memberCookie,
+      payload: { enabled: false },
+    });
+    expect(denied.statusCode).toBe(403);
+    expect((denied.json() as { code?: string }).code).toBe("owner_only");
+  });
+
+  it("fails closed for anything but the exact per-user opt-in", () => {
+    expect(mcpTenancyMode({})).toBe("owner");
+    expect(mcpTenancyMode({ MCP_TENANCY: "owner" })).toBe("owner");
+    expect(mcpTenancyMode({ MCP_TENANCY: "per_user" })).toBe("per_user");
+    expect(mcpTenancyMode({ MCP_TENANCY: "PER_USER" })).toBe("per_user");
+    expect(mcpTenancyMode({ MCP_TENANCY: "per-user" })).toBe("owner");
+    expect(mcpTenancyMode({ MCP_TENANCY: "true" })).toBe("owner");
+  });
+
+  it("shows proposal activity only to the proposing account", () => {
+    const proposalId = "01900000-0000-7000-8000-0000000000c1";
+    getDb()
+      .prepare(
+        `INSERT INTO proposals
+           (id, user_id, summary, operations_json, payload_hash, expires_at,
+            status, rev, created_at, updated_at)
+         VALUES (?, ?, 'SSE scoped', '[]', ?, ?, 'pending', 1, ?, ?)`,
+      )
+      .run(
+        proposalId,
+        memberId,
+        "b".repeat(64),
+        "2026-11-27T10:00:00.000Z",
+        "2026-11-27T09:00:00.000Z",
+        "2026-11-27T09:00:00.000Z",
+      );
+    const row = {
+      seq: 1,
+      actor_id: null,
+      action: "proposal.create",
+      entity_type: "proposal",
+      entity_id: proposalId,
+      created_at: "2026-11-27T09:00:00.000Z",
+    };
+    expect(activityVisibleTo(row, memberId)).toBe(true);
+    expect(activityVisibleTo(row, ownerId)).toBe(false);
+  });
+});

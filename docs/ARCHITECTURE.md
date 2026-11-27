@@ -26,12 +26,14 @@ with a proposal inbox and command palette, never a chat home.
   scheduler lease, temp-DB restore), static PWA, SSE, and the internal MCP
   server (`:3001`, agent-network only, bearer token, Host/Origin allowlist).
   There is no model client, provider catalog, or in-app conversation store.
-- **Hermes (optional external MCP client):** owner-only and reactive. Hermes
-  owns conversation; Morrow owns reminders, recurrence/DST, quiet hours,
-  delivery, and digests. It talks to `:3001` over the internal `agent` network
-  (or the opt-in loopback publish in `compose.hermes.yaml`) and gets exactly
-  the 11 `reminders_*` tools. The strict profile and `SOUL.md` live in
-  `integrations/hermes/`; there is no delete, shell, file, web, or browser
+- **Hermes (optional external MCP client):** owner-only by default, with an
+  opt-in `MCP_TENANCY=per_user` mode (ADR-06) where each account holds its own
+  bearer and proposal inbox. Hermes is reactive. Hermes owns conversation;
+  Morrow owns reminders, recurrence/DST, quiet hours, delivery, and digests.
+  It talks to `:3001` over the internal `agent` network (or the opt-in loopback
+  publish in `compose.hermes.yaml`) and gets exactly the 11 `reminders_*`
+  tools. The strict profile and `SOUL.md` live in `integrations/hermes/`; there
+  is no delete, shell, file, web, or browser
   tool. `MCP_ENABLED=false` is a supported deployment with no MCP listener.
 - **Product modules (v0.2+):** `tags`, `subtasks`, `attachments`, `captureTokens`
   (Shortcuts/email webhook), `caldav` (VEVENT feed + VTODO CalDAV collection),

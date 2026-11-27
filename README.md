@@ -6,18 +6,20 @@ recurrence, Today/Upcoming/Inbox/Calendar, tags, subtasks, attachments,
 capture, reminders with Web Push + ntfy, morning/weekly briefs, offline
 create/edit/complete/snooze/skip/delete, encrypted JSON backup/restore,
 multi-account support with shared lists, CalDAV + an iCalendar feed,
-email/Shortcuts capture, and an owner-only proposal inbox. Hermes is optional
-and never required for the reminder core.
+email/Shortcuts capture, and a proposal inbox (owner-only by default, with an
+opt-in per-user mode). Hermes is optional and never required for the reminder
+core.
 
 ## Public evaluation snapshot
 
 This repository is the first public evaluation snapshot at **v0.3.0** (see
 `package.json`). Treat it as reviewable self-hosted code, not a production-ready
-release. Hermes is optional, beta, and owner-only; reminders,
-proposals, undo, offline use, push, CalDAV, capture, and backup/restore all work
-with AI off. The manual release gates below — real-device push, an age-encrypted
-restore drill, and a physical CalDAV client — are not all proven on this
-snapshot. Licensed under the [MIT license](LICENSE). Start with
+release. Hermes is optional, beta, and owner-only by default; setting
+`MCP_TENANCY=per_user` gives each account its own bearer and proposal inbox.
+Reminders, proposals, undo, offline use, push, CalDAV, capture, and
+backup/restore all work with AI off. The manual release gates below —
+real-device push, an age-encrypted restore drill, and a physical CalDAV client —
+are not all proven on this snapshot. Licensed under the [MIT license](LICENSE). Start with
 [`AGENTS.md`](AGENTS.md) for the code map and invariants and
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for non-binding candidate work.
 
@@ -140,7 +142,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (864 tests: server 566, web 144, shared 80, db 51, agent 20, domain 3).
+- `pnpm test` — Vitest unit/integration (874 tests: server 572, web 144, shared 80, db 53, agent 22, domain 3).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
   Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
   AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).
@@ -178,8 +180,9 @@ Shipped in v0.3:
   timezone, and one-off all-day reminders fire at each member's own local
   wall-clock time; recurring series keep the owner's series anchor in v0.3.
   Each account can change its own timezone in Account settings. Global settings,
-  backups, users, MCP, and proposals are owner-only; members do
-  not see another account's activity feed.
+  backups, users, MCP, and proposals are owner-only by default; set
+  `MCP_TENANCY=per_user` to let each member hold their own MCP token and
+  proposal inbox. Members never see another account's activity feed.
 - **Organisation:** tags, subtasks, priority editing, recurrence end
   (date/count), list colours, month calendar, search, command palette, trash.
 - **Attachments:** up to 20 files per task, 10 MiB each, stored under
