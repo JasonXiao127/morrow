@@ -117,8 +117,15 @@ test("proposals: Plan my day proposes, applies, undoes, and dismisses", async ({
 
   const applied = (await (
     await page.request.get(`/api/tasks/${taskId}`)
-  ).json()) as { dueAt?: string | null; dueDate?: string | null };
-  expect(applied.dueAt ?? applied.dueDate).toBeTruthy();
+  ).json()) as {
+    due_at?: string | null;
+    due_date?: string | null;
+    dueAt?: string | null;
+    dueDate?: string | null;
+  };
+  expect(
+    applied.due_at ?? applied.due_date ?? applied.dueAt ?? applied.dueDate,
+  ).toBeTruthy();
 
   await page.getByRole("button", { name: "Undo all" }).click();
   await expect(
@@ -126,8 +133,15 @@ test("proposals: Plan my day proposes, applies, undoes, and dismisses", async ({
   ).toBeVisible({ timeout: 15_000 });
   const undone = (await (
     await page.request.get(`/api/tasks/${taskId}`)
-  ).json()) as { dueAt?: string | null; dueDate?: string | null };
-  expect(undone.dueAt ?? undone.dueDate).toBeFalsy();
+  ).json()) as {
+    due_at?: string | null;
+    due_date?: string | null;
+    dueAt?: string | null;
+    dueDate?: string | null;
+  };
+  expect(
+    undone.due_at ?? undone.due_date ?? undone.dueAt ?? undone.dueDate,
+  ).toBeFalsy();
 
   // Dismiss a fresh plan: nothing changes and the inbox empties.
   await page.goto("/proposals");
@@ -203,7 +217,7 @@ test("mcp: owner mints, copies, and lists a token after step-up", async ({
   // The token authenticates without a restart. MCP_ENABLED=false in this
   // harness keeps the listener closed, so a connection attempt is not a
   // release assertion here; the token row above is the mint contract.
-  await page.getByRole("link", { name: /Open proposal inbox/ }).click();
+  await page.getByRole("link", { name: /Open proposal inbox/ }).first().click();
   await expect(
     page.getByRole("heading", { level: 1, name: "Proposal inbox" }),
   ).toBeVisible();
