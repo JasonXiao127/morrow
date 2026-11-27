@@ -27,6 +27,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb, migrationStatus, resolveDatabasePath } from "@morrow/db";
+import { purgeTaskRow, reattachTasksToList, restoreTaskFromTrash } from "@morrow/domain";
 import {
   TASK_ACCESS_SQL,
   canAccessList,
@@ -276,6 +277,7 @@ const OWNER_ONLY_SETTING_KEYS = new Set([
   "digest",
   "backup",
   "agent",
+  "mcp.enabled",
   "login_reset_required",
   "push_resubscribe_required",
 ]);
@@ -530,8 +532,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return conflict(req, reply, "setup_complete", "Setup already complete.");
     }
     const cfg = loadConfig();
-    // Open first-run (default): the first visitor claims the owner account.
-    // Token mode is the opt-in gate for internet-facing deployments.
+    // Token mode is the default and fail-closed gate. Open setup is an explicit
+    // trusted-LAN opt-in where the first visitor claims the owner account.
     if (cfg.setupMode === "token") {
       const expected = cfg.setupToken;
       if (!expected) {
@@ -1064,8 +1066,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // M3-BACKUP-BEGIN (M3 backup/trust: export/import/restore, activity/undo,
   // task ledger, trash, settings. Plan §3 backup format + §5 routes + §8
-  // restore security + §9 ledger one-liner. No scheduler/push/assistant/M1
-  // logic is touched here — this block only appends routes.)
+  // restore security + §9 ledger one-liner. No scheduler/push logic is touched
+  // here — this block only appends routes.)
   function m3db(): BackupDb {
     return getDb() as unknown as BackupDb;
   }
@@ -1353,7 +1355,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         const outcome = await restoreDatabaseFromBackup(
           resolveDatabasePath(),
           fileBytes,
-          { actor: "user", actorId: auth.user.id },
+          { actor: "user", actorId: auth.user.id, document },
         );
         return reply.send({ dryRun: false, ...outcome });
       } catch (err) {
@@ -1617,23 +1619,46 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     // Restoring must not put a task back into a list the caller can no longer
     // see. Drop it into the inbox instead of leaking it into someone else's
     // collection.
-    const restoredListId =
-      table === "tasks" &&
-      before["list_id"] != null &&
-      !canAccessList(auth.user.id, String(before["list_id"]))
-        ? null
-        : before["list_id"];
+    let restoredListId: string | null = null;
+    if (table === "tasks") {
+      const rawListId = before["list_id"];
+      const candidate = typeof rawListId === "string" ? rawListId : null;
+      restoredListId =
+        candidate && canAccessList(auth.user.id, candidate) ? candidate : null;
+    }
     try {
       if (table === "tasks") {
-        db.prepare(
-          `UPDATE "tasks" SET deleted_at = NULL, list_id = ?, rev = rev + 1, updated_at = ?
-           WHERE id = ?`,
-        ).run(restoredListId, now, id);
+        restoreTaskFromTrash(db, id, restoredListId, now);
       } else {
         db.prepare(
           `UPDATE "lists" SET deleted_at = NULL, rev = rev + 1, updated_at = ?
            WHERE id = ?`,
         ).run(now, id);
+        // Deleting a list unlinks its tasks so they survive in Inbox. Restore
+        // the memberships recorded in the delete activity when those tasks are
+        // still unlinked and live.
+        const deletion = db
+          .prepare(
+            `SELECT before_json FROM activity
+              WHERE action = 'list.delete' AND entity_id = ?
+              ORDER BY seq DESC LIMIT 1`,
+          )
+          .get(id) as { before_json: string } | undefined;
+        if (deletion) {
+          try {
+            const snapshot = JSON.parse(deletion.before_json) as {
+              memberTaskIds?: unknown;
+            };
+            const taskIds = Array.isArray(snapshot.memberTaskIds)
+              ? snapshot.memberTaskIds.filter(
+                  (value): value is string => typeof value === "string",
+                )
+              : [];
+            reattachTasksToList(db, id, taskIds, now);
+          } catch {
+            // A malformed legacy activity row must not block the list restore.
+          }
+        }
       }
     } catch (err) {
       // A restored CalDAV row can collide with a live one in the same
@@ -1711,7 +1736,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     // The audit row is written in the same transaction: undo relies on it to
     // prove the item was permanently deleted and must never be resurrected.
     const tx = db.transaction(() => {
-      db.prepare(`DELETE FROM "${table}" WHERE id = ?`).run(id);
+      if (table === "tasks") {
+        purgeTaskRow(db, id);
+      } else {
+        db.prepare(`DELETE FROM "lists" WHERE id = ?`).run(id);
+      }
       recordActivity(db as unknown as ActivityDb, {
         actor: "user",
         actorId: auth.user.id,

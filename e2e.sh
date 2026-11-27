@@ -57,7 +57,7 @@ export SETUP_TOKEN="${SETUP_TOKEN:-e2e-refine-123}"
 export SETUP_MODE=open
 export NODE_ENV=development
 export PORT
-export HOST=0.0.0.0
+export HOST=127.0.0.1
 export APP_URL="http://127.0.0.1:${PORT}"
 # Deterministic AI-off baseline. A developer shell that exported these must not
 # change what the e2e suite proves.

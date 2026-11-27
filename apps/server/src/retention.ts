@@ -7,7 +7,7 @@
  * - activity: undo/audit ledger, configurable via ACTIVITY_RETENTION_DAYS.
  * - deliveries: terminal delivery attempts (sent/failed/dead/skipped).
  * - operations: idempotency results; only recent retries need them.
- * - agent_messages: assistant chat history (not part of the JSON backup).
+ * - agent_messages: legacy assistant table (not part of the JSON backup).
  * - proposals: expired/dismissed/applied proposal records.
  * - sessions: expired or revoked login sessions.
  *

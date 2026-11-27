@@ -398,15 +398,19 @@ export async function retryOutboxRecord(opId: string): Promise<ReplayResult> {
     try {
       const task = await taskApi.get(record.entityId);
       const db = await getDb();
+      const payload: Record<string, unknown> = { ...record.payload, rev: task.rev };
+      // Preserve the occurrence the user actually acted on. Replacing it with
+      // the task's newest occurrence would complete/skip a future reminder the
+      // user never selected. Legacy records without a key derive one once.
+      if (
+        (record.kind === "complete" || record.kind === "skip") &&
+        typeof payload["occurrenceKey"] !== "string"
+      ) {
+        payload["occurrenceKey"] = taskOccurrenceKey(task);
+      }
       await db.put("outbox", {
         ...record,
-        payload: {
-          ...record.payload,
-          rev: task.rev,
-          ...(record.kind === "complete" || record.kind === "skip"
-            ? { occurrenceKey: taskOccurrenceKey(task) }
-            : {}),
-        },
+        payload,
         conflict: false,
         lastError: undefined,
       });
@@ -415,7 +419,10 @@ export async function retryOutboxRecord(opId: string): Promise<ReplayResult> {
       // A queued delete for a task that no longer exists has nothing to
       // replay. Every other kind must surface the missing task instead of
       // silently discarding the user's change.
-      if (isApiError(error) && error.status === 404) {
+      if (
+        isApiError(error) &&
+        (error.status === 404 || error.status === 410)
+      ) {
         if (record.kind === "delete") {
           await deleteOutbox(opId);
           return replayOutbox();

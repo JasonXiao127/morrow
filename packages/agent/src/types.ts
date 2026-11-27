@@ -1,70 +1,9 @@
 /**
- * Shared types for the Morrow agent shim (plan §6).
+ * Shared types for the Morrow agent shim.
  *
- * The shim is deliberately transport-agnostic: the MCP server and the REST
- * assistant routes call the same policy, quota, store, and proposal code.
+ * The shim is transport-agnostic: the MCP server and proposal routes share the
+ * policy, quota, store, and proposal code.
  */
-
-export type AgentActor = "user" | "agent" | "scheduler" | "system";
-
-export interface AgentModelRef {
-  providerID: string;
-  model: string;
-  variant?: string;
-}
-
-export interface AgentModelSummary {
-  id: string;
-  providerID: string;
-  modelID: string;
-  name: string;
-  tools: boolean;
-  variants: string[];
-  status?: string;
-  /** Raw `capabilities.input` from the sidecar (e.g. ["text","image"]). */
-  input: string[];
-  /** True when the model accepts image input. */
-  vision: boolean;
-}
-
-export type AgentStatusName =
-  | "ready"
-  | "disabled"
-  | "not_configured"
-  | "unconfigured"
-  | "unreachable"
-  | "model_missing"
-  | "model_not_tool_capable"
-  | "contract_mismatch";
-
-export interface AgentStatus {
-  enabled: boolean;
-  available: boolean;
-  connected: boolean;
-  status: AgentStatusName;
-  model: string | null;
-  /** Optional recovery model the owner can switch to manually. */
-  fallbackModel?: string | null;
-  message: string | null;
-  version?: string | null;
-  pinnedVersion?: string;
-  models?: AgentModelSummary[];
-  /** True when the selected model accepts image input. */
-  vision?: boolean;
-}
-
-export interface PromptFile {
-  /** Data URL: `data:<mime>;base64,...` */
-  uri: string;
-  name: string;
-  description?: string;
-}
-
-export interface ConversationLastError {
-  code: string | null;
-  message: string;
-  at: string;
-}
 
 export interface TaskView {
   id: string;
@@ -237,35 +176,6 @@ export interface ProposalRecord {
   updatedAt: string;
   rev: number;
   preview: ProposalPreview[];
-}
-
-export interface AssistantMessageRecord {
-  id: string;
-  conversationId: string;
-  role: "user" | "assistant" | "system";
-  content: string;
-  opencodeMessageId: string | null;
-  createdAt: string;
-}
-
-export interface ConversationRecord {
-  id: string;
-  opencodeSessionId: string | null;
-  title: string | null;
-  status: "active" | "archived";
-  lastMessageAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  lastError: ConversationLastError | null;
-}
-
-export interface AuditEntry {
-  action: string;
-  entityType: string;
-  entityId: string;
-  before: unknown;
-  after: unknown;
-  summary: string;
 }
 
 export interface WriteResult<T> {

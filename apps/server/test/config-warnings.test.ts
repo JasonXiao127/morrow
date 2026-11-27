@@ -162,25 +162,25 @@ describe("readSecret precedence", () => {
     ).toBe("file-value");
   });
 
-  it("prefers env for OpenCode, with MORROW before the legacy name", () => {
+  it("prefers env when requested, with the canonical name before the legacy name", () => {
     const dir = tempDir();
-    fs.writeFileSync(path.join(dir, "opencode_password"), "file-value\n", {
+    fs.writeFileSync(path.join(dir, "test_env_secret"), "file-value\n", {
       mode: 0o600,
     });
-    process.env["OPENCODE_PASSWORD"] = "legacy-value";
-    process.env["MORROW_OPENCODE_PASSWORD"] = "canonical-value";
+    process.env["TEST_LEGACY_SECRET"] = "legacy-value";
+    process.env["TEST_CANONICAL_SECRET"] = "canonical-value";
     expect(
-      readSecret("MORROW_OPENCODE_PASSWORD", "opencode_password", {
+      readSecret("TEST_CANONICAL_SECRET", "test_env_secret", {
         secretsDir: dir,
-        extraEnvKeys: ["OPENCODE_PASSWORD"],
+        extraEnvKeys: ["TEST_LEGACY_SECRET"],
         preferEnv: true,
       }),
     ).toBe("canonical-value");
-    delete process.env["MORROW_OPENCODE_PASSWORD"];
+    delete process.env["TEST_CANONICAL_SECRET"];
     expect(
-      readSecret("MORROW_OPENCODE_PASSWORD", "opencode_password", {
+      readSecret("TEST_CANONICAL_SECRET", "test_env_secret", {
         secretsDir: dir,
-        extraEnvKeys: ["OPENCODE_PASSWORD"],
+        extraEnvKeys: ["TEST_LEGACY_SECRET"],
         preferEnv: true,
       }),
     ).toBe("legacy-value");

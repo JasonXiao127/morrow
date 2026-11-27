@@ -5,6 +5,7 @@
  * falling back to env vars for local dev. Never log resolved secrets.
  */
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 
 export interface ReadSecretOptions {
@@ -14,9 +15,10 @@ export interface ReadSecretOptions {
   /** Additional env names, tried after `envKey` (or before it with preferEnv). */
   extraEnvKeys?: string[];
   /**
-   * OpenCode needs the opposite precedence from the file-first defaults:
-   * `MORROW_OPENCODE_PASSWORD` > `OPENCODE_PASSWORD` > the file, because the
-   * sidecar receives the env value through Compose.
+   * Some callers need the opposite precedence from the file-first default
+   * (env wins over the 0600 file) so a rotating deployment cannot serve two
+   * different values to the app and a peer process. Prefer the file unless the
+   * caller has a concrete rotation reason.
    */
   preferEnv?: boolean;
 }
@@ -61,8 +63,8 @@ function envSecret(keys: string[]): string | null {
 
 /**
  * Single secret reader for every module. File-first is the documented default
- * (`SECRETS_DIR/<name>` with a 0600 warning, then env), except for OpenCode
- * where the env value is canonical because Compose gives it to the sidecar.
+ * (`SECRETS_DIR/<name>` with a 0600 warning, then env); a caller that sets
+ * `preferEnv` deliberately inverts that for rotation-sensitive deployments.
  */
 export function readSecret(
   envKey: string,
@@ -146,7 +148,7 @@ export function loadConfig(): ServerConfig {
   const rawProxy = (process.env["TRUST_PROXY"] ?? "").trim();
   let trustProxy: string | string[] | undefined;
   if (rawProxy !== "") {
-    if (rawProxy === "true" || rawProxy === "*" || rawProxy === "0.0.0.0/0") {
+    if (rawProxy === "true" || rawProxy === "*") {
       throw new Error(
         "refusing to start: TRUST_PROXY must be exact Caddy CIDR(s), never true/*",
       );
@@ -155,11 +157,24 @@ export function loadConfig(): ServerConfig {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const cidrRe = /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/;
-    const v6Re = /^[0-9a-fA-F:]+(\/\d{1,3})?$/;
+    if (parts.length === 0) {
+      throw new Error("refusing to start: TRUST_PROXY has no entries");
+    }
     for (const p of parts) {
-      if (!cidrRe.test(p) && !v6Re.test(p)) {
+      const [address, prefixRaw] = p.split("/");
+      const family = net.isIP(address ?? "");
+      if (family === 0) {
         throw new Error(`invalid TRUST_PROXY entry: ${p}`);
+      }
+      const max = family === 4 ? 32 : 128;
+      const prefix = prefixRaw === undefined ? max : Number(prefixRaw);
+      if (!Number.isInteger(prefix) || prefix < 0 || prefix > max) {
+        throw new Error(`invalid TRUST_PROXY prefix: ${p}`);
+      }
+      if (prefix === 0) {
+        throw new Error(
+          "refusing to start: TRUST_PROXY must not trust every address (/0)",
+        );
       }
     }
     trustProxy = parts.length === 1 ? parts[0] : parts;

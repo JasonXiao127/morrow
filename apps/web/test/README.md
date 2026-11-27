@@ -51,5 +51,5 @@ Node API suite in `apps/web/e2e/`. They are intentionally not part of
 ./e2e.sh
 ```
 
-The assistant AI-off test runs in the default suite. Its ready-path companion
-skips unless `/api/assistant/status` reports a ready OpenCode sidecar.
+The proposal/MCP AI-off test runs in the default suite. There is no in-app
+assistant runtime or sidecar to gate.

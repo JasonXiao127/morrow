@@ -37,9 +37,8 @@
  *  - users (password hashes), sessions (tokens), push_subscriptions (push
  *    keys), capture_tokens, attachments (bytes and metadata), caldav_changes,
  *    operations, deliveries, agent_messages, proposals, backup_runs,
- *    scheduler_state, provider_credentials, VAPID private keys, HMAC keys,
- *    provider key files under SECRETS_DIR/providers, and setup/MCP/OpenCode
- *    credentials are excluded.
+ *    scheduler_state, legacy provider_credentials, VAPID private keys, HMAC
+ *    keys, and setup/MCP credentials are excluded.
  *  - Settings are further limited to BACKUP_SETTINGS_ALLOWLIST and are
  *    canary-checked for secret-like keys.
  *
@@ -359,7 +358,7 @@ export const BACKUP_EXCLUDED_TABLES = [
   "operations",
   "push_subscriptions", // p256dh/auth/push endpoints
   "deliveries",
-  "agent_messages", // TODO(M3): define nested shape before backing up chat
+  "agent_messages", // legacy assistant table; never exported
   "proposals",
   "attachments", // binary files live under ATTACHMENTS_DIR; JSON keeps metadata-free backups
   "capture_tokens", // bearer tokens are secrets
@@ -367,8 +366,7 @@ export const BACKUP_EXCLUDED_TABLES = [
   "backup_runs",
   "scheduler_state",
   "caldav_changes", // sync journal; a restore rotates the token epoch instead
-  "provider_credentials", // M4.1: key fingerprint/last4 metadata + key refs
-  "mcp_tokens", // bearer hashes: restored DBs must mint fresh tokens
+  "provider_credentials", // legacy M4.1 metadata; never exported
   "sqlite_sequence",
   "__drizzle_migrations",
 ] as const;
@@ -377,7 +375,8 @@ const SECRET_KEY_PATTERN =
   /(password|passwd|secret|token|private|p256dh|credential|api[-_]?key|provider[-_]?key|^auth$|hmac)/i;
 
 /**
- * M4.1 backup canary markers. `provider_credentials` is excluded by allowlist;
+ * Backup canary markers for the legacy `provider_credentials` table and any
+ * supplied secret values. `provider_credentials` is excluded by allowlist;
  * these markers make an accidental future inclusion fail loudly in tests and
  * in the nightly export diagnostics. The key itself is checked separately by
  * `findBackupSecretLeaks` with the operator-supplied secret values.
@@ -677,7 +676,7 @@ export function sanitizeBackupData(data: BackupData): BackupData {
 }
 
 // ---------------------------------------------------------------------------
-// Create / verify (pure format layer; export/import TODO below)
+// Create / verify (pure format layer)
 // ---------------------------------------------------------------------------
 
 export function createBackupDocument(
@@ -980,9 +979,9 @@ function resolveSecretsDir(): string {
 }
 
 /**
- * M4.1: provider key files live under SECRETS_DIR/providers. Refuse a backup
- * directory that overlaps the secret directory in either direction, so an
- * operator typo can never produce a backup archive that contains key material.
+ * Refuse a backup directory that overlaps the secret directory in either
+ * direction, so an operator typo can never produce a backup archive that
+ * contains secret file material.
  */
 export function assertBackupDirOutsideSecrets(
   backupDir: string = resolveBackupDir(),
@@ -996,15 +995,15 @@ export function assertBackupDirOutsideSecrets(
     secrets.startsWith(backup + path.sep);
   if (overlaps) {
     throw new BackupVerificationError([
-      "BACKUP_DIR must not overlap SECRETS_DIR (provider keys must never enter a backup)",
+      "BACKUP_DIR must not overlap SECRETS_DIR (secret files must never enter a backup)",
     ]);
   }
 }
 
 /**
- * Canary for tests and export diagnostics. Returns exact hits for the provider
- * credential table markers and any supplied secret values (e.g. a key read
- * from SECRETS_DIR). An empty array means the backup is clean.
+ * Canary for tests and export diagnostics. Returns exact hits for legacy
+ * provider-credential table markers and any supplied secret values (e.g. a key
+ * read from SECRETS_DIR). An empty array means the backup is clean.
  */
 export function findBackupSecretLeaks(
   input: string | Uint8Array,
@@ -1440,8 +1439,8 @@ export async function exportBackup(
   const { bytes, name, sha256: fileSha256 } = built;
 
   const backupDir = path.resolve(opts.backupDir ?? resolveBackupDir());
-  // M4.1: provider key files live under SECRETS_DIR; never let BACKUP_DIR
-  // overlap it (or a future directory walk would copy key material).
+  // Secret files live under SECRETS_DIR; never let BACKUP_DIR overlap it (or a
+  // future directory walk would copy secret material).
   assertBackupDirOutsideSecrets(backupDir);
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   if (!SAFE_BACKUP_NAME.test(name)) {

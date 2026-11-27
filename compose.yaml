@@ -98,7 +98,7 @@ services:
       # Public app listener only. MCP (:3001) is deliberately absent: `expose`
       # is per-container, not per-network, so listing it would not isolate
       # anything. Isolation comes from MCP_HOST binding to the agent address
-      # below; the sidecar reaches app:3001 over the internal `agent` network.
+      # below; Hermes reaches app:3001 over the internal `agent` network.
       - "3000"
       # Defence in depth / firewall note: never publish 3001, and ensure the
       # host or site firewall does not forward 3001 to this container. Caddy

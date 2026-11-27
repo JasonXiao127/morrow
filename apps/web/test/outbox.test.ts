@@ -422,9 +422,36 @@ describe("offline outbox", () => {
     };
     expect(call.headers["If-Match"]).toBe('"rev-9"');
     expect(call.body).toEqual({
-      occurrenceKey: "2026-07-15T13:30:00.000Z",
+      occurrenceKey: "2026-07-01",
     });
     expect(db.records.size).toBe(0);
+  });
+
+  it("derives an occurrence key for a legacy queued completion", async () => {
+    const queued = await enqueueOutbox({
+      kind: "complete",
+      entityId: "task-1",
+      payload: { rev: 1 },
+    });
+    await markOutboxAttempt(queued.opId, "stale", true);
+
+    apiMocks.get.mockResolvedValue(
+      makeTask({
+        id: "task-1",
+        rev: 9,
+        dueAt: "2026-07-15T13:30:00.000Z",
+      }),
+    );
+    apiMocks.apiFetch.mockResolvedValue({});
+
+    await retryOutboxRecord(queued.opId);
+
+    const call = apiMocks.apiFetch.mock.calls[0]?.[1] as {
+      body: Record<string, unknown>;
+    };
+    expect(call.body).toEqual({
+      occurrenceKey: "2026-07-15T13:30:00.000Z",
+    });
   });
 
   it("keeps an all-day completion on the wall date when retrying", async () => {
@@ -452,7 +479,24 @@ describe("offline outbox", () => {
     const call = apiMocks.apiFetch.mock.calls[0]?.[1] as {
       body: Record<string, unknown>;
     };
-    expect(call.body).toEqual({ occurrenceKey: "2026-07-15" });
+    expect(call.body).toEqual({ occurrenceKey: "2026-07-01" });
+  });
+
+  it("drops a queued delete for a task that returns 410 Gone", async () => {
+    const queued = await enqueueOutbox({
+      kind: "delete",
+      entityId: "task-gone",
+      payload: { rev: 2 },
+    });
+    await markOutboxAttempt(queued.opId, "stale", true);
+    apiMocks.get.mockRejectedValue(
+      new ApiError(410, { status: 410, title: "Gone" }, "Gone"),
+    );
+
+    const result = await retryOutboxRecord(queued.opId);
+
+    expect(result).toMatchObject({ replayed: 0, remaining: 0 });
+    expect(db.records.size).toBe(0);
   });
 
   it("returns an empty result when retrying an unknown operation", async () => {

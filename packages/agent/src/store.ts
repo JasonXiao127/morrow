@@ -212,7 +212,7 @@ function bool(value: boolean | undefined): number {
 }
 
 /**
- * The assistant and MCP surfaces are owner-only. Resolve the explicit owner
+ * The MCP and proposal surfaces are owner-only. Resolve the explicit owner
  * rather than whichever account happened to be created first. A legacy
  * single-user database with no role backfill is still accepted because there
  * is only one possible identity; multi-user ambiguity fails closed.
@@ -281,7 +281,7 @@ export class TaskStore {
     if (!row) {
       throw new AgentError(
         "not_setup",
-        "Morrow has no unambiguous owner account. Complete setup before using the assistant.",
+        "Morrow has no unambiguous owner account. Complete setup before using the agent.",
         409,
       );
     }
@@ -1048,6 +1048,13 @@ export class TaskStore {
   ): { before: TaskView; after: TaskView; completion: Record<string, unknown> | null } {
     const row = this.getTaskRow(id);
     this.assertWritable(row, id, expectedRev);
+    if (row!.status !== "open") {
+      throw new AgentError(
+        "task_not_open",
+        "Only an open task can be completed.",
+        409,
+      );
+    }
     const now = nowIso();
     const key = this.occurrenceKeyFor(row!, occurrenceKey, now);
     const completion = this.insertCompletion(id, key, "completed", now);
@@ -1091,6 +1098,13 @@ export class TaskStore {
   ): { before: TaskView; after: TaskView; completion: Record<string, unknown> | null } {
     const row = this.getTaskRow(id);
     this.assertWritable(row, id, expectedRev);
+    if (row!.status !== "open") {
+      throw new AgentError(
+        "task_not_open",
+        "Only an open task can be skipped.",
+        409,
+      );
+    }
     const now = nowIso();
     const key = this.occurrenceKeyFor(row!, occurrenceKey, now);
     const completion = this.insertCompletion(id, key, "skipped", now);

@@ -656,7 +656,7 @@ function resolveStoredAllDayLocal(task: TaskRow): string | null {
  * destination. Publish only tasks the owner can read so member-private
  * reminder titles never leave their account; members use Web Push.
  */
-function ntfyRecipientCanReadTask(db: BetterDb, task: TaskRow): boolean {
+function ntfyOwnerCanReadTask(db: BetterDb, taskId: string): boolean {
   try {
     const owner = db
       .prepare(
@@ -671,12 +671,16 @@ function ntfyRecipientCanReadTask(db: BetterDb, task: TaskRow): boolean {
         `SELECT 1 AS ok FROM tasks t
           WHERE t.id = ? AND (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL`,
       )
-      .get(task.id, owner.id, owner.id, owner.id) as { ok: number } | undefined;
+      .get(taskId, owner.id, owner.id, owner.id) as { ok: number } | undefined;
     return Boolean(row);
   } catch {
     // If access cannot be established, do not publish to the shared topic.
     return false;
   }
+}
+
+function ntfyRecipientCanReadTask(db: BetterDb, task: TaskRow): boolean {
+  return ntfyOwnerCanReadTask(db, task.id);
 }
 
 function createDeliveries(
@@ -1994,6 +1998,24 @@ function filterClaimedForSend(
     if (
       delivery.channel === "webpush" &&
       deliveryRecipientLostAccess(db, delivery)
+    ) {
+      db.prepare(
+        `UPDATE deliveries
+         SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
+             lease_until = NULL,
+             last_error = 'recipient no longer has task access',
+             updated_at = ?, rev = rev + 1
+         WHERE id = ? AND claim_token = ? AND status = 'sending'`,
+      ).run(nowIso, delivery.id, delivery.claim_token);
+      continue;
+    }
+
+    // ntfy publishes to the workspace owner's shared topic. Recheck owner
+    // access at send time, not only at enqueue: a task can move to a member's
+    // private list after the delivery row exists.
+    if (
+      delivery.channel === "ntfy" &&
+      !ntfyOwnerCanReadTask(db, delivery.task_id)
     ) {
       db.prepare(
         `UPDATE deliveries

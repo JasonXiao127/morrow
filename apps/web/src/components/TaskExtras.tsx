@@ -190,12 +190,7 @@ export function SubtaskSection({ task }: { task: Task }) {
           >
             <button
               type="button"
-              className={cn(
-                "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
-                subtask.done
-                  ? "border-accent bg-accent text-accent-ink"
-                  : "border-hairline-strong text-transparent",
-              )}
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded"
               aria-label={subtask.done ? `Reopen ${subtask.title}` : `Complete ${subtask.title}`}
               aria-pressed={subtask.done}
               onClick={() =>
@@ -205,7 +200,16 @@ export function SubtaskSection({ task }: { task: Task }) {
                 })
               }
             >
-              <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+              <span
+                className={cn(
+                  "flex h-5 w-5 items-center justify-center rounded border",
+                  subtask.done
+                    ? "border-accent bg-accent text-accent-ink"
+                    : "border-hairline-strong text-transparent",
+                )}
+              >
+                <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+              </span>
             </button>
             <span
               className={cn(
@@ -217,7 +221,7 @@ export function SubtaskSection({ task }: { task: Task }) {
             </span>
             <button
               type="button"
-              className="icon-btn h-8 w-8 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+              className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
               aria-label={`Delete ${subtask.title}`}
               onClick={() => remove.mutate(subtask)}
             >

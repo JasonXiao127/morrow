@@ -236,6 +236,39 @@ describe("tag filter isolation", () => {
 });
 
 describe("trash restore access", () => {
+  it("restores a trashed list's tasks to that list", async () => {
+    const listId = await sharedListId(ownerCookie, "Restore with tasks");
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Task in restorable list", listId },
+      cookie: ownerCookie,
+    });
+    expect(created.statusCode).toBe(201);
+
+    const deletedList = await api("DELETE", `/api/lists/${listId}`, {
+      headers: { "if-match": '"rev-1"' },
+      cookie: ownerCookie,
+    });
+    expect(deletedList.statusCode).toBe(200);
+    const unlinked = await api("GET", `/api/tasks/${id}`, {
+      cookie: ownerCookie,
+    });
+    expect(
+      (unlinked.json() as { list_id: string | null }).list_id,
+    ).toBeNull();
+
+    const restored = await api("POST", `/api/trash/lists/${listId}/restore`, {
+      cookie: ownerCookie,
+    });
+    expect(restored.statusCode).toBe(200);
+    const reattached = await api("GET", `/api/tasks/${id}`, {
+      cookie: ownerCookie,
+    });
+    expect(
+      (reattached.json() as { list_id: string | null }).list_id,
+    ).toBe(listId);
+  });
+
   it("returns a task to the inbox when the caller lost the list", async () => {
     const listId = await sharedListId(ownerCookie, "Shared trash");
 

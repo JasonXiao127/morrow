@@ -40,7 +40,7 @@ function relative(file: string): string {
 }
 
 const TASK_WRITE_RE =
-  /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO\s+tasks|UPDATE\s+tasks|DELETE\s+FROM\s+tasks)\b/i;
+  /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO\s+"?tasks"?|UPDATE\s+"?tasks"?|DELETE\s+FROM\s+"?tasks"?)\b/i;
 
 describe("Phase 3 task-write boundary", () => {
   it("only packages/domain executes task INSERT/UPDATE/DELETE", () => {

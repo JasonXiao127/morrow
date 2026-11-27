@@ -186,6 +186,25 @@ describe("agent store write parity", () => {
     ).toThrowError(/open task/);
   });
 
+  it("rejects completing or skipping a task that is no longer open", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const completed = store.createTask({ title: "Done", listId: LIST_ID });
+    store.completeTask(completed.id, undefined, completed.rev);
+    expect(() =>
+      store.completeTask(completed.id, undefined, completed.rev + 1),
+    ).toThrowError(/open task/);
+    expect(() =>
+      store.skipTask(completed.id, undefined, completed.rev + 1),
+    ).toThrowError(/open task/);
+
+    const skipped = store.createTask({ title: "Skipped", listId: LIST_ID });
+    store.skipTask(skipped.id, undefined, skipped.rev);
+    expect(() =>
+      store.completeTask(skipped.id, undefined, skipped.rev + 1),
+    ).toThrowError(/open task/);
+  });
+
   it("rejects COUNT and UNTIL together before writing", () => {
     const database = seed();
     const store = new TaskStore(database.sqlite);

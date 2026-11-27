@@ -979,6 +979,56 @@ describe("CalDAV collection management", () => {
     expect(renamed.body).toContain("#112233");
   });
 
+  it("syncs and advances ctag for a slug-named MKCALENDAR collection", async () => {
+    const key = "slug-sync-collection";
+    const mk = await dav("MKCALENDAR", `/calendars/${key}/`, {
+      body: [
+        '<d:mkcalendar xmlns:d="DAV:">',
+        "<d:set><d:prop><d:displayname>Slug Sync</d:displayname></d:prop></d:set>",
+        "</d:mkcalendar>",
+      ].join(""),
+    });
+    expect(mk.statusCode).toBe(201);
+
+    const uid = "slug-sync@example.test";
+    const href = "slug-sync.ics";
+    const put = await dav("PUT", `/calendars/${key}/${href}`, {
+      body: vtodo(uid, "Slug sync v1"),
+    });
+    expect(put.statusCode).toBe(201);
+
+    const initial = await dav("REPORT", `/calendars/${key}/`, {
+      body: syncBody(""),
+    });
+    expect(initial.statusCode).toBe(207);
+    const token = syncTokenOf(initial.body);
+    expect(token).toMatch(/^urn:morrow:sync:\d+:[A-Za-z0-9_-]+:\d+$/);
+
+    const before = await dav("PROPFIND", `/calendars/${key}/`, {
+      body: PROPFIND_BODY,
+      headers: { depth: "0" },
+    });
+    const ctag1 = ctagOf(before.body);
+
+    const update = await dav("PUT", `/calendars/${key}/${href}`, {
+      body: vtodo(uid, "Slug sync v2"),
+      headers: { "if-match": String(put.headers["etag"]) },
+    });
+    expect(update.statusCode).toBe(204);
+
+    const delta = await dav("REPORT", `/calendars/${key}/`, {
+      body: syncBody(token),
+    });
+    expect(delta.statusCode).toBe(207);
+    expect(delta.body).toContain(`/caldav/calendars/${key}/${href}`);
+
+    const after = await dav("PROPFIND", `/calendars/${key}/`, {
+      body: PROPFIND_BODY,
+      headers: { depth: "0" },
+    });
+    expect(ctagOf(after.body)).not.toBe(ctag1);
+  });
+
   it("deletes a collection and moves its tasks to Inbox", async () => {
     const list = await api("POST", "/api/lists", {
       payload: { id: newId(), name: "Delete via CalDAV" },
@@ -2131,6 +2181,9 @@ describe("CalDAV recurrence exceptions", () => {
       },
     );
     expect(exception.statusCode).toBe(201);
+    // The base series and its override have different representations and must
+    // never share an ETag (the cache keys on href for exceptions).
+    expect(exception.headers["etag"]).not.toBe(series.headers["etag"]);
 
     const get = await dav(
       "GET",

@@ -131,9 +131,11 @@ export function mcpGloballyEnabled(db: BetterDb): boolean {
       .prepare("SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL")
       .get(MCP_ENABLED_KEY) as { value: string } | undefined;
     if (!row) return true;
-    return JSON.parse(row.value) !== false;
+    // The kill switch is security-sensitive: only an explicit stored `true`
+    // enables the listener. A malformed row fails closed.
+    return JSON.parse(row.value) === true;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -543,8 +545,8 @@ let lastStartOptions: StartMcpOptions | null = null;
 /**
  * Resolve the MCP bind address. The default is loopback so a bare `pnpm dev`
  * cannot expose :3001 on a LAN. Compose sets MCP_HOST to the app's static
- * address on the internal `agent` network, which is the only interface the
- * sidecar can reach.
+ * address on the internal `agent` network, the only interface Hermes can
+ * reach; loopback is used when unset.
  */
 export function resolveMcpHost(
   env: NodeJS.ProcessEnv = process.env,

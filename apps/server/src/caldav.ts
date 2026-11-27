@@ -128,7 +128,10 @@ type CalTask = CalDavTask & {
 };
 
 interface CalDavCollection {
+  /** URL/key component: CalDAV slug when present, otherwise the list id. */
   key: string;
+  /** Change-journal key: always the physical list id, or inbox/morrow. */
+  journalKey: string;
   path: string;
   name: string;
   color: string | null;
@@ -401,6 +404,7 @@ const CALDAV_TASK_COLUMNS = `t.id, t.user_id, t.list_id, t.ical_uid,
 function inboxCollection(userId: string): CalDavCollection {
   return {
     key: INBOX_COLLECTION,
+    journalKey: INBOX_COLLECTION,
     path: collectionPath(INBOX_COLLECTION),
     name: "Inbox",
     color: null,
@@ -415,6 +419,7 @@ function inboxCollection(userId: string): CalDavCollection {
 function allCollection(userId: string): CalDavCollection {
   return {
     key: LEGACY_COLLECTION,
+    journalKey: LEGACY_COLLECTION,
     path: collectionPath(LEGACY_COLLECTION),
     name: "All tasks",
     color: null,
@@ -451,6 +456,7 @@ function collectionsForUser(userId: string): CalDavCollection[] {
     const key = row.caldav_slug ?? row.id;
     return {
       key,
+      journalKey: row.id,
       path: collectionPath(key),
       name: row.name,
       color: row.color,
@@ -502,6 +508,7 @@ function collectionByKey(
   const collectionKey = row.caldav_slug ?? row.id;
   return {
     key: collectionKey,
+    journalKey: row.id,
     path: collectionPath(collectionKey),
     name: row.name,
     color: row.color,
@@ -937,10 +944,20 @@ function idFromHref(href: string): string | null {
 const caldavEtagCache = new Map<string, { signature: string; etag: string }>();
 const CALDAV_ETAG_CACHE_MAX = 20_000;
 
+/** Drop cached representation hashes after a restore or DB swap. */
+export function clearCalDavEtagCache(): void {
+  caldavEtagCache.clear();
+}
+
 function etagSignature(task: CalTask, tags: CalDavTag[]): string {
   return [
     task.id,
+    task.caldav_href ?? "",
+    task.recurrence_id ?? "",
+    task.recurrence_range ?? "",
     String(task.rev),
+    task.status,
+    task.completed_at ?? "",
     tags.map((tag) => tag.name).join("\u0000"),
     task.attachments_json ?? "",
   ].join("\u0001");
@@ -948,12 +965,15 @@ function etagSignature(task: CalTask, tags: CalDavTag[]): string {
 
 function etagFor(task: CalTask, tags: CalDavTag[] = []): string {
   const signature = etagSignature(task, tags);
-  const cached = caldavEtagCache.get(task.id);
+  // Base rows and each recurrence exception share the task id but have their
+  // own href and representation. Key the cache by href when present.
+  const cacheKey = task.caldav_href ?? task.id;
+  const cached = caldavEtagCache.get(cacheKey);
   if (cached && cached.signature === signature) return cached.etag;
   const representation = calendarObjectForTask(task, tags);
   const etag = `"${crypto.createHash("sha1").update(representation).digest("hex")}"`;
   if (caldavEtagCache.size >= CALDAV_ETAG_CACHE_MAX) caldavEtagCache.clear();
-  caldavEtagCache.set(task.id, { signature, etag });
+  caldavEtagCache.set(cacheKey, { signature, etag });
   return etag;
 }
 
@@ -1817,26 +1837,35 @@ function importTarget(user: CalendarUser, requested: string | null): ImportTarge
   if (requested !== null) {
     const row = db
       .prepare(
-        `SELECT id, caldav_slug FROM lists
+        `SELECT id, caldav_slug, is_inbox FROM lists
           WHERE (id = ? OR caldav_slug = ?) AND deleted_at IS NULL
           LIMIT 1`,
       )
       .get(requested, requested) as
-      | { id: string; caldav_slug: string | null }
+      | { id: string; caldav_slug: string | null; is_inbox: number }
       | undefined;
     // A missing list and an inaccessible list both return null so a member
     // cannot probe another account's list ids.
     if (!row || !canAccessList(user.id, row.id)) return null;
-    listId = row.id;
-    collectionKey = row.caldav_slug ?? row.id;
+    if (row.is_inbox === 1) {
+      // The Inbox is represented as list_id NULL everywhere else; keep that
+      // invariant so the partial unique identity index applies.
+      listId = null;
+      collectionKey = INBOX_COLLECTION;
+    } else {
+      listId = row.id;
+      collectionKey = row.caldav_slug ?? row.id;
+    }
   } else {
-    listId = inboxListRow(user.id)?.id ?? null;
+    listId = null;
+    collectionKey = INBOX_COLLECTION;
   }
-  const key = collectionKey ?? listId ?? INBOX_COLLECTION;
+  const key = collectionKey ?? INBOX_COLLECTION;
   return {
     listId,
     collection: {
       key,
+      journalKey: listId ?? INBOX_COLLECTION,
       path: collectionPath(key),
       name: "ICS import",
       color: null,
@@ -2180,8 +2209,8 @@ function collectionProps(collection: CalDavCollection): string {
     "<d:resourcetype><d:collection/><cal:calendar/></d:resourcetype>",
     '<cal:supported-calendar-component-set><cal:comp name="VTODO"/></cal:supported-calendar-component-set>',
     '<d:supported-report-set><d:supported-report><d:report><cal:calendar-query/></d:report></d:supported-report><d:supported-report><d:report><cal:calendar-multiget/></d:report></d:supported-report><d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report></d:supported-report-set>',
-    `<cs:getctag>${changeTokenFor(collection.viewerId, collection.key)}</cs:getctag>`,
-    `<d:sync-token>${xmlEscape(syncTokenFor(getDb(), collection.viewerId, collection.key))}</d:sync-token>`,
+    `<cs:getctag>${changeTokenFor(collection.viewerId, collection.journalKey)}</cs:getctag>`,
+    `<d:sync-token>${xmlEscape(syncTokenFor(getDb(), collection.viewerId, collection.journalKey))}</d:sync-token>`,
     `<cal:calendar-description>${xmlEscape(collection.name)}</cal:calendar-description>`,
   ];
   if (collection.color) {
@@ -2279,13 +2308,13 @@ function handleSyncCollection(
     return reply
       .code(207)
       .header("content-type", "application/xml; charset=utf-8")
-      .send(multistatus(blocks, syncTokenFor(db, user.id, collection.key)));
+      .send(multistatus(blocks, syncTokenFor(db, user.id, collection.journalKey)));
   }
 
   const token = parseSyncToken(rawToken);
   if (
     !token ||
-    !isUsableSyncToken(db, user.id, token, collection.key)
+    !isUsableSyncToken(db, user.id, token, collection.journalKey)
   ) {
     return davError(
       reply,
@@ -2298,7 +2327,7 @@ function handleSyncCollection(
   const changes = changesSinceCollection(
     db,
     user.id,
-    collection.key,
+    collection.journalKey,
     token.seq,
   );
   const latest = new Map<string, CalDavChangeRow>();
@@ -2360,7 +2389,7 @@ function handleSyncCollection(
   return reply
     .code(207)
     .header("content-type", "application/xml; charset=utf-8")
-    .send(multistatus(blocks, syncTokenFor(db, user.id, collection.key)));
+    .send(multistatus(blocks, syncTokenFor(db, user.id, collection.journalKey)));
 }
 
 function handleReport(

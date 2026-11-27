@@ -28,5 +28,11 @@ test.describe("first run", () => {
     // /login must not strand a first-run visitor either.
     await page.goto("/login");
     await expect(page).toHaveURL(/\/setup$/);
+
+    // A token-prefill link must not leave the bootstrap secret in the address
+    // bar or browser history.
+    await page.goto("/setup?token=super-secret-setup-token");
+    await expect(page.locator("#setup-password")).toBeVisible();
+    expect(new URL(page.url()).searchParams.has("token")).toBe(false);
   });
 });

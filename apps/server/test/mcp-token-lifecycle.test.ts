@@ -10,6 +10,7 @@ import {
   authenticateMcpToken,
   buildMcpApp,
   ensureMcpTokenFromEnv,
+  mcpGloballyEnabled,
   mcpStatus,
   revokeAllMcpTokens,
   revokeMcpToken,
@@ -107,6 +108,14 @@ describe("MCP token lifecycle", () => {
       if (previous === undefined) delete process.env["REMINDERS_MCP_TOKEN"];
       else process.env["REMINDERS_MCP_TOKEN"] = previous;
     }
+  });
+
+  it("fails closed on a malformed mcp.enabled setting", () => {
+    db.prepare(
+      `INSERT INTO settings (key, value, rev, updated_at)
+       VALUES ('mcp.enabled', '"not-a-boolean"', 1, ?)`,
+    ).run(new Date().toISOString());
+    expect(mcpGloballyEnabled(db)).toBe(false);
   });
 
   it("does not start when MCP_ENABLED=false", async () => {

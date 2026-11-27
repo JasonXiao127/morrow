@@ -689,7 +689,7 @@ export function undoActivityBatch(
               entityId: createdId,
               before: activitySnapshot(live, null),
               after: activitySnapshot(store.getTaskRow(createdId), null),
-              summary: "Undid an assistant creation",
+              summary: "Undid an agent creation",
             });
             undone += 1;
           }
@@ -706,7 +706,7 @@ export function undoActivityBatch(
           ) {
             throw new AgentError(
               "undo_conflict",
-              "That item changed after the assistant write; nothing was undone.",
+              "That item changed after the agent write; nothing was undone.",
               409,
             );
           }
@@ -727,7 +727,7 @@ export function undoActivityBatch(
           entityId,
           before: activitySnapshot(current, null),
           after: activitySnapshot(before.task, null),
-          summary: `Undid ${action.replace("task.", "")} from an assistant change`,
+          summary: `Undid ${action.replace("task.", "")} from an agent change`,
         });
         undone += 1;
       }

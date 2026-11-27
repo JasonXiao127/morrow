@@ -3,10 +3,9 @@
 # digest (`docker images --digests` after `docker compose pull`); tags below
 # are for local development only.
 #
-# TODO(prod): pin base + caddy + opencode images by digest, e.g.
+# TODO(prod): pin base and Caddy images by digest, e.g.
 #   FROM node:22-bookworm-slim@sha256:<digest> AS builder
 #   image: caddy@sha256:<digest>
-#   image: ghcr.io/anomalyco/opencode@sha256:<digest>
 #   sg docker -c 'docker images --digests'
 
 FROM node:22-bookworm-slim AS builder
@@ -29,6 +28,7 @@ COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/agent/package.json packages/agent/package.json
 COPY packages/db/package.json packages/db/package.json
+COPY packages/domain/package.json packages/domain/package.json
 COPY packages/shared/package.json packages/shared/package.json
 RUN pnpm install --frozen-lockfile
 
@@ -63,12 +63,16 @@ COPY --from=builder --chown=appuser:appuser /app/packages/agent/prompts ./packag
 COPY --from=builder --chown=appuser:appuser /app/packages/db/package.json ./packages/db/package.json
 COPY --from=builder --chown=appuser:appuser /app/packages/db/dist ./packages/db/dist
 COPY --from=builder --chown=appuser:appuser /app/packages/db/migrations ./packages/db/migrations
+COPY --from=builder --chown=appuser:appuser /app/packages/domain/package.json ./packages/domain/package.json
+COPY --from=builder --chown=appuser:appuser /app/packages/domain/dist ./packages/domain/dist
 COPY --from=builder --chown=appuser:appuser /app/packages/shared/package.json ./packages/shared/package.json
 COPY --from=builder --chown=appuser:appuser /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=appuser:appuser /app/deploy/backup-cron.sh ./deploy/backup-cron.sh
 COPY --from=builder --chown=appuser:appuser /app/node_modules ./node_modules
 COPY --from=builder --chown=appuser:appuser /app/apps/server/node_modules ./apps/server/node_modules
 COPY --from=builder --chown=appuser:appuser /app/packages/agent/node_modules ./packages/agent/node_modules
 COPY --from=builder --chown=appuser:appuser /app/packages/db/node_modules ./packages/db/node_modules
+COPY --from=builder --chown=appuser:appuser /app/packages/domain/node_modules ./packages/domain/node_modules
 COPY --from=builder --chown=appuser:appuser /app/packages/shared/node_modules ./packages/shared/node_modules
 
 USER appuser

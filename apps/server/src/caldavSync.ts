@@ -15,6 +15,7 @@
  * client performs a full sync instead of silently missing changes.
  */
 import { nowIso } from "@morrow/shared";
+import { TASK_ACCESS_SQL } from "./access.js";
 
 const SYNC_EPOCH_KEY = "caldav.syncEpoch";
 const SYNC_TOKEN_PREFIX = "urn:morrow:sync:";
@@ -97,7 +98,13 @@ function whereForCollection(
   userId: string,
 ): { where: string; params: unknown[] } {
   if (collection === LEGACY_COLLECTION) {
-    return { where: "user_id = ?", params: [userId] };
+    // The legacy flat collection is "every task the viewer can access", not
+    // just rows the viewer created. Keep sync scoped to the same access SQL
+    // used by the full read, or shared-list edits are silently missed.
+    return {
+      where: `task_id IN (SELECT t.id FROM tasks t WHERE ${TASK_ACCESS_SQL})`,
+      params: [userId, userId, userId],
+    };
   }
   if (collection === INBOX_COLLECTION) {
     return {

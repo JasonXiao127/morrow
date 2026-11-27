@@ -521,6 +521,7 @@ describe("POST /api/import/ics", () => {
       )
       .get() as { id: string; list_id: string | null } | undefined;
     expect(inboxTask).toBeTruthy();
+    expect(inboxTask!.list_id).toBeNull();
 
     const missing = await importRaw(
       ics(vtodo(["UID:missing-list@test", "SUMMARY:Nope"])),

@@ -40,3 +40,57 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  docker:
+    name: Build image and validate Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the app image
+        run: docker build -f Dockerfile.app -t morrow-ci:test .
+
+      - name: Validate Compose overlays
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          docker compose config >/dev/null
+          docker compose -f compose.yaml -f compose.tailscale.yaml config >/dev/null
+          docker compose -f compose.yaml -f compose.external.yaml config >/dev/null
+          docker compose -f compose.yaml -f compose.loopback.yaml config >/dev/null
+          docker compose -f compose.yaml -f compose.dev.yaml config >/dev/null
+          docker compose -f compose.yaml -f compose.hermes.yaml config >/dev/null
+
+      # Proves the packaged image can resolve every workspace package (including
+      # @morrow/domain), open a fresh DB, and answer /healthz. This is the
+      # primary documented install path; a host-only test suite is not enough.
+      - name: Boot the image with a fresh database
+        run: |
+          set -euo pipefail
+          docker run -d --name morrow-ci \
+            -p 127.0.0.1:3300:3000 \
+            --tmpfs /data:rw,uid=10001,gid=10001 \
+            -e NODE_ENV=production \
+            -e APP_URL=http://127.0.0.1:3300 \
+            -e SETUP_MODE=token \
+            -e SETUP_TOKEN=ci-setup-token \
+            -e MCP_ENABLED=false \
+            -e DATABASE_PATH=/data/morrow.db \
+            -e SECRETS_DIR=/data/secrets \
+            -e BACKUP_DIR=/data/backups \
+            -e ATTACHMENTS_DIR=/data/attachments \
+            morrow-ci:test
+          trap 'docker logs morrow-ci || true; docker rm -f morrow-ci || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3300/healthz >/dev/null; then
+              break
+            fi
+            sleep 1
+            if [ "$i" = 60 ]; then
+              echo "image did not become healthy"
+              docker logs morrow-ci
+              exit 1
+            fi
+          done
+          curl -fsS http://127.0.0.1:3300/api/setup/status >/dev/null
+          docker rm -f morrow-ci >/dev/null

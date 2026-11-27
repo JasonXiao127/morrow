@@ -5,9 +5,8 @@ export { greetingFor, plural } from "./utils";
 /**
  * Formatting and task grouping helpers.
  *
- * TODO M1: accept the workspace timezone from bootstrap settings. For now the
- * browser's local timezone is authoritative, which matches the single-user,
- * single-device-timezone case in v0.1.
+ * Display formatters use the browser locale. Day/time helpers accept the
+ * account timezone and fall back to the browser zone when none is supplied.
  */
 
 const longDateFormatter = new Intl.DateTimeFormat(undefined, {

@@ -17,6 +17,7 @@ import {
 import { toast } from "sonner";
 import { authApi, ntfyApi, userApi, type Tag } from "@/api";
 import { apiErrorMessage } from "@/api";
+import { copyToClipboard } from "@/lib/mcp";
 import { useAppData, useUpdateSettings } from "@/lib/queries";
 import { Panel } from "@/components/settings/SettingsPrimitives";
 import {
@@ -869,9 +870,15 @@ export function CaptureTokensPanel() {
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => {
-                void navigator.clipboard?.writeText(freshToken);
-                toast.success("Token copied.");
+              onClick={async () => {
+                const copied = await copyToClipboard(freshToken);
+                if (copied) {
+                  toast.success("Token copied.");
+                } else {
+                  toast.error("Couldn’t copy automatically.", {
+                    description: "Select the token and copy it manually.",
+                  });
+                }
               }}
             >
               <Copy className="h-4 w-4" />

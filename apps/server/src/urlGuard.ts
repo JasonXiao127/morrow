@@ -129,7 +129,7 @@ export function classifyHost(hostname: string): HostClass {
   ) {
     return "private";
   }
-  // Docker Compose service names (`ollama`, `opencode`, `app`) are single
+  // Docker Compose service names (`app`, `db`, a local model) are single
   // labels. Treat them as private so the safety flag is required, while a
   // public FQDN still has a dot.
   if (!host.includes(".") && !host.includes(":")) return "private";

@@ -304,6 +304,50 @@ export function unlinkTasksFromList(
   ).run(at, listId);
 }
 
+/** Restore a trashed task row, optionally rebinding it to an accessible list. */
+export function restoreTaskFromTrash(
+  db: BetterDb,
+  id: string,
+  listId: string | null,
+  at: string,
+): number {
+  return Number(
+    db
+      .prepare(
+        `UPDATE tasks
+            SET deleted_at = NULL, list_id = ?, rev = rev + 1, updated_at = ?
+          WHERE id = ?`,
+      )
+      .run(listId, at, id).changes,
+  );
+}
+
+/** Permanently remove a trashed task row (attachment bytes are caller-owned). */
+export function purgeTaskRow(db: BetterDb, id: string): number {
+  return Number(db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes);
+}
+
+/** Reattach tasks that fell back to Inbox when their list was trashed. */
+export function reattachTasksToList(
+  db: BetterDb,
+  listId: string,
+  taskIds: readonly string[],
+  at: string,
+): number {
+  const ids = [...new Set(taskIds.filter((id) => id !== ""))];
+  if (ids.length === 0) return 0;
+  const placeholders = ids.map(() => "?").join(", ");
+  return Number(
+    db
+      .prepare(
+        `UPDATE tasks
+            SET list_id = ?, rev = rev + 1, updated_at = ?
+          WHERE id IN (${placeholders}) AND list_id IS NULL AND deleted_at IS NULL`,
+      )
+      .run(listId, at, ...ids).changes,
+  );
+}
+
 /** Restore a prior snapshot over a live task row (agent undo helper). */
 export function restoreTaskRowFields(
   db: BetterDb,

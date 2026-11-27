@@ -220,25 +220,21 @@ const updateSchema = z.object({
   taskId: z.string().min(1).max(64),
   patch: taskPatchSchema,
   baseRev: z.number().int().positive(),
-  clientRequestId: clientRequestId.optional(),
 });
 const completeSchema = z.object({
   taskId: z.string().min(1).max(64),
   occurrenceKey: z.string().min(1).max(64).optional(),
   baseRev: z.number().int().positive(),
-  clientRequestId: clientRequestId.optional(),
 });
 const snoozeSchema = z.object({
   taskId: z.string().min(1).max(64),
   until: utcIso,
   baseRev: z.number().int().positive(),
-  clientRequestId: clientRequestId.optional(),
 });
 const skipSchema = z.object({
   taskId: z.string().min(1).max(64),
   occurrenceKey: z.string().min(1).max(64).optional(),
   baseRev: z.number().int().positive(),
-  clientRequestId: clientRequestId.optional(),
 });
 const proposeSchema = z.object({
   summary: z.string().trim().min(1).max(500),
@@ -863,9 +859,9 @@ export function toolResultToCallResult(result: ToolResult): {
   content: Array<{ type: "text"; text: string }>;
   isError?: boolean;
 } {
-  // Deliberately no structuredContent: OpenCode uses structured output as the
-  // model-facing tool result, which would bypass the untrusted-data wrapper.
-  // The text block is the model-facing boundary.
+  // Deliberately no structuredContent: some MCP clients treat structured
+  // output as the model-facing tool result, which would bypass the
+  // untrusted-data wrapper. The text block is the model-facing boundary.
   const text = result.ok
     ? (result.untrusted ?? untrustedBlock(result.data))
     : JSON.stringify({ ok: false, error: result.error });
@@ -920,19 +916,19 @@ const toolConfigs: Record<
   },
   reminders_complete: {
     description:
-      "Complete one task/occurrence immediately, with undo. Required: taskId and baseRev (current rev); optional occurrenceKey and clientRequestId.",
+      "Complete one task/occurrence immediately, with undo. Required: taskId and baseRev (current rev); optional occurrenceKey.",
     schema: completeSchema,
     readOnly: false,
   },
   reminders_snooze: {
     description:
-      "Snooze one task until a UTC instant immediately, with undo. Required: taskId, until, and baseRev; optional clientRequestId.",
+      "Snooze one task until a UTC instant immediately, with undo. Required: taskId, until, and baseRev.",
     schema: snoozeSchema,
     readOnly: false,
   },
   reminders_skip: {
     description:
-      "Skip one recurring occurrence immediately, with undo. Required: taskId and baseRev; optional occurrenceKey and clientRequestId.",
+      "Skip one recurring occurrence immediately, with undo. Required: taskId and baseRev; optional occurrenceKey.",
     schema: skipSchema,
     readOnly: false,
   },

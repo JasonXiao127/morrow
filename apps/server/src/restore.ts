@@ -43,6 +43,7 @@ import {
 } from "./backup.js";
 import { recordActivity } from "./activity.js";
 import { invalidateCalDavSync } from "./caldavSync.js";
+import { clearCalDavEtagCache } from "./caldav.js";
 import { bumpWorkspaceEpoch } from "./workspaceEpoch.js";
 import { ensureOwnerRole } from "./auth.js";
 import { beginMaintenance, endMaintenance, waitForActiveWrites } from "./maintenance.js";
@@ -394,6 +395,11 @@ export interface LiveRestoreOptions {
   actorId?: string | null;
   hmacKey?: string | Uint8Array;
   /**
+   * Already verified by the upload route. Pass it through so a 25 MiB restore
+   * is parsed once, not twice, at peak memory.
+   */
+  document?: Awaited<ReturnType<typeof verifyUploadBackupAsync>>;
+  /**
    * Drill/test hook invoked after the maintenance gate is active and writers
    * are drained. Production does not set it; the restore-under-load test uses
    * it to prove mutating requests are refused while the swap is in progress.
@@ -472,9 +478,11 @@ export async function restoreDatabaseFromBackup(
       "Live file-swap restore needs a file-backed DATABASE_PATH.",
     );
   }
-  const document = await verifyUploadBackupAsync(input, {
-    hmacKey: options.hmacKey,
-  });
+  const document =
+    options.document ??
+    (await verifyUploadBackupAsync(input, {
+      hmacKey: options.hmacKey,
+    }));
   const backupDir = path.resolve(options.backupDir ?? resolveBackupDir());
   const livePath = path.resolve(liveDbPath);
   const liveDir = path.dirname(livePath);
@@ -646,6 +654,11 @@ export async function restoreDatabaseFromBackup(
           invalidateSseClients();
         } catch {
           // SSE invalidation is best-effort; clients also fail over/reconnect.
+        }
+        try {
+          clearCalDavEtagCache();
+        } catch {
+          // The cache is an optimization; a stale entry is corrected by rev.
         }
          try {
           if (restartSchedulerAfterRestore()) restarted.push("scheduler");

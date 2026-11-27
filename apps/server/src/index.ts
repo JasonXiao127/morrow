@@ -233,10 +233,7 @@ export async function buildApp() {
         code: "maintenance",
       });
     }
-    const longLived =
-      path === "/api/events" ||
-      path.startsWith("/api/assistant/conversations/") &&
-        path.endsWith("/stream");
+    const longLived = path === "/api/events";
     const dbBacked =
       path.startsWith("/api/") ||
       path.startsWith("/caldav/") ||

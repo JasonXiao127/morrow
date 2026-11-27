@@ -1,5 +1,5 @@
 /**
- * Per-OpenCode-session quotas (plan §6).
+ * Per-MCP-session quotas (plan §6).
  *
  * - 10 writes per run
  * - 20 proposal operations (including operations already pending)
@@ -157,5 +157,5 @@ export class QuotaTracker {
   }
 }
 
-/** Process-wide tracker used by MCP and the assistant API. */
+/** Process-wide tracker used by MCP and the proposal routes. */
 export const quotas = new QuotaTracker();

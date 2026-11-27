@@ -630,7 +630,8 @@ export const deliveries = sqliteTable(
 );
 
 // ---------------------------------------------------------------------------
-// agent conversations / messages / proposals
+// agent conversations / messages (legacy; retained for upgrade compatibility)
+// and proposals
 // ---------------------------------------------------------------------------
 
 export const agentConversations = sqliteTable(
@@ -751,16 +752,16 @@ export const proposals = sqliteTable(
 );
 
 // ---------------------------------------------------------------------------
-// provider credentials (M4.1) — metadata only, NEVER the secret
+// legacy provider credentials (M4.1) — metadata only, retained for upgrade
+// compatibility; the runtime no longer writes this table
 // ---------------------------------------------------------------------------
 
 /**
- * A provider credential row describes a model provider the user connected in
- * Morrow. The API key itself lives in `SECRETS_DIR/providers/<provider_id>.key`
- * (0600) and is referenced from the sidecar overlay as `{file:...}`. This table
- * deliberately stores only a display label, the key's last four characters and
- * a SHA-256 fingerprint for tamper detection. Backups exclude this table and
- * the key directory entirely.
+ * A legacy provider credential row described a model provider connected in an
+ * earlier release. The API key lived in `SECRETS_DIR/providers/<provider_id>.key`
+ * (0600) and was referenced from a sidecar overlay as `{file:...}`. This table
+ * is retained so existing databases can be upgraded; current code never reads
+ * or writes it, and backups exclude it.
  */
 export const providerCredentials = sqliteTable(
   "provider_credentials",

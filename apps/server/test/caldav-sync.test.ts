@@ -72,6 +72,37 @@ describe("CalDAV change journal", () => {
     }
   });
 
+  it("includes shared-list tasks in the legacy flat collection", () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      insertUser(database, USER_A, "owner", "owner");
+      insertUser(database, USER_B, "member", "member");
+      const listId = "01900000-0000-7000-8000-0000000000c1";
+      database.sqlite
+        .prepare(
+          `INSERT INTO lists
+             (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+           VALUES (?, ?, 'Shared list', 'V00000000000000', 0, 1, ?, ?)`,
+        )
+        .run(listId, USER_A, NOW, NOW);
+      database.sqlite
+        .prepare(
+          `INSERT INTO list_members (list_id, user_id, role, created_at)
+           VALUES (?, ?, 'member', ?)`,
+        )
+        .run(listId, USER_B, NOW);
+      insertTask(database, "task-shared", USER_A, "Shared task");
+      database.sqlite
+        .prepare("UPDATE tasks SET list_id = ? WHERE id = ?")
+        .run(listId, "task-shared");
+
+      const changes = changesSince(database.sqlite, USER_B, 0);
+      expect(changes.map((row) => row.task_id)).toContain("task-shared");
+    } finally {
+      database.close();
+    }
+  });
+
   it("journals tag renames for every linked task", () => {
     const database = openDatabase({ path: ":memory:" });
     try {

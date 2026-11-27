@@ -59,7 +59,7 @@ describe("classifyHost", () => {
   it("treats CGNAT and single-label service names as private", () => {
     expect(classifyHost("100.64.1.1")).toBe("private");
     expect(classifyHost("100.127.255.254")).toBe("private");
-    expect(classifyHost("opencode")).toBe("private");
+    expect(classifyHost("db")).toBe("private");
     expect(classifyHost("app")).toBe("private");
     expect(classifyHost("printer.lan")).toBe("private");
     expect(classifyHost("router.home.arpa")).toBe("private");

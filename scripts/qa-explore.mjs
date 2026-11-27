@@ -197,6 +197,76 @@ try {
     await page.waitForTimeout(300);
   }
 
+  if (persona === "Nosy Member") {
+    // The persona must actually be a member, not the owner with a different
+    // label. Create one through the owner UI session, sign in as that member,
+    // then probe owner-only surfaces.
+    const provision = await page.evaluate(async (ownerPassword) => {
+      const step = await fetch("/api/auth/password", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: ownerPassword }),
+      });
+      if (!step.ok) return { step: step.status, user: 0 };
+      const user = await fetch("/api/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "qa-member",
+          password: ownerPassword,
+          timezone: "UTC",
+        }),
+      });
+      return { step: step.status, user: user.status };
+    }, password);
+    if (
+      provision.step !== 200 ||
+      (provision.user !== 201 && provision.user !== 409)
+    ) {
+      throw new Error(
+        `could not provision member: step=${provision.step} user=${provision.user}`,
+      );
+    }
+    await page.evaluate(async () => {
+      await fetch("/api/logout", { method: "POST" });
+    });
+    await page.goto(`${base}/login`, { waitUntil: "domcontentloaded" });
+    await page.locator("#login-username").fill("qa-member");
+    await page.locator("#login-password").fill(password);
+    await page.keyboard.press("Enter");
+    await page
+      .getByRole("heading", { level: 1, name: "Today" })
+      .waitFor({ timeout: 15_000 });
+
+    const probes = await page.evaluate(async () => {
+      const paths = [
+        "/api/mcp/status",
+        "/api/backup/runs",
+        "/api/diagnostics",
+        "/api/users",
+      ];
+      return Promise.all(
+        paths.map(async (path) => ({
+          path,
+          status: (await fetch(path)).status,
+        })),
+      );
+    });
+    for (const probe of probes) {
+      if (probe.status !== 403) {
+        throw new Error(
+          `member probe ${probe.path} returned ${probe.status}, expected 403`,
+        );
+      }
+    }
+    const memberSettings = await page.evaluate(async () =>
+      (await fetch("/api/settings")).json(),
+    );
+    if ("mcp.enabled" in memberSettings.settings) {
+      throw new Error("member settings leaked mcp.enabled");
+    }
+  }
+
   for (let step = 0; step < steps; step += 1) {
     const choice = chooseAction(step);
     actions.push({ step, ...choice });

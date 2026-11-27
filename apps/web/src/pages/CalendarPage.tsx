@@ -197,34 +197,31 @@ export function CalendarPage() {
             return (
               <div
                 key={key}
-                role="button"
-                tabIndex={0}
-                onClick={() => openCapture(null, { date: key })}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    openCapture(null, { date: key });
-                  }
-                }}
                 className={cn(
-                  "min-h-[92px] border-b border-r border-hairline p-1.5 align-top transition-colors last:border-r-0 hover:bg-selection/40 focus-visible:bg-selection/40 focus-visible:outline-none md:min-h-[120px]",
+                  "min-h-[92px] border-b border-r border-hairline p-1.5 align-top transition-colors last:border-r-0 md:min-h-[120px]",
                   !inMonth && "bg-canvas/60 text-faint",
                 )}
-                aria-label={`${key}, ${dayTasks.length} task${dayTasks.length === 1 ? "" : "s"}`}
               >
                 <div className="mb-1 flex items-center justify-between">
-                  <span
-                    className={cn(
-                      "flex h-6 w-6 items-center justify-center rounded-full text-12 tabular-nums",
-                      isToday
-                        ? "bg-accent font-semibold text-accent-ink"
-                        : inMonth
-                          ? "text-ink-soft"
-                          : "text-faint",
-                    )}
+                  <button
+                    type="button"
+                    onClick={() => openCapture(null, { date: key })}
+                    className="flex h-11 w-11 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    aria-label={`${key}, ${dayTasks.length} task${dayTasks.length === 1 ? "" : "s"}`}
                   >
-                    {date.getDate()}
-                  </span>
+                    <span
+                      className={cn(
+                        "flex h-6 w-6 items-center justify-center rounded-full text-12 tabular-nums",
+                        isToday
+                          ? "bg-accent font-semibold text-accent-ink"
+                          : inMonth
+                            ? "text-ink-soft"
+                            : "text-faint",
+                      )}
+                    >
+                      {date.getDate()}
+                    </span>
+                  </button>
                   {dayTasks.length > 3 ? (
                     <span className="mono text-[10px] text-faint">
                       +{dayTasks.length - 3}
