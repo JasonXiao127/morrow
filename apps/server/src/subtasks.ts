@@ -90,6 +90,7 @@ function activity(
     recordActivity(getDb(), {
       actor: "user",
       actorId: userId,
+      userId,
       action,
       entityType: "subtask",
       entityId,

@@ -112,6 +112,14 @@ function safeFilename(raw: string): string {
   return cleaned || "attachment";
 }
 
+const MIME_TYPE_PATTERN = /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/;
+
+function safeMimeType(raw: string | undefined): string {
+  const value = raw ?? "";
+  if (value.length === 0 || value.length > 200) return "application/octet-stream";
+  return MIME_TYPE_PATTERN.test(value) ? value : "application/octet-stream";
+}
+
 /**
  * Resolve an attachment path only when both the lexical path and its realpath
  * stay inside ATTACHMENTS_DIR. This blocks a symlink planted inside the dir
@@ -126,6 +134,147 @@ export function safeAttachmentPath(storagePath: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** In-flight uploads write `.upload-<id>` temp files; leave them alone this long. */
+export const ATTACHMENT_UPLOAD_GRACE_MS = 60 * 60 * 1000;
+
+/** Minimal DB surface so callers can pass a live handle or a test double. */
+export interface AttachmentSweepDb {
+  prepare(sql: string): { all(): unknown[] };
+}
+
+export interface SweepOrphanAttachmentFilesOptions {
+  /** Defaults to `resolveAttachmentsDir()`. */
+  dir?: string;
+  /** Clock for the upload grace window; defaults to now. */
+  now?: Date;
+  /** How long a `.upload-*` temp file counts as in-flight. Defaults to 1 hour. */
+  uploadGraceMs?: number;
+  /** Report what would be removed without unlinking anything. */
+  dryRun?: boolean;
+}
+
+export interface SweepOrphanAttachmentFilesResult {
+  /** Files unlinked (or that would be unlinked on a dry run). */
+  removed: number;
+  /** Files kept because an `attachments` row references them. */
+  kept: number;
+  /** Recent `.upload-*` temp files kept as possibly in-flight. */
+  skippedRecent: number;
+  /** Per-file stat/unlink failures; never thrown. */
+  errors: number;
+  dryRun: boolean;
+}
+
+/**
+ * Remove attachment bytes that no `attachments` row references.
+ *
+ * A task delete cascades its attachment rows but leaves the files behind, and
+ * a crashed upload can leave a `.upload-*` temp file. This sweeper reconciles
+ * the directory with the database. Soft-deleted rows still count as
+ * referenced: their metadata is the only pointer to the bytes. Only regular
+ * files directly inside the attachments directory are considered; symlinks and
+ * subdirectories are neither followed nor deleted. A database read failure
+ * throws before anything is removed, so a broken handle can never look like
+ * "every file is an orphan".
+ */
+export function sweepOrphanAttachmentFiles(
+  db: AttachmentSweepDb,
+  options: SweepOrphanAttachmentFilesOptions = {},
+): SweepOrphanAttachmentFilesResult {
+  const dir = path.resolve(options.dir ?? resolveAttachmentsDir());
+  const dryRun = options.dryRun === true;
+  const nowMs = (options.now ?? new Date()).getTime();
+  const uploadGraceMs = options.uploadGraceMs ?? ATTACHMENT_UPLOAD_GRACE_MS;
+  const result: SweepOrphanAttachmentFilesResult = {
+    removed: 0,
+    kept: 0,
+    skippedRecent: 0,
+    errors: 0,
+    dryRun,
+  };
+
+  // Every row, including soft-deleted ones. Their bytes must never be swept.
+  const rows = db
+    .prepare("SELECT storage_path FROM attachments")
+    .all() as Array<{ storage_path?: unknown }>;
+  const referenced = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.storage_path !== "string" || row.storage_path === "") continue;
+    referenced.add(path.resolve(row.storage_path));
+    if (!path.isAbsolute(row.storage_path)) {
+      // Defensive: a relative path belongs to the attachments directory.
+      referenced.add(path.resolve(dir, row.storage_path));
+    }
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return result;
+    throw err;
+  }
+  let dirReal: string;
+  try {
+    dirReal = fs.realpathSync(dir);
+  } catch {
+    // Cannot prove containment; do not delete anything.
+    result.errors += 1;
+    return result;
+  }
+
+  for (const entry of entries) {
+    // `isFile` is lstat-based on Dirent: symlinks are false and directories
+    // are excluded here, so a planted link is never followed.
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    const fullPath = path.join(dir, entry.name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(fullPath);
+    } catch {
+      result.errors += 1;
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+
+    if (referenced.has(path.resolve(fullPath))) {
+      result.kept += 1;
+      continue;
+    }
+    if (
+      entry.name.startsWith(".upload-") &&
+      nowMs - stat.mtimeMs < uploadGraceMs
+    ) {
+      result.skippedRecent += 1;
+      continue;
+    }
+
+    let real: string;
+    try {
+      real = fs.realpathSync(fullPath);
+    } catch {
+      result.errors += 1;
+      continue;
+    }
+    if (real !== dirReal && !real.startsWith(dirReal + path.sep)) {
+      // A parent symlink could otherwise point the unlink outside.
+      result.kept += 1;
+      continue;
+    }
+    if (dryRun) {
+      result.removed += 1;
+      continue;
+    }
+    try {
+      fs.unlinkSync(fullPath);
+      result.removed += 1;
+    } catch {
+      result.errors += 1;
+    }
+  }
+  return result;
 }
 
 export function contentDispositionFilename(filename: string): string {
@@ -145,6 +294,7 @@ function audit(
     recordActivity(getDb(), {
       actor: "user",
       actorId: userId,
+      userId,
       action,
       entityType: "attachment",
       entityId: id,
@@ -299,7 +449,7 @@ export async function registerAttachmentRoutes(
           }
           filePart = {
             filename: safeFilename(part.filename ?? "attachment"),
-            mimeType: (part.mimetype || "application/octet-stream").slice(0, 200),
+            mimeType: safeMimeType(part.mimetype),
             storagePath,
             tempPath,
             bytes,

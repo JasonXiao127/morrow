@@ -10,13 +10,22 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { getDb } from "@morrow/db";
 import { authenticateRequest, isOwner, isStepUpFresh } from "./auth.js";
-import { badRequest, forbidden, notFound, unauthorized } from "./errors.js";
 import {
+  badRequest,
+  forbidden,
+  notFound,
+  sendProblem,
+  unauthorized,
+} from "./errors.js";
+import {
+  ensureMcpServerStarted,
+  getActiveMcpServer,
   mcpStatus,
   mcpTenancyMode,
   revokeMcpToken,
   rotateMcpToken,
   setMcpEnabled,
+  stopMcpServer,
 } from "./mcp.js";
 
 const mcpToggleSchema = z.object({ enabled: z.boolean() });
@@ -82,8 +91,38 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
     if (!parsed.success) {
       return badRequest(req, reply, "Expected { enabled: boolean }.", "invalid_request");
     }
-    setMcpEnabled(getDb(), parsed.data.enabled);
-    return reply.send({ ok: true, enabled: parsed.data.enabled });
+    const enabled = parsed.data.enabled;
+    // A deployment-level switch outranks Settings. Do not persist true when the
+    // process would only fail to honor it; the 409 tells the owner why.
+    if (
+      enabled &&
+      (process.env["MCP_ENABLED"] ?? "").toLowerCase() === "false"
+    ) {
+      return sendProblem(req, reply, 409, "Conflict", {
+        detail:
+          "MCP_ENABLED=false is set for this deployment, so it wins over the Settings switch. Unset it and restart the server before enabling MCP here.",
+        code: "mcp_env_disabled",
+      });
+    }
+    setMcpEnabled(getDb(), enabled);
+    if (enabled) {
+      // Enabling after a disabled boot must open the internal listener now,
+      // without waiting for a restart.
+      if (!(await ensureMcpServerStarted())) {
+        return sendProblem(req, reply, 503, "Service Unavailable", {
+          detail:
+            "The MCP setting was saved, but the internal listener did not start. Check MCP_HOST/MCP_PORT and the server logs.",
+          code: "mcp_start_failed",
+        });
+      }
+    } else {
+      await stopMcpServer();
+    }
+    return reply.send({
+      ok: true,
+      enabled,
+      running: getActiveMcpServer() !== null,
+    });
   });
 
   app.post("/api/mcp/tokens/rotate", async (req, reply) => {

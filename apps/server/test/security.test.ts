@@ -947,6 +947,40 @@ describe("SSE connection caps", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Settings lifecycle: a PATCH revives a soft-deleted row
+// ---------------------------------------------------------------------------
+
+describe("settings lifecycle", () => {
+  it("clears deleted_at when PATCH /api/settings revives a soft-deleted key", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const { getDb } = await import("@morrow/db");
+    const now = new Date().toISOString();
+    getDb()
+      .prepare(
+        "INSERT INTO settings (key, value, rev, updated_at, deleted_at) VALUES (?, ?, 1, ?, ?) " +
+          "ON CONFLICT(key) DO UPDATE SET value = excluded.value, deleted_at = excluded.deleted_at",
+      )
+      .run("theme", "light", now, now);
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/settings",
+      headers: { cookie },
+      payload: { theme: "dark" },
+    });
+    expect(res.statusCode).toBe(200);
+
+    const row = getDb()
+      .prepare("SELECT value, rev, deleted_at FROM settings WHERE key = ?")
+      .get("theme") as { value: string; rev: number; deleted_at: string | null };
+    expect(row.value).toBe("dark");
+    expect(row.deleted_at).toBeNull();
+    expect(row.rev).toBeGreaterThanOrEqual(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Step-up gaps (§8): settings mcp keys, assistant settings, provider
 // probes, backup bulk reads. Each asserts 403 step_up_required first, then
 // success after a fresh step-up.
@@ -1129,6 +1163,64 @@ describe("step-up gates", () => {
     expect(
       mcpStatus(getDb()).tokens.every((token) => token.revokedAt !== null),
     ).toBe(true);
+  });
+
+  it("rotates the presenting session cookie when the password changes", async () => {
+    const { app } = await freshApp();
+    const setupCookie = await setupAndLogin(app);
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      payload: { username: "owner", password: PASSWORD },
+    });
+    expect(login.statusCode).toBe(200);
+    const oldCookie = cookieFrom(
+      login as unknown as { headers: Record<string, unknown> },
+    );
+
+    const changed = await app.inject({
+      method: "POST",
+      url: "/api/auth/change-password",
+      headers: { cookie: oldCookie },
+      payload: {
+        currentPassword: PASSWORD,
+        newPassword: "replacement-password-03",
+      },
+    });
+    expect(changed.statusCode).toBe(200);
+    // The setup session is revoked; the presenting one is rotated.
+    expect(changed.json()).toEqual({ ok: true, revokedSessions: 1 });
+
+    const newCookie = cookieFrom(
+      changed as unknown as { headers: Record<string, unknown> },
+    );
+    expect(newCookie).not.toBe(oldCookie);
+
+    // The presenting token is dead immediately; the replacement works without
+    // a re-login and there is still exactly one session row.
+    const oldUse = await app.inject({
+      method: "GET",
+      url: "/api/me",
+      headers: { cookie: oldCookie },
+    });
+    expect(oldUse.statusCode).toBe(401);
+    const revokedSetup = await app.inject({
+      method: "GET",
+      url: "/api/me",
+      headers: { cookie: setupCookie },
+    });
+    expect(revokedSetup.statusCode).toBe(401);
+    const newUse = await app.inject({
+      method: "GET",
+      url: "/api/me",
+      headers: { cookie: newCookie },
+    });
+    expect(newUse.statusCode).toBe(200);
+
+    const { getDb } = await import("@morrow/db");
+    expect(
+      getDb().prepare("SELECT COUNT(*) AS n FROM sessions").get(),
+    ).toEqual({ n: 1 });
   });
 
   it("requires step-up for backup export/download/run (bulk data)", async () => {

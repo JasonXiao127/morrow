@@ -49,7 +49,6 @@ for persona in "${PERSONAS[@]}"; do
     SECRETS_DIR="${dir}/secrets" \
     BACKUP_DIR="${dir}/backups" \
     SETUP_MODE=open \
-    OPENCODE_URL="" \
     MCP_ENABLED=false \
     LOG_LEVEL=error \
     TZ=UTC \

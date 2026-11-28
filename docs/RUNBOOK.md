@@ -163,7 +163,11 @@ hours, or when any expected run has `fileExists: false`.
 The `sqlite3` CLI is not in the base Node image, so the in-container path uses
 the bundled `better-sqlite3` module. For a host-run snapshot, point
 `DATABASE_PATH` at the volume mount and install `sqlite3` or `better-sqlite3`.
-The app JSON run above remains the supported restore path.
+The app JSON run above remains the supported restore path. A host `sqlite3`
+must be **>= 3.42** to inspect or query the current schema: migration
+`0023_task_view_sort.sql` uses `unixepoch(..., 'subsec')` (SQLite 3.42+), which
+fails on Debian 12 (3.40) and Ubuntu 22.04 (3.37). Use the app/Node path or
+upgrade the CLI; `backup-cron.sh` falls back to `better-sqlite3` below 3.42.
 
 Retention check for the volume layer:
 
@@ -257,6 +261,20 @@ curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
    on each device. Verify `/api/bootstrap`, the task list, and Settings → Backup
    for the new `backup.restore` activity row.
 
+   If the response includes `stubbedUsers`, those additional accounts
+   (`restored-<hex>`) were created with unusable passwords and cannot log in.
+   Reset each one before use:
+
+   ```sh
+   printf '%s' 'new-strong-password' |
+     sg docker -c 'docker compose exec -T app node apps/server/dist/reset-password.js --user restored-<hex> -'
+   ```
+
+   `attachmentsRemoved` counts orphaned attachment files cleaned from
+   `ATTACHMENTS_DIR` after the restore (old crashed `.upload-*` temp files are
+   included). Attachment bytes are not in JSON backups, so keep the volume
+   snapshot as well.
+
 5. **Reverse** the restore with the automatic pre-restore snapshot. Log in,
    refresh step-up, find the newest `pre-restore` run, download it, dry-run,
    then apply with `confirm=RESTORE`:
@@ -314,6 +332,12 @@ anything:
    app currently builds from `Dockerfile.app`; pin its base
    `node:22-bookworm-slim` there when the image track does the same.
 
+A database older than migration `0020_inbox_unique.sql` with duplicate active
+Inbox lists can abort that migration if a duplicate-inbox task's `ical_uid` or
+`caldav_href` collides with a live row. Migrations are forward-only: inspect and
+repair duplicate Inboxes and CalDAV identities before upgrading; do not edit
+`0020`.
+
 For a source checkout, `deploy/upgrade.sh` performs the pre-upgrade SQLite
 snapshot, rebuild, recreate and readiness poll in one step:
 
@@ -347,6 +371,32 @@ failed migration rolls back. Watch boot logs for migration/health errors:
 ```sh
 sg docker -c 'docker compose logs --tail=100 app'
 ```
+
+### Authoring migrations
+
+Migrations under `packages/db/migrations` are hand-authored SQL and
+forward-only. The journal (`migrations/meta/_journal.json`) is the source of
+truth for the runner; `idx` must stay contiguous and `when` strictly
+increasing, or an upgrade can skip a migration. Before shipping:
+
+```sh
+pnpm --filter @morrow/db db:check   # journal and matching .sql guard
+pnpm --filter @morrow/db test       # journal + schema-parity tests
+```
+
+Create the next journal entry and SQL stub with the helper:
+
+```sh
+pnpm --filter @morrow/db db:new-migration add_feature
+```
+
+Then write the DDL in the generated file. Migrations are hand-authored;
+`drizzle-kit generate` is not the supported path until the missing snapshots
+under `migrations/meta` are rebuilt, so do not regenerate snapshots as part of
+a normal change. Never edit an applied migration: add a new one instead. The
+schema-parity test compares `packages/db/src/schema.ts` with a freshly
+migrated database, so keep the declared columns, named indexes, and named
+checks in step with the SQL.
 
 `/readyz` now reports `schema: { applied, bundled, pending, newer }`. `pending`
 should be 0 after startup; `newer` means the database was migrated by a newer
@@ -636,7 +686,9 @@ Then restart the app. A member signs in, opens **Settings → Hermes / MCP**, an
 mints a token; it acts as that member only. The owner still controls the global
 listener kill switch and can revoke any token, but cannot read a member's
 proposals. Any other value, including a typo, keeps the owner-only default.
-Immediate MCP batch undo (`/api/assistant/undo`) remains owner-only; proposal
+Immediate MCP batch undo (`/api/assistant/undo`) is account-scoped in
+`per_user` mode: a member can undo a batch their own token wrote, a foreign
+batch is `404`, and the owner cannot use it to reach a member's task. Proposal
 undo is available to the proposing account.
 
 ### Host-run Hermes

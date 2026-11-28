@@ -28,6 +28,7 @@ import {
   applyReminderOffset,
   assertValidRecurrence,
   clampPolicySchema,
+  defaultTaskOccurrenceKey,
   deriveReminder,
   endOfWallDateExclusive,
   etagForRev,
@@ -48,6 +49,7 @@ import {
   resolveWallTime,
   taskCreateSchema,
   taskStatusSchema,
+  TASK_SORT_TS_MAX,
   timezoneSchema,
   utcIsoSchema,
   uuidSchema,
@@ -367,13 +369,6 @@ function taskPageBody(
   };
 }
 
-/**
- * Sentinel used by the generated `tasks.sort_ts` column for rows with no date.
- * It must stay below Number.MAX_SAFE_INTEGER so better-sqlite3 binds it as an
- * integer, and far above any real epoch-ms value.
- */
-const TASK_SORT_TS_MAX = 8_000_000_000_000_000;
-
 interface TaskKeysetCursor {
   ts: number;
   title: string;
@@ -452,19 +447,6 @@ function checkRecurrence(
   } catch (err) {
     return err instanceof Error ? err.message : "invalid recurrence";
   }
-}
-
-/** Default occurrence key: current scheduled instant, else today (user tz). */
-function defaultOccurrenceKey(t: TaskRow, userTz: string): string {
-  if (isAllDay(t) && t.next_occurrence_local) {
-    return t.next_occurrence_local.slice(0, 10);
-  }
-  if (t.next_occurrence_at && isUtcIso(t.next_occurrence_at)) {
-    return t.next_occurrence_at;
-  }
-  if (t.due_at && isUtcIso(t.due_at)) return t.due_at;
-  if (t.due_date) return t.due_date.slice(0, 10);
-  return todayKeyInTz(userTz);
 }
 
 interface AdvanceResult {
@@ -1262,7 +1244,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       completion:
         statusChanged && (nextStatus === "done" || nextStatus === "cancelled")
           ? {
-              key: defaultOccurrenceKey(existing, userTz),
+              key: defaultTaskOccurrenceKey(existing, userTz),
               status: nextStatus === "done" ? "completed" : "skipped",
               at: now,
               source: "user",
@@ -1273,7 +1255,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         if (seriesReanchored && (finalNextAt || finalNextLocal)) {
           retireCompletionsFrom(
             id,
-            defaultOccurrenceKey(after, userTz),
+            defaultTaskOccurrenceKey(after, userTz),
             now,
           );
         }
@@ -1384,7 +1366,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     const userTz = auth.user.timezone ?? "UTC";
     const occurrenceKey =
-      typeof rawOcc === "string" ? rawOcc : defaultOccurrenceKey(existing, userTz);
+      typeof rawOcc === "string" ? rawOcc : defaultTaskOccurrenceKey(existing, userTz);
     const completedAtIso =
       typeof rawAt === "string" && isUtcIso(rawAt) ? rawAt : nowIso();
     const source = typeof rawSource === "string" ? rawSource : "user";
@@ -1617,7 +1599,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     const userTz = auth.user.timezone ?? "UTC";
     const occurrenceKey =
-      typeof rawOcc === "string" ? rawOcc : defaultOccurrenceKey(existing, userTz);
+      typeof rawOcc === "string" ? rawOcc : defaultTaskOccurrenceKey(existing, userTz);
 
     const priorCompletion = getCompletion(id, occurrenceKey);
     if (priorCompletion) {

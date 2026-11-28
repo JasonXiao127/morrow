@@ -19,6 +19,7 @@ import {
 import type { ClampPolicy, RecurrenceMode } from "./recurrence.js";
 
 export * from "./time.js";
+export * from "./tasks.js";
 export * from "./recurrence.js";
 export * from "./reminders.js";
 export * from "./capture.js";

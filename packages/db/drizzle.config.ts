@@ -1,9 +1,10 @@
 import { defineConfig } from "drizzle-kit";
 
 /**
- * drizzle-kit is used to inspect/generate future migrations. The initial
- * migration is hand-written and lives at migrations/0001_init.sql so that
- * every CHECK, partial unique index, and FK is explicit and reviewable.
+ * drizzle-kit is configured for inspection only. Migrations are hand-authored
+ * under migrations/ because `drizzle-kit generate` cannot rebuild a complete
+ * history until the missing meta snapshots exist; keeping every CHECK, partial
+ * unique index, and FK explicit and reviewable matters more than generation.
  */
 export default defineConfig({
   schema: "./src/schema.ts",

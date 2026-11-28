@@ -37,6 +37,10 @@ A pass means the server is reachable and the CalDAV route is coherent. It does
 not replace the manual checks. The script sends the token only in a Basic
 authorization header and cleans up its resource on a best-effort basis.
 
+Last automated pre-flight: **2026-11-27**, against a fresh isolated server
+(`TZ=America/New_York`), all 17 checks passed. That result only proves the
+server surface; the physical-client matrix below remains **NOT RUN**.
+
 ## Manual matrix
 
 Mark a cell **PASS**, **FAIL**, or **NOT RUN**. A release-gate pass requires

@@ -177,6 +177,53 @@ describe("tags and subtasks", () => {
     expect(removed.statusCode).toBe(200);
   });
 
+  it("sanitizes invalid attachment MIME types", async () => {
+    async function upload(
+      filename: string,
+      contentType: string,
+    ): Promise<{ id: string; mimeType: string }> {
+      const boundary = `----morrow-mime-${crypto.randomUUID()}`;
+      const payload = [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="file"; filename="${filename}"`,
+        `Content-Type: ${contentType}`,
+        "",
+        "mime body",
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/tasks/${taskId}/attachments`,
+        headers: {
+          cookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload,
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json() as { id: string; mimeType: string };
+    }
+
+    const valid = await upload("note.txt", "text/plain");
+    // Parameters are stripped by the multipart parser; the bare type is valid.
+    const parameterized = await upload("page.html", "text/html; charset=utf-8");
+    // A malformed type survives parsing as one string and must be rejected.
+    const invalid = await upload("bad.html", "text/html charset=utf-8");
+
+    const readMime = (id: string): string =>
+      (
+        getDb()
+          .prepare("SELECT mime_type FROM attachments WHERE id = ?")
+          .get(id) as { mime_type: string }
+      ).mime_type;
+
+    expect(readMime(valid.id)).toBe("text/plain");
+    expect(readMime(parameterized.id)).toBe("text/html");
+    expect(readMime(invalid.id)).toBe("application/octet-stream");
+    expect(readMime(invalid.id)).not.toContain("charset");
+  });
+
   it("rejects an attachment over the 10 MiB cap without buffering the backup limit", async () => {
     const boundary = "----morrow-test-boundary-large";
     const head = Buffer.from(

@@ -20,6 +20,7 @@ import {
 } from "@morrow/domain";
 import {
   assertValidRecurrence,
+  defaultTaskOccurrenceKey,
   deriveReminder,
   hasReminderIntent,
   initialSortKey,
@@ -30,8 +31,8 @@ import {
   rearmAfterAdvance,
   resolveWallTime,
   sortKeyAfter,
+  TASK_SORT_TS_MAX,
   validateMergedSchedule,
-  wallDateInZone,
   startOfWallDate,
   endOfWallDateExclusive,
   generateOccurrences,
@@ -64,6 +65,11 @@ interface TaskRow extends Record<string, unknown> {
   user_id: string;
   title: string;
   rev: number;
+  all_day?: number | boolean | null;
+  next_occurrence_at?: string | null;
+  next_occurrence_local?: string | null;
+  due_at?: string | null;
+  due_date?: string | null;
 }
 
 interface ListRow extends Record<string, unknown> {
@@ -469,8 +475,13 @@ export class TaskStore {
       }
     }
     if (filters.query) {
-      where.push("(t.title LIKE ? OR COALESCE(t.notes, '') LIKE ?)");
-      const like = `%${filters.query.replace(/[%_]/g, "\\$&")}%`;
+      const escaped = filters.query
+        .replace(/\\/g, "\\\\")
+        .replace(/[%_]/g, "\\$&");
+      where.push(
+        "(t.title LIKE ? ESCAPE '\\' OR COALESCE(t.notes, '') LIKE ? ESCAPE '\\')",
+      );
+      const like = `%${escaped}%`;
       args.push(like, like);
     }
     const today = filters.today;
@@ -499,7 +510,13 @@ export class TaskStore {
         args.push(today, today);
       }
     } else if (filters.view === "inbox") {
-      where.push("(t.list_id IS NULL OR t.list_id IN (SELECT id FROM lists WHERE is_inbox = 1 AND deleted_at IS NULL))");
+      // REST/PWA semantics: inbox is open tasks with no day key (no wall date
+      // and the no-date sort sentinel). This must stay open even when the
+      // caller asks for status "all", and it excludes dated tasks even if they
+      // live in a user list rather than the Inbox list.
+      where.push("t.status = 'open'");
+      where.push("t.sort_day_key IS NULL AND t.sort_ts = ?");
+      args.push(TASK_SORT_TS_MAX);
     }
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const rows = this.db
@@ -1056,7 +1073,7 @@ export class TaskStore {
       );
     }
     const now = nowIso();
-    const key = this.occurrenceKeyFor(row!, occurrenceKey, now);
+    const key = this.occurrenceKeyFor(row!, occurrenceKey);
     const completion = this.insertCompletion(id, key, "completed", now);
     this.cancelPendingDeliveries(id);
     this.advanceRecurrence(row!, key, now, "complete");
@@ -1106,7 +1123,7 @@ export class TaskStore {
       );
     }
     const now = nowIso();
-    const key = this.occurrenceKeyFor(row!, occurrenceKey, now);
+    const key = this.occurrenceKeyFor(row!, occurrenceKey);
     const completion = this.insertCompletion(id, key, "skipped", now);
     this.cancelPendingDeliveries(id);
     this.advanceRecurrence(row!, key, now, "skip");
@@ -1233,13 +1250,9 @@ export class TaskStore {
   private occurrenceKeyFor(
     row: TaskRow,
     explicit: string | undefined,
-    now: string,
   ): string {
     if (explicit) return explicit;
-    if (row["next_occurrence_at"]) return String(row["next_occurrence_at"]);
-    if (row["due_at"]) return String(row["due_at"]);
-    if (row["due_date"]) return String(row["due_date"]).slice(0, 10);
-    return wallDateInZone(now, this.timezone());
+    return defaultTaskOccurrenceKey(row, this.timezone());
   }
 
   private insertCompletion(
@@ -1322,6 +1335,7 @@ export class TaskStore {
             remind_at: null,
             next_occurrence_at: null,
             next_occurrence_local: null,
+            snoozed_until: null,
           },
           { bumpRev: true, updatedAt: now, updatedBy: this.actor },
         );
@@ -1334,6 +1348,7 @@ export class TaskStore {
             remind_at: null,
             next_occurrence_at: null,
             next_occurrence_local: null,
+            snoozed_until: null,
           },
           { bumpRev: true, updatedAt: now, updatedBy: this.actor },
         );
@@ -1381,6 +1396,7 @@ export class TaskStore {
             next_occurrence_at: null,
             next_occurrence_local: null,
             remind_at: null,
+            snoozed_until: null,
           },
           { bumpRev: true, updatedAt: now, updatedBy: this.actor },
         );
@@ -1395,7 +1411,11 @@ export class TaskStore {
           remind_at: rearm.remindAt,
           occurrence_seq:
             rearm.occurrenceSeq ?? Number(row["occurrence_seq"] ?? 0),
-          completed_at: now,
+          // A skip advances the series but is not a completion. REST skip only
+          // sets completed_at when the series ends; preserve the last real
+          // completion timestamp for an ongoing series.
+          ...(reason === "complete" ? { completed_at: now } : {}),
+          snoozed_until: null,
         },
         { bumpRev: true, updatedAt: now, updatedBy: this.actor },
       );
@@ -1548,6 +1568,9 @@ export class TaskStore {
       opId: entry.opId ?? null,
       actor: entry.actor,
       actorId: entry.actorId,
+      // Scope every agent write to the store's principal so immediate batch
+      // undo can prove ownership without trusting a caller-supplied batch id.
+      userId: this.getUser().id,
       action: entry.action,
       entityType: entry.entityType,
       entityId: entry.entityId,
@@ -1557,10 +1580,22 @@ export class TaskStore {
     });
   }
 
-  activityForBatch(batchId: string): Array<Record<string, unknown>> {
+  /**
+   * Activity rows for one batch, limited to a single account. An unscoped or
+   * foreign batch returns no rows, so undo fails closed with 404 instead of
+   * revealing that another account's batch exists.
+   */
+  activityForBatch(
+    batchId: string,
+    userId?: string,
+  ): Array<Record<string, unknown>> {
     return this.db
-      .prepare("SELECT * FROM activity WHERE batch_id = ? ORDER BY seq ASC")
-      .all(batchId) as Array<Record<string, unknown>>;
+      .prepare(
+        "SELECT * FROM activity WHERE batch_id = ? AND user_id = ? ORDER BY seq ASC",
+      )
+      .all(batchId, userId ?? this.getUser().id) as Array<
+      Record<string, unknown>
+    >;
   }
 
   activitySeq(seq: number): Record<string, unknown> | null {

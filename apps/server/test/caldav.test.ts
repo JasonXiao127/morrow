@@ -1029,6 +1029,177 @@ describe("CalDAV collection management", () => {
     expect(ctagOf(after.body)).not.toBe(ctag1);
   });
 
+  it("keeps shared and personal CalDAV slugs on distinct hrefs", async () => {
+    const key = "work";
+    const ownerMk = await dav("MKCALENDAR", `/calendars/${key}/`, {
+      body: [
+        '<d:mkcalendar xmlns:d="DAV:">',
+        "<d:set><d:prop><d:displayname>Owner shared work</d:displayname></d:prop></d:set>",
+        "</d:mkcalendar>",
+      ].join(""),
+    });
+    expect(ownerMk.statusCode).toBe(201);
+    const ownerList = getDb()
+      .prepare(
+        "SELECT id FROM lists WHERE caldav_slug = ? AND name = 'Owner shared work' AND deleted_at IS NULL",
+      )
+      .get(key) as { id: string } | undefined;
+    expect(ownerList).toBeDefined();
+
+    const stepUp = await api("POST", "/api/auth/password", {
+      payload: { password: PASSWORD },
+    });
+    expect(stepUp.statusCode).toBe(200);
+    const memberPassword = "member-shared-slug-password-01";
+    const createdUser = await api("POST", "/api/users", {
+      payload: {
+        username: "caldav-shared-slug-member",
+        password: memberPassword,
+        timezone: "UTC",
+      },
+    });
+    expect(createdUser.statusCode).toBe(201);
+    const memberId = (createdUser.json() as { user: { id: string } }).user.id;
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      payload: {
+        username: "caldav-shared-slug-member",
+        password: memberPassword,
+      },
+    });
+    expect(login.statusCode).toBe(200);
+    const memberCookie = cookieOf(login);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/auth/password",
+          headers: { cookie: memberCookie },
+          payload: { password: memberPassword },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const memberTokenRes = await api("POST", "/api/capture/tokens", {
+      cookie: memberCookie,
+      payload: { name: "Member shared slug CalDAV", kind: "caldav" },
+    });
+    expect(memberTokenRes.statusCode).toBe(201);
+    const memberToken = (memberTokenRes.json() as { token: string }).token;
+
+    // ADR-03 scopes the slug per user, so the member may create `work` even
+    // though the owner already has that collection key.
+    const memberMk = await dav("MKCALENDAR", `/calendars/${key}/`, {
+      token: memberToken,
+      body: [
+        '<d:mkcalendar xmlns:d="DAV:">',
+        "<d:set><d:prop><d:displayname>Member work</d:displayname></d:prop></d:set>",
+        "</d:mkcalendar>",
+      ].join(""),
+    });
+    expect(memberMk.statusCode).toBe(201);
+
+    const share = await api("POST", `/api/lists/${ownerList!.id}/share`, {
+      payload: { username: "caldav-shared-slug-member" },
+    });
+    expect(share.statusCode).toBe(201);
+
+    expect(
+      (
+        await dav("PUT", `/calendars/${key}/owner-work.ics`, {
+          body: vtodo("shared-slug-owner@example.test", "Owner work task"),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", `/calendars/${key}/member-work.ics`, {
+          token: memberToken,
+          body: vtodo("shared-slug-member@example.test", "Member work task"),
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const memberList = getDb()
+      .prepare(
+        "SELECT id FROM lists WHERE user_id = ? AND caldav_slug = ? AND deleted_at IS NULL",
+      )
+      .get(memberId, key) as { id: string } | undefined;
+    expect(memberList).toBeDefined();
+    expect(memberList!.id).not.toBe(ownerList!.id);
+    const memberTask = getDb()
+      .prepare("SELECT list_id FROM tasks WHERE ical_uid = ?")
+      .get("shared-slug-member@example.test") as { list_id: string };
+    expect(memberTask.list_id).toBe(memberList!.id);
+    const ownerTask = getDb()
+      .prepare("SELECT list_id FROM tasks WHERE ical_uid = ?")
+      .get("shared-slug-owner@example.test") as { list_id: string };
+    expect(ownerTask.list_id).toBe(ownerList!.id);
+
+    // Discovery advertises the member's own `/work/` once and the owner's
+    // shared collection by UUID, not by the colliding owner slug.
+    const home = await dav("PROPFIND", "/calendars/", {
+      token: memberToken,
+      headers: { depth: "1" },
+    });
+    expect(home.statusCode).toBe(207);
+    expect(home.body).toContain(`/caldav/calendars/${ownerList!.id}/`);
+    expect(home.body).toContain("/caldav/calendars/work/");
+    expect(home.body).toContain("Owner shared work");
+    expect(home.body).toContain("Member work");
+    expect(
+      home.body.match(
+        /<d:href>\/caldav\/calendars\/work\/<\/d:href>/g,
+      )?.length,
+    ).toBe(1);
+
+    // The member's `/work/` still resolves to their own list.
+    const own = await dav("PROPFIND", "/calendars/work/", {
+      token: memberToken,
+      headers: { depth: "1" },
+    });
+    expect(own.statusCode).toBe(207);
+    expect(own.body).toContain("/caldav/calendars/work/member-work.ics");
+    expect(own.body).not.toContain("owner-work.ics");
+    expect(
+      (
+        await dav("GET", "/calendars/work/member-work.ics", {
+          token: memberToken,
+        })
+      ).body,
+    ).toContain("Member work task");
+
+    // The shared collection responds on its UUID and stays scoped to the
+    // owner's list.
+    const shared = await dav("PROPFIND", `/calendars/${ownerList!.id}/`, {
+      token: memberToken,
+      headers: { depth: "1" },
+    });
+    expect(shared.statusCode).toBe(207);
+    expect(shared.body).toContain(
+      `/caldav/calendars/${ownerList!.id}/owner-work.ics`,
+    );
+    expect(shared.body).not.toContain(
+      `/caldav/calendars/work/owner-work.ics`,
+    );
+    const sharedGet = await dav(
+      "GET",
+      `/calendars/${ownerList!.id}/owner-work.ics`,
+      { token: memberToken },
+    );
+    expect(sharedGet.statusCode).toBe(200);
+    expect(sharedGet.body).toContain("Owner work task");
+    expect(
+      (
+        await dav(
+          "GET",
+          `/calendars/${ownerList!.id}/member-work.ics`,
+          { token: memberToken },
+        )
+      ).statusCode,
+    ).toBe(404);
+  });
+
   it("deletes a collection and moves its tasks to Inbox", async () => {
     const list = await api("POST", "/api/lists", {
       payload: { id: newId(), name: "Delete via CalDAV" },
@@ -2879,6 +3050,29 @@ describe("CalDAV write parity", () => {
     return row?.status ?? null;
   }
 
+  function pendingOccurrenceDelivery(
+    taskId: string,
+    occurrenceKey: string,
+  ): string {
+    const id = newId();
+    const now = new Date().toISOString();
+    getDb()
+      .prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, subscription_id,
+            status, attempts, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 'reminder', 'webpush', '', 'pending', 0, 1, ?, ?)`,
+      )
+      .run(id, taskId, occurrenceKey, now, now);
+    return id;
+  }
+
+  function deliveryRow(id: string): Record<string, unknown> {
+    return getDb()
+      .prepare("SELECT * FROM deliveries WHERE id = ?")
+      .get(id) as Record<string, unknown>;
+  }
+
   it("audits create/update/delete and cancels rescheduled reminders", async () => {
     const uid = "audit-parity@example.test";
     const put = await dav("PUT", "/calendars/inbox/audit-parity.ics", {
@@ -2925,6 +3119,145 @@ describe("CalDAV write parity", () => {
       )
       .get(taskId) as { actor: string; action: string };
     expect(deleted).toEqual({ actor: "caldav", action: "task.delete" });
+  });
+
+  it("cancels queued reminders and writes activity for a cancelled occurrence", async () => {
+    const uid = "terminal-occurrence@example.test";
+    const seriesHref = "terminal-occurrence-series.ics";
+    const occurrenceKey = "2026-01-15T09:00:00.000Z";
+    const series = await dav("PUT", `/calendars/inbox/${seriesHref}`, {
+      body: vtodo(uid, "Terminal occurrence series", [
+        "DTSTART:20260115T090000Z",
+        "DUE:20260115T093000Z",
+        "RRULE:FREQ=DAILY;COUNT=3",
+      ]),
+    });
+    expect(series.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    const deliveryId = pendingOccurrenceDelivery(taskId, occurrenceKey);
+
+    const exceptionHref = "terminal-occurrence-cancelled.ics";
+    const exception = await dav(
+      "PUT",
+      `/calendars/inbox/${exceptionHref}`,
+      {
+        body: vtodo(uid, "Cancelled occurrence", [
+          "RECURRENCE-ID:20260115T090000Z",
+          "STATUS:CANCELLED",
+        ]),
+      },
+    );
+    expect(exception.statusCode).toBe(201);
+
+    const delivery = deliveryRow(deliveryId);
+    expect(delivery["status"]).toBe("skipped");
+    expect(delivery["last_error"]).toBe("occurrence cancelled");
+    expect(delivery["next_attempt_at"]).toBeNull();
+    expect(delivery["claim_token"]).toBeNull();
+    expect(delivery["lease_until"]).toBeNull();
+    expect(delivery["rev"]).toBe(2);
+
+    const owner = getDb()
+      .prepare("SELECT id FROM users WHERE username = 'owner'")
+      .get() as { id: string };
+    const activity = getDb()
+      .prepare(
+        `SELECT actor, actor_id, action, entity_type, entity_id,
+                before_json, after_json, summary
+           FROM activity
+          WHERE action = 'task.recurrence_exception' AND entity_id = ?
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId) as {
+      actor: string;
+      actor_id: string;
+      action: string;
+      entity_type: string;
+      entity_id: string;
+      before_json: string | null;
+      after_json: string;
+      summary: string;
+    };
+    expect(activity.actor).toBe("user");
+    expect(activity.actor_id).toBe(owner.id);
+    expect(activity.entity_type).toBe("task");
+    expect(activity.before_json).toBeNull();
+    expect(JSON.parse(activity.after_json)).toEqual({
+      recurrenceId: occurrenceKey,
+      status: "cancelled",
+      href: exceptionHref,
+    });
+    expect(activity.summary).toBe(
+      'Updated recurrence exception for "Terminal occurrence series"',
+    );
+  });
+
+  it("cancels queued reminders for completed and EXDATE occurrences", async () => {
+    const completedUid = "completed-occurrence@example.test";
+    const completedOccurrence = "2026-01-16T09:00:00.000Z";
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/completed-occurrence-series.ics", {
+          body: vtodo(completedUid, "Completed occurrence series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const completedTaskId = taskIdForUid(completedUid);
+    const completedDelivery = pendingOccurrenceDelivery(
+      completedTaskId,
+      completedOccurrence,
+    );
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/completed-occurrence.ics", {
+          body: vtodo(completedUid, "Completed occurrence", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "STATUS:COMPLETED",
+            "COMPLETED:20260116T090500Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const completedRow = deliveryRow(completedDelivery);
+    expect(completedRow["status"]).toBe("skipped");
+    expect(completedRow["last_error"]).toBe("occurrence completed");
+
+    const exdateUid = "exdate-delivery@example.test";
+    const exdateHref = "exdate-delivery-series.ics";
+    const exdateOccurrence = "2026-01-17T09:00:00.000Z";
+    const exdateBase = (extra: string[]): string =>
+      vtodo(exdateUid, "EXDATE delivery series", [
+        "DTSTART:20260115T090000Z",
+        "DUE:20260115T093000Z",
+        "RRULE:FREQ=DAILY;COUNT=5",
+        ...extra,
+      ]);
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exdateHref}`, {
+          body: exdateBase([]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const exdateTaskId = taskIdForUid(exdateUid);
+    const exdateDelivery = pendingOccurrenceDelivery(
+      exdateTaskId,
+      exdateOccurrence,
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exdateHref}`, {
+          body: exdateBase(["EXDATE:20260117T090000Z"]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const exdateRow = deliveryRow(exdateDelivery);
+    expect(exdateRow["status"]).toBe("skipped");
+    expect(exdateRow["last_error"]).toBe("occurrence cancelled");
   });
 
   it("preserves a stored timezone when the client omits TZID", async () => {

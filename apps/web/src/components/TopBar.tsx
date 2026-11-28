@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { formatRelativeTime } from "@/lib/format";
 import { useNow, useOnline } from "@/lib/hooks";
 import { replayOutbox } from "@/lib/outbox";
+import { canUseMcpProposals } from "@/lib/mcp";
 import { useBootstrapQuery } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "./BrandMark";
@@ -57,7 +58,7 @@ function SyncStatus() {
 export function TopBar() {
   const { openPalette } = useShell();
   const { data: bootstrap } = useBootstrapQuery();
-  const isOwner = bootstrap?.user?.role === "owner";
+  const canUseProposals = canUseMcpProposals(bootstrap);
 
   return (
     <header className="safe-top flex min-h-14 shrink-0 items-center gap-1 border-b border-hairline bg-canvas px-2 md:gap-3 md:px-5">
@@ -87,7 +88,7 @@ export function TopBar() {
         >
           <Search className="h-[18px] w-[18px]" aria-hidden="true" />
         </button>
-        {isOwner ? (
+        {canUseProposals ? (
           <Hint label="Proposal inbox" side="bottom">
             <Link
               to="/proposals"

@@ -27,6 +27,7 @@ import {
   restoreTaskRowSnapshot,
   softDeleteTaskRow,
 } from "./taskWrites.js";
+import { canAccessList } from "./access.js";
 
 const UNDOABLE_TABLES = {
   task: "tasks",
@@ -677,6 +678,21 @@ export function undoActivity(
             "The task's list was deleted; restore the list before undoing this change.",
           );
         }
+        // The actor must still be able to reach the target list. Without this,
+        // a member could undo a move back into a list the owner has since
+        // unshared, re-exposing their task in someone else's list. Internal
+        // callers without an actor keep the legacy behavior.
+        if (
+          typeof options.actorId === "string" &&
+          options.actorId.length > 0 &&
+          !canAccessList(db as BetterDb, options.actorId, targetList)
+        ) {
+          throw new ActivityError(
+            409,
+            "undo_conflict",
+            "You no longer have access to the task's list; ask the list owner to restore it.",
+          );
+        }
       }
       if (table === "tasks") {
         try {
@@ -738,6 +754,7 @@ export function undoActivity(
       opId: options.opId ?? null,
       actor: options.actor ?? "user",
       actorId: options.actorId ?? null,
+      userId: options.actorId ?? null,
       action: `${original.action}.undo`,
       entityType: original.entity_type,
       entityId,

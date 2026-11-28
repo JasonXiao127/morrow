@@ -115,6 +115,38 @@ function deliveryRows(taskId: string): Array<{
     .all(taskId) as Array<{ subscription_id: string; status: string }>;
 }
 
+function insertDeliveryRow(opts: {
+  taskId: string;
+  channel: "webpush" | "ntfy";
+  subscriptionId: string;
+  status: string;
+  lastStatus: string | null;
+  sentAt: string | null;
+  createdAt: string;
+}): string {
+  const id = newId();
+  getDb()
+    .prepare(
+      `INSERT INTO deliveries
+         (id, task_id, occurrence_key, kind, channel, subscription_id,
+          status, attempts, last_status, sent_at, rev, created_at, updated_at)
+       VALUES (?, ?, ?, 'reminder', ?, ?, ?, 1, ?, ?, 1, ?, ?)`,
+    )
+    .run(
+      id,
+      opts.taskId,
+      `ledger:${id}`,
+      opts.channel,
+      opts.subscriptionId,
+      opts.status,
+      opts.lastStatus,
+      opts.sentAt,
+      opts.createdAt,
+      opts.createdAt,
+    );
+  return id;
+}
+
 beforeAll(async () => {
   for (const key of ["DATABASE_PATH", "SETUP_TOKEN", "APP_URL", "SECRETS_DIR"]) {
     savedEnv[key] = process.env[key];
@@ -413,5 +445,132 @@ describe("delivery cancellation on access changes", () => {
     });
     expect(calls).toContain(OWNER_ENDPOINT);
     expect(calls).not.toContain(MEMBER_ENDPOINT);
+  });
+});
+
+describe("delivery ledger isolation", () => {
+  it("shows only the caller's delivery metadata", async () => {
+    const stepUp = await api("POST", "/api/auth/password", {
+      payload: { password: OWNER_PASSWORD },
+    });
+    expect(stepUp.statusCode).toBe(200);
+
+    const viewerPassword = "viewer-delivery-password-01";
+    const viewer = await api("POST", "/api/users", {
+      payload: { username: "viewer", password: viewerPassword, timezone: "UTC" },
+    });
+    expect(viewer.statusCode).toBe(201);
+    const viewerLogin = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      payload: { username: "viewer", password: viewerPassword },
+    });
+    expect(viewerLogin.statusCode).toBe(200);
+    const viewerCookie = cookieOf(viewerLogin);
+
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Ledger isolation list" },
+    });
+    expect(list.statusCode).toBe(201);
+    const ledgerListId = (list.json() as { id: string }).id;
+    for (const username of ["member", "viewer"]) {
+      const share = await api("POST", `/api/lists/${ledgerListId}/share`, {
+        payload: { username },
+      });
+      expect(share.statusCode).toBe(201);
+    }
+
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id: newId(),
+        title: "Ledger isolation task",
+        listId: ledgerListId,
+        dueAt: new Date(NOW.getTime() - 60_000).toISOString(),
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = (created.json() as { id: string }).id;
+
+    expect(
+      enqueueDueWork(getDb(), { now: NOW }).deliveriesInserted,
+    ).toBeGreaterThanOrEqual(2);
+    expect(deliveryRows(taskId)).toHaveLength(2);
+    const { transport } = recordingTransport();
+    const tick = await runSchedulerTick(getDb(), {
+      now: NOW,
+      skipLease: true,
+      send: true,
+      digests: false,
+      pushOptions: { now: NOW, config: PUSH_CONFIG, transport },
+    });
+    expect(tick.sent).toBeGreaterThanOrEqual(2);
+
+    const memberSubId = "01900000-0000-7000-8000-0000000000a2";
+    const memberDelivery = getDb()
+      .prepare(
+        `SELECT id, sent_at FROM deliveries
+          WHERE task_id = ? AND subscription_id = ?`,
+      )
+      .get(taskId, memberSubId) as
+      | { id: string; sent_at: string | null }
+      | undefined;
+    expect(memberDelivery?.sent_at).toBeTruthy();
+
+    // A member with no devices sees no delivery state at all.
+    const viewerLedger = await api("GET", `/api/tasks/${taskId}/ledger`, {
+      cookie: viewerCookie,
+    });
+    expect(viewerLedger.statusCode).toBe(200);
+    expect(viewerLedger.json()).toMatchObject({
+      devices: 0,
+      last_sent: null,
+      last_status: null,
+    });
+
+    // The member sees their own Web Push row, not the owner's.
+    const memberLedger = await api("GET", `/api/tasks/${taskId}/ledger`, {
+      cookie: memberCookie,
+    });
+    expect(memberLedger.statusCode).toBe(200);
+    expect(memberLedger.json()).toMatchObject({
+      devices: 1,
+      last_sent: memberDelivery?.sent_at,
+      last_status: "sent",
+    });
+
+    // Insert the owner's ntfy row, then make the member's Web Push row the
+    // newest row overall: an unscoped latest-row query would hand it to the
+    // owner. The owner must still see only their ntfy row.
+    const ntfySentAt = new Date(NOW.getTime() + 60_000).toISOString();
+    insertDeliveryRow({
+      taskId,
+      channel: "ntfy",
+      subscriptionId: "ntfy",
+      status: "sent",
+      lastStatus: "sent",
+      sentAt: ntfySentAt,
+      createdAt: ntfySentAt,
+    });
+    getDb()
+      .prepare("UPDATE deliveries SET created_at = ? WHERE id = ?")
+      .run(
+        new Date(NOW.getTime() + 7_200_000).toISOString(),
+        memberDelivery!.id,
+      );
+
+    const ownerLedger = await api("GET", `/api/tasks/${taskId}/ledger`);
+    expect(ownerLedger.statusCode).toBe(200);
+    expect(ownerLedger.json()).toMatchObject({
+      last_sent: ntfySentAt,
+      last_status: "sent",
+    });
+
+    const memberLedgerAfter = await api("GET", `/api/tasks/${taskId}/ledger`, {
+      cookie: memberCookie,
+    });
+    expect(memberLedgerAfter.json()).toMatchObject({
+      last_sent: memberDelivery?.sent_at,
+      last_status: "sent",
+    });
   });
 });

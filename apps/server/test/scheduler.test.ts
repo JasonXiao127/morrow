@@ -17,11 +17,13 @@ import {
   batchBucket,
   processDelivery,
   pushTopic,
+  sendClaimedDeliveries,
   serializePushPayload,
   validatePushEndpoint,
   type PushConfig,
   type PushTransport,
 } from "../src/push.js";
+import { UrlGuardError } from "../src/urlGuard.js";
 
 const USER_ID = "01900000-0000-7000-8000-000000000001";
 const SUB_ID = "01900000-0000-7000-8000-0000000000aa";
@@ -342,6 +344,60 @@ describe("scheduler enqueue", () => {
     expect(task["next_occurrence_at"]).toBe("2026-11-04T09:00:00.000Z");
     expect(task["occurrence_seq"]).toBe(3);
     expect(task["missed_count"]).toBe(0);
+  });
+
+  it("skips a claimed reminder when its occurrence was cancelled after enqueue", async () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Cancelled occurrence send race",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T12:00:00",
+      nextOccurrenceAt: "2026-11-02T12:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T12:00:00",
+      timezone: "UTC",
+    });
+    const deliveryId = insertDelivery(database, taskId);
+    database.sqlite
+      .prepare(
+        `INSERT INTO task_recurrence_exceptions
+           (id, task_id, user_id, recurrence_id, caldav_href, patch_json,
+            status, completed_at, ical_extra_json, rev, created_at,
+            updated_at, deleted_at)
+         VALUES ('exc-send-race', ?, ?, '2026-11-02T12:00:00.000Z',
+                 'exc-send-race.ics', '{}', 'cancelled', NULL, NULL, 1, ?, ?, NULL)`,
+      )
+      .run(
+        taskId,
+        USER_ID,
+        "2026-11-01T00:00:00.000Z",
+        "2026-11-01T00:00:00.000Z",
+      );
+
+    let sends = 0;
+    const result = await runSchedulerTick(database.sqlite, {
+      now: new Date("2026-11-02T12:00:05.000Z"),
+      skipLease: true,
+      digests: false,
+      pushOptions: {
+        config: PUSH_CONFIG,
+        transport: {
+          async send() {
+            sends += 1;
+            return { statusCode: 201 };
+          },
+        },
+      },
+    });
+
+    expect(sends).toBe(0);
+    expect(result.sent).toBe(0);
+    const delivery = getDelivery(database, deliveryId);
+    expect(delivery["status"]).toBe("skipped");
+    expect(delivery["last_error"]).toBe("occurrence cancelled");
+    expect(delivery["next_attempt_at"]).toBeNull();
+    expect(delivery["claim_token"]).toBeNull();
+    expect(delivery["lease_until"]).toBeNull();
   });
 
   it("keeps member-private reminders off the workspace ntfy topic", () => {
@@ -1012,6 +1068,64 @@ describe("push delivery policy", () => {
     expect(subscription.enabled).toBe(0);
   });
 
+  it("dead-letters a permanent URL-guard rejection and disables the subscription", async () => {
+    const database = setup();
+    insertSubscription(database);
+    const delivery = claimedDelivery(database);
+
+    const results = await sendClaimedDeliveries(database.sqlite, [delivery], {
+      now: new Date("2026-11-02T12:00:01.000Z"),
+      config: PUSH_CONFIG,
+      transport: {
+        async send() {
+          throw new UrlGuardError("private_address", "blocked");
+        },
+      },
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]!.status).toBe("dead");
+    const row = getDelivery(database, delivery.id);
+    expect(row["status"]).toBe("dead");
+    expect(row["next_attempt_at"]).toBeNull();
+    expect(row["last_error"]).toBe("blocked");
+    expect(row["attempts"]).toBe(1);
+    const subscription = database.sqlite
+      .prepare("SELECT enabled, fail_count FROM push_subscriptions WHERE id = ?")
+      .get(SUB_ID) as { enabled: number; fail_count: number };
+    expect(subscription.enabled).toBe(0);
+    expect(subscription.fail_count).toBe(1);
+  });
+
+  it("keeps a DNS-failed URL guard error retryable", async () => {
+    const database = setup();
+    insertSubscription(database);
+    const delivery = claimedDelivery(database);
+
+    const results = await sendClaimedDeliveries(database.sqlite, [delivery], {
+      now: new Date("2026-11-02T12:00:01.000Z"),
+      config: PUSH_CONFIG,
+      transport: {
+        async send() {
+          throw new UrlGuardError("dns_failed", "Host could not be resolved.");
+        },
+      },
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]!.status).toBe("retry");
+    expect(results[0]!.retryAt).toBe("2026-11-02T12:00:31.000Z");
+    const row = getDelivery(database, delivery.id);
+    expect(row["status"]).toBe("retry");
+    expect(row["next_attempt_at"]).toBe("2026-11-02T12:00:31.000Z");
+    expect(row["last_error"]).toBe("Host could not be resolved.");
+    const subscription = database.sqlite
+      .prepare("SELECT enabled, fail_count FROM push_subscriptions WHERE id = ?")
+      .get(SUB_ID) as { enabled: number; fail_count: number };
+    expect(subscription.enabled).toBe(1);
+    expect(subscription.fail_count).toBe(1);
+  });
+
   it("429 honours Retry-After and returns the row to retry", async () => {
     const database = setup();
     insertSubscription(database);
@@ -1316,6 +1430,115 @@ describe("scheduler due scan", () => {
       count(database, "deliveries", "WHERE task_id = ?", armedId),
     ).toBeGreaterThan(0);
   }, 20_000);
+
+  it("bounds old all-day fallbacks so a shared reminder reaches both timezones", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-0000000000f1";
+    const memberSubId = "01900000-0000-7000-8000-0000000000f2";
+    const listId = "01900000-0000-7000-8000-0000000000f3";
+    const created = "2026-01-01T00:00:00.000Z";
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, timezone, created_at, updated_at)
+         VALUES (?, 'member-nz', 'not-a-real-hash', 'Pacific/Auckland', ?, ?)`,
+      )
+      .run(memberId, created, created);
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-nz-endpoint",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared lookback', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(listId, USER_ID, created, created);
+    database.sqlite
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(listId, memberId, created);
+
+    const oldIds = new Set<string>();
+    for (let index = 0; index < 600; index += 1) {
+      oldIds.add(
+        insertTask(database, {
+          title: `Last year all-day ${index}`,
+          allDay: true,
+          dueDate: "2025-01-01",
+        }),
+      );
+    }
+    const currentId = insertTask(database, {
+      title: "Shared all-day today",
+      listId,
+      allDay: true,
+      dueDate: "2026-11-02",
+      timezone: null,
+    });
+
+    const query = schedulerDueTasksQuery(NOW.toISOString(), 500);
+    const dueRows = database.sqlite
+      .prepare(query.sql)
+      .all(...query.params) as Array<{ id: string }>;
+    expect(dueRows.map((row) => row.id)).toEqual([currentId]);
+    expect(dueRows.some((row) => oldIds.has(row.id))).toBe(false);
+
+    // 09:00 on 2 Nov in Auckland (UTC+13) is 20:00 on 1 Nov in UTC. The
+    // member is due before the owner; the owner's row must still be created
+    // at 09:00 UTC instead of being starved by the 600 old fallbacks.
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-01T20:00:00.000Z"),
+      taskLimit: 500,
+    });
+    let deliveries = database.sqlite
+      .prepare(
+        "SELECT subscription_id FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+      )
+      .all(currentId) as Array<{ subscription_id: string }>;
+    expect(deliveries.map((row) => row.subscription_id)).toEqual([memberSubId]);
+
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T09:00:00.000Z"),
+      taskLimit: 500,
+    });
+    deliveries = database.sqlite
+      .prepare(
+        "SELECT subscription_id FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+      )
+      .all(currentId) as typeof deliveries;
+    expect(deliveries.map((row) => row.subscription_id).sort()).toEqual(
+      [SUB_ID, memberSubId].sort(),
+    );
+  }, 30_000);
+
+  it("bounds old timed fallbacks outside the one-off lookback", () => {
+    const database = setup();
+    const oldIds = new Set<string>();
+    for (let index = 0; index < 600; index += 1) {
+      oldIds.add(
+        insertTask(database, {
+          title: `Thirty days overdue ${index}`,
+          dueAt: "2026-10-03T12:00:00.000Z",
+        }),
+      );
+    }
+    const currentId = insertTask(database, {
+      title: "Due today",
+      dueAt: "2026-11-02T09:00:00.000Z",
+    });
+
+    const query = schedulerDueTasksQuery(NOW.toISOString(), 500);
+    const dueRows = database.sqlite
+      .prepare(query.sql)
+      .all(...query.params) as Array<{ id: string }>;
+    expect(dueRows.map((row) => row.id)).toEqual([currentId]);
+    expect(dueRows.some((row) => oldIds.has(row.id))).toBe(false);
+  }, 30_000);
 
   it("uses the partial indexes for the all-day and legacy-rrule arms", () => {
     const database = setup();

@@ -195,6 +195,55 @@ describe("restore drill: export -> wipe -> import round-trip", () => {
     }
   });
 
+  it("reports restored-… stub usernames for additional accounts", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-restore-"));
+    const source = memDb();
+    const memberId = "01900000-0000-7000-8000-0000000000b2";
+    try {
+      seedSecretsDb(source.db);
+      source.db
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+           VALUES (?, 'alice', 'PW-HASH-MEMBER', 'member', 'UTC', 1, ?, ?)`,
+        )
+        .run(memberId, NOW, NOW);
+      source.db
+        .prepare(
+          `INSERT INTO list_members (list_id, user_id, role, created_at)
+           VALUES (?, ?, 'member', ?)`,
+        )
+        .run(LIST_ID, memberId, NOW);
+      const { document } = await exportBackup(source.db, {
+        backupDir: dir,
+        exportedAt: NOW,
+      });
+
+      const target = memDb();
+      try {
+        const outcome = restoreIntoDb(target.db, document);
+        const expectedStub = `restored-${memberId.replaceAll("-", "").slice(0, 8)}`;
+        expect(outcome.stubbedUsers).toEqual([expectedStub]);
+        // The promoted workspace owner is not a stub.
+        expect(outcome.stubbedUsers).not.toContain("owner");
+        expect(
+          target.db
+            .prepare("SELECT username, role FROM users WHERE id = ?")
+            .get(memberId),
+        ).toEqual({ username: expectedStub, role: "member" });
+        expect(
+          target.db
+            .prepare("SELECT username FROM users WHERE role = 'owner'")
+            .get(),
+        ).toEqual({ username: "owner" });
+      } finally {
+        target.close();
+      }
+    } finally {
+      source.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("restore into a temp DB passes integrity_check + foreign_key_check", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-restore-"));
     const tmpDbPath = path.join(dir, "temp-restore.db");

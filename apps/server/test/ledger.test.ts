@@ -75,6 +75,7 @@ function insertSubscription(opts: {
 
 function insertDelivery(opts: {
   taskId: string;
+  subscriptionId: string;
   status: string;
   lastStatus?: string | null;
   sentAt?: string | null;
@@ -87,12 +88,13 @@ function insertDelivery(opts: {
       `INSERT INTO deliveries
          (id, task_id, occurrence_key, kind, channel, subscription_id,
           status, attempts, last_status, sent_at, rev, created_at, updated_at)
-       VALUES (?, ?, ?, 'reminder', 'webpush', '', ?, 1, ?, ?, 1, ?, ?)`,
+       VALUES (?, ?, ?, 'reminder', 'webpush', ?, ?, 1, ?, ?, 1, ?, ?)`,
     )
     .run(
       id,
       opts.taskId,
       at,
+      opts.subscriptionId,
       opts.status,
       opts.lastStatus ?? null,
       opts.sentAt ?? null,
@@ -171,6 +173,30 @@ describe("GET /api/tasks/:id/ledger", () => {
     expect(body.last_status).toBeNull();
   });
 
+  it("surfaces a skipped no-device row even without a subscription id", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Ledger no devices" },
+    });
+    expect(created.statusCode).toBe(201);
+
+    insertDelivery({
+      taskId: id,
+      subscriptionId: "",
+      status: "skipped",
+      createdAt: "2026-11-02T09:00:00.000Z",
+    });
+
+    const res = await api("GET", `/api/tasks/${id}/ledger`);
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      last_sent?: string | null;
+      last_status?: string | null;
+    };
+    expect(body.last_sent).toBeNull();
+    expect(body.last_status).toBe("skipped");
+  });
+
   it("counts active devices and reports the latest sent delivery", async () => {
     const id = newId();
     const nextAt = isoIn(7_200_000);
@@ -184,12 +210,13 @@ describe("GET /api/tasks/:id/ledger", () => {
     });
     expect(created.statusCode).toBe(201);
 
-    insertSubscription();
+    const activeSub = insertSubscription();
     insertSubscription({ enabled: 0 });
     insertSubscription({ deletedAt: new Date().toISOString() });
 
     insertDelivery({
       taskId: id,
+      subscriptionId: activeSub,
       status: "failed",
       lastStatus: "503",
       createdAt: "2026-11-02T09:00:00.000Z",
@@ -197,6 +224,7 @@ describe("GET /api/tasks/:id/ledger", () => {
     const sentAt = "2026-11-02T10:00:00.000Z";
     insertDelivery({
       taskId: id,
+      subscriptionId: activeSub,
       status: "sent",
       lastStatus: "sent",
       sentAt,

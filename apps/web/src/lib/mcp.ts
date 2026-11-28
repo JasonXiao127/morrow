@@ -32,6 +32,22 @@ export interface McpRotateResult {
   scopes: string[];
 }
 
+/**
+ * Whether this session may open proposals and Plan my day. The owner always
+ * can; a member only when the workspace explicitly runs per-user tenancy.
+ * Missing or malformed tenancy data stays owner-only.
+ */
+export function canUseMcpProposals(
+  bootstrap?: {
+    mcpTenancy?: "owner" | "per_user";
+    user?: { role?: string | null } | null;
+  } | null,
+  user?: { role?: string | null } | null,
+): boolean {
+  const role = user?.role ?? bootstrap?.user?.role;
+  return role === "owner" || bootstrap?.mcpTenancy === "per_user";
+}
+
 /** The exact tool surface Hermes is allowed to carry (no delete/shell/web). */
 export const MCP_TOOL_NAMES = [
   "reminders_list",
@@ -54,7 +70,9 @@ export const mcpApi = {
     return apiFetch("/mcp/status");
   },
 
-  toggle(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+  toggle(
+    enabled: boolean,
+  ): Promise<{ ok: boolean; enabled: boolean; running: boolean }> {
     return apiFetch("/mcp", { method: "PATCH", body: { enabled } });
   },
 
@@ -89,6 +107,13 @@ export function useToggleMcp() {
     mutationFn: (enabled: boolean) => mcpApi.toggle(enabled),
     onSuccess: async (result) => {
       await queryClient.invalidateQueries({ queryKey: mcpKeys.status });
+      if (result.enabled && !result.running) {
+        toast.warning("MCP setting saved, but the listener is not running.", {
+          description:
+            "Check MCP_HOST/MCP_PORT and the server logs, then try again.",
+        });
+        return;
+      }
       toast.success(result.enabled ? "MCP listener enabled." : "MCP listener disabled.", {
         description: result.enabled
           ? "A deployment-level MCP_ENABLED=false still wins on restart."

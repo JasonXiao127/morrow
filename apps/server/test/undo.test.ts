@@ -24,6 +24,8 @@ let dir = "";
 let app: FastifyInstance;
 let cookie = "";
 let partnerId = "";
+let partnerCookie = "";
+let ownerId = "";
 const savedEnv: Record<string, string | undefined> = {};
 
 function cookieOf(res: { headers: Record<string, unknown> }): string {
@@ -36,12 +38,16 @@ function cookieOf(res: { headers: Record<string, unknown> }): string {
 async function api(
   method: string,
   url: string,
-  opts: { payload?: unknown; headers?: Record<string, string> } = {},
+  opts: {
+    payload?: unknown;
+    headers?: Record<string, string>;
+    cookie?: string;
+  } = {},
 ) {
   return app.inject({
     method: method as "GET",
     url,
-    headers: { cookie, ...(opts.headers ?? {}) },
+    headers: { cookie: opts.cookie ?? cookie, ...(opts.headers ?? {}) },
     payload: opts.payload,
   });
 }
@@ -114,6 +120,7 @@ beforeAll(async () => {
   });
   expect(setup.statusCode).toBe(201);
   cookie = cookieOf(setup);
+  ownerId = (setup.json() as { user: { id: string } }).user.id;
 
   await stepUp();
   const partner = await api("POST", "/api/users", {
@@ -125,6 +132,14 @@ beforeAll(async () => {
   });
   expect(partner.statusCode).toBe(201);
   partnerId = (partner.json() as { user: { id: string } }).user.id;
+
+  const partnerLogin = await app.inject({
+    method: "POST",
+    url: "/api/login",
+    payload: { username: "undo-partner", password: PARTNER_PASSWORD },
+  });
+  expect(partnerLogin.statusCode).toBe(200);
+  partnerCookie = cookieOf(partnerLogin);
 });
 
 afterAll(async () => {
@@ -368,6 +383,137 @@ describe("list membership undo", () => {
       .prepare("SELECT deleted_at FROM lists WHERE id = ?")
       .get(listId) as { deleted_at: string | null } | undefined;
     expect(stillLive?.deleted_at).toBeNull();
+  });
+});
+
+describe("shared-list task move undo", () => {
+  async function createSharedList(listId: string): Promise<void> {
+    const created = await api("POST", "/api/lists", {
+      payload: { id: listId, name: `Move undo ${listId}` },
+    });
+    expect(created.statusCode).toBe(201);
+    await stepUp();
+    const shared = await api("POST", `/api/lists/${listId}/share`, {
+      payload: { username: "undo-partner" },
+    });
+    expect(shared.statusCode).toBe(201);
+  }
+
+  it("rejects undoing a move into a list the actor can no longer access", async () => {
+    const listId = newId();
+    await createSharedList(listId);
+    const taskId = newId();
+    const created = await api("POST", "/api/tasks", {
+      cookie: partnerCookie,
+      payload: {
+        id: taskId,
+        title: "Member-created shared task",
+        listId,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const moved = await api("PATCH", `/api/tasks/${taskId}`, {
+      cookie: partnerCookie,
+      payload: { listId: null },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(moved.statusCode).toBe(200);
+
+    const unshared = await api(
+      "DELETE",
+      `/api/lists/${listId}/share/${partnerId}`,
+    );
+    expect(unshared.statusCode).toBe(200);
+
+    const seq = await latestActivity("task.update", taskId);
+    const undone = await api("POST", `/api/activity/${seq}/undo`, {
+      cookie: partnerCookie,
+    });
+    expect(undone.statusCode).toBe(409);
+    expect((undone.json() as { code?: string }).code).toBe("undo_conflict");
+    const row = getDb()
+      .prepare("SELECT list_id FROM tasks WHERE id = ?")
+      .get(taskId) as { list_id: string | null };
+    expect(row.list_id).toBeNull();
+  });
+
+  it("allows undoing a move into a list the actor still accesses", async () => {
+    const listId = newId();
+    await createSharedList(listId);
+    const taskId = newId();
+    const created = await api("POST", "/api/tasks", {
+      cookie: partnerCookie,
+      payload: {
+        id: taskId,
+        title: "Member-created accessible task",
+        listId,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const moved = await api("PATCH", `/api/tasks/${taskId}`, {
+      cookie: partnerCookie,
+      payload: { listId: null },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(moved.statusCode).toBe(200);
+
+    const seq = await latestActivity("task.update", taskId);
+    const undone = await api("POST", `/api/activity/${seq}/undo`, {
+      cookie: partnerCookie,
+    });
+    expect(undone.statusCode).toBe(200);
+    const row = getDb()
+      .prepare("SELECT list_id FROM tasks WHERE id = ?")
+      .get(taskId) as { list_id: string | null };
+    expect(row.list_id).toBe(listId);
+  });
+});
+
+describe("list sharing undo step-up", () => {
+  it("requires a fresh step-up to undo an unshare", async () => {
+    const listId = newId();
+    const created = await api("POST", "/api/lists", {
+      payload: { id: listId, name: "Step-up undo list" },
+    });
+    expect(created.statusCode).toBe(201);
+    await stepUp();
+    const shared = await api("POST", `/api/lists/${listId}/share`, {
+      payload: { username: "undo-partner" },
+    });
+    expect(shared.statusCode).toBe(201);
+
+    await stepUp();
+    const unshared = await api(
+      "DELETE",
+      `/api/lists/${listId}/share/${partnerId}`,
+    );
+    expect(unshared.statusCode).toBe(200);
+    const memberCount = () =>
+      (
+        getDb()
+          .prepare(
+            "SELECT COUNT(*) AS n FROM list_members WHERE list_id = ? AND user_id = ?",
+          )
+          .get(listId, partnerId) as { n: number }
+      ).n;
+    expect(memberCount()).toBe(0);
+
+    getDb()
+      .prepare("UPDATE sessions SET step_up_at = NULL WHERE user_id = ?")
+      .run(ownerId);
+
+    const unshareSeq = await latestActivity("list.unshare", listId);
+    const denied = await undo(unshareSeq);
+    expect(denied.statusCode).toBe(403);
+    expect((denied.json() as { code?: string }).code).toBe("step_up_required");
+    expect(memberCount()).toBe(0);
+
+    await stepUp();
+    const allowed = await undo(unshareSeq);
+    expect(allowed.statusCode).toBe(200);
+    expect(memberCount()).toBe(1);
   });
 });
 

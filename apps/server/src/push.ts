@@ -436,7 +436,18 @@ interface PushFailure {
   headers: Record<string, string>;
   message: string;
   timeout: boolean;
+  /** A guard rejection that can never succeed on retry. */
+  permanent?: boolean;
 }
+
+const PERMANENT_URL_GUARD_CODES = new Set<UrlGuardError["code"]>([
+  "invalid_url",
+  "invalid_protocol",
+  "url_credentials",
+  "blocked_metadata_url",
+  "blocked_url",
+  "private_address",
+]);
 
 function failureFromError(error: unknown): PushFailure {
   const headers = normalizeHeaders(
@@ -462,6 +473,9 @@ function failureFromError(error: unknown): PushFailure {
     headers,
     message: message.slice(0, 300),
     timeout,
+    permanent:
+      error instanceof UrlGuardError &&
+      PERMANENT_URL_GUARD_CODES.has(error.code),
   };
 }
 
@@ -850,6 +864,26 @@ function applyFailure(
       status: "dead",
       error: `permanent push failure (${statusCode})`,
     };
+  }
+
+  // A send-time URL-guard rejection is a permanent property of the endpoint
+  // (rebound/blocked/private). Retrying cannot succeed, so disable the device.
+  if (failure.permanent) {
+    const reason = "push endpoint blocked by URL guard";
+    disableSubscription(
+      db,
+      context.subscription?.id ?? delivery.subscription_id,
+      reason,
+      now,
+    );
+    updateDeliveryState(db, delivery, {
+      status: "dead",
+      nextAttemptAt: null,
+      statusCode,
+      error: failure.message,
+      now,
+    });
+    return { ...base, status: "dead", error: failure.message };
   }
 
   if (attempts >= PUSH_MAX_ATTEMPTS) {

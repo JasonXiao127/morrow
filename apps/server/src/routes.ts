@@ -99,6 +99,7 @@ import {
   listUsers,
   readSessionToken,
   revokeSession,
+  rotateSession,
   setupTokensEqual,
   verifyLoginPassword,
   verifyPassword,
@@ -119,7 +120,7 @@ import { isMaintenanceActive } from "./maintenance.js";
 import { sseHandler } from "./sse.js";
 import { readWorkspaceEpoch } from "./workspaceEpoch.js";
 
-const APP_VERSION = "0.3.0";
+const APP_VERSION = "1.0.0";
 
 
 /** Cookie name: __Host- prefix in secure contexts, plain fallback for http dev. */
@@ -192,13 +193,21 @@ import {
 import {
   LOGIN_MAX_PER_ACCOUNT,
   loginAllowed,
+  loginBackoffMs,
   recordLoginFailure,
   resetLoginFailures,
+  withLoginAccountSlot,
 } from "./loginLimits.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function sleep(ms: number): Promise<void> {
+  return ms > 0
+    ? new Promise((resolve) => setTimeout(resolve, ms))
+    : Promise.resolve();
+}
 
 function publicUser(u: {
   id: string;
@@ -606,9 +615,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const user = getUserByUsername(account);
-      const { ok, user: verified } = await verifyLoginPassword(
-        user,
-        parsed.data.password,
+      const { ok, user: verified } = await withLoginAccountSlot(
+        account,
+        async () => {
+          // Slow only after the account has exceeded its failure budget; the
+          // verify still runs, so a correct password can clear the bucket.
+          await sleep(loginBackoffMs(account, Date.now()));
+          return verifyLoginPassword(user, parsed.data.password);
+        },
       );
       if (!ok || !verified) {
         const failures = recordLoginFailure(account, Date.now());
@@ -765,7 +779,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         revokeAllMcpTokens(db, auth.user.id);
       });
       tx();
-      confirmStepUp(auth.session.id);
+      // The presenting cookie is a password-change credential too: rotate it
+      // after the transaction so the old token is dead immediately and the
+      // browser continues on the fresh one without a re-login.
+      const rotated = rotateSession(auth.session.id, auth.user.id, {
+        ip: req.ip,
+        userAgent: req.headers["user-agent"],
+      });
+      confirmStepUp(rotated.session.id);
+      setSessionCookie(reply, rotated.token);
       return reply.send({ ok: true, revokedSessions: revoked });
     },
   );
@@ -1078,7 +1100,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   function m3audit(input: RecordActivityInput): void {
     try {
-      recordActivity(getDb() as unknown as ActivityDb, input);
+      recordActivity(getDb() as unknown as ActivityDb, {
+        ...input,
+        // Activity provenance follows the authenticated actor when the caller
+        // did not state one explicitly.
+        userId: input.userId ?? input.actorId ?? null,
+      });
     } catch {
       // Audit is best-effort; never fail the mutation it describes.
     }
@@ -1441,7 +1468,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         const encoded = typeof value === "string" ? value : JSON.stringify(value);
         db.prepare(
           `INSERT INTO settings (key, value, rev, updated_at) VALUES (?, ?, 1, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value, rev = rev + 1, updated_at = excluded.updated_at`,
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, rev = rev + 1, updated_at = excluded.updated_at, deleted_at = NULL`,
         ).run(key, encoded, now);
       }
     });
@@ -1522,6 +1549,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
             : false;
       if (!accessible) return notFound(req, reply);
     }
+    // Sharing mutations change who can see a list, so undo has the same
+    // step-up requirement as the forward action. Without it a stale session
+    // could silently re-grant access by reverting a `list.unshare`.
+    if (
+      activityRow &&
+      (activityRow.action === "list.share" ||
+        activityRow.action === "list.unshare") &&
+      !isStepUpFresh(auth.session)
+    ) {
+      return forbidden(
+        req,
+        reply,
+        "step_up_required",
+        "Confirm your password first.",
+      );
+    }
     try {
       const result = undoActivity(m3db(), seq, {
         actor: "user",
@@ -1563,10 +1606,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     ).n;
     const last = db
       .prepare(
-        `SELECT status, last_status, sent_at, created_at FROM deliveries
-         WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`,
+        `SELECT d.status, d.last_status, d.sent_at, d.created_at
+           FROM deliveries d
+          WHERE d.task_id = ?
+            AND (
+              (d.channel = 'webpush' AND EXISTS (
+                SELECT 1 FROM push_subscriptions ps
+                 WHERE ps.id = d.subscription_id AND ps.user_id = ?
+              ))
+              -- A skipped "no devices" row has no recipient; it is a
+              -- task-level event, not another user's push metadata.
+              OR (d.channel = 'webpush' AND d.subscription_id = '')
+              OR (d.channel = 'ntfy' AND ? = 1)
+            )
+          ORDER BY d.created_at DESC LIMIT 1`,
       )
-      .get(id) as
+      .get(id, auth.user.id, isOwner(auth.user) ? 1 : 0) as
       | {
           status: string;
           last_status: string | null;
@@ -1748,6 +1803,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       recordActivity(db as unknown as ActivityDb, {
         actor: "user",
         actorId: auth.user.id,
+        userId: auth.user.id,
         action: table === "tasks" ? "task.purge" : "list.purge",
         entityType: table === "tasks" ? "task" : "list",
         entityId: id,

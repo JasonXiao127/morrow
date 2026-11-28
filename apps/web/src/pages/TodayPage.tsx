@@ -19,18 +19,19 @@ import {
   sortTasks,
   todayKeyInZone,
 } from "@/lib/format";
+import { canUseMcpProposals } from "@/lib/mcp";
 import { useAppData, useTaskListData } from "@/lib/queries";
 import { usePlanMyDay, useProposals } from "@/lib/proposals";
 
 export function TodayPage() {
-  const { tasks: bootstrapTasks, lists, user } = useAppData();
-  const isOwner = user?.role === "owner";
+  const { tasks: bootstrapTasks, lists, user, bootstrap } = useAppData();
+  const canUseProposals = canUseMcpProposals(bootstrap, user);
   const zone = user?.timezone ?? undefined;
   const view = useTaskListData({ view: "today" });
   const { openCapture } = useShell();
   const navigate = useNavigate();
   const plan = usePlanMyDay();
-  const recentProposals = useProposals("all", isOwner);
+  const recentProposals = useProposals("all", canUseProposals);
   const pending = (recentProposals.data?.proposals ?? []).filter(
     (proposal) => proposal.status === "pending",
   );
@@ -94,7 +95,7 @@ export function TodayPage() {
         description={summary}
         actions={
           <>
-            {isOwner ? (
+            {canUseProposals ? (
               <button
                 type="button"
                 className="btn btn-secondary"

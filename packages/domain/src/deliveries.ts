@@ -119,6 +119,42 @@ export function cancelPendingDeliveriesForTask(
   }
 }
 
+/**
+ * Mark queued reminders for one recurrence occurrence as skipped. A
+ * cancelled/completed `RECURRENCE-ID` exception must not leave an already
+ * enqueued push in the ledger for that occurrence; the row is kept as a
+ * cancellation record rather than deleted. Returns the number of rows updated.
+ */
+export function cancelPendingDeliveriesForOccurrence(
+  db: BetterDb,
+  taskId: string,
+  occurrenceKey: string,
+  reason: string,
+  now: Date = new Date(),
+): number {
+  try {
+    const info = db
+      .prepare(
+        `UPDATE deliveries
+            SET status = 'skipped',
+                next_attempt_at = NULL,
+                claim_token = NULL,
+                lease_until = NULL,
+                last_error = ?,
+                updated_at = ?,
+                rev = rev + 1
+          WHERE task_id = ?
+            AND occurrence_key = ?
+            AND status IN ('pending', 'retry')`,
+      )
+      .run(reason, toUtcIso(now), taskId, occurrenceKey);
+    return Number(info.changes);
+  } catch {
+    // Delivery lifecycle is best-effort; the scheduler rechecks the exception.
+    return 0;
+  }
+}
+
 /** Cancel by explicit task ids (list delete unlinks tasks first). */
 export function cancelPendingDeliveriesForTaskIds(
   db: BetterDb,

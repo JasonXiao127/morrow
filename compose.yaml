@@ -86,6 +86,12 @@ services:
       # ipv4_address on the agent network below.
       MCP_HOST: "${MORROW_AGENT_IP:-172.30.250.10}"
       TZ: ${TZ:-UTC}
+      # Exact proxy CIDR only: this must match the `edge` subnet below (the
+      # bundled Caddy/proxy/gateway peers). Without it Fastify sees Caddy's
+      # container IP for every client and one client can rate-limit everyone.
+      # An explicit TRUST_PROXY in .env still wins; changing
+      # MORROW_EDGE_SUBNET changes this default with it.
+      TRUST_PROXY: "${TRUST_PROXY:-${MORROW_EDGE_SUBNET:-172.22.0.0/16}}"
       SECRETS_DIR: /data/secrets
       # read_only is only safe when every mutable path is under the app-data
       # volume. Do not let an older .env fall back to /app/data.

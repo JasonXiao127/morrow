@@ -69,6 +69,30 @@ if (!ok) {
   console.error("pre-upgrade snapshot failed integrity_check", rows);
   process.exit(1);
 }
+
+// Keep the newest 3 pre-upgrade snapshots, matching the app's
+// pre-migration retention. Other files in BACKUP_DIR are left alone.
+const snapshots = fs
+  .readdirSync(backupDir)
+  .filter((name) => name.startsWith("pre-upgrade-") && name.endsWith(".db"))
+  .map((name) => {
+    const full = path.join(backupDir, name);
+    try {
+      const stat = fs.lstatSync(full);
+      return stat.isFile() ? { full, mtime: stat.mtimeMs } : null;
+    } catch {
+      return null;
+    }
+  })
+  .filter(Boolean)
+  .sort((left, right) => right.mtime - left.mtime);
+for (const snapshot of snapshots.slice(3)) {
+  try {
+    fs.unlinkSync(snapshot.full);
+  } catch {
+    // Best-effort cleanup; the new snapshot is already verified.
+  }
+}
 console.log(target);
 NODE
 else

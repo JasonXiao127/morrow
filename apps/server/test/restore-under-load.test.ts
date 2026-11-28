@@ -228,8 +228,9 @@ describe("restore under load", () => {
             await api("GET", "/api/bootstrap")
           ).statusCode;
 
-          // WebDAV writes must be gated too: MKCALENDAR, PROPPATCH and MOVE
-          // can mutate the DB and were previously missing from the gate.
+          // WebDAV writes and DB-backed reads must be gated too: MKCALENDAR,
+          // PROPPATCH and MOVE can mutate the DB, while PROPFIND and REPORT
+          // read it and must not run through the swap.
           const basic = `Basic ${Buffer.from("owner:any-token").toString("base64")}`;
           const davCases: Array<[string, string]> = [
             ["MKCALENDAR", "/caldav/calendars/new-list/"],
@@ -237,6 +238,8 @@ describe("restore under load", () => {
             ["MOVE", "/caldav/calendars/inbox/anything.ics"],
             ["PUT", "/caldav/calendars/inbox/blocked.ics"],
             ["DELETE", "/caldav/calendars/inbox/blocked.ics"],
+            ["PROPFIND", "/caldav/calendars/inbox/"],
+            ["REPORT", "/caldav/calendars/inbox/"],
           ];
           const statuses: Record<string, number> = {};
           for (const [method, url] of davCases) {
@@ -288,6 +291,8 @@ describe("restore under load", () => {
       MOVE: 503,
       PUT: 503,
       DELETE: 503,
+      PROPFIND: 503,
+      REPORT: 503,
     });
     expect(dryRunStatus).toBe(503);
     expect(concurrentRestoreStatus).toBe(503);

@@ -47,7 +47,10 @@ import {
   contentDispositionFilename,
   safeAttachmentPath,
 } from "./attachments.js";
-import { cancelPendingDeliveriesForTaskIds } from "./deliveries.js";
+import {
+  cancelPendingDeliveriesForOccurrence,
+  cancelPendingDeliveriesForTaskIds,
+} from "./deliveries.js";
 import {
   fingerprintParts,
   importFingerprint,
@@ -453,7 +456,11 @@ function collectionsForUser(userId: string): CalDavCollection[] {
     shared: number;
   }>;
   const lists = rows.map((row): CalDavCollection => {
-    const key = row.caldav_slug ?? row.id;
+    // A shared list is addressed by its UUID. Its owner may have a personal
+    // CalDAV slug (for example `work`) that the viewer also uses, and the
+    // viewer's own collection must remain the one that resolves from that
+    // path. ADR-03 scopes slugs per user, not across a shared list.
+    const key = row.shared === 1 ? row.id : (row.caldav_slug ?? row.id);
     return {
       key,
       journalKey: row.id,
@@ -505,7 +512,10 @@ function collectionByKey(
       }
     | undefined;
   if (!row) return null;
-  const collectionKey = row.caldav_slug ?? row.id;
+  // Foreign lists are always addressed by UUID: a shared list's slug belongs
+  // to its owner and can collide with the viewer's own collection path.
+  const collectionKey =
+    row.user_id === userId ? (row.caldav_slug ?? row.id) : row.id;
   return {
     key: collectionKey,
     journalKey: row.id,
@@ -1683,6 +1693,15 @@ function syncExdates(
       now,
       now,
     );
+    // EXDATE is a cancellation exception too; a delivery enqueued before the
+    // base PUT must not send for the excluded occurrence.
+    cancelPendingDeliveriesForOccurrence(
+      db,
+      base.id,
+      recurrenceId,
+      "occurrence cancelled",
+      new Date(now),
+    );
   }
 }
 
@@ -1781,8 +1800,44 @@ function upsertException(
         now,
       );
     }
+
+    // A terminal occurrence must cancel reminders already queued for exactly
+    // this occurrence. The delivery ledger keeps a skipped row so the
+    // cancellation is visible; the scheduler also rechecks at send time.
+    if (status === "done" || status === "cancelled") {
+      cancelPendingDeliveriesForOccurrence(
+        db,
+        base.id,
+        recurrenceId,
+        status === "done" ? "occurrence completed" : "occurrence cancelled",
+        new Date(now),
+      );
+    }
+
+    writeActivityTx({
+      batchId: newId(),
+      opId: null,
+      actorId: collection.viewerId,
+      action: "task.recurrence_exception",
+      entityType: "task",
+      entityId: base.id,
+      before: null,
+      after: { recurrenceId, status, href },
+      summary: `Updated recurrence exception for "${base.title}"`,
+    });
   });
   write();
+
+  try {
+    publishAfterCommit({
+      type: "task.recurrence_exception",
+      entityKind: "task",
+      entityId: base.id,
+      rev: nextRev,
+    });
+  } catch {
+    // SSE is best-effort; the CalDAV write already committed.
+  }
 
   const fresh = exceptionResourceForHref(collection, href);
   if (fresh) return fresh.task;
@@ -1837,12 +1892,18 @@ function importTarget(user: CalendarUser, requested: string | null): ImportTarge
   if (requested !== null) {
     const row = db
       .prepare(
-        `SELECT id, caldav_slug, is_inbox FROM lists
+        `SELECT id, caldav_slug, user_id, is_inbox FROM lists
           WHERE (id = ? OR caldav_slug = ?) AND deleted_at IS NULL
+          ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, id ASC
           LIMIT 1`,
       )
-      .get(requested, requested) as
-      | { id: string; caldav_slug: string | null; is_inbox: number }
+      .get(requested, requested, user.id) as
+      | {
+          id: string;
+          caldav_slug: string | null;
+          user_id: string;
+          is_inbox: number;
+        }
       | undefined;
     // A missing list and an inaccessible list both return null so a member
     // cannot probe another account's list ids.
@@ -1854,7 +1915,10 @@ function importTarget(user: CalendarUser, requested: string | null): ImportTarge
       collectionKey = INBOX_COLLECTION;
     } else {
       listId = row.id;
-      collectionKey = row.caldav_slug ?? row.id;
+      // A list owned by another user is addressed by its UUID; its owner's
+      // slug can collide with the viewer's own collection key.
+      collectionKey =
+        row.user_id === user.id ? (row.caldav_slug ?? row.id) : row.id;
     }
   } else {
     listId = null;

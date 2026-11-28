@@ -98,7 +98,14 @@ describe("backup memory warning", () => {
 
   it("keeps the 25 MiB default quiet on a 1 GiB container", () => {
     expect(backupMemoryWarning(25 * 1024 * 1024, 1024 ** 3)).toBeNull();
-    expect(BACKUP_MAX_MEMORY_RATIO).toBe(0.1);
+    expect(BACKUP_MAX_MEMORY_RATIO).toBe(0.04);
+  });
+
+  it("warns for a 64 MiB cap on a 1 GiB container (12-20x import RSS)", () => {
+    const warning = backupMemoryWarning(64 * 1024 * 1024, 1024 ** 3);
+    expect(warning).not.toBeNull();
+    expect(warning?.ratio).toBeCloseTo(0.0625, 5);
+    expect(backupMemoryWarning(128 * 1024 * 1024, 1024 ** 3)).not.toBeNull();
   });
 
   it("reads cgroup v2, skips 'max', and falls back to total memory", () => {

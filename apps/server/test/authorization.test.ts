@@ -15,6 +15,7 @@ import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
+import { startMcpServer, stopMcpServer } from "../src/mcp.js";
 
 const OWNER_PASSWORD = "owner-password-owner-password-01";
 const MEMBER_PASSWORD = "member-password-member-password-01";
@@ -105,6 +106,9 @@ beforeAll(async () => {
   resetConfigCache();
   closeDb();
   app = await buildApp();
+  // production main() boots the MCP listener after Fastify listens; doing it
+  // here records the options so the owner's Settings toggle can start it.
+  await startMcpServer({ host: "127.0.0.1", port: 0 });
 
   const setup = await app.inject({
     method: "POST",
@@ -159,6 +163,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await stopMcpServer();
   try {
     await app.close();
   } catch {

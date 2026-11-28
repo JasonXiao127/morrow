@@ -14,9 +14,12 @@
  *     "lists": [], "listMembers": [], "tags": [], "tasks": [],
  *     "taskTags": [], "subtasks": [], "taskCompletions": [],
  *     "taskRecurrenceExceptions": [],
- *     "settings": {}, "conversations": [], "activity": []
+ *     "settings": {}, "activity": []
  *   }
  * }
+ *
+ * Legacy `conversations` rows are import-only: new exports omit the key, but
+ * older documents that still carry it verify and restore normally.
  *
  * v1/v2 documents (without later tables) still verify and import; missing
  * tables default to empty. When BACKUP_AGE_RECIPIENT is set the canonical
@@ -57,7 +60,7 @@ import { Decrypter, Encrypter } from "age-encryption";
 export const BACKUP_FORMAT = "morrow.backup" as const;
 export const BACKUP_VERSION = 1 as const;
 export const BACKUP_SCHEMA_VERSION = 3 as const;
-export const BACKUP_APP_VERSION = "0.3.0" as const;
+export const BACKUP_APP_VERSION = "1.0.0" as const;
 export const BACKUP_MAX_BYTES = 25 * 1024 * 1024;
 export const BACKUP_MAX_MB_DEFAULT = 25;
 /**
@@ -76,10 +79,12 @@ export function resolveBackupMaxBytes(
 }
 
 /**
- * A verified 128 MiB import measured ~1.5 GiB peak RSS (Phase 0), so the cap
- * must stay well below the container's memory limit. Warn above 10%.
+ * A verified import peaks at roughly 12–20x the backup size in RSS (Phase 0
+ * measured a 128 MiB import at ~1.5–1.7 GiB), so even a 64 MiB backup can
+ * exhaust a 1 GiB container. Warn above 4%: the 25 MiB default stays quiet on
+ * 1 GiB while 64 MiB and above warn instead of only very large caps.
  */
-export const BACKUP_MAX_MEMORY_RATIO = 0.1;
+export const BACKUP_MAX_MEMORY_RATIO = 0.04;
 
 const CGROUP_LIMIT_PATHS = [
   "/sys/fs/cgroup/memory.max",
@@ -263,6 +268,8 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "created_at",
     "deleted_at",
   ],
+  // Import-only since M6.3: new exports omit `conversations`, but this
+  // allowlist/table mapping keeps older backups restorable.
   conversations: [
     "id",
     "user_id",
@@ -281,6 +288,7 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "op_id",
     "actor",
     "actor_id",
+    "user_id",
     "action",
     "entity_type",
     "entity_id",
@@ -402,7 +410,11 @@ export interface BackupData {
   /** v0.3 per-occurrence overrides. Optional for older backups. */
   taskRecurrenceExceptions?: BackupRow[];
   settings: Record<string, unknown>;
-  conversations: BackupRow[];
+  /**
+   * Legacy in-app chat transcripts. Import-only: kept so older backups still
+   * restore, but new exports never write the key (ADR-01/ADR-02).
+   */
+  conversations?: BackupRow[];
   activity: BackupRow[];
 }
 
@@ -586,15 +598,16 @@ function validateBackupData(data: unknown, errors: string[]): void {
   validateTableRows("lists", data["lists"], errors);
   validateTableRows("tasks", data["tasks"], errors);
   validateTableRows("taskCompletions", data["taskCompletions"], errors);
-  validateTableRows("conversations", data["conversations"], errors);
   validateTableRows("activity", data["activity"], errors);
-  // v0.2/v0.3 tables are optional so older backups remain importable.
+  // v0.2/v0.3 tables and legacy `conversations` are optional so older
+  // backups remain importable; new exports omit `conversations` entirely.
   for (const table of [
     "listMembers",
     "tags",
     "taskTags",
     "subtasks",
     "taskRecurrenceExceptions",
+    "conversations",
   ] as const) {
     if (data[table] !== undefined) {
       validateTableRows(table, data[table], errors);
@@ -627,8 +640,19 @@ function validateBackupData(data: unknown, errors: string[]): void {
  * Build a canonical, allowlisted, secret-free BackupData. Unknown row columns
  * are rejected (they indicate a schema mismatch); secret-like settings are
  * dropped before serialization.
+ *
+ * `conversations` is import-only: the default export path omits the key.
+ * `includeConversations` lets the restore path retain legacy rows so an older
+ * backup still repopulates `agent_conversations`.
  */
-export function sanitizeBackupData(data: BackupData): BackupData {
+export interface SanitizeBackupDataOptions {
+  includeConversations?: boolean;
+}
+
+export function sanitizeBackupData(
+  data: BackupData,
+  options: SanitizeBackupDataOptions = {},
+): BackupData {
   const pick = (table: BackupTableKey): BackupRow[] => {
     const columns = BACKUP_TABLE_ALLOWLIST[table];
     return (data[table] ?? []).map((row) => {
@@ -663,9 +687,11 @@ export function sanitizeBackupData(data: BackupData): BackupData {
     taskCompletions: pick("taskCompletions"),
     taskRecurrenceExceptions: pick("taskRecurrenceExceptions"),
     settings,
-    conversations: pick("conversations"),
     activity: pick("activity"),
   };
+  if (options.includeConversations && data.conversations !== undefined) {
+    cleaned.conversations = pick("conversations");
+  }
 
   const errors: string[] = [];
   validateBackupData(cleaned, errors);
@@ -1168,7 +1194,6 @@ export function readBackupDataFromDb(db: BackupDb): BackupData {
     taskCompletions: pick("taskCompletions"),
     taskRecurrenceExceptions: pick("taskRecurrenceExceptions"),
     settings: rawSettings,
-    conversations: pick("conversations"),
     activity: pick("activity"),
   });
 }
@@ -1851,7 +1876,7 @@ export async function importBackup(
       document.data.taskRecurrenceExceptions ?? []
     ).length,
     settings: Object.keys(document.data.settings).length,
-    conversations: document.data.conversations.length,
+    conversations: (document.data.conversations ?? []).length,
     activity: document.data.activity.length,
   };
   if (options.dryRun ?? true) {
@@ -1907,7 +1932,7 @@ function backupReferencedUserIds(data: BackupData): Set<string> {
     data.tasks,
     data.subtasks ?? [],
     data.taskRecurrenceExceptions ?? [],
-    data.conversations,
+    data.conversations ?? [],
     data.activity,
   ]) {
     for (const row of rows) {
@@ -1969,7 +1994,7 @@ export function remapBackupPrimaryOwner(
       ) ?? {},
     ) ??
     earliest(data.lists) ??
-    earliest(data.conversations);
+    earliest(data.conversations ?? []);
   if (!sourceOwnerId || !referenced.has(sourceOwnerId)) return data;
 
   const remapRow = (row: BackupRow): BackupRow => {
@@ -1989,7 +2014,7 @@ export function remapBackupPrimaryOwner(
     taskRecurrenceExceptions: (data.taskRecurrenceExceptions ?? []).map(
       remapRow,
     ),
-    conversations: data.conversations.map(remapRow),
+    conversations: (data.conversations ?? []).map(remapRow),
     activity: data.activity.map(remapRow),
   };
 }
@@ -2002,8 +2027,12 @@ export function remapBackupPrimaryOwner(
  * from the backup settings. A live restore additionally sets the
  * `login_reset_required` flag (restore.ts) — the operator completes the
  * loop with `reset-password` (CLI), which is the §8 password-reset path.
+ *
+ * Returns the `restored-…` usernames created for additional accounts (never
+ * the promoted workspace owner) so the restore response can tell the operator
+ * which member accounts need a password reset.
  */
-function ensureBackupUsers(db: BackupDb, data: BackupData): void {
+function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
   const ids = new Set<string>();
   for (const row of data.lists) {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
@@ -2011,7 +2040,7 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
   for (const row of data.tasks) {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
-  for (const row of data.conversations) {
+  for (const row of data.conversations ?? []) {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
   for (const row of data.listMembers ?? []) {
@@ -2028,7 +2057,7 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
   for (const row of data.taskRecurrenceExceptions ?? []) {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
-  if (ids.size === 0) return;
+  if (ids.size === 0) return [];
   const settingsTz = data.settings["timezone"];
   const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
   const now = new Date().toISOString();
@@ -2062,6 +2091,7 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
       .get(),
   );
   let ownerAssigned = ownerRoleTaken;
+  const stubbedUsers: string[] = [];
   for (const id of orderedIds) {
     const existing = db.prepare("SELECT id FROM users WHERE id = ?").get(id);
     if (existing) continue;
@@ -2087,7 +2117,9 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): void {
       now,
       now,
     );
+    if (username.startsWith("restored-")) stubbedUsers.push(username);
   }
+  return stubbedUsers;
 }
 
 /**
@@ -2170,15 +2202,22 @@ export function dedupeInboxLists(
   return { ...data, lists, tasks, listMembers };
 }
 
-export function applyBackupDocument(db: BackupDb, document: BackupDocument): void {
+export function applyBackupDocument(
+  db: BackupDb,
+  document: BackupDocument,
+): { stubbedUsers: string[] } {
   const data = dedupeInboxLists(
-    remapBackupPrimaryOwner(db, sanitizeBackupData(document.data)),
+    remapBackupPrimaryOwner(
+      db,
+      sanitizeBackupData(document.data, { includeConversations: true }),
+    ),
     document.exportedAt,
   );
+  let stubbedUsers: string[] = [];
   const tx = db.transaction(() => {
     // Users are excluded from the payload; stub the referenced ones first so
     // the inserts below satisfy `users.id` foreign keys (fresh restores).
-    ensureBackupUsers(db, data);
+    stubbedUsers = ensureBackupUsers(db, data);
     // Deliveries are operational, not backed up: drop history for the tasks
     // being replaced (leases/sending are cleared again in restore.ts).
     try {
@@ -2187,7 +2226,7 @@ export function applyBackupDocument(db: BackupDb, document: BackupDocument): voi
       // deliveries may not exist on very old handles; non-fatal.
     }
     // Children first (task_completions → tasks → lists; messages cascade
-    // from conversations, which §3 deliberately leaves unbacked-up).
+    // from conversations, which are import-only in the current format).
     for (const table of [
       "subtasks",
       "task_tags",
@@ -2228,7 +2267,7 @@ export function applyBackupDocument(db: BackupDb, document: BackupDocument): voi
       "taskRecurrenceExceptions",
       data.taskRecurrenceExceptions ?? [],
     );
-    insertRows("conversations", data.conversations);
+    insertRows("conversations", data.conversations ?? []);
     insertRows("activity", data.activity);
 
     // Keep AUTOINCREMENT cursors above the re-inserted explicit seq values.
@@ -2285,6 +2324,7 @@ export function applyBackupDocument(db: BackupDb, document: BackupDocument): voi
     }
     throw err;
   }
+  return { stubbedUsers };
 }
 
 // ---------------------------------------------------------------------------

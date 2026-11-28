@@ -440,6 +440,47 @@ export function occurrenceKeyFor(
   return timedOccurrenceKey(value as InstantInput);
 }
 
+/**
+ * Snake_case task columns used to derive a completion/skip occurrence key.
+ * REST rows and the agent store's raw rows share this shape.
+ */
+export interface TaskOccurrenceKeyRow {
+  all_day?: number | boolean | null;
+  next_occurrence_at?: string | null;
+  next_occurrence_local?: string | null;
+  due_at?: string | null;
+  due_date?: string | null;
+}
+
+/**
+ * Default occurrence key for a complete/skip without an explicit key.
+ *
+ * All-day tasks always use a wall date (`YYYY-MM-DD`), never the resolved UTC
+ * instant stored in `next_occurrence_at`. Timed tasks prefer the scheduled
+ * instant, then the due instant/date, and finally today in the caller's zone.
+ */
+export function defaultTaskOccurrenceKey(
+  row: TaskOccurrenceKeyRow,
+  timezone: string,
+): string {
+  if (row.all_day === 1 || row.all_day === true) {
+    if (row.next_occurrence_local) {
+      return row.next_occurrence_local.slice(0, 10);
+    }
+    if (row.due_date) return row.due_date.slice(0, 10);
+    if (row.next_occurrence_at && isUtcIso(row.next_occurrence_at)) {
+      return wallDateInZone(row.next_occurrence_at, timezone);
+    }
+    return todayKeyInTz(timezone);
+  }
+  if (row.next_occurrence_at && isUtcIso(row.next_occurrence_at)) {
+    return row.next_occurrence_at;
+  }
+  if (row.due_at && isUtcIso(row.due_at)) return row.due_at;
+  if (row.due_date) return row.due_date.slice(0, 10);
+  return todayKeyInTz(timezone);
+}
+
 // ---------------------------------------------------------------------------
 // Calendar helpers
 // ---------------------------------------------------------------------------

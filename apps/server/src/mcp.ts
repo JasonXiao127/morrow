@@ -139,11 +139,6 @@ function readTokens(db: BetterDb, userId?: string): McpTokenRecord[] {
   }
 }
 
-export interface McpAuth {
-  tokenId: string;
-  scopes: string[];
-}
-
 export function mcpGloballyEnabled(db: BetterDb): boolean {
   if ((process.env["MCP_ENABLED"] ?? "").toLowerCase() === "false") return false;
   try {
@@ -248,6 +243,19 @@ export function authenticateMcpToken(
   if (match.revokedAt) return { ok: false, reason: "revoked" };
   if (match.expiresAt && Date.parse(match.expiresAt) <= Date.now()) {
     return { ok: false, reason: "expired" };
+  }
+  // A token is only as good as its account: a removed user cannot keep using
+  // an old bearer, and owner-only tenancy must reject member tokens minted
+  // while the workspace was in per_user mode.
+  const user = db
+    .prepare("SELECT id, role, deleted_at FROM users WHERE id = ?")
+    .get(match.userId) as
+    | { id: string; role: string; deleted_at: string | null }
+    | undefined;
+  if (!user) return { ok: false, reason: "invalid" };
+  if (user.deleted_at !== null) return { ok: false, reason: "revoked" };
+  if (mcpTenancyMode() === "owner" && user.role !== "owner") {
+    return { ok: false, reason: "revoked" };
   }
   const last = lastUsedWrite.get(match.id) ?? 0;
   if (Date.now() - last > 60_000) {
@@ -626,6 +634,10 @@ export async function startMcpServer(
   options: StartMcpOptions = {},
 ): Promise<FastifyInstance | null> {
   const db = options.db ?? getDb();
+  // Record the boot options even when the kill switch is off. Without this, a
+  // process that boots disabled has no way to start the listener later when
+  // the owner enables MCP from Settings.
+  lastStartOptions = { ...options, db: undefined };
   if (!mcpGloballyEnabled(db)) {
     options.logger?.warn({}, "MCP not started: kill switch is off.");
     return null;
@@ -653,7 +665,6 @@ export async function startMcpServer(
   const app = await buildMcpApp(options);
   await app.listen({ host, port });
   activeMcpServer = app;
-  lastStartOptions = { ...options, db: undefined };
   options.logger?.info?.(
     { host, port, tools: MCP_TOOL_NAMES.length },
     "MCP listener is internal (agent network only); never publish or proxy it",
@@ -675,6 +686,29 @@ export async function stopMcpServer(): Promise<void> {
 
 export function getActiveMcpServer(): FastifyInstance | null {
   return activeMcpServer;
+}
+
+/**
+ * Start the internal listener after the owner enables MCP in Settings. The
+ * options recorded by the boot-time startMcpServer call are reused, so a
+ * process that booted with the kill switch off can still open :3001 without a
+ * restart. Returns false when boot never recorded options or the bind failed.
+ */
+export async function ensureMcpServerStarted(): Promise<boolean> {
+  if (activeMcpServer) return true;
+  const options = lastStartOptions;
+  if (!options) return false;
+  try {
+    const started = await startMcpServer({
+      ...options,
+      db: undefined,
+      bootstrapEnvToken: false,
+    });
+    return started !== null;
+  } catch (error) {
+    options.logger?.warn({ err: error }, "MCP listener failed to start.");
+    return false;
+  }
 }
 
 /**

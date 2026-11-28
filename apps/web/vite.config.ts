@@ -44,10 +44,6 @@ export default defineConfig({
         target: apiProxyTarget,
         changeOrigin: false,
       },
-      "/events": {
-        target: apiProxyTarget,
-        changeOrigin: false,
-      },
       "/healthz": {
         target: apiProxyTarget,
         changeOrigin: false,

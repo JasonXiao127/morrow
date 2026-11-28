@@ -191,16 +191,23 @@ They do not prove a physical client: use the manual, evidence-recording
   read and write tasks in the shared collection according to list access; an
   owner-only list returns `404` to a member. Changes made by one member in a
   shared list are visible to the other members through the same collection and
-  sync token.
+  sync token. A shared list is advertised under its list UUID, not its owner's
+  CalDAV slug: slugs are per-user (ADR-03), so a member's own `/work/` must not
+  shadow the owner's shared collection. The viewer's own slug keeps winning.
 - Per-occurrence overrides are represented as separate resources with the same
   UID and a `RECURRENCE-ID`. `EXDATE` becomes a cancelled exception resource;
   the base resource emits `EXDATE` for those cancellations, and removing the
   line in a full-resource PUT soft-deletes the synthetic exception and reopens
   the occurrence. `RANGE=THISANDFUTURE` is rejected. Completed/cancelled
-  exceptions suppress the scheduler reminder for that occurrence. An open
-  override still uses the base reminder timing: moving only an occurrence's
-  due time does not move its reminder. This is a documented experimental
-  limitation of the v0.3 recurrence MVP, not a promised behavior.
+  exceptions suppress the scheduler reminder for that occurrence, cancel any
+  pending/retry delivery already queued for it (the ledger keeps a `skipped`
+  row), and are recorded as `task.recurrence_exception` activity. The scheduler
+  rechecks the exception after claiming a reminder, so a cancellation written
+  while a push is queued still prevents the send. EXDATE-created cancellations
+  cancel queued reminders the same way. An open override still uses the base
+  reminder timing: moving only an occurrence's due time does not move its
+  reminder. This is a documented experimental limitation of the v0.3 recurrence
+  MVP, not a promised behavior.
 - Attachments are exposed read-only as `ATTACH;FMTTYPE=…;FILENAME=…:
   /caldav/attachments/<id>`; the download route accepts the same CalDAV
   credential and re-checks task access. Uploads remain in the REST attachment
@@ -268,5 +275,8 @@ service as REST: one `activity` row (`actor: caldav`), one post-commit SSE
 event, and the same delivery-cancellation policy. A reschedule/delete cancels
 all queued reminders; a move only skips recipients who lost access. A repeated
 `STATUS:COMPLETED` PUT is idempotent on the occurrence/completed timestamp and
-advances a recurring series once. A `TZID`-less update preserves the stored
-task timezone rather than replacing it with the viewer's zone.
+advances a recurring series once. A terminal `RECURRENCE-ID` override also
+cancels queued deliveries for that exact occurrence and writes a
+`task.recurrence_exception` activity row, so the cancellation is visible to
+activity/SSE readers. A `TZID`-less update preserves the stored task timezone
+rather than replacing it with the viewer's zone.

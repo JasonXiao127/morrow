@@ -64,8 +64,8 @@ import { startScheduler, stopScheduler } from "./scheduler.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Every method that can mutate state must be quiesced during a live restore.
-// PROPFIND/REPORT/OPTIONS are read-only; MKCALENDAR, PROPPATCH and MOVE are
-// WebDAV writes and must be gated alongside the REST verbs.
+// MKCALENDAR, PROPPATCH and MOVE are WebDAV writes and must be gated alongside
+// the REST verbs.
 const UNSAFE_METHODS = new Set([
   "POST",
   "PUT",
@@ -75,6 +75,10 @@ const UNSAFE_METHODS = new Set([
   "PROPPATCH",
   "MOVE",
 ]);
+
+// WebDAV reads still hit SQLite, so they must be tracked during the swap just
+// like GET/HEAD. OPTIONS is excluded: it does not touch the database.
+const TRACKED_READ_METHODS = new Set(["GET", "HEAD", "PROPFIND", "REPORT"]);
 
 function isRestoreRoute(req: { method: string; url: string }): boolean {
   if (req.method !== "POST") return false;
@@ -187,7 +191,7 @@ export async function buildApp() {
   if (cfg.nodeEnv !== "production") {
     await app.register(swagger, {
       openapi: {
-        info: { title: "Morrow API", version: "0.3.0" },
+        info: { title: "Morrow API", version: "1.0.0" },
       },
     });
   }
@@ -242,7 +246,7 @@ export async function buildApp() {
     // Track short-lived reads as well as writes so the swap cannot close the
     // DB underneath a GET. SSE and health probes are the only exclusions.
     const trackedRead =
-      (req.method === "GET" || req.method === "HEAD") &&
+      TRACKED_READ_METHODS.has(req.method) &&
       dbBacked &&
       !longLived &&
       !healthProbe;

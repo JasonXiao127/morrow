@@ -585,6 +585,23 @@ export function useCompleteTask() {
       task: Task;
       occurrenceKey?: string;
     }) => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        await enqueueOutbox({
+          kind: "complete",
+          entityId: task.id,
+          payload: {
+            rev: task.rev,
+            occurrenceKey: occurrenceKey ?? taskOccurrenceKey(task),
+            taskTitle: task.title,
+          },
+        });
+        return {
+          ...task,
+          status: task.rrule ? task.status : "done",
+          completedAt: new Date().toISOString(),
+          pendingSync: true,
+        } as Task;
+      }
       try {
         return await taskApi.complete(task, occurrenceKey);
       } catch (error) {
@@ -686,6 +703,14 @@ export function useSnoozeTask() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({ task, until }: { task: Task; until: string }) => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        await enqueueOutbox({
+          kind: "snooze",
+          entityId: task.id,
+          payload: { rev: task.rev, until, taskTitle: task.title },
+        });
+        return { ...task, snoozedUntil: until, pendingSync: true } as Task;
+      }
       try {
         return await taskApi.snooze(task, until);
       } catch (error) {

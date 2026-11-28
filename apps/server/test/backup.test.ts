@@ -200,6 +200,80 @@ describe("backup format", () => {
     expect(parsed.data.settings["vapidPrivateKey"]).toBeUndefined();
   });
 
+  it("omits the legacy conversations key from a new export", () => {
+    const data = sampleData();
+    data.conversations = [
+      {
+        id: "01900000-0000-7000-8000-0000000000c1",
+        user_id: USER_ID,
+        title: "Old chat",
+        status: "active",
+        rev: 1,
+        created_at: NOW,
+        updated_at: NOW,
+        deleted_at: null,
+      },
+    ];
+    const { document, bytes } = createBackupDocument(data, { exportedAt: NOW });
+
+    expect("conversations" in document.data).toBe(false);
+    const parsed = readDocument(bytes) as { data: Record<string, unknown> };
+    expect("conversations" in parsed.data).toBe(false);
+    expect(verifyBackupBytes(bytes).ok).toBe(true);
+  });
+
+  it("still verifies and imports a legacy backup containing conversations", async () => {
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    try {
+      seedSecretsDb(db);
+      const conversationId = "01900000-0000-7000-8000-0000000000c2";
+      const data = sampleData();
+      delete (data.settings as Record<string, unknown>)["vapidPrivateKey"];
+      data.conversations = [
+        {
+          id: conversationId,
+          user_id: USER_ID,
+          opencode_session_id: null,
+          title: "Legacy chat",
+          status: "active",
+          last_message_at: null,
+          rev: 1,
+          created_at: NOW,
+          updated_at: NOW,
+          deleted_at: null,
+        },
+      ];
+      // Bypass createBackupDocument on purpose: only an older host would emit
+      // this document with the since-removed key.
+      const payload: BackupPayload = {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        exportedAt: NOW,
+        appVersion: BACKUP_APP_VERSION,
+        schemaVersion: BACKUP_SCHEMA_VERSION,
+        data,
+      };
+      const payloadBytes = serializeBackupPayload(payload);
+      const bytes = serializeBackupDocument({
+        ...payload,
+        sha256: sha256Hex(payloadBytes),
+      });
+
+      const verified = verifyBackupBytes(bytes);
+      expect(verified.ok).toBe(true);
+      await importBackup(bytes, { db, dryRun: false });
+
+      expect(
+        sqlite
+          .prepare("SELECT id, title FROM agent_conversations")
+          .all(),
+      ).toEqual([{ id: conversationId, title: "Legacy chat" }]);
+    } finally {
+      close();
+    }
+  });
+
   it("rejects unknown columns and non-allowlisted settings on import", () => {
     const data = sampleData() as unknown as BackupData;
     const tasks = data.tasks as Array<Record<string, unknown>>;

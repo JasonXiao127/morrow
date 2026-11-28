@@ -854,14 +854,25 @@ function selectDueTasks(
   return db.prepare(query.sql).all(...query.params) as TaskRow[];
 }
 
+// Bounded history for the one-off fallback arms. Old open rows stay visible in
+// the UI, but a workspace cannot fill the every-15s LIMIT with years of
+// overdue fallbacks and starve newly due work. These apply only to the legacy
+// `due_at` / all-day `due_date` arms; armed snooze, recurrence, and `remind_at`
+// sources are real pending work and stay unbounded.
+const ONE_OFF_DUE_LOOKBACK_DAYS = 7;
+const ALL_DAY_DUE_LOOKBACK_DAYS = 2;
+
 /**
  * The exact due-scan SQL + bound parameters. Exported for tests that assert
  * index coverage; both callers share it so a test cannot drift from the real
  * query.
  *
- * Two guards keep the every-15s scan bounded:
- * - the all-day fallback only considers wall dates inside the UTC+14 horizon,
- *   so future all-day tasks cannot flood the LIMIT;
+ * Guards keep the every-15s scan bounded:
+ * - the one-off `due_at` fallback only looks back seven days, so a backlog of
+ *   old overdue rows cannot occupy the LIMIT;
+ * - the all-day fallback only considers wall dates inside the UTC+14 horizon
+ *   and two days back, so neither future all-day tasks nor last year's
+ *   backlog can flood the LIMIT;
  * - the legacy recurring arm is only for rows without a resolved
  *   `next_occurrence_at`, and compares the wall column directly (not
  *   `substr(...)`) so the partial index is usable.
@@ -882,7 +893,11 @@ export function schedulerDueTasksQuery(
   // one day ahead of UTC). The legacy arm uses an exclusive ISO upper bound so
   // `next_occurrence_local` remains a range scan.
   const allDayHorizon = addWallDays(todayUtc, 2);
+  const allDayLookback = addWallDays(todayUtc, -ALL_DAY_DUE_LOOKBACK_DAYS);
   const legacyHorizonExclusive = addWallDays(todayUtc, 3);
+  const dueAtLookback = new Date(
+    Date.parse(nowIso) - ONE_OFF_DUE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
   const sql = `SELECT t.*, u.timezone AS user_timezone
        FROM tasks t
        JOIN users u ON u.id = t.user_id
@@ -904,11 +919,12 @@ export function schedulerDueTasksQuery(
            UNION
            SELECT id FROM tasks
             WHERE deleted_at IS NULL AND status = 'open'
-              AND due_at IS NOT NULL AND due_at <= ?
+              AND due_at IS NOT NULL AND due_at >= ? AND due_at <= ?
            UNION
            SELECT id FROM tasks
             WHERE deleted_at IS NULL AND status = 'open'
-              AND all_day = 1 AND due_date IS NOT NULL AND due_date <= ?
+              AND all_day = 1 AND due_date IS NOT NULL
+              AND due_date >= ? AND due_date <= ?
            UNION
            SELECT id FROM tasks
             WHERE deleted_at IS NULL AND status = 'open'
@@ -934,7 +950,9 @@ export function schedulerDueTasksQuery(
       nowIso,
       nowIso,
       nowIso,
+      dueAtLookback,
       nowIso,
+      allDayLookback,
       allDayHorizon,
       legacyHorizonExclusive,
       nowIso,
@@ -1543,10 +1561,8 @@ function processSnooze(
     {
       snoozed_until: null,
       remind_at: remindAt,
-      next_occurrence_at:
-        advance && !ended ? nextAt : task.next_occurrence_at,
-      next_occurrence_local:
-        advance && !ended ? nextLocal : task.next_occurrence_local,
+      next_occurrence_at: advance ? nextAt : task.next_occurrence_at,
+      next_occurrence_local: advance ? nextLocal : task.next_occurrence_local,
       occurrence_seq:
         advance && !ended
           ? (nextSeq ?? task.occurrence_seq)
@@ -1993,6 +2009,38 @@ function filterClaimedForSend(
          WHERE id = ? AND claim_token = ? AND status = 'sending'`,
       ).run(nowIso, delivery.id, delivery.claim_token);
       continue;
+    }
+
+    // A completed/cancelled RECURRENCE-ID exception suppresses only its own
+    // reminder. Re-check after claim: the exception may have been written
+    // while this row was already queued. Digests and test pushes are not
+    // occurrence-scoped and stay unaffected.
+    if (delivery.kind === "reminder") {
+      const exception = exceptionForOccurrence(
+        db,
+        delivery.task_id,
+        delivery.occurrence_key,
+      );
+      if (
+        exception &&
+        (exception.status === "done" || exception.status === "cancelled")
+      ) {
+        db.prepare(
+          `UPDATE deliveries
+           SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
+               lease_until = NULL, last_error = ?,
+               updated_at = ?, rev = rev + 1
+           WHERE id = ? AND claim_token = ? AND status = 'sending'`,
+        ).run(
+          exception.status === "done"
+            ? "occurrence completed"
+            : "occurrence cancelled",
+          nowIso,
+          delivery.id,
+          delivery.claim_token,
+        );
+        continue;
+      }
     }
 
     if (
@@ -2584,11 +2632,16 @@ export interface DeliveryLedger {
  *
  * The caller formats `nextAt`/`lastSentAt` in the user's zone; this helper is
  * deliberately locale-free so the same line can be produced server-side.
+ *
+ * `workspaceOwner` mirrors the route: ntfy is a workspace-wide channel, so a
+ * member must not see its status; Web Push rows are visible only to the owner
+ * of the subscription that received them.
  */
 export function deliveryLedger(
   db: BetterDb,
   taskId: string,
   userId: string,
+  workspaceOwner = false,
 ): DeliveryLedger {
   let nextAt: string | null = null;
   let deviceCount = 0;
@@ -2613,18 +2666,38 @@ export function deliveryLedger(
     deviceCount = devices?.n ?? 0;
     const sent = db
       .prepare(
-        `SELECT sent_at FROM deliveries
-         WHERE task_id = ? AND status = 'sent' AND sent_at IS NOT NULL
-         ORDER BY sent_at DESC LIMIT 1`,
+        `SELECT d.sent_at
+           FROM deliveries d
+          WHERE d.task_id = ? AND d.status = 'sent' AND d.sent_at IS NOT NULL
+            AND (
+              (d.channel = 'webpush' AND EXISTS (
+                SELECT 1 FROM push_subscriptions ps
+                 WHERE ps.id = d.subscription_id AND ps.user_id = ?
+              ))
+              OR (d.channel = 'webpush' AND d.subscription_id = '')
+              OR (d.channel = 'ntfy' AND ? = 1)
+            )
+          ORDER BY d.sent_at DESC LIMIT 1`,
       )
-      .get(taskId) as { sent_at: string } | undefined;
+      .get(taskId, userId, workspaceOwner ? 1 : 0) as
+      | { sent_at: string }
+      | undefined;
     lastSentAt = sent?.sent_at ?? null;
     const failed = db
       .prepare(
-        `SELECT COUNT(*) AS n FROM deliveries
-         WHERE task_id = ? AND status = 'dead'`,
+        `SELECT COUNT(*) AS n
+           FROM deliveries d
+          WHERE d.task_id = ? AND d.status = 'dead'
+            AND (
+              (d.channel = 'webpush' AND EXISTS (
+                SELECT 1 FROM push_subscriptions ps
+                 WHERE ps.id = d.subscription_id AND ps.user_id = ?
+              ))
+              OR (d.channel = 'webpush' AND d.subscription_id = '')
+              OR (d.channel = 'ntfy' AND ? = 1)
+            )`,
       )
-      .get(taskId) as { n: number };
+      .get(taskId, userId, workspaceOwner ? 1 : 0) as { n: number };
     const state: DeliveryLedger["state"] =
       (failed?.n ?? 0) > 0
         ? "degraded"

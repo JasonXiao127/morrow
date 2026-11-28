@@ -5,6 +5,7 @@
  */
 export {
   cancelPendingDeliveriesForList,
+  cancelPendingDeliveriesForOccurrence,
   cancelPendingDeliveriesForTask,
   cancelPendingDeliveriesForTaskIds,
   deletePendingDeliveriesForTask,

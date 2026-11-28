@@ -61,7 +61,6 @@ export HOST=127.0.0.1
 export APP_URL="http://127.0.0.1:${PORT}"
 # Deterministic AI-off baseline. A developer shell that exported these must not
 # change what the e2e suite proves.
-export OPENCODE_URL=""
 export MCP_ENABLED=false
 
 node "${ROOT}/apps/server/dist/index.js" > "${DB_DIR}/server.log" 2>&1 &

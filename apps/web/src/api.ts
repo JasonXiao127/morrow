@@ -698,6 +698,10 @@ export const api = {
         typeof payload["workspaceEpoch"] === "number"
           ? payload["workspaceEpoch"]
           : 0,
+      // Missing or malformed values fall back to the restrictive owner-only
+      // mode rather than widening proposal access for member accounts.
+      mcpTenancy:
+        payload["mcpTenancy"] === "per_user" ? "per_user" : "owner",
       vapidPublicKey:
         typeof payload["vapidPublicKey"] === "string"
           ? payload["vapidPublicKey"]

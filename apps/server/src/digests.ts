@@ -384,6 +384,7 @@ function recordBriefActivity(
       batchId: newId(),
       actor: "scheduler",
       actorId: userId,
+      userId,
       action,
       entityType: "brief",
       entityId: newId(),

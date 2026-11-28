@@ -19,12 +19,25 @@ if [[ ! -f "$DATABASE_PATH" ]]; then
   exit 0
 fi
 
-# -wal/-shm safe copy: sqlite3 .backup, else better-sqlite3's online backup.
+# -wal/-shm safe copy: sqlite3 .backup when the CLI is new enough, else
+# better-sqlite3's online backup. Migration 0023 uses unixepoch(...,'subsec')
+# (SQLite 3.42+), so an older host CLI cannot safely inspect the schema.
 # Never fall back to `cp`: copying only the main file can miss committed WAL
 # pages and produce a silently incomplete snapshot.
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DEST="$BACKUP_DIR/morrow-$STAMP.db"
+SQLITE3_USABLE=0
 if command -v sqlite3 >/dev/null 2>&1; then
+  SQLITE3_VERSION="$(sqlite3 --version 2>/dev/null | awk '{print $1}')"
+  SQLITE3_MAJOR="${SQLITE3_VERSION%%.*}"
+  SQLITE3_REST="${SQLITE3_VERSION#*.}"
+  SQLITE3_MINOR="${SQLITE3_REST%%.*}"
+  if [[ "$SQLITE3_MAJOR" =~ ^[0-9]+$ && "$SQLITE3_MINOR" =~ ^[0-9]+$ ]] &&
+    ((SQLITE3_MAJOR > 3 || (SQLITE3_MAJOR == 3 && SQLITE3_MINOR >= 42))); then
+    SQLITE3_USABLE=1
+  fi
+fi
+if [[ "$SQLITE3_USABLE" == 1 ]]; then
   sqlite3 "$DATABASE_PATH" ".backup '$DEST'"
 elif command -v node >/dev/null 2>&1; then
   DATABASE_PATH="$DATABASE_PATH" DEST="$DEST" node -e '

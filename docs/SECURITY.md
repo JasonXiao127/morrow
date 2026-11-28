@@ -163,8 +163,9 @@ JSON `morrow.backup` v1, schema version 3. Only allowlisted columns leave the
 database:
 
 - Tables: `lists`, `list_members`, `tags`, `tasks`, `task_tags`, `subtasks`,
-  `task_completions`, `task_recurrence_exceptions`,
-  `agent_conversations` (`conversations` in JSON), `activity`.
+  `task_completions`, `task_recurrence_exceptions`, `activity`. Legacy
+  `agent_conversations` (`conversations` in JSON) is import-only: new exports
+  omit it, but restores still accept it from older backups.
 - Settings allowlist: `timezone`, `locale`, `week_start`, `weekStart`,
   `time_format`, `timeFormat`, `quiet_hours`, `quietHours`,
   `reminder_defaults`, `reminderDefaults`, `notification_defaults`,
@@ -335,10 +336,11 @@ then the env fallback. This covers `SETUP_TOKEN`, `VAPID_*`, `READYZ_TOKEN`,
 `BACKUP_HMAC_KEY`, `BACKUP_AGE_IDENTITY`, `NTFY_TOKEN`, and
 `REMINDERS_MCP_TOKEN`. A file inside `BACKUP_DIR` is refused.
 
-Web Push custom-relay send-time DNS checks (`guardResolvedUrl`) narrow, but do
-not fully close, the check-then-connect rebinding window: `web-push` opens its
-own socket. Keep `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT` off unless the relay is
-trusted, and prefer the built-in provider allowlist.
+Web Push custom-relay send-time DNS checks (`resolveGuardedUrl`) pin the
+validated address into the HTTPS agent's `lookup`, so a second DNS answer
+cannot move the socket to an internal address. Keep
+`PUSH_ALLOW_ANY_PUBLIC_ENDPOINT` off unless the relay is trusted, and prefer
+the built-in provider allowlist.
 
 ## Secret rotation runbook
 
@@ -390,9 +392,10 @@ deliberately omit secrets, so never add them back to “make restore easier.”
   `GET /api/settings`; per-user preferences remain readable. With
   `MCP_TENANCY=per_user` (ADR-06), members may instead mint their own MCP
   bearer and use `/api/mcp/status`, `/api/mcp/tokens/*`,
-  `/api/proposals*`, and `/api/assistant/plan-my-day`; each call is scoped to
-  the authenticated account, and every other owner-only route above still
-  returns `403 owner_only`. The default remains `owner`.
+  `/api/proposals*`, `/api/assistant/plan-my-day`, and
+  `/api/assistant/undo`; each call is scoped to the authenticated account
+  (`activity.user_id` for immediate batch undo), and every other owner-only
+  route above still returns `403 owner_only`. The default remains `owner`.
 - **Capture tokens (kind `capture`):** 192-bit random tokens, SHA-256 at rest,
   shown once, revocable per token. They can create one parsed task or email
   task; they cannot read the task database and cannot authenticate CalDAV.

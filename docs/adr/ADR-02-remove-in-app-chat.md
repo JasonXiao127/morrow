@@ -49,9 +49,10 @@ Remove the in-app chat in v1:
 - The proposal inbox is the only assistant-adjacent page in the PWA.
 - Chat transcripts are no longer written or replayed by Morrow. The existing
   `agent_conversations` / `agent_messages` schema remains for upgrade
-  compatibility; `agent_messages` is already backup-excluded. Whether the
-  legacy `conversations` backup key stays in the Phase 3 curated allowlist is
-  a separate allowlist decision, not part of the Phase 2 deletion.
+  compatibility; `agent_messages` is already backup-excluded. The legacy
+  `conversations` backup key is now **excluded from export** (the format's
+  allowlist keeps it only so older backups still restore); hosts continue to
+  accept and import it for backward compatibility (Phase 9 M6.3).
 - `ProposalCard` and `ProposalPage` stay because they are the approval surface,
   not chat.
 

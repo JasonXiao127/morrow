@@ -212,6 +212,60 @@ describe("snoozed reminders", () => {
     );
   });
 
+  it("clears the boundary when snoozing past the final occurrence", () => {
+    const db = setup();
+    const taskId = insertTask(db, {
+      title: "Snoozed final occurrence",
+      rrule: "FREQ=DAILY;COUNT=1",
+      dtstart_local: "2026-11-02T09:00:00",
+      timezone: "UTC",
+      next_occurrence_at: "2026-11-02T09:00:00.000Z",
+      next_occurrence_local: "2026-11-02T09:00:00",
+      remind_at: null,
+      snoozed_until: "2026-11-02T12:10:00.000Z",
+    });
+    insertFiredDelivery(db, taskId, "2026-11-02T09:00:00.000Z");
+
+    const first = enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T12:11:00.000Z"),
+    });
+    expect(first.deliveriesInserted).toBe(1);
+    expect(first.missedInserted).toBe(0);
+    expect(taskRow(db, taskId).next_occurrence_at).toBeNull();
+    expect(
+      (
+        db.sqlite
+          .prepare("SELECT series_ended_at FROM tasks WHERE id = ?")
+          .get(taskId) as { series_ended_at: string | null }
+      ).series_ended_at,
+    ).not.toBeNull();
+
+    // The ended series must stay quiet: no duplicate reminder, miss or digest.
+    const second = enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T13:11:00.000Z"),
+    });
+    expect(second.deliveriesInserted).toBe(0);
+    expect(second.missedInserted).toBe(0);
+    expect(second.digests).toBe(0);
+    expect(
+      db.sqlite
+        .prepare("SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ?")
+        .get(taskId),
+    ).toEqual({ n: 0 });
+    const actions = (
+      db.sqlite
+        .prepare("SELECT action FROM activity WHERE entity_id = ?")
+        .all(taskId) as Array<{ action: string }>
+    ).map((row) => row.action);
+    expect(actions).not.toContain("task.missed");
+    expect(actions).not.toContain("reminder.digest");
+    expect(
+      deliveries(db, taskId).filter((row) =>
+        row.occurrence_key.startsWith("snooze:"),
+      ),
+    ).toHaveLength(1);
+  });
+
   it("keeps a completion-mode occurrence open", () => {
     const db = setup();
     const taskId = insertTask(db, {

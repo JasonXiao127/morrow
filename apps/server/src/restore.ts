@@ -42,6 +42,10 @@ import {
   type BackupTableKey,
 } from "./backup.js";
 import { recordActivity } from "./activity.js";
+import {
+  sweepOrphanAttachmentFiles,
+  type AttachmentSweepDb,
+} from "./attachments.js";
 import { invalidateCalDavSync } from "./caldavSync.js";
 import { clearCalDavEtagCache } from "./caldav.js";
 import { bumpWorkspaceEpoch } from "./workspaceEpoch.js";
@@ -322,6 +326,8 @@ export interface RestoreIntoDbOptions {
 export interface RestoreIntoDbResult {
   counts: Record<string, number>;
   sessionsRevoked: number;
+  /** `restored-…` member usernames created with unusable passwords. */
+  stubbedUsers: string[];
 }
 
 /**
@@ -334,7 +340,7 @@ export function restoreIntoDb(
   document: BackupDocument,
   options: RestoreIntoDbOptions = {},
 ): RestoreIntoDbResult {
-  applyBackupDocument(db, document);
+  const applied = applyBackupDocument(db, document);
   const tx = db.transaction(() => {
     clearDeliveryLeases(db);
     const sessionsRevoked = revokeAllSessions(db);
@@ -351,6 +357,7 @@ export function restoreIntoDb(
         batchId: options.batchId ?? newId(),
         actor: options.actor ?? "system",
         actorId: options.actorId ?? null,
+        userId: options.actorId ?? null,
         action: "backup.restore",
         entityType: "backup",
         entityId: document.sha256.slice(0, 16),
@@ -378,10 +385,11 @@ export function restoreIntoDb(
       subtasks: (document.data.subtasks ?? []).length,
       taskCompletions: document.data.taskCompletions.length,
       settings: Object.keys(document.data.settings).length,
-      conversations: document.data.conversations.length,
+      conversations: (document.data.conversations ?? []).length,
       activity: document.data.activity.length,
     },
     sessionsRevoked,
+    stubbedUsers: applied.stubbedUsers,
   };
 }
 
@@ -414,6 +422,10 @@ export interface LiveRestoreResult {
   passwordResetRequired: boolean;
   pushResubscribeRequired: boolean;
   maintenance: { active: false; restarted: string[] };
+  /** `restored-…` member usernames that need a CLI password reset. */
+  stubbedUsers: string[];
+  /** Unreferenced attachment files (including stale uploads) removed. */
+  attachmentsRemoved: number;
 }
 
 function fsyncFile(filePath: string): void {
@@ -504,6 +516,8 @@ export async function restoreDatabaseFromBackup(
   let reopened = false;
   let pre: Awaited<ReturnType<typeof exportBackup>> | null = null;
   let sessionsRevoked = 0;
+  let stubbedUsers: string[] = [];
+  let attachmentsRemoved = 0;
   let thrown: unknown = null;
   const restarted: string[] = [];
 
@@ -578,6 +592,7 @@ export async function restoreDatabaseFromBackup(
       throw new RestoreError(500, "restore_failed", "Temp-DB restore produced no result.");
     }
     sessionsRevoked = applied.sessionsRevoked;
+    stubbedUsers = applied.stubbedUsers;
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       unlinkIfPresent(`${tempPath}${suffix}`);
     }
@@ -645,6 +660,18 @@ export async function restoreDatabaseFromBackup(
           "Restored database failed post-swap integrity checks. The maintenance gate remains active.",
         );
       } else {
+        // The swap replaced task rows, cascading attachment metadata while the
+        // bytes stayed on disk. Sweep unreferenced files (and stale `.upload-*`
+        // temp files) now that the restored DB passed integrity checks, before
+        // the maintenance gate opens to new uploads. A sweep failure never
+        // fails the restore.
+        try {
+          attachmentsRemoved = sweepOrphanAttachmentFiles(
+            getDb() as unknown as AttachmentSweepDb,
+          ).removed;
+        } catch {
+          // Cleanup is advisory; the restored database is already committed.
+        }
         try {
           ensureOwnerRole();
         } catch {
@@ -691,7 +718,7 @@ export async function restoreDatabaseFromBackup(
     subtasks: (document.data.subtasks ?? []).length,
     taskCompletions: document.data.taskCompletions.length,
     settings: Object.keys(document.data.settings).length,
-    conversations: document.data.conversations.length,
+    conversations: (document.data.conversations ?? []).length,
     activity: document.data.activity.length,
   };
   return {
@@ -705,6 +732,8 @@ export async function restoreDatabaseFromBackup(
     passwordResetRequired: true,
     pushResubscribeRequired: true,
     maintenance: { active: false, restarted },
+    stubbedUsers,
+    attachmentsRemoved,
   };
 }
 

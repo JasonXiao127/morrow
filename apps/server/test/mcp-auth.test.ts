@@ -14,8 +14,8 @@ function seed(): MorrowDatabase {
   const database = openDatabase({ path: ":memory:" });
   database.sqlite
     .prepare(
-      `INSERT INTO users (id, username, password_hash, timezone, rev, created_at, updated_at)
-       VALUES (?, 'owner', 'not-used', 'UTC', 1, ?, ?)`,
+      `INSERT INTO users (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+       VALUES (?, 'owner', 'not-used', 'owner', 'UTC', 1, ?, ?)`,
     )
     .run(USER_ID, NOW, NOW);
   return database;
@@ -213,7 +213,7 @@ describe("internal MCP auth", () => {
       const envelope = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "ai.opencode/sessionID": "ses_contract_test",
+        "sessionID": "ses_contract_test",
       };
       const response = await app.inject({
         method: "POST",

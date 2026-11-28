@@ -9,6 +9,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import {
   endOfWallDateExclusive,
+  isValidTimeZone,
   newId,
   nowIso,
   startOfWallDate,
@@ -91,7 +92,11 @@ const wallDateTime = z
     /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2})?$/,
     "expected wall date or datetime",
   );
-const timezone = z.string().min(1).max(128);
+const timezoneInput = z.string().min(1).max(128);
+const timezone = timezoneInput.refine(
+  isValidTimeZone,
+  "expected an IANA timezone",
+);
 
 const taskInputSchema = z.object({
   title: z.string().trim().min(1).max(1000),
@@ -221,6 +226,23 @@ const updateSchema = z.object({
   patch: taskPatchSchema,
   baseRev: z.number().int().positive(),
 });
+
+// The MCP SDK validates the registered schema before calling the handler and
+// turns a failure into a plain-text error result. Register the same shape
+// without the IANA refinement so the handler's refined parse owns that error
+// and returns the standard `invalid_arguments` envelope. Handler validation
+// still uses createSchema/updateSchema above.
+const createRegistrationSchema = taskInputSchema
+  .extend({
+    timezone: timezoneInput.nullable().optional(),
+    clientRequestId: clientRequestId.optional(),
+  })
+  .strict();
+const updateRegistrationSchema = updateSchema.extend({
+  patch: taskPatchSchema.extend({
+    timezone: timezoneInput.nullable().optional(),
+  }),
+});
 const completeSchema = z.object({
   taskId: z.string().min(1).max(64),
   occurrenceKey: z.string().min(1).max(64).optional(),
@@ -260,19 +282,14 @@ function extractSessionId(ctx: unknown): string | null {
     mcpReq?.["_meta"] && typeof mcpReq["_meta"] === "object"
       ? (mcpReq["_meta"] as Record<string, unknown>)
       : null;
-  const fromMeta =
-    meta?.["ai.opencode/sessionID"] ??
-    meta?.["sessionID"] ??
-    meta?.["session_id"];
+  const fromMeta = meta?.["sessionID"] ?? meta?.["session_id"];
   if (typeof fromMeta === "string" && fromMeta.trim()) return fromMeta;
   const http =
     root["http"] && typeof root["http"] === "object"
       ? (root["http"] as Record<string, unknown>)
       : null;
   const req = http?.["req"] as Request | undefined;
-  const header =
-    req?.headers?.get?.("x-opencode-session-id") ??
-    req?.headers?.get?.("x-morrow-session");
+  const header = req?.headers?.get?.("x-morrow-session");
   return header && header.trim() ? header : null;
 }
 
@@ -384,6 +401,30 @@ function storeOperation(
        VALUES (?, ?, ?, NULL, ?, ?, ?)`,
     )
     .run(opId, kind, entityId, payloadHash, JSON.stringify(data), nowIso());
+}
+
+/**
+ * Load and validate the row an immediate mutation targets before reserving a
+ * quota write. Unknown/deleted tasks and stale revisions must not consume a
+ * token from the write burst; they also must not expose the title.
+ */
+function requireWritableTask(
+  ctx: McpToolContext,
+  taskId: string,
+  baseRev: number,
+): Record<string, unknown> {
+  const row = ctx.store.getTaskRow(taskId);
+  if (!row || row["deleted_at"] != null) {
+    throw new AgentError("not_found", "Task not found.", 404);
+  }
+  if (Number(row.rev) !== baseRev) {
+    throw new AgentError(
+      "stale_revision",
+      `Task ${taskId} changed (rev ${row.rev}, expected ${baseRev}). Re-read it and try again.`,
+      412,
+    );
+  }
+  return row;
 }
 
 export function normalizeProposalOperations(
@@ -555,12 +596,9 @@ async function callToolInner(
       assertImmediateAllowed("update_task", {
         patch: input.patch as TaskUpdateInput,
       });
+      const beforeRow = requireWritableTask(ctx, input.taskId, input.baseRev);
       ctx.quotas.checkWrite(sessionKey);
       const batchId = newId();
-      const beforeRow = ctx.store.getTaskRow(input.taskId);
-      if (!beforeRow) {
-        return { ok: false, error: { code: "not_found", message: "Task not found.", status: 404 } };
-      }
       const task = ctx.store.transaction(() => {
         ctx.store.updateTask(input.taskId, input.patch, input.baseRev);
         const afterRow = ctx.store.getTaskRow(input.taskId);
@@ -594,12 +632,9 @@ async function callToolInner(
     if (name === "reminders_complete") {
       const input = completeSchema.parse(args);
       assertImmediateAllowed("complete_task");
+      const beforeRow = requireWritableTask(ctx, input.taskId, input.baseRev);
       ctx.quotas.checkWrite(sessionKey);
       const batchId = newId();
-      const beforeRow = ctx.store.getTaskRow(input.taskId);
-      if (!beforeRow) {
-        return { ok: false, error: { code: "not_found", message: "Task not found.", status: 404 } };
-      }
       const result = ctx.store.transaction(() => {
         const completed = ctx.store.completeTask(
           input.taskId,
@@ -636,12 +671,9 @@ async function callToolInner(
     if (name === "reminders_snooze") {
       const input = snoozeSchema.parse(args);
       assertImmediateAllowed("snooze_task");
+      const beforeRow = requireWritableTask(ctx, input.taskId, input.baseRev);
       ctx.quotas.checkWrite(sessionKey);
       const batchId = newId();
-      const beforeRow = ctx.store.getTaskRow(input.taskId);
-      if (!beforeRow) {
-        return { ok: false, error: { code: "not_found", message: "Task not found.", status: 404 } };
-      }
       const result = ctx.store.transaction(() => {
         const snoozed = ctx.store.snoozeTask(
           input.taskId,
@@ -678,12 +710,9 @@ async function callToolInner(
     if (name === "reminders_skip") {
       const input = skipSchema.parse(args);
       assertImmediateAllowed("skip_task");
+      const beforeRow = requireWritableTask(ctx, input.taskId, input.baseRev);
       ctx.quotas.checkWrite(sessionKey);
       const batchId = newId();
-      const beforeRow = ctx.store.getTaskRow(input.taskId);
-      if (!beforeRow) {
-        return { ok: false, error: { code: "not_found", message: "Task not found.", status: 404 } };
-      }
       const result = ctx.store.transaction(() => {
         const skipped = ctx.store.skipTask(
           input.taskId,
@@ -907,13 +936,13 @@ const toolConfigs: Record<
   reminders_create: {
     description:
       "Create one task immediately, with undo. Required: title. Optional clientRequestId (max 128 chars) makes retries idempotent. For multiple creates, or any delete/recurrence/list-move, use reminders_propose.",
-    schema: createSchema,
+    schema: createRegistrationSchema,
     readOnly: false,
   },
   reminders_update: {
     description:
       "Update one task's ordinary fields immediately, with undo. Required: taskId, baseRev (the task's current rev), and patch. Recurrence changes, list moves, and cancelling are rejected; use reminders_propose.",
-    schema: updateSchema,
+    schema: updateRegistrationSchema,
     readOnly: false,
   },
   reminders_complete: {

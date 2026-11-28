@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { openDatabase, type MorrowDatabase } from "@morrow/db";
-import { newId } from "@morrow/shared";
+import { newId, TASK_SORT_TS_MAX } from "@morrow/shared";
 import { TaskStore } from "../src/index.js";
 
 const USER_ID = "01900000-0000-7000-8000-000000000001";
@@ -169,6 +169,198 @@ describe("agent store schedule handling", () => {
 
     expect(skipped.after.status).toBe("cancelled");
     expect(skipped.after.remindAt).toBeNull();
+  });
+});
+
+describe("agent store completion parity", () => {
+  it("records an all-day recurring completion with a wall-date key", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = store.createTask({
+      title: "All-day standup",
+      listId: LIST_ID,
+      allDay: true,
+      dueDate: "2026-11-01",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-01",
+      timezone: "UTC",
+    });
+    expect(created.nextOccurrenceLocal).toBe("2026-11-01");
+    expect(created.nextOccurrenceAt).toBe("2026-11-01T09:00:00.000Z");
+
+    const done = store.completeTask(created.id, undefined, created.rev);
+
+    expect(done.completion?.["occurrence_key"]).toBe("2026-11-01");
+    const completion = database.sqlite
+      .prepare(
+        "SELECT occurrence_key FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
+      )
+      .get(created.id) as { occurrence_key: string };
+    expect(completion.occurrence_key).toBe("2026-11-01");
+  });
+
+  it("clears a snooze when a recurring task advances", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+
+    const snoozed = store.snoozeTask(created.id, until, created.rev);
+    expect(snoozed.after.snoozedUntil).toBe(until);
+
+    const done = store.completeTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      snoozed.after.rev,
+    );
+
+    expect(done.after.snoozedUntil).toBeNull();
+    expect(done.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    const row = database.sqlite
+      .prepare("SELECT snoozed_until FROM tasks WHERE id = ?")
+      .get(created.id) as { snoozed_until: string | null };
+    expect(row.snoozed_until).toBeNull();
+  });
+
+  it("does not set completed_at on a continuing skip", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+
+    const skipped = store.skipTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+
+    expect(skipped.after.completedAt).toBeNull();
+    expect(skipped.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+  });
+
+  it("leaves an existing completed_at untouched on a continuing skip", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const created = createSeries(store);
+    const prior = "2026-10-01T00:00:00.000Z";
+    database.sqlite
+      .prepare("UPDATE tasks SET completed_at = ? WHERE id = ?")
+      .run(prior, created.id);
+
+    const skipped = store.skipTask(
+      created.id,
+      created.nextOccurrenceAt as string,
+      created.rev,
+    );
+
+    expect(skipped.after.completedAt).toBe(prior);
+  });
+
+  it("sets completed_at when a completion or a skip ends the series", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const completed = createSeries(store, { recurrenceCount: 1 });
+    const done = store.completeTask(
+      completed.id,
+      completed.nextOccurrenceAt as string,
+      completed.rev,
+    );
+    expect(done.after.completedAt).not.toBeNull();
+    expect(done.after.seriesEndedAt).not.toBeNull();
+
+    const skippedSeries = createSeries(store, { recurrenceCount: 1 });
+    const skipped = store.skipTask(
+      skippedSeries.id,
+      skippedSeries.nextOccurrenceAt as string,
+      skippedSeries.rev,
+    );
+    expect(skipped.after.completedAt).not.toBeNull();
+    expect(skipped.after.seriesEndedAt).not.toBeNull();
+  });
+});
+
+describe("agent store inbox view and search escaping", () => {
+  it("matches the REST inbox predicate and excludes dated/done tasks", () => {
+    const database = seed();
+    const db = database.sqlite;
+    const workListId = newId();
+    db.prepare(
+      `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+       VALUES (?, ?, 'Work', 'V00000000000001', 0, 1, ?, ?)`,
+    ).run(workListId, USER_ID, NOW, NOW);
+    const store = new TaskStore(db);
+
+    const inboxTask = store.createTask({ title: "Inbox task", listId: LIST_ID });
+    const listTask = store.createTask({ title: "List task", listId: workListId });
+    const dated = store.createTask({
+      title: "Dated task",
+      listId: LIST_ID,
+      dueDate: "2026-11-10",
+    });
+    const completed = store.createTask({
+      title: "Completed task",
+      listId: LIST_ID,
+    });
+    store.completeTask(completed.id, undefined, completed.rev);
+
+    const ids = store
+      .listTasks({ view: "inbox", status: "all" })
+      .map((task) => task.id)
+      .sort();
+    const expected = (
+      db
+        .prepare(
+          `SELECT id FROM tasks
+            WHERE status = 'open' AND sort_day_key IS NULL AND sort_ts = ?
+              AND deleted_at IS NULL
+            ORDER BY id`,
+        )
+        .all(TASK_SORT_TS_MAX) as Array<{ id: string }>
+    )
+      .map((row) => row.id)
+      .sort();
+
+    expect(ids).toEqual(expected);
+    expect(ids).toContain(inboxTask.id);
+    expect(ids).toContain(listTask.id);
+    expect(ids).not.toContain(dated.id);
+    expect(ids).not.toContain(completed.id);
+  });
+
+  it("treats % and _ as literal search characters", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const literal = store.createTask({
+      title: "100%_test literal",
+      listId: LIST_ID,
+    });
+    store.createTask({ title: "100Xtest wildcard", listId: LIST_ID });
+    store.createTask({ title: "100%Xtest mixed", listId: LIST_ID });
+
+    expect(store.searchTasks("100%_test").map((task) => task.id)).toEqual([
+      literal.id,
+    ]);
+  });
+
+  it("does not treat an underscore as a single-character wildcard", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const literal = store.createTask({ title: "foo_bar", listId: LIST_ID });
+    store.createTask({ title: "fooXbar", listId: LIST_ID });
+
+    expect(store.searchTasks("foo_bar").map((task) => task.id)).toEqual([
+      literal.id,
+    ]);
+  });
+
+  it("escapes a backslash literally instead of as an ESCAPE prefix", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const literal = store.createTask({ title: "a\\b", listId: LIST_ID });
+    store.createTask({ title: "ab", listId: LIST_ID });
+
+    expect(store.searchTasks("a\\b").map((task) => task.id)).toEqual([
+      literal.id,
+    ]);
   });
 });
 
