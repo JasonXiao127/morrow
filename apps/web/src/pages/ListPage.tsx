@@ -444,7 +444,7 @@ export function ListPage() {
                 {!list.shared && member.role !== "owner" ? (
                   <button
                     type="button"
-                    className="btn btn-ghost min-h-9 px-2 text-12 text-danger"
+                    className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
                     onClick={() => void removeMember(member.id)}
                     disabled={shareBusy}
                   >

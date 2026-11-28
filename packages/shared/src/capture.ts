@@ -49,6 +49,27 @@ const WEEKDAY_ALIASES: Array<{ names: string[]; idx: number; byday: string }> = 
 
 const WEEKDAY_PATTERN = "sun(?:day)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r?s?(?:day)?)?|fri(?:day)?|sat(?:urday)?";
 
+const WEEKDAYS_RRULE = "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR";
+
+/**
+ * Day-of-week for a local wall date (0=Sunday..6=Saturday). The calendar date
+ * itself is timezone-independent once it has been resolved in the user's zone.
+ */
+function wallWeekday(dateWall: string): number {
+  return new Date(`${dateWall}T00:00:00.000Z`).getUTCDay();
+}
+
+/** Snap a wall date forward to the next Monday-Friday date. */
+function nextWeekdayWallDate(dateWall: string): string {
+  let candidate = dateWall;
+  for (let i = 0; i < 7; i += 1) {
+    const weekday = wallWeekday(candidate);
+    if (weekday !== 0 && weekday !== 6) return candidate;
+    candidate = addWallDays(candidate, 1);
+  }
+  return candidate;
+}
+
 function weekdayIndex(name: string): { idx: number; byday: string } | null {
   const lower = name.toLowerCase();
   for (const day of WEEKDAY_ALIASES) {
@@ -185,7 +206,7 @@ export function parseCapture(
 
   // Recurrence.
   if (/\bevery\s+weekdays?\b/.test(lower0)) {
-    rrule = "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR";
+    rrule = WEEKDAYS_RRULE;
     sawRecurrence = true;
     rest = rest.replace(/\bevery\s+weekdays?\b/i, " ");
   } else if (/\bevery\s*day\b|\beveryday\b/.test(lower0)) {
@@ -387,20 +408,24 @@ export function parseCapture(
       allDay = true;
       reminderTimeLocal = "09:00:00";
     } else if (time) {
-      // Time without a date: today if still ahead, else tomorrow.
+      // Time without a date: today if still ahead, else tomorrow. A
+      // weekdays-only series must start on a weekday, so a Saturday/Sunday
+      // result snaps forward to Monday at the same wall time.
       const todayWall = todayKeyInTz(timezone, now);
       const wallToday = `${todayWall}T${pad2(time.hour)}:${pad2(time.minute)}:00`;
       try {
-        const resolved = resolveWallTime(wallToday, timezone);
-        if (Date.parse(resolved.instantIso) > now.getTime()) {
-          dueAt = resolved.instantIso;
-        } else {
-          const tomorrow = addWallDays(todayWall, 1);
-          dueAt = resolveWallTime(
-            `${tomorrow}T${pad2(time.hour)}:${pad2(time.minute)}:00`,
-            timezone,
-          ).instantIso;
+        const resolvedToday = resolveWallTime(wallToday, timezone);
+        let startWall =
+          Date.parse(resolvedToday.instantIso) > now.getTime()
+            ? todayWall
+            : addWallDays(todayWall, 1);
+        if (rrule === WEEKDAYS_RRULE) {
+          startWall = nextWeekdayWallDate(startWall);
         }
+        dueAt = resolveWallTime(
+          `${startWall}T${pad2(time.hour)}:${pad2(time.minute)}:00`,
+          timezone,
+        ).instantIso;
         remindAt = dueAt;
       } catch {
         // Unresolvable wall time: leave undated rather than guessing.

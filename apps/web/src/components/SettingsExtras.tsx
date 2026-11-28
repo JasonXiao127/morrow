@@ -188,7 +188,7 @@ export function SessionsPanel() {
             ) : (
               <button
                 type="button"
-                className="btn btn-ghost min-h-9 px-2 text-12 text-danger"
+                className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
                 onClick={() => void revokeOther(session.id)}
                 disabled={revoke.isPending}
               >
@@ -697,7 +697,7 @@ export function TagsSettingsPanel() {
             <TagIcon className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
             {editingId === tag.id ? (
               <input
-                className="input min-h-9 flex-1"
+                className="input min-h-11 flex-1"
                 value={editingName}
                 onChange={(event) => setEditingName(event.target.value)}
                 onKeyDown={(event) => {
@@ -727,7 +727,7 @@ export function TagsSettingsPanel() {
             {editingId === tag.id ? (
               <button
                 type="button"
-                className="icon-btn h-9 w-9 text-success"
+                className="icon-btn h-11 w-11 text-success"
                 aria-label={`Save ${tag.name}`}
                 onClick={() =>
                   editingName.trim() &&
@@ -747,7 +747,7 @@ export function TagsSettingsPanel() {
             ) : (
               <button
                 type="button"
-                className="btn btn-ghost min-h-9 px-2 text-12"
+                className="btn btn-ghost min-h-11 px-2 text-12"
                 onClick={() => {
                   setEditingId(tag.id);
                   setEditingName(tag.name);
@@ -758,7 +758,7 @@ export function TagsSettingsPanel() {
             )}
             <button
               type="button"
-              className="icon-btn h-9 w-9 text-faint hover:text-danger"
+              className="icon-btn h-11 w-11 text-faint hover:text-danger"
               aria-label={`Delete ${tag.name}`}
               onClick={() => remove.mutate(tag)}
             >
@@ -919,7 +919,7 @@ export function CaptureTokensPanel() {
             </div>
             <button
               type="button"
-              className="btn btn-ghost min-h-9 px-2 text-12 text-danger"
+              className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
               onClick={() => revoke.mutate(token.id)}
               disabled={revoke.isPending}
             >

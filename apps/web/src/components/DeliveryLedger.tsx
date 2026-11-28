@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { BellOff, ChevronRight } from "lucide-react";
 import { ledgerApi, type Task } from "@/api";
 import {
+  deliveryNextLabel,
   formatRelativeTime,
   formatTimestamp,
   isTaskSnoozed,
@@ -66,13 +67,11 @@ export function DeliveryLedger({ task }: { task: Task }) {
   }
 
   const ledger = query.data;
-  const nextLabel = task.remindAt
-    ? formatTimestamp(task.remindAt, timezone)
-    : task.nextOccurrenceAt
-      ? formatTimestamp(task.nextOccurrenceAt, timezone)
-      : (task.nextOccurrenceLocal ?? ledger.nextOccurrenceLocal ?? null)
-        ? `Next ${task.nextOccurrenceLocal ?? ledger.nextOccurrenceLocal}`
-        : null;
+  const nextLabel = deliveryNextLabel(
+    task,
+    timezone,
+    ledger.nextOccurrenceLocal,
+  );
 
   const deviceLabel =
     ledger.devices === 1 ? "1 device" : `${ledger.devices} devices`;

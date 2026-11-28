@@ -137,6 +137,40 @@ export function customReminderOffset(
     : "";
 }
 
+/**
+ * Whether the reminder fields in the task editor differ from the task's
+ * current values. The `<select>` value alone is not enough: two custom
+ * offsets share the "custom" option, so the minute count must be compared
+ * explicitly or an edit silently keeps the old reminder time.
+ */
+export function reminderFormChanged(
+  current: {
+    selection: string;
+    customOffset: string;
+    allDay: boolean;
+    reminderTime: string;
+  },
+  base: {
+    selection: string;
+    customOffset: string;
+    allDay: boolean;
+    reminderTime: string;
+  },
+): boolean {
+  if (current.selection !== base.selection) return true;
+  if (
+    current.selection === "custom" &&
+    current.customOffset.trim() !== base.customOffset.trim()
+  ) {
+    return true;
+  }
+  const currentTime = current.allDay
+    ? current.reminderTime.trim().slice(0, 5)
+    : null;
+  const baseTime = base.allDay ? base.reminderTime.trim().slice(0, 5) : null;
+  return currentTime !== baseTime;
+}
+
 export function rruleForValue(value: string, custom?: string | null): string | null {
   if (value === "custom") return custom?.trim() || null;
   return RECURRENCE_OPTIONS.find((option) => option.id === value)?.rrule ?? null;

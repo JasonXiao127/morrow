@@ -35,6 +35,7 @@ import {
   useTaskDetail,
 } from "@/lib/queries";
 import { focusTaskField } from "@/lib/shortcuts";
+import { canUseMcpProposals } from "@/lib/mcp";
 import { useTheme } from "@/lib/theme";
 import { useUndoState } from "@/lib/undo";
 import { inMinutes } from "@/lib/schedule";
@@ -88,8 +89,8 @@ export function CommandPalette({
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
-  const { lists, tasks, user } = useAppData();
-  const isOwner = user?.role === "owner";
+  const { lists, tasks, user, bootstrap } = useAppData();
+  const canUseProposals = canUseMcpProposals(bootstrap, user);
   const { toggle } = useTheme();
   const { complete, snooze, skip } = useTaskActions();
   const undo = useUndoState();
@@ -223,7 +224,7 @@ export function CommandPalette({
             >
               All lists
             </PaletteItem>
-            {isOwner ? (
+            {canUseProposals ? (
               <PaletteItem
                 icon={<ClipboardCheck className="h-4 w-4" />}
                 value="go proposals proposal inbox approvals"
@@ -251,13 +252,13 @@ export function CommandPalette({
           <Command.Group heading="Actions">
             <PaletteItem
               icon={<Plus className="h-4 w-4" />}
-              value="new task capture add"
+              value="add a task new task capture"
               onSelect={() => go(() => window.setTimeout(() => openCapture(), 50))}
             >
               Add a task
               <kbd className="kbd ml-auto">N</kbd>
             </PaletteItem>
-            {isOwner ? (
+            {canUseProposals ? (
               <PaletteItem
                 icon={<Sparkles className="h-4 w-4" />}
                 value="plan my day propose schedule"

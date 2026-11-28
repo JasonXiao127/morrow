@@ -138,6 +138,30 @@ export function snoozeUntilLabel(task: Task, timeZone?: string): string | null {
   return formatShortDateTime(until, timeZone);
 }
 
+/**
+ * The next delivery shown in the ledger. An active snooze supersedes the
+ * original reminder time; advertising the suppressed reminder would tell the
+ * user to expect an alert that will not arrive then.
+ */
+export function deliveryNextLabel(
+  task: Task,
+  timeZone?: string,
+  fallbackNextLocal?: string | null,
+  now = Date.now(),
+): string | null {
+  if (isTaskSnoozed(task, now)) {
+    const snoozed = snoozeUntilLabel(task, timeZone);
+    if (snoozed) return `Snoozed until ${snoozed}`;
+  }
+  if (task.remindAt) return formatTimestamp(task.remindAt, timeZone);
+  if (task.nextOccurrenceAt) {
+    return formatTimestamp(task.nextOccurrenceAt, timeZone);
+  }
+  const nextLocal =
+    task.nextOccurrenceLocal ?? fallbackNextLocal ?? null;
+  return nextLocal ? `Next ${nextLocal}` : null;
+}
+
 
 export function taskDayKey(task: Task, timeZone?: string): string | null {
   // All-day recurrence advances `nextOccurrenceLocal` as a wall date. Prefer

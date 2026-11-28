@@ -44,6 +44,7 @@ import {
   inMinutes,
   RECURRENCE_OPTIONS,
   recurrenceValue,
+  reminderFormChanged,
   reminderSelectValue,
   rruleForValue,
   savedEndFields,
@@ -328,11 +329,20 @@ export function TaskDetail({
       dateValue !== (base.allDay ? base.dateLocal : base.dateTimeLocal) ||
       recurrenceValueState !== base.recurrence ||
       nextCustomRrule !== base.customRrule;
-    const reminderChanged =
-      remindOffset !== baseReminderValue ||
-      (allDay ? reminderTime.trim().slice(0, 5) : null) !==
-        (base.allDay ? baseReminderTime : null) ||
-      (allDay !== base.allDay && allDay);
+    const reminderChanged = reminderFormChanged(
+      {
+        selection: remindOffset,
+        customOffset,
+        allDay,
+        reminderTime,
+      },
+      {
+        selection: baseReminderValue,
+        customOffset: customReminderOffset(baseTask),
+        allDay: base.allDay,
+        reminderTime: baseReminderTime,
+      },
+    );
     const patch: UpdateTaskInput = {
       title: trimmed,
       notes: notes.trim() ? notes : null,
@@ -859,7 +869,7 @@ export function TaskDetail({
                     </span>
                     <button
                       type="button"
-                      className="btn btn-ghost min-h-9 px-2 text-12"
+                      className="btn btn-ghost min-h-11 px-2 text-12"
                       onClick={clearSnooze}
                       disabled={updateTask.isPending}
                     >

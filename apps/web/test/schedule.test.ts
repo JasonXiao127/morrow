@@ -11,6 +11,7 @@ import {
   recurrenceLabelForValue,
   recurrenceNeedsStart,
   recurrenceValue,
+  reminderFormChanged,
   rruleEndFields,
   rruleForValue,
   savedEndFields,
@@ -492,5 +493,42 @@ describe("DST edges", () => {
     expect(fields.dueDate).toBe("2026-03-08");
     expect(fields.dtstartLocal).toBe("2026-03-08");
     expect(fields.dueAt).toBeNull();
+  });
+});
+
+describe("reminder form change detection", () => {
+  const base = {
+    selection: "custom",
+    customOffset: "-30",
+    allDay: false,
+    reminderTime: "09:00",
+  };
+
+  it("detects an edited custom offset even when the select stays custom", () => {
+    expect(
+      reminderFormChanged({ ...base, customOffset: "-5" }, base),
+    ).toBe(true);
+  });
+
+  it("does not report an unchanged custom reminder", () => {
+    expect(reminderFormChanged({ ...base }, base)).toBe(false);
+  });
+
+  it("detects preset, all-day, and all-day-time changes", () => {
+    expect(
+      reminderFormChanged({ ...base, selection: "0" }, base),
+    ).toBe(true);
+    expect(
+      reminderFormChanged(
+        { selection: "custom", customOffset: "", allDay: true, reminderTime: "09:00" },
+        { selection: "custom", customOffset: "", allDay: false, reminderTime: "09:00" },
+      ),
+    ).toBe(true);
+    expect(
+      reminderFormChanged(
+        { selection: "custom", customOffset: "", allDay: true, reminderTime: "14:30" },
+        { selection: "custom", customOffset: "", allDay: true, reminderTime: "09:00" },
+      ),
+    ).toBe(true);
   });
 });

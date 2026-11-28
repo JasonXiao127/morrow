@@ -137,7 +137,7 @@ export function CalendarPage() {
             </button>
             <button
               type="button"
-              className="btn btn-secondary min-h-9 px-3 text-12"
+              className="btn btn-secondary min-h-11 px-3 text-12"
               onClick={() => setAnchor(new Date(today.getFullYear(), today.getMonth(), 1))}
             >
               Today
@@ -198,7 +198,7 @@ export function CalendarPage() {
               <div
                 key={key}
                 className={cn(
-                  "min-h-[92px] border-b border-r border-hairline p-1.5 align-top transition-colors last:border-r-0 md:min-h-[120px]",
+                  "min-h-[92px] border-b border-r border-hairline p-0 align-top transition-colors last:border-r-0 md:min-h-[120px] md:p-1.5",
                   !inMonth && "bg-canvas/60 text-faint",
                 )}
               >
@@ -206,7 +206,7 @@ export function CalendarPage() {
                   <button
                     type="button"
                     onClick={() => openCapture(null, { date: key })}
-                    className="flex h-11 w-11 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     aria-label={`${key}, ${dayTasks.length} task${dayTasks.length === 1 ? "" : "s"}`}
                   >
                     <span

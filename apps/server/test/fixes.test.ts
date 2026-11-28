@@ -484,6 +484,29 @@ describe("capture parser", () => {
     expect(list.listName).toBe("My List");
     expect(list.title).toBe("milk");
   });
+
+  it("anchors every weekday on Monday when the naive start is a weekend", () => {
+    // Friday 1pm in New York: 9am has passed, so the naive next start is
+    // Saturday. A weekdays-only series must not fire on the weekend.
+    const fridayAfternoon = new Date("2026-11-27T18:00:00.000Z");
+    const parsed = parseCapture(
+      "Weekday standup every weekday at 9am",
+      "America/New_York",
+      fridayAfternoon,
+    );
+    expect(parsed.rrule).toBe("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
+    expect(parsed.dueAt).toBe("2026-11-30T14:00:00.000Z");
+  });
+
+  it("keeps every weekday on Friday when 9am is still ahead", () => {
+    const fridayMorning = new Date("2026-11-27T13:00:00.000Z");
+    const parsed = parseCapture(
+      "Weekday standup every weekday at 9am",
+      "America/New_York",
+      fridayMorning,
+    );
+    expect(parsed.dueAt).toBe("2026-11-27T14:00:00.000Z");
+  });
 });
 
 describe("settings wall-time guards", () => {

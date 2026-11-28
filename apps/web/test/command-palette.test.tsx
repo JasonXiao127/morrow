@@ -22,6 +22,8 @@ Object.defineProperty(Element.prototype, "scrollIntoView", {
 const state = vi.hoisted(() => ({
   undo: vi.fn(),
   navigate: vi.fn(),
+  role: "owner",
+  mcpTenancy: "owner",
   task: {
     id: "task-palette",
     title: "QAWV-palette-probe",
@@ -45,7 +47,11 @@ vi.mock("@/lib/queries", () => ({
   useAppData: () => ({
     lists: [],
     tasks: [state.task],
-    user: { role: "owner", timezone: "UTC" },
+    user: { role: state.role, timezone: "UTC" },
+    bootstrap: {
+      user: { role: state.role },
+      mcpTenancy: state.mcpTenancy,
+    },
   }),
   useSearchTasks: () => ({
     data: { tasks: [state.task] },
@@ -90,6 +96,44 @@ afterEach(() => {
   cleanup();
   state.undo.mockClear();
   state.navigate.mockClear();
+  state.role = "owner";
+  state.mcpTenancy = "owner";
+});
+
+describe("command palette proposal tenancy", () => {
+  it("shows proposal commands to a member in per-user tenancy", () => {
+    state.role = "member";
+    state.mcpTenancy = "per_user";
+    render(<CommandPalette open onOpenChange={vi.fn()} />);
+
+    expect(screen.getByText("Proposal inbox")).toBeTruthy();
+    expect(screen.getByText("Plan my day")).toBeTruthy();
+  });
+
+  it("hides proposal commands from a member in owner tenancy", () => {
+    state.role = "member";
+    state.mcpTenancy = "owner";
+    render(<CommandPalette open onOpenChange={vi.fn()} />);
+
+    expect(screen.queryByText("Proposal inbox")).toBeNull();
+    expect(screen.queryByText("Plan my day")).toBeNull();
+  });
+});
+
+describe("command palette search", () => {
+  it("finds the quick-create command by its visible label", async () => {
+    render(<CommandPalette open onOpenChange={vi.fn()} />);
+    const input = screen.getByLabelText("Search tasks or commands");
+
+    fireEvent.change(input, { target: { value: "add a task" } });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("option", { name: /Add a task/i }),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByText(/No matches/)).toBeNull();
+  });
 });
 
 describe("command palette undo ranking", () => {

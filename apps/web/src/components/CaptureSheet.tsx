@@ -42,6 +42,8 @@ import { useOnline } from "@/lib/hooks";
 
 import { DialogFrame } from "./DialogFrame";
 
+const REPEAT_DATE_ERROR = "Choose a date or time before setting a repeat.";
+
 /**
  * The deterministic parser can leave a dangling connector after removing a
  * date phrase ("Milk at", "Dinner on"). Tidy only trailing connector words so
@@ -160,6 +162,14 @@ export function CaptureSheet({
     setManualList(Boolean(initialListId));
     setError(null);
   }, [initialDate, initialListId, initialTitle, open]);
+
+  // A repeat-without-date error becomes stale as soon as the user supplies the
+  // missing date. Clear it from live state so the form stops asking for input
+  // that is already visible.
+  useEffect(() => {
+    if (!dateValue) return;
+    setError((current) => (current === REPEAT_DATE_ERROR ? null : current));
+  }, [dateValue]);
 
   const lastTimezoneRef = useRef(accountTimezone);
   useEffect(() => {
@@ -343,7 +353,7 @@ export function CaptureSheet({
         dueDate: schedule.dueDate,
       })
     ) {
-      setError("Choose a date or time before setting a repeat.");
+      setError(REPEAT_DATE_ERROR);
       dateRef.current?.focus();
       return;
     }

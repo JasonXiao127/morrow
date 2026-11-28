@@ -3,6 +3,7 @@ import {
   addDays,
   dateKey,
   dateKeyInZone,
+  deliveryNextLabel,
   formatGroupDate,
   formatLongDate,
   formatMonthYear,
@@ -485,5 +486,29 @@ describe("task presentation data", () => {
     ).toBe("Home");
     expect(taskList(makeTask({ listId: "missing" }), lists)).toBeNull();
     expect(taskList(makeTask({ listId: null }), lists)).toBeNull();
+  });
+
+  it("shows the active snooze as the next delivery, not the suppressed reminder", () => {
+    const now = new Date("2026-11-27T20:26:00.000Z").getTime();
+    const task = makeTask({
+      remindAt: "2026-12-02T16:30:00.000Z",
+      snoozedUntil: "2026-11-28T01:36:00.000Z",
+    });
+
+    const label = deliveryNextLabel(task, "America/New_York", null, now);
+    expect(label).toContain("Snoozed until");
+    expect(label).not.toContain("Dec 2");
+  });
+
+  it("falls back to the reminder once the snooze has elapsed", () => {
+    const now = new Date("2026-11-28T02:00:00.000Z").getTime();
+    const task = makeTask({
+      remindAt: "2026-12-02T16:30:00.000Z",
+      snoozedUntil: "2026-11-28T01:36:00.000Z",
+    });
+
+    expect(deliveryNextLabel(task, "America/New_York", null, now)).toContain(
+      "Dec 2",
+    );
   });
 });

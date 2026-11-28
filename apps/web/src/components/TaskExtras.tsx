@@ -4,6 +4,7 @@ import {
   Download,
   FileText,
   Paperclip,
+  Pencil,
   Plus,
   Tags,
   Trash2,
@@ -38,7 +39,7 @@ function Chip({
       aria-pressed={selected}
       onClick={onClick}
       className={cn(
-        "inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 text-12 transition-colors",
+        "inline-flex min-h-11 items-center gap-1.5 rounded-full border px-2.5 text-12 transition-colors",
         selected
           ? "border-accent bg-accent-soft text-accent"
           : "border-hairline bg-canvas text-muted hover:border-hairline-strong hover:text-ink",
@@ -94,7 +95,7 @@ export function TaskTagsSection({ task }: { task: Task }) {
         </h3>
         <button
           type="button"
-          className="btn btn-ghost min-h-9 px-2 text-12"
+          className="btn btn-ghost min-h-11 px-2 text-12"
           onClick={() => setAdding((value) => !value)}
         >
           {adding ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
@@ -148,6 +149,8 @@ export function SubtaskSection({ task }: { task: Task }) {
   const query = useSubtasks(task.id);
   const { create, update, remove } = useSubtaskMutations(task.id);
   const [title, setTitle] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
   const subtasks = query.data ?? [];
   const done = subtasks.filter((subtask) => subtask.done).length;
 
@@ -157,6 +160,31 @@ export function SubtaskSection({ task }: { task: Task }) {
     try {
       await create.mutateAsync(value);
       setTitle("");
+    } catch {
+      // Handled by toast.
+    }
+  };
+
+  const beginRename = (subtask: Subtask) => {
+    setEditingId(subtask.id);
+    setDraft(subtask.title);
+  };
+
+  const cancelRename = () => {
+    setEditingId(null);
+    setDraft("");
+  };
+
+  const saveRename = async (subtask: Subtask) => {
+    const value = draft.trim();
+    if (!value) return;
+    if (value === subtask.title) {
+      cancelRename();
+      return;
+    }
+    try {
+      await update.mutateAsync({ subtask, patch: { title: value } });
+      cancelRename();
     } catch {
       // Handled by toast.
     }
@@ -183,52 +211,104 @@ export function SubtaskSection({ task }: { task: Task }) {
         </div>
       ) : null}
       <ul className="space-y-0.5">
-        {subtasks.map((subtask: Subtask) => (
-          <li
-            key={subtask.id}
-            className="group flex min-h-10 items-center gap-2 rounded-sm px-1 hover:bg-selection/50"
-          >
-            <button
-              type="button"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded"
-              aria-label={subtask.done ? `Reopen ${subtask.title}` : `Complete ${subtask.title}`}
-              aria-pressed={subtask.done}
-              onClick={() =>
-                update.mutate({
-                  subtask,
-                  patch: { done: !subtask.done },
-                })
-              }
+        {subtasks.map((subtask: Subtask) => {
+          const editing = editingId === subtask.id;
+          return (
+            <li
+              key={subtask.id}
+              className="group flex min-h-10 items-center gap-2 rounded-sm px-1 hover:bg-selection/50"
             >
-              <span
-                className={cn(
-                  "flex h-5 w-5 items-center justify-center rounded border",
-                  subtask.done
-                    ? "border-accent bg-accent text-accent-ink"
-                    : "border-hairline-strong text-transparent",
-                )}
+              <button
+                type="button"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded"
+                aria-label={subtask.done ? `Reopen ${subtask.title}` : `Complete ${subtask.title}`}
+                aria-pressed={subtask.done}
+                onClick={() =>
+                  update.mutate({
+                    subtask,
+                    patch: { done: !subtask.done },
+                  })
+                }
               >
-                <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
-              </span>
-            </button>
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-13",
-                subtask.done ? "text-faint line-through" : "text-ink-soft",
+                <span
+                  className={cn(
+                    "flex h-5 w-5 items-center justify-center rounded border",
+                    subtask.done
+                      ? "border-accent bg-accent text-accent-ink"
+                      : "border-hairline-strong text-transparent",
+                  )}
+                >
+                  <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+                </span>
+              </button>
+              {editing ? (
+                <>
+                  <input
+                    className="input h-11 min-h-11 min-w-0 flex-1"
+                    aria-label="Subtask title"
+                    value={draft}
+                    maxLength={500}
+                    autoFocus
+                    onChange={(event) => setDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void saveRename(subtask);
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancelRename();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn h-11 w-11 text-accent disabled:opacity-40"
+                    aria-label={`Save ${subtask.title}`}
+                    disabled={!draft.trim() || update.isPending}
+                    onClick={() => void saveRename(subtask)}
+                  >
+                    <Check className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn h-11 w-11 text-faint"
+                    aria-label={`Cancel rename ${subtask.title}`}
+                    onClick={cancelRename}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate text-13",
+                      subtask.done ? "text-faint line-through" : "text-ink-soft",
+                    )}
+                  >
+                    {subtask.title}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                    aria-label={`Rename ${subtask.title}`}
+                    onClick={() => beginRename(subtask)}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                    aria-label={`Delete ${subtask.title}`}
+                    onClick={() => remove.mutate(subtask)}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </>
               )}
-            >
-              {subtask.title}
-            </span>
-            <button
-              type="button"
-              className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
-              aria-label={`Delete ${subtask.title}`}
-              onClick={() => remove.mutate(subtask)}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
       <form
         className="mt-2 flex gap-2"
@@ -278,7 +358,7 @@ export function AttachmentSection({ task }: { task: Task }) {
         </h3>
         <button
           type="button"
-          className="btn btn-ghost min-h-9 px-2 text-12"
+          className="btn btn-ghost min-h-11 px-2 text-12"
           onClick={() => inputRef.current?.click()}
           disabled={upload.isPending || attachments.length >= 20}
           aria-busy={upload.isPending}
@@ -319,7 +399,7 @@ export function AttachmentSection({ task }: { task: Task }) {
               </span>
               <a
                 href={attachment.url}
-                className="icon-btn h-8 w-8 text-faint"
+                className="icon-btn h-11 w-11 text-faint"
                 aria-label={`Download ${attachment.filename}`}
                 download={attachment.filename}
               >
@@ -327,7 +407,7 @@ export function AttachmentSection({ task }: { task: Task }) {
               </a>
               <button
                 type="button"
-                className="icon-btn h-8 w-8 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                 aria-label={`Delete ${attachment.filename}`}
                 onClick={() => remove.mutate(attachment)}
               >
