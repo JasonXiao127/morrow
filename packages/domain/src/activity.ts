@@ -30,6 +30,8 @@ export interface RecordActivityInput {
   opId?: string | null;
   actor?: string | null;
   actorId?: string | null;
+  /** Account that caused the write. Null for system/legacy rows. */
+  userId?: string | null;
   action: string;
   entityType?: string | null;
   entityId?: string | null;
@@ -47,6 +49,7 @@ export interface ActivityRow {
   op_id: string | null;
   actor: string | null;
   actor_id: string | null;
+  user_id: string | null;
   action: string;
   entity_type: string | null;
   entity_id: string | null;
@@ -126,15 +129,16 @@ export function recordActivity(
   const info = db
     .prepare(
       `INSERT INTO activity
-         (batch_id, op_id, actor, actor_id, action, entity_type, entity_id,
+         (batch_id, op_id, actor, actor_id, user_id, action, entity_type, entity_id,
           before_json, after_json, summary, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.batchId ?? null,
       input.opId ?? null,
       input.actor ?? null,
       input.actorId ?? null,
+      input.userId ?? null,
       input.action,
       input.entityType ?? null,
       input.entityId ?? null,
@@ -164,6 +168,7 @@ export function writeActivityTx(
     batchId: string;
     opId: string | null;
     actorId: string;
+    userId?: string | null;
     action: string;
     entityType: string;
     entityId: string;
@@ -178,6 +183,7 @@ export function writeActivityTx(
     opId: opts.opId,
     actor: opts.actor ?? "user",
     actorId: opts.actorId,
+    userId: opts.userId ?? opts.actorId,
     action: opts.action,
     entityType: opts.entityType,
     entityId: opts.entityId,

@@ -657,8 +657,14 @@ export function undoActivityBatch(
   actorId: string,
 ): { undone: number; batchId: string } {
   return store.transaction(() => {
+    const user = store.getUser();
+    if (actorId !== user.id) {
+      // The store is authoritative; a mismatched caller is treated like a
+      // foreign batch so the API never attributes an undo to another account.
+      throw new AgentError("undo_unavailable", "Nothing to undo for this batch.", 404);
+    }
     const rows = store
-      .activityForBatch(batchId)
+      .activityForBatch(batchId, user.id)
       .filter((row) => {
         const action = String(row["action"] ?? "");
         return !action.startsWith("undo.") && !action.endsWith(".undo");

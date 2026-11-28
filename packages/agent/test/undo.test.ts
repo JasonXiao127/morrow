@@ -75,12 +75,13 @@ function insertRawActivity(
   database.sqlite
     .prepare(
       `INSERT INTO activity
-         (batch_id, op_id, actor, actor_id, action, entity_type, entity_id,
+         (batch_id, op_id, actor, actor_id, user_id, action, entity_type, entity_id,
           before_json, after_json, summary, created_at)
-       VALUES (?, NULL, 'user', ?, ?, 'task', ?, ?, ?, 'hostile snapshot', ?)`,
+       VALUES (?, NULL, 'user', ?, ?, ?, 'task', ?, ?, ?, 'hostile snapshot', ?)`,
     )
     .run(
       opts.batchId,
+      USER_ID,
       USER_ID,
       opts.action,
       opts.entityId,
@@ -183,6 +184,94 @@ describe("agent undo snapshot validation", () => {
         expect.objectContaining({ code: "invalid_snapshot" }),
       );
       expect(taskRow(database, otherId)["title"]).toBe("Other");
+      expect(taskRow(database)["title"]).toBe("Milk");
+    } finally {
+      database.close();
+    }
+  });
+});
+
+describe("agent batch undo provenance", () => {
+  it("scopes immediate batch undo to the account that wrote it", async () => {
+    const database = seed();
+    const memberId = "01900000-0000-7000-8000-0000000000d1";
+    try {
+      database.sqlite
+        .prepare(
+          `INSERT INTO users
+             (id, username, password_hash, timezone, role, rev, created_at, updated_at)
+           VALUES (?, 'member', 'not-used', 'UTC', 'member', 1, ?, ?)`,
+        )
+        .run(memberId, NOW, NOW);
+      const memberStore = new TaskStore(database.sqlite, memberId);
+      const memberCtx: McpToolContext = {
+        ...toolContext(database),
+        store: memberStore,
+        auth: {
+          tokenId: "member-token",
+          userId: memberId,
+          scopes: ["read", "write", "propose"],
+        },
+      };
+      const created = await callTool(memberCtx, "reminders_create", {
+        title: "Member immediate task",
+      });
+      expect(created.ok).toBe(true);
+      const createdId = (created.data as { task: { id: string } }).task.id;
+      const batchId = (created.data as { undo: { batchId: string } }).undo
+        .batchId;
+
+      const provenance = database.sqlite
+        .prepare("SELECT user_id FROM activity WHERE batch_id = ?")
+        .all(batchId) as Array<{ user_id: string | null }>;
+      expect(provenance).toHaveLength(1);
+      expect(provenance[0]?.user_id).toBe(memberId);
+
+      // The owner's store cannot see or mutate the member's batch.
+      const ownerStore = new TaskStore(database.sqlite, USER_ID);
+      expect(() => undoActivityBatch(ownerStore, batchId, USER_ID)).toThrow(
+        expect.objectContaining({ code: "undo_unavailable", status: 404 }),
+      );
+      const untouched = database.sqlite
+        .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+        .get(createdId) as { deleted_at: string | null };
+      expect(untouched.deleted_at).toBeNull();
+
+      // The member's own store can undo it.
+      const undone = undoActivityBatch(memberStore, batchId, memberId);
+      expect(undone.undone).toBe(1);
+      const deleted = database.sqlite
+        .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+        .get(createdId) as { deleted_at: string | null };
+      expect(deleted.deleted_at).not.toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+
+  it("fails closed for activity rows with no account provenance", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite, USER_ID);
+      const batchId = newId();
+      database.sqlite
+        .prepare(
+          `INSERT INTO activity
+             (batch_id, op_id, actor, actor_id, user_id, action, entity_type,
+              entity_id, before_json, after_json, summary, created_at)
+           VALUES (?, NULL, 'agent', 'legacy-token', NULL, 'task.create', 'task',
+              ?, NULL, ?, 'legacy row', ?)`,
+        )
+        .run(
+          batchId,
+          TASK_ID,
+          JSON.stringify({ task: taskRow(database), completion: null }),
+          NOW,
+        );
+
+      expect(() => undoActivityBatch(store, batchId, USER_ID)).toThrow(
+        expect.objectContaining({ code: "undo_unavailable", status: 404 }),
+      );
       expect(taskRow(database)["title"]).toBe("Milk");
     } finally {
       database.close();

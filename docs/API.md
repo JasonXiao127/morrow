@@ -29,8 +29,15 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   atomic), `POST /api/proposals/:id/dismiss`, `POST /api/proposals/:id/undo`.
   Rows are scoped to `proposals.user_id`; a foreign id returns `404`. The
   default owner-only mode keeps the previous `403 owner_only` matrix.
-- `POST /api/assistant/undo` — undo one immediate MCP tool batch (owner-only,
-  including in per-user mode).
+  `/proposals` can apply each pending proposal in one explicit “Approve all”
+  action (still one atomic `/apply` request per proposal) and keeps an inline
+  Undo receipt for recently applied proposals; there is no bulk bypass route.
+- `POST /api/assistant/undo` — undo one immediate MCP tool batch. The activity
+  rows carry `user_id` (migration `0025`), so the route scopes the batch to the
+  authenticated account: an owner or member can undo their own MCP batch in
+  `MCP_TENANCY=per_user`, while a foreign or unscoped batch returns `404
+  undo_unavailable` without mutating anything. The default `MCP_TENANCY=owner`
+  keeps `403 owner_only` for members.
 - `GET /api/mcp/status` → `{ enabled, tenancy, tokens }`; token metadata never
   includes a hash. `PATCH /api/mcp` is the owner-only kill switch.
   `POST /api/mcp/tokens/rotate` and `DELETE /api/mcp/tokens/:id` act on the
@@ -80,10 +87,12 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   member's push devices, resolved in each recipient's own timezone.
 - Global/admin routes are owner-only (`403 owner_only`): `/api/backup/*`,
   `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, `PATCH /api/mcp`,
-  `/api/assistant/undo`, and `/api/ntfy/test`. With the default
-  `MCP_TENANCY=owner`, `/api/mcp/status`, `/api/mcp/tokens/*`,
-  `/api/assistant/plan-my-day`, and `/api/proposals*` are owner-only too; in
-  `per_user` they are scoped to the authenticated account (ADR-06).
+  and `/api/ntfy/test`. With the default `MCP_TENANCY=owner`,
+  `/api/mcp/status`, `/api/mcp/tokens/*`, `/api/assistant/plan-my-day`,
+  `/api/assistant/undo`, and `/api/proposals*` are owner-only too; in
+  `per_user` they are scoped to the authenticated account (ADR-06). That
+  includes immediate MCP batch undo: a member can undo their own batch but a
+  foreign batch is a `404`, never another account's task change.
 - `GET /api/settings` and `GET /api/bootstrap` hide workspace-global
   notification settings (`ntfy`, `digest`), backup and MCP control state, and
   secret-like keys from members. `GET /api/bootstrap` still returns the
@@ -195,4 +204,9 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   sessions and invalidates capture/CalDAV/MCP credentials, proposals,
   `operations`, pending deliveries/leases, and live SSE cursors; clients must
   re-bootstrap. The response includes `maintenance.restarted`
-  (`scheduler`, `mcp` where those consumers were running).
+  (`scheduler`, `mcp` where those consumers were running). Exports omit the
+  legacy `conversations` key; imports still accept it for older backups. An
+  apply also reports `attachmentsRemoved` (unreferenced attachment files,
+  including stale `.upload-*` temp files, deleted from `ATTACHMENTS_DIR`) and
+  `stubbedUsers` (restored member accounts named `restored-<hex>` whose
+  passwords are unusable until reset with the `reset-password` CLI).

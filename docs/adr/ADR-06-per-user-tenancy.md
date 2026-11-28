@@ -42,10 +42,14 @@ column at all, so every inbox row belonged to the workspace.
    The owner keeps the administrative roster and may revoke any workspace
    token; a member can revoke only their own.
 6. The global kill switch (`PATCH /api/mcp`) stays owner-only.
-7. `/api/assistant/undo` stays owner-only. Immediate MCP batches have no user
-   column yet; scoping them would require provenance that does not exist.
+7. `/api/assistant/undo` is account-scoped. Migration `0025` adds
+   `activity.user_id`; an owner or member may undo a batch their own account
+   wrote, a foreign or unscoped batch returns `404` before any mutation, and
+   owner mode keeps `403 owner_only` for members.
 8. Backup/restore still excludes `proposals`, agent tables, and MCP token
-   material. A restore does not resurrect any bearer.
+   material. A restore does not resurrect any bearer. Activity rows keep their
+   account association (remapped to the live owner when restoring onto another
+   workspace).
 9. `REMINDERS_MCP_TOKEN` still bootstraps an owner token only.
 
 ## Migration
@@ -56,6 +60,11 @@ backfills existing rows to the workspace owner. Nullable is required because
 SQLite cannot add a `NOT NULL` foreign-key column to a populated table; new
 writes always set the owner, and reads require an exact match.
 
+`0025_activity_user` adds nullable `activity.user_id` (`ON DELETE SET NULL`)
+and `activity_user_batch_idx`, then backfills by actor/token owner with the
+workspace owner as the final fallback. New agent writes always set the store
+principal; user REST/CalDAV/capture rows follow their actor.
+
 ## Consequences
 
 - Operators who want a household assistant per member can opt in without a
@@ -64,8 +73,9 @@ writes always set the owner, and reads require an exact match.
 - The owner cannot read a member's proposals; oversight is limited to the
   token roster and revocation. That is deliberate: proposals contain task
   titles and notes.
-- Immediate MCP writes still have owner-only batch undo in per-user mode; the
-  proposal path has full per-user undo.
+- Immediate MCP writes now have per-account batch undo; a foreign batch is
+  indistinguishable from a missing one. The proposal path keeps its separate
+  proposal-scoped undo.
 - Real-device push, encrypted restore, and physical CalDAV client gates remain
   independent of this ADR.
 
@@ -73,7 +83,10 @@ writes always set the owner, and reads require an exact match.
 
 - `apps/server/test/mcp-per-user.test.ts`: member token mint/status/revoke,
   owner admin roster, MCP calls acting as the member, cross-user proposal
-  `404`, owner-only kill switch.
+  `404`, own-batch undo, foreign-batch `404`, owner-only kill switch.
+- `packages/agent/test/undo.test.ts`: activity provenance and cross-owner
+  immediate batch undo fail closed.
+- `packages/db/test/activity-user-migration.test.ts`: 0025 backfill and index.
 - `packages/agent/test/proposal-ownership.test.ts`: store-level read, list,
   pending-count, dismiss, and mark scoping.
 - `packages/db/test/proposal-owner-migration.test.ts`: owner backfill, index,

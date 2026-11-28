@@ -44,7 +44,6 @@ export const users = sqliteTable(
   },
   (t) => [
     uniqueIndex("users_username_unique").on(t.username),
-    check("users_role_check", sql`${t.role} in ('owner','member')`),
     check("users_rev_check", sql`${t.rev} >= 1`),
   ],
 );
@@ -268,7 +267,6 @@ export const tasks = sqliteTable(
     ),
     check("tasks_occurrence_seq_check", sql`${t.occurrenceSeq} >= 0`),
     check("tasks_missed_count_check", sql`${t.missedCount} >= 0`),
-    check("tasks_ical_sequence_check", sql`${t.icalSequence} >= 0`),
     check("tasks_rev_check", sql`${t.rev} >= 1`),
     check(
       "tasks_recurrence_count_check",
@@ -377,6 +375,7 @@ export const caldavChanges = sqliteTable(
   },
   (t) => [
     index("caldav_changes_user_seq_idx").on(t.userId, t.collection, t.seq),
+    index("caldav_changes_collection_seq_idx").on(t.collection, t.seq),
     index("caldav_changes_task_idx").on(t.taskId),
     check(
       "caldav_changes_change_type_check",
@@ -449,10 +448,6 @@ export const taskRecurrenceExceptions = sqliteTable(
       "task_recurrence_exceptions_rev_check",
       sql`${t.rev} >= 1`,
     ),
-    check(
-      "task_recurrence_exceptions_ical_sequence_check",
-      sql`${t.icalSequence} >= 0`,
-    ),
   ],
 );
 
@@ -502,7 +497,6 @@ export const captureTokens = sqliteTable(
     uniqueIndex("capture_tokens_hash_unique").on(t.tokenHash),
     index("capture_tokens_user_idx").on(t.userId),
     index("capture_tokens_kind_idx").on(t.userId, t.kind),
-    check("capture_tokens_kind_check", sql`${t.kind} in ('capture','caldav')`),
   ],
 );
 
@@ -701,6 +695,14 @@ export const activity = sqliteTable(
     opId: text("op_id"),
     actor: text("actor"),
     actorId: text("actor_id"),
+    /**
+     * Account that caused the write (ADR-06 follow-up). Nullable for system or
+     * pre-0025 rows; final batch undo requires an exact owner match, so a null
+     * row fails closed like a foreign one.
+     */
+    userId: text("user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     action: text("action").notNull(),
     entityType: text("entity_type"),
     entityId: text("entity_id"),
@@ -713,6 +715,7 @@ export const activity = sqliteTable(
     index("activity_created_at_idx").on(t.createdAt),
     index("activity_entity_idx").on(t.entityType, t.entityId),
     index("activity_batch_idx").on(t.batchId),
+    index("activity_user_batch_idx").on(t.userId, t.batchId),
     index("activity_entity_action_seq_idx").on(t.entityId, t.action, t.seq),
   ],
 );

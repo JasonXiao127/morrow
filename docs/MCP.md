@@ -23,6 +23,12 @@ and digests. The default compose file never publishes `:3001`; use
 - `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap for the workspace
   owner. A revoked token is never resurrected by a restart, and a live restore
   clears `mcp_tokens`.
+- Every immediate write returns `undo.batchId`. `POST /api/assistant/undo`
+  accepts that batch from the authenticated web session. Activity rows carry
+  `activity.user_id` (migration `0025`), so in `per_user` mode an owner or
+  member undoes only their own batch; a foreign batch is a `404
+  undo_unavailable` with no mutation or existence leak. In the default `owner`
+  mode a member still receives `403 owner_only`.
 
 ## Transport and hardening
 
@@ -92,9 +98,23 @@ add `app` to `MCP_ALLOWED_HOSTS`.
 ## Manual gate
 
 ```sh
-MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs http://127.0.0.1:3001
+MORROW_MCP_TOKEN=... HERMES_SMOKE_MUTATE=1 node scripts/hermes-smoke.mjs http://127.0.0.1:3001
 ```
 
 It checks `initialize`, the exact 11 tools, and (with
 `HERMES_SMOKE_MUTATE=1`) a create plus a proposal. CI uses the zero-service
 contract suite in `apps/server/test/mcp-contract.test.ts` instead.
+
+Live result on 2026-11-28 against an isolated `MCP_TENANCY=per_user` server
+(`PORT=4618`, MCP `127.0.0.1:4619`):
+
+```text
+ok  initialize + 11 tools
+ok  reminders_create carries clock
+ok  reminders_propose carries approvalUrl
+```
+
+The same run also minted an owner and a member bearer, created one immediate
+task per account, and verified through `/api/assistant/undo` that each account
+could undo its own batch while the cross-account attempt returned `404` and
+left the other task untouched.

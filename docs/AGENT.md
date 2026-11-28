@@ -30,8 +30,9 @@ runtime, provider catalog, or in-app conversation store.
 
 - Settings → Hermes / MCP is owner-only by default and step-up protected.
   `MCP_TENANCY=per_user` (ADR-06) lets each member mint a token and see only
-  their own token metadata and proposals; the listener kill switch and the
-  immediate-batch undo route stay owner-only.
+  their own token metadata and proposals; the listener kill switch stays
+  owner-only. Immediate MCP batch undo is account-scoped in both modes: a
+  member can undo their own batch only, and a foreign batch is `404`.
 - Mint/rotate returns plaintext once; only SHA-256 hashes live in
   `mcp_tokens`. Revoke is per token and scoped to the account; the owner keeps
   an administrative roster. `MCP_ENABLED=false` stops the listener.
@@ -58,6 +59,17 @@ operations including pending, and 30 tool calls/minute.
   proposal, clientRequestId replay.
 - `apps/server/test/mcp-token-lifecycle.test.ts` — zero-token 401, mint without
   restart, revoked env token stays revoked, kill switch.
+- `apps/server/test/mcp-per-user.test.ts` — member mint/status/revoke, owner
+  roster, cross-account revoke denied, MCP create/read as member, owner cannot
+  read the member task, cross-user proposal list/detail `404`, own-batch undo
+  succeeds while a foreign batch returns `404` without mutation, owner-mode
+  member undo returns `403 owner_only`.
+- `packages/agent/test/undo.test.ts` — hostile snapshot rejection, completion /
+  skip replay, and activity `user_id` provenance: a member's immediate batch
+  cannot be undone through the owner store, and rows with no provenance fail
+  closed.
 - `apps/web/e2e-browser/proposals-mcp.spec.ts` — proposal inbox, `/assistant`
   redirect, token mint/copy.
+- `apps/web/e2e-browser/proposals-inbox.spec.ts` — Approve all, inline Undo
+  receipt and focus handoff, 390px no-overflow and 44px targets.
 - `scripts/hermes-smoke.mjs` — manual live gate; never part of CI.

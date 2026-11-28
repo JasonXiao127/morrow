@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { Outlet, createRootRouteWithContext, createRoute, createRouter, redirect } from "@tanstack/react-router";
+import { Outlet, createRootRouteWithContext, createRoute, createRouter, redirect, useNavigate } from "@tanstack/react-router";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import type { QueryClient } from "@tanstack/react-query";
 import { Toaster, toast } from "sonner";
@@ -134,6 +134,38 @@ const sessionExpiredRoute = createRoute({
     }
   },
   component: SessionExpiredPage,
+});
+
+/**
+ * `/logout` is a convenience deep link (and the URL QA tools reach for). The
+ * account menu remains the primary action; this route performs the same
+ * session purge and lands on sign-in instead of the SPA not-found page.
+ */
+function LogoutRouteComponent() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    let active = true;
+    void endSession().finally(() => {
+      if (active) void navigate({ to: "/login", replace: true });
+    });
+    return () => {
+      active = false;
+    };
+  }, [navigate]);
+  return (
+    <div
+      className="flex min-h-40 items-center justify-center px-4 py-16 text-13 text-muted"
+      role="status"
+    >
+      Signing out…
+    </div>
+  );
+}
+
+const logoutRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/logout",
+  component: LogoutRouteComponent,
 });
 
 const indexRoute = createRoute({
@@ -302,6 +334,7 @@ const routeTree = rootRoute.addChildren([
   setupRoute,
   loginRoute,
   sessionExpiredRoute,
+  logoutRoute,
   appRoute.addChildren([
     todayRoute,
     upcomingRoute,

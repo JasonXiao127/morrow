@@ -169,6 +169,13 @@
       "when": 1795072000000,
       "tag": "0024_proposal_owner",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1795842602522,
+      "tag": "0025_activity_user",
+      "breakpoints": true
     }
   ]
 }

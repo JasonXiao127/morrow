@@ -49,12 +49,19 @@ async function api(
   });
 }
 
+const steppedUpCookies = new Set<string>();
+
 async function stepUp(cookie: string, password: string): Promise<void> {
+  // The test drives many owner/member actions in one file; repeated step-up
+  // posts eventually hit the login bucket even though the session is already
+  // elevated. One verified step-up per cookie is enough for the suite.
+  if (steppedUpCookies.has(cookie)) return;
   const res = await api("POST", "/api/auth/password", {
     cookie,
     payload: { password },
   });
   expect(res.statusCode).toBe(200);
+  steppedUpCookies.add(cookie);
 }
 
 function parseMcpBody(body: string): unknown {
@@ -96,6 +103,26 @@ async function mcpCall(
     isError: parsed.result?.isError,
     text: parsed.result?.content?.[0]?.text ?? "",
   };
+}
+
+async function mcpStatus(token: string): Promise<number> {
+  const response = await mcp.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: {
+      host: "app:3001",
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    payload: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "reminders_lists", arguments: {} },
+    },
+  });
+  return response.statusCode;
 }
 
 async function mintToken(cookie: string, password: string): Promise<string> {
@@ -269,6 +296,51 @@ describe("per-user MCP tenancy", () => {
     expect(agentRead.text).not.toContain("Member-only task");
   });
 
+  it("rejects a member bearer when tenancy falls back to owner-only", async () => {
+    const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
+    const saved = process.env["MCP_TENANCY"];
+    process.env["MCP_TENANCY"] = "owner";
+    try {
+      expect(await mcpStatus(memberToken)).toBe(401);
+      const row = getDb()
+        .prepare(
+          "SELECT last_used_at FROM mcp_tokens WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .get(memberId) as { last_used_at: string | null };
+      expect(row.last_used_at).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env["MCP_TENANCY"];
+      else process.env["MCP_TENANCY"] = saved;
+    }
+
+    const allowed = await mcpCall(memberToken, "reminders_lists", {});
+    expect(allowed.isError).toBeFalsy();
+  });
+
+  it("rejects a bearer whose account was soft-deleted", async () => {
+    const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
+    const now = new Date().toISOString();
+    getDb()
+      .prepare("UPDATE users SET deleted_at = ?, updated_at = ? WHERE id = ?")
+      .run(now, now, memberId);
+    try {
+      expect(await mcpStatus(memberToken)).toBe(401);
+      const row = getDb()
+        .prepare(
+          "SELECT last_used_at FROM mcp_tokens WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .get(memberId) as { last_used_at: string | null };
+      expect(row.last_used_at).toBeNull();
+    } finally {
+      getDb()
+        .prepare("UPDATE users SET deleted_at = NULL WHERE id = ?")
+        .run(memberId);
+    }
+
+    const allowed = await mcpCall(memberToken, "reminders_lists", {});
+    expect(allowed.isError).toBeFalsy();
+  });
+
   it("keeps a member's proposals invisible to the owner", async () => {
     const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
 
@@ -314,6 +386,78 @@ describe("per-user MCP tenancy", () => {
       cookie: memberCookie,
     });
     expect(memberDetail.statusCode).toBe(200);
+  });
+
+  it("lets each account undo only its own immediate MCP batch", async () => {
+    const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
+    const ownerToken = await mintToken(ownerCookie, OWNER_PASSWORD);
+
+    const memberCreated = await mcpCall(memberToken, "reminders_create", {
+      title: "Member undo probe",
+    });
+    expect(memberCreated.isError).toBeFalsy();
+    const memberTaskId = /"id": "([^"]+)"/.exec(memberCreated.text)?.[1] as string;
+    const memberBatchId = /"batchId": "([^"]+)"/.exec(memberCreated.text)?.[1] as string;
+    expect(memberTaskId).toBeTruthy();
+    expect(memberBatchId).toBeTruthy();
+
+    // The owner cannot see or undo the member's batch: 404, no mutation.
+    const ownerCrossUndo = await api("POST", "/api/assistant/undo", {
+      payload: { batchId: memberBatchId },
+    });
+    expect(ownerCrossUndo.statusCode).toBe(404);
+    expect((ownerCrossUndo.json() as { code?: string }).code).toBe(
+      "undo_unavailable",
+    );
+    const stillThere = await api("GET", `/api/tasks/${memberTaskId}`, {
+      cookie: memberCookie,
+    });
+    expect(stillThere.statusCode).toBe(200);
+
+    const memberUndo = await api("POST", "/api/assistant/undo", {
+      cookie: memberCookie,
+      payload: { batchId: memberBatchId },
+    });
+    expect(memberUndo.statusCode).toBe(200);
+    expect((memberUndo.json() as { undone: number }).undone).toBe(1);
+
+    // The reverse direction fails closed too.
+    const ownerCreated = await mcpCall(ownerToken, "reminders_create", {
+      title: "Owner undo probe",
+    });
+    expect(ownerCreated.isError).toBeFalsy();
+    const ownerTaskId = /"id": "([^"]+)"/.exec(ownerCreated.text)?.[1] as string;
+    const ownerBatchId = /"batchId": "([^"]+)"/.exec(ownerCreated.text)?.[1] as string;
+    const memberCrossUndo = await api("POST", "/api/assistant/undo", {
+      cookie: memberCookie,
+      payload: { batchId: ownerBatchId },
+    });
+    expect(memberCrossUndo.statusCode).toBe(404);
+    const ownerTask = await api("GET", `/api/tasks/${ownerTaskId}`);
+    expect(ownerTask.statusCode).toBe(200);
+
+    const ownerUndo = await api("POST", "/api/assistant/undo", {
+      payload: { batchId: ownerBatchId },
+    });
+    expect(ownerUndo.statusCode).toBe(200);
+    expect((ownerUndo.json() as { undone: number }).undone).toBe(1);
+  });
+
+  it("restores 403 owner_only for members when tenancy is owner", async () => {
+    const saved = process.env["MCP_TENANCY"];
+    process.env["MCP_TENANCY"] = "owner";
+    try {
+      await stepUp(memberCookie, MEMBER_PASSWORD);
+      const denied = await api("POST", "/api/assistant/undo", {
+        cookie: memberCookie,
+        payload: { batchId: "any-batch" },
+      });
+      expect(denied.statusCode).toBe(403);
+      expect((denied.json() as { code?: string }).code).toBe("owner_only");
+    } finally {
+      if (saved === undefined) delete process.env["MCP_TENANCY"];
+      else process.env["MCP_TENANCY"] = saved;
+    }
   });
 
   it("keeps the global kill switch owner-only", async () => {

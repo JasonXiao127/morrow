@@ -21,8 +21,8 @@ export function useProposals(status = "pending", enabled = true) {
     staleTime: 10_000,
     refetchInterval: 30_000,
     retry: false,
-    // Proposals are owner-only; members must not fire a guaranteed 403 on
-    // every Today load.
+    // Proposals are owner-only by default; members must not fire a guaranteed
+    // 403 on every Today load. Per-user mode enables the member's own inbox.
     enabled,
   });
 }
@@ -140,6 +140,107 @@ export function usePlanMyDay() {
   });
 }
 
+export interface ApproveAllResult {
+  appliedIds: string[];
+  appliedCount: number;
+  appliedChanges: number;
+  failed: Array<{ proposal: Proposal; message: string }>;
+}
+
+/**
+ * Approve every pending proposal as one explicit user action. Each proposal
+ * still goes through the same atomic `/apply` route with its own baseRev and
+ * payload hash, so this only removes repeated clicks; it never bypasses the
+ * human-approval invariant.
+ */
+export function useApproveAllProposals() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (proposals: Proposal[]): Promise<ApproveAllResult> => {
+      const appliedIds: string[] = [];
+      let appliedChanges = 0;
+      const failed: ApproveAllResult["failed"] = [];
+      for (const proposal of proposals) {
+        try {
+          const result = await proposalsApi.apply(proposal.id, {
+            payloadHash: proposal.payloadHash,
+            baseRev: proposal.baseRev ?? undefined,
+          });
+          appliedIds.push(proposal.id);
+          appliedChanges += result.applied;
+        } catch (error) {
+          failed.push({ proposal, message: apiErrorMessage(error) });
+        }
+      }
+      return {
+        appliedIds,
+        appliedCount: appliedIds.length,
+        appliedChanges,
+        failed,
+      };
+    },
+    onSuccess: async (result) => {
+      await Promise.all([
+        invalidateTaskQueries(queryClient),
+        queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
+      ]);
+      if (result.appliedCount > 0) {
+        toast.success(
+          result.appliedCount === 1
+            ? "Approved 1 proposal."
+            : `Approved ${result.appliedCount} proposals.`,
+          {
+            description: `${result.appliedChanges} change${
+              result.appliedChanges === 1 ? "" : "s"
+            } applied. Undo is available below.`,
+          },
+        );
+      }
+      if (result.failed.length > 0) {
+        toast.error(
+          result.failed.length === 1
+            ? "One proposal needs another look."
+            : `${result.failed.length} proposals need another look.`,
+          {
+            description: result.failed[0]?.message,
+          },
+        );
+      }
+    },
+    onError: (error) => toast.error(apiErrorMessage(error)),
+  });
+}
+
+export function proposalChangeCount(proposal: Proposal): number {
+  return proposal.preview.length;
+}
+
+export function pendingProposalSummary(proposals: Proposal[]): {
+  proposalCount: number;
+  changeCount: number;
+  text: string;
+} {
+  const proposalCount = proposals.length;
+  const changeCount = proposals.reduce(
+    (total, proposal) => total + proposalChangeCount(proposal),
+    0,
+  );
+  return {
+    proposalCount,
+    changeCount,
+    text: `${proposalCount} proposal${
+      proposalCount === 1 ? "" : "s"
+    } · ${changeCount} change${
+      changeCount === 1 ? "" : "s"
+    } waiting for approval.`,
+  };
+}
+
+export function proposalReceiptLabel(proposal: Proposal): string {
+  const count = proposalChangeCount(proposal);
+  return `${count} change${count === 1 ? "" : "s"} applied`;
+}
+
 /**
  * The server reuses `dismissed` after Undo all. A dismissed proposal that was
  * previously applied is not the same as one the user dismissed without
@@ -165,4 +266,45 @@ export function proposalCardSummary(proposal: Proposal): string {
     return "Expired. Ask again for a fresh plan.";
   }
   return proposal.summary;
+}
+
+/**
+ * Page-level heading and intro for a proposal. The pending copy ("Nothing
+ * changed yet.") is only true before a decision; once applied, undone,
+ * dismissed, or expired, the page must describe the actual state.
+ */
+export function proposalPageCopy(proposal: Proposal): {
+  title: string;
+  description: string;
+} {
+  switch (proposalStateLabel(proposal)) {
+    case "applied":
+      return {
+        title: "Proposal applied",
+        description:
+          "Applied. Review the items below; Undo all restores the previous state.",
+      };
+    case "undone":
+      return {
+        title: "Proposal undone",
+        description:
+          "Undone. The items below were rolled back to their previous state.",
+      };
+    case "dismissed":
+      return {
+        title: "Proposal dismissed",
+        description: "Dismissed. No tasks were changed.",
+      };
+    case "expired":
+      return {
+        title: "Proposal expired",
+        description: "Expired. Ask for a fresh plan when you are ready.",
+      };
+    default:
+      return {
+        title: proposal.summary,
+        description:
+          "Nothing changes until you apply it. Keep or drop items below, then decide.",
+      };
+  }
 }

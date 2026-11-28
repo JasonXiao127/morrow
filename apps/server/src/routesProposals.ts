@@ -66,8 +66,8 @@ function requireProposalUser(
   return auth;
 }
 
-/** Owner-only: immediate MCP batch undo has no per-user provenance yet. */
-function requireOwner(
+/** Immediate MCP batch undo: owner in owner mode, own batches in per_user. */
+function requireUndoUser(
   req: FastifyRequest,
   reply: FastifyReply,
 ): ReturnType<typeof authenticateRequest> {
@@ -76,7 +76,7 @@ function requireOwner(
     unauthorized(req, reply);
     return null;
   }
-  if (!isOwner(auth.user)) {
+  if (!isOwner(auth.user) && mcpTenancyMode() !== "per_user") {
     forbidden(
       req,
       reply,
@@ -253,18 +253,20 @@ export async function registerProposalRoutes(
   });
 
   app.post("/api/assistant/undo", async (req, reply) => {
-    const auth = requireOwner(req, reply);
+    const auth = requireUndoUser(req, reply);
     if (!auth) return;
     const parsed = undoBatchSchema.safeParse(req.body);
     if (!parsed.success) {
       return badRequest(req, reply, "Check the undo request.", "invalid_request");
     }
-    // Owner-only on purpose: an immediate MCP batch has no owner column, so
-    // scoping it to a member would need provenance that does not exist yet.
+    // The store is bound to the authenticated principal; activity rows carry
+    // user_id and activityForBatch filters by it, so a foreign batch is
+    // indistinguishable from a missing one (404) and never mutated.
     const store = userStore(auth.user.id);
     try {
-      const user = store.getUser();
-      return reply.send(undoActivityBatch(store, parsed.data.batchId, user.id));
+      return reply.send(
+        undoActivityBatch(store, parsed.data.batchId, auth.user.id),
+      );
     } catch (error) {
       return problemFromError(req, reply, error);
     }

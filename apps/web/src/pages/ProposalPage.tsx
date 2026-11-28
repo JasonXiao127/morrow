@@ -7,7 +7,8 @@ import { EmptyState } from "@/components/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
 import { ProposalCard } from "@/components/ProposalCard";
 import { TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
-import { proposalKeys, proposalStateLabel } from "@/lib/proposals";
+import { proposalKeys, proposalPageCopy, proposalStateLabel } from "@/lib/proposals";
+import { canUseMcpProposals } from "@/lib/mcp";
 import { useAppData } from "@/lib/queries";
 
 /**
@@ -20,8 +21,7 @@ export function ProposalPage() {
   const { proposalId } = useParams({ from: "/_app/proposal/$proposalId" });
   const navigate = useNavigate();
   const { user, bootstrap } = useAppData();
-  const isOwner = user?.role === "owner";
-  const canUseProposals = isOwner || bootstrap?.mcpTenancy === "per_user";
+  const canUseProposals = canUseMcpProposals(bootstrap, user);
   const query = useQuery({
     queryKey: proposalKeys.detail(proposalId),
     queryFn: () => proposalsApi.get(proposalId),
@@ -140,6 +140,8 @@ export function ProposalPage() {
     );
   }
 
+  const pageCopy = proposalPageCopy(proposal);
+
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
@@ -148,8 +150,8 @@ export function ProposalPage() {
             Proposal · {proposalStateLabel(proposal)}
           </span>
         }
-        title={proposal.summary}
-        description="Nothing changes until you apply it. Keep or drop items below, then decide."
+        title={pageCopy.title}
+        description={pageCopy.description}
         actions={
           <Link to="/proposals" className="btn btn-secondary">
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />

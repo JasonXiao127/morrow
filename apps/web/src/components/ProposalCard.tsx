@@ -26,10 +26,12 @@ export function ProposalCard({
   proposal,
   compact = false,
   onReview,
+  onApplied,
 }: {
   proposal: Proposal;
   compact?: boolean;
   onReview?: () => void;
+  onApplied?: (proposal: Proposal) => void;
 }) {
   const apply = useApplyProposal();
   const dismiss = useDismissProposal();
@@ -72,7 +74,10 @@ export function ProposalCard({
         payloadHash: allSelected ? proposal.payloadHash : undefined,
       },
       {
-        onSuccess: () => setAnnouncement("Selected changes applied."),
+        onSuccess: () => {
+          setAnnouncement("Selected changes applied.");
+          onApplied?.(proposal);
+        },
       },
     );
   };
@@ -102,7 +107,7 @@ export function ProposalCard({
               <Link
                 to="/proposal/$proposalId"
                 params={{ proposalId: proposal.id }}
-                className="icon-btn -mr-1 h-8 w-8"
+                className="icon-btn -mr-1"
                 title="Opens proposal"
                 aria-label={`Open proposal: ${proposal.summary}`}
               >
@@ -110,7 +115,7 @@ export function ProposalCard({
               </Link>
             </span>
           </div>
-          <p className="serif mt-1.5 text-17 leading-snug text-ink">{summary}</p>
+          <p className="serif mt-1.5 break-words text-17 leading-snug text-ink">{summary}</p>
           {proposal.preview.length > 0 ? (
             <ul className="mt-3 space-y-1.5">
               {proposal.preview.map((item, index) => {
