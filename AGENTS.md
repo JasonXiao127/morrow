@@ -5,7 +5,7 @@ Guidance for coding agents and orchestrators working on Morrow. Read this with
 `docs/ROADMAP.md`. Deep operator details live in `docs/RUNBOOK.md`; this file is
 the short map, the commands, and the invariants not to break.
 
-Morrow is a self-hosted reminders PWA (v0.3.0). Hermes is an optional,
+Morrow is a self-hosted reminders PWA (v1.0.0). Hermes is an optional,
 owner-only MCP client. Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with no agent running.
 
@@ -71,8 +71,8 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 874 tests: server 572, web 144, shared 80, db 53, agent
-  22, domain 3. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 981 tests: server 619, web 171, shared 88, db 67, agent
+  33, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
@@ -90,16 +90,21 @@ side effect of code changes. The local AI harness is documented in
 
 - **AI-off is first-class.** Never make Hermes, MCP, or a model required for
   reminders, recurrence, scheduler, push, backup/restore, search, or the PWA.
-  Blank `OPENCODE_URL` + `MCP_ENABLED=false` must remain a supported deployment.
+  `MCP_ENABLED=false` must remain a supported AI-off deployment.
 - **No autonomous delete.** There is no delete tool. Deletes and destructive
   changes are proposals that a user must approve; there is no silent delete
   path for proposals or plan-my-day.
 - **Proposals are required for bulk or structural changes.** Any batch, delete,
   recurrence change, list move, or more-than-one-item change goes through
-  `reminders_propose` / `POST /api/proposals/:id/apply`.
+  `reminders_propose` / `POST /api/proposals/:id/apply`. `/proposals` may apply
+  each pending proposal in one explicit "Approve all" click and show inline
+  Undo receipts, but every proposal still uses its own atomic apply with
+  baseRev/payload checks; do not add a bulk bypass route.
 - **Single-item writes have undo.** Create/update/complete/snooze/skip are
   audited and undoable. Preserve actor, session, before/after, batch ID, and
-  summary in activity.
+  summary in activity. `activity.user_id` (migration `0025`) scopes immediate
+  MCP batch undo; a foreign or unscoped batch must be `404` with no mutation,
+  and owner mode must keep `403 owner_only` for members.
 - **Hermes/MCP is owner-only and workspace-global.** Members do not get
   tokens, proposals, global settings, backups, or MCP controls. Do not leak
   one account's proposals or activity into another.
@@ -148,8 +153,9 @@ side effect of code changes. The local AI harness is documented in
 ## Known limitations
 
 - Hermes is beta. Owner-only remains the default; `MCP_TENANCY=per_user` gives
-  each account its own MCP token, quotas, and proposal inbox. There is still no
-  per-user provider/model configuration or per-user Hermes conversation store.
+  each account its own MCP token, quotas, proposal inbox, and own-batch
+  immediate undo. There is still no per-user provider/model configuration or
+  per-user Hermes conversation store.
 - Manual release gates are not all proven on this snapshot: real-device Web
   Push at scale, an age-encrypted restore drill, and physical-client CalDAV
   interop (`docs/CALDAV-INTEROP.md` is not run against real clients).

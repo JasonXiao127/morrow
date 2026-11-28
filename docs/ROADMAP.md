@@ -2,7 +2,7 @@
 
 This roadmap is **non-binding**. It records the current state and candidate work
 for discussion; it is not a promise of dates, scope, or compatibility. The
-project is at **v0.3.0**, the first public evaluation snapshot.
+project is at **v1.0.0**.
 
 Status vocabulary:
 
@@ -11,7 +11,7 @@ Status vocabulary:
   manual release gate.
 - **Not started** — design or scope only.
 
-## State at 0.3.0
+## State at 1.0.0
 
 | Area | Status | Notes |
 |---|---|---|
@@ -27,7 +27,7 @@ Status vocabulary:
 | Browser QA: deterministic packs, 200-sequence chaos fuzzer, exploratory personas | Shipped | Evidence and post-phase audit fixes in `docs/PHASE-5-REPORT.md`; exploratory personas are a bug-finder, not a release oracle. |
 | Tailscale Serve / external proxy / loopback front doors | Beta | Compose overlays exist; not every front door has been exercised on real hardware. |
 | Hermes MCP, proposals, undo, plan-my-day | Beta | Optional and owner-only by default; `MCP_TENANCY=per_user` opts into isolated member tokens/proposals (ADR-06). No autonomous delete. |
-| Per-user MCP and proposal tenancy (opt-in) | Beta | ADR-06, migration `0024`; owner-only unchanged by default. Immediate MCP batch undo and per-user provider config are not included. |
+| Per-user MCP and proposal tenancy (opt-in) | Beta | ADR-06, migrations `0024`/`0025`; owner-only unchanged by default. Own-batch immediate undo is account-scoped; per-user provider config is not included. |
 
 Manual gates still open: real-device push and a physical CalDAV client
 round-trip. The age-encrypted restore drill is automated;
@@ -47,9 +47,9 @@ correctness come before new surface area.
    client round-trip; record each as repeatable evidence.
 2. **Per-user MCP and proposals isolation.** Implemented behind
    `MCP_TENANCY=per_user` (ADR-06): owner-bound tokens, `proposals.user_id`,
-   per-user quotas, and per-user proposal SSE, with the owner-only default
-   unchanged. Remaining: provenance for immediate-write batch undo and an
-   explicit owner review policy for member proposals.
+   activity `user_id` for own-batch undo, per-user quotas, and per-user
+   proposal SSE, with the owner-only default unchanged. Remaining: an explicit
+   owner review policy for member proposals.
 3. **Cost and usage controls.** Beyond the current per-run/per-minute quotas,
    add visible token/cost accounting, per-user or per-workspace budgets, and
    clear warnings before an upstream model bill surprises an operator.
@@ -74,9 +74,11 @@ correctness come before new surface area.
   snapshot into the first prompt instead of adding
   `reminders_context_snapshot`; keep the documented 11-tool surface and
   measure round-trips with the harness.
-- **Proposal UX.** Add approve-all, keyboard flow, and an inline undo receipt
-  for approved batches. This addresses approval fatigue without weakening the
-  one-item-immediate / multi-item-proposal invariant.
+- **Proposal UX.** Approve-all, keyboard focus handoff, and inline undo
+  receipts for approved batches are implemented on `/proposals`. This reduces
+  approval fatigue without weakening the one-item-immediate /
+  multi-item-proposal invariant. Remaining candidates: richer per-item
+  summaries and optional owner review for member proposals.
 - **Taint provenance and adaptive autonomy.** A real 3-tier policy needs a
   single batch operation with a shared undo batch and task provenance
   (`owner`, `capture`, `caldav`, `email`). Do not relax the immediate-write

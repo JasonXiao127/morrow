@@ -981,7 +981,7 @@ export function SettingsPage() {
               <Panel title="This build">
                 <UpdateAvailable />
                 <div>
-                  <Row label="Version" value="0.3.0" status={<StatusPill tone="muted">Beta</StatusPill>} />
+                  <Row label="Version" value="1.0.0" />
                   <Row label="Mode" value={push.standalone ? "Installed PWA" : "Browser"} />
                   <Row
                     label="Service worker"

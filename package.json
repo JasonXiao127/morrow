@@ -1,7 +1,7 @@
 {
   "name": "morrow",
   "private": true,
-  "version": "0.3.0",
+  "version": "1.0.0",
   "type": "module",
   "packageManager": "pnpm@9.12.3",
   "scripts": {

@@ -1,4 +1,4 @@
-# Morrow v0.3 — self-hosted reminders PWA
+# Morrow v1.0 — self-hosted reminders PWA
 
 Self-hosted reminders that keep up, with an optional Hermes MCP integration that proposes
 and never surprises. List-first and useful with AI off: lists/tasks, due dates,
@@ -10,17 +10,15 @@ email/Shortcuts capture, and a proposal inbox (owner-only by default, with an
 opt-in per-user mode). Hermes is optional and never required for the reminder
 core.
 
-## Public evaluation snapshot
+## Release status (v1.0.0)
 
-This repository is the first public evaluation snapshot at **v0.3.0** (see
-`package.json`). Treat it as reviewable self-hosted code, not a production-ready
-release. Hermes is optional, beta, and owner-only by default; setting
-`MCP_TENANCY=per_user` gives each account its own bearer and proposal inbox.
-Reminders, proposals, undo, offline use, push, CalDAV, capture, and
-backup/restore all work with AI off. The manual release gates below —
-real-device push and physical CalDAV client interop — are not proven on this
-snapshot; the age-encrypted restore drill is automated (`pnpm drill:restore`).
-Licensed under the [MIT license](LICENSE). Start with
+This repository is at **v1.0.0** (see `package.json`). Hermes is optional, beta,
+and owner-only by default; setting `MCP_TENANCY=per_user` gives each account
+its own bearer, proposal inbox, and own-batch immediate undo. Reminders,
+proposals, undo, offline use, push, CalDAV, capture, and backup/restore all work
+with AI off. The automated suite, encrypted restore drill (`pnpm drill:restore`),
+browser E2E, and CalDAV pre-flight pass; real-device push and physical CalDAV
+client interop remain manual hardware checks. Licensed under the [MIT license](LICENSE). Start with
 [`AGENTS.md`](AGENTS.md) for the code map and invariants and
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for non-binding candidate work.
 
@@ -81,8 +79,9 @@ never commit that file.
    CalDAV token. Capture and CalDAV credentials are not interchangeable.
 9. Hermes (optional): mint a token in Settings → Hermes / MCP and load the
    strict profile in `integrations/hermes/`. The in-app assistant and provider
-   UI were removed (ADR-02); `/proposals` is the review inbox. With no agent
-   running the reminders core is fully useful.
+   UI were removed (ADR-02); `/proposals` is the review inbox with Approve all,
+   inline Undo receipts, and keyboard/mobile polish. With no agent running the
+   reminders core is fully useful.
 
 ## Deployment front doors
 
@@ -145,10 +144,11 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (874 tests: server 572, web 144, shared 80, db 53, agent 22, domain 3).
+- `pnpm test` — Vitest unit/integration (981 tests: server 619, web 171, shared 88, db 67, agent 33, domain 3).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
-  Playwright browser gate (desktop + mobile 390px, reminder firing via ledger,
-  AI-off honesty, keyboard path, tags/subtasks/attachments/calendar/settings).
+  Playwright browser gate (23 passed, 17 expected project skips; desktop +
+  mobile 390px, reminder firing via ledger, AI-off honesty, keyboard path,
+  tags/subtasks/attachments/calendar/settings, proposal Approve all/undo).
   Artifacts in `/tmp/morrow-playwright`.
 - `QA_CHAOS=1 npx playwright test --config=playwright.config.ts
   e2e-browser/chaos-state-machine.spec.ts --project=desktop` (from `apps/web`)
@@ -158,6 +158,10 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   are written under `/tmp/morrow-qa/` only on failure.
 - `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs` — manual live Hermes
   MCP gate (11 tools, clock, approval URL).
+- `MORROW_URL=... MORROW_CALDAV_TOKEN=... node scripts/caldav-smoke.mjs` —
+  dependency-free CalDAV discovery/VTODO/ETag/sync pre-flight. It does not
+  replace the physical-client matrix in `docs/CALDAV-INTEROP.md`, which remains
+  a manual release gate.
 - `docker compose config` — validate the bundle.
 - `docker compose -f compose.yaml -f compose.tailscale.yaml config` (or
   `compose.external.yaml`) — validate a non-Caddy front door.
@@ -186,6 +190,9 @@ Shipped in v0.3:
   backups, users, MCP, and proposals are owner-only by default; set
   `MCP_TENANCY=per_user` to let each member hold their own MCP token and
   proposal inbox. Members never see another account's activity feed.
+  Immediate MCP batch undo is account-scoped: each account can undo its own
+  `undo.batchId`, and a foreign or unscoped batch is `404` without mutation;
+  owner mode keeps `403 owner_only` for members.
 - **Organisation:** tags, subtasks, priority editing, recurrence end
   (date/count), list colours, month calendar, search, command palette, trash.
 - **Attachments:** up to 20 files per task, 10 MiB each, stored under
@@ -238,7 +245,7 @@ Still intentionally not included:
   bulk/delete/recurrence edits require proposal approval, and there is no
   autonomous delete.
 
-## Release gate (v0.3.0)
+## Release gate (v1.0.0)
 
 Core must be true before tagging: due-date/all-day/offset/timezone reminders
 arm and fire (scheduler tests + `reminder-arming.test.ts`); fresh clone boots

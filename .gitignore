@@ -4,41 +4,49 @@ build/
 *.tsbuildinfo
 .turbo/
 
+# Environment and local agent state
 .env
 .env.*
 !.env.example
-/data/
-/backups/
+.opencode/
+
+# Runtime data, secrets, backups, and attachments (any workspace)
+data/
 backups/
+secrets/
 attachments/
 
+# SQLite databases, snapshots, and migration leftovers
 *.db
 *.db-wal
 *.db-shm
 *.db.pre-migration-*
+*.sqlite*
+*.bak
+
+# Generated keys, encrypted exports, and credentials
 *.json.age
 *.key
 *.pem
 auth.json
 
+# Tool output, logs, and OS cruft
+*.log
+*.pid
+.DS_Store
 .pnpm-store/
 coverage/
 playwright-report/
 test-results/
 .playwright-mcp/
-apps/server/data/
-
 .caddy/
-secrets/
 .morrow-harness/
 
-# Local repomix dumps (/dump output)
+# Local repomix/audit dumps
 morrow-refactor-dump.md
 repomix-output.*
-
 dump-parts/
 morrow-refactor-dump.zip
-
 morrow-audit-dump.md
 morrow-audit-dump.zip
 audit-dump-parts/
