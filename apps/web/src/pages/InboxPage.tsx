@@ -1,5 +1,6 @@
 import { Inbox, Plus } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
+import { InlineQuickAdd } from "@/components/InlineQuickAdd";
 import { PageHeader } from "@/components/PageHeader";
 import { TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
@@ -11,9 +12,13 @@ export function InboxPage() {
   const { lists, user } = useAppData();
   const view = useTaskListData({ view: "inbox" });
   const { openCapture } = useShell();
+  // v1.1: only unfiled AND undated work is in the virtual Inbox.
   const unscheduled = view.tasks
     .filter(
-      (task) => isOpenTask(task) && !taskDayKey(task, user?.timezone ?? undefined),
+      (task) =>
+        isOpenTask(task) &&
+        !task.listId &&
+        !taskDayKey(task, user?.timezone ?? undefined),
     )
     .sort(sortTasks);
 
@@ -41,6 +46,14 @@ export function InboxPage() {
           </button>
         }
       />
+
+      <div className="mt-5">
+        <InlineQuickAdd
+          defaultDate={null}
+          autoFocusKey
+          placeholder="Capture something for later…"
+        />
+      </div>
 
       {view.isPending ? (
         <TaskListSkeleton rows={4} />

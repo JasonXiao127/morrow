@@ -1,3 +1,5 @@
+> **v1.1 update:** The tool surface described below (the 11 `reminders_*` tools) was replaced by four coarse `morrow_*` tools in v1.1. See `docs/MCP.md` and the v1.1 plan for the current contract. The historical acceptance steps remain for context only.
+
 # Morrow Master Execution Plan (v5.1 — Final)
 
 > **Historical plan (superseded).** This file records the Phase 0 baseline and

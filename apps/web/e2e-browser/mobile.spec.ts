@@ -65,12 +65,12 @@ test("mobile 390px: tabs + FAB + keyboard path", async ({ page }, testInfo) => {
   await expect(page.getByRole("button", { name: /add a reminder/i })).toHaveCount(0);
   await page.goto("/today");
 
-  // Bottom tabs (Today/Upcoming/Lists/Settings) + capture FAB.
+  // Bottom tabs (Today/Upcoming/Lists/Inbox) + capture FAB.
   const primaryNav = page.getByRole("navigation", { name: "Primary" });
   await expect(primaryNav.getByRole("link", { name: "Today" })).toBeVisible();
   await expect(primaryNav.getByRole("link", { name: "Upcoming" })).toBeVisible();
   await expect(primaryNav.getByRole("link", { name: "Lists" })).toBeVisible();
-  await expect(primaryNav.getByRole("link", { name: "Settings" })).toBeVisible();
+  await expect(primaryNav.getByRole("link", { name: "Inbox" })).toBeVisible();
   await expect(fab).toBeVisible();
 
   // Keyboard-only: Tab reaches the FAB and Enter opens capture.

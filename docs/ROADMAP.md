@@ -2,7 +2,7 @@
 
 This roadmap is **non-binding**. It records the current state and candidate work
 for discussion; it is not a promise of dates, scope, or compatibility. The
-project is at **v1.0.0**.
+project is at **v1.1.0**.
 
 Status vocabulary:
 
@@ -11,7 +11,7 @@ Status vocabulary:
   manual release gate.
 - **Not started** — design or scope only.
 
-## State at 1.0.0
+## State at 1.1.0
 
 | Area | Status | Notes |
 |---|---|---|
@@ -70,9 +70,8 @@ correctness come before new surface area.
 
 ### P2 — Hermes approval ergonomics
 
-- **Context snapshot without a 12th tool.** Inject a compact lists/today/next-7d
-  snapshot into the first prompt instead of adding
-  `reminders_context_snapshot`; keep the documented 11-tool surface and
+- **Context snapshot.** Keep the four-tool `morrow_*` surface; use
+  `morrow_get_workspace` rather than adding another contextual tool, and
   measure round-trips with the harness.
 - **Proposal UX.** Approve-all, keyboard focus handoff, and inline undo
   receipts for approved batches are implemented on `/proposals`. This reduces

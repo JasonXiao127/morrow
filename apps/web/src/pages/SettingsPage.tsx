@@ -135,6 +135,14 @@ export function SettingsPage() {
     () => user?.timezone || detected,
   );
   const [signingOut, setSigningOut] = useState(false);
+  const [weekStartsOn, setWeekStartsOn] = useState(
+    settings["weekStartsOn"] === 1 ? 1 : 0,
+  );
+  const [defaultRemindTime, setDefaultRemindTime] = useState(
+    typeof settings["defaultRemindTime"] === "string"
+      ? (settings["defaultRemindTime"] as string)
+      : "09:00",
+  );
 
   useEffect(() => {
     setTimezone(settings.timezone || detected);
@@ -143,6 +151,15 @@ export function SettingsPage() {
   useEffect(() => {
     setAccountTimezone(user?.timezone || detected);
   }, [detected, user?.timezone]);
+
+  useEffect(() => {
+    setWeekStartsOn(settings["weekStartsOn"] === 1 ? 1 : 0);
+    setDefaultRemindTime(
+      typeof settings["defaultRemindTime"] === "string"
+        ? (settings["defaultRemindTime"] as string)
+        : "09:00",
+    );
+  }, [settings]);
 
   const updateMyTimezone = useMutation({
     mutationFn: (next: string) => userApi.updateTimezone(next),
@@ -397,7 +414,7 @@ export function SettingsPage() {
   return (
     <div className="mx-auto w-full max-w-5xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
-        eyebrow={<span className="label-caps">Morrow · v0.3</span>}
+        eyebrow={<span className="label-caps">Morrow · v1.1</span>}
         title="Settings"
         description="Account, time, Hermes, delivery, and the quiet parts."
       />
@@ -517,6 +534,58 @@ export function SettingsPage() {
                     hours are resolved in this zone. {localTimeFor(accountTimezone)} now.
                   </p>
                 </div>
+                {isOwner || perUserMcp ? (
+                  <div className="mt-5 border-t border-hairline pt-4">
+                    <p className="text-13 font-semibold text-ink">
+                      Calendar & reminders
+                    </p>
+                    <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                      <label className="grid gap-1">
+                        <span className="field-label">Week starts on</span>
+                        <select
+                          className="select"
+                          value={weekStartsOn}
+                          onChange={(event) =>
+                            setWeekStartsOn(
+                              event.target.value === "1" ? 1 : 0,
+                            )
+                          }
+                        >
+                          <option value={0}>Sunday</option>
+                          <option value={1}>Monday</option>
+                        </select>
+                      </label>
+                      <label className="grid gap-1">
+                        <span className="field-label">
+                          Default reminder time
+                        </span>
+                        <input
+                          type="time"
+                          className="input"
+                          value={defaultRemindTime}
+                          onChange={(event) =>
+                            setDefaultRemindTime(event.target.value)
+                          }
+                        />
+                      </label>
+                    </div>
+                    <div className="mt-2 flex justify-end">
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={updateSettings.isPending}
+                        onClick={() =>
+                          updateSettings.mutate({
+                            weekStartsOn,
+                            defaultRemindTime,
+                          })
+                        }
+                      >
+                        Save preferences
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 <button
                   type="button"
                   className="btn btn-danger mt-4"
@@ -981,7 +1050,7 @@ export function SettingsPage() {
               <Panel title="This build">
                 <UpdateAvailable />
                 <div>
-                  <Row label="Version" value="1.0.0" />
+                  <Row label="Version" value="1.1.0" />
                   <Row label="Mode" value={push.standalone ? "Installed PWA" : "Browser"} />
                   <Row
                     label="Service worker"

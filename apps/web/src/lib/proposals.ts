@@ -1,11 +1,11 @@
 /**
  * Proposal inbox hooks. The in-app chat is gone (ADR-02); this module keeps
  * the deterministic plan, proposal review, apply/dismiss/undo, and the shared
- * query keys. Hermes sends `${APP_URL}/proposal/<id>` links for approval.
+ * query keys. Hermes sends `${APP_URL}/?review=<id>` links for approval.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { apiErrorMessage, proposalsApi, type Proposal } from "@/api";
+import { ApiError, apiErrorMessage, proposalsApi, type Proposal } from "@/api";
 import { invalidateTaskQueries } from "./query";
 
 export const proposalKeys = {
@@ -47,15 +47,28 @@ export function useApplyProposal() {
     mutationFn: ({
       proposal,
       operations,
+      selectedIndices,
       payloadHash,
+      overrides,
     }: {
       proposal: Proposal;
       operations?: number[];
+      selectedIndices?: number[];
       payloadHash?: string;
+      overrides?: Record<
+        number,
+        {
+          listId?: string | null;
+          dueDate?: string | null;
+          remindTime?: string | null;
+        }
+      >;
     }) =>
       proposalsApi.apply(proposal.id, {
         operations,
+        selectedIndices,
         payloadHash,
+        overrides,
         baseRev: proposal.baseRev ?? undefined,
       }),
     onSuccess: async (result, { proposal }) => {
@@ -71,7 +84,64 @@ export function useApplyProposal() {
           ? "Applied 1 change."
           : `Applied ${result.applied} changes.`,
         {
-          description: "Undo all is available on the proposal card.",
+          duration: 8_000,
+          action: {
+            label: "Undo",
+            onClick: () => {
+              void (async () => {
+                try {
+                  await proposalsApi.undo(proposal.id);
+                  await Promise.all([
+                    invalidateTaskQueries(queryClient),
+                    queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
+                    queryClient.invalidateQueries({
+                      queryKey: proposalKeys.detail(proposal.id),
+                    }),
+                  ]);
+                  toast.success("Undone.");
+                } catch (error) {
+                  if (
+                    error instanceof ApiError &&
+                    error.status === 409 &&
+                    error.code === "undo_conflict"
+                  ) {
+                    const raw = error.problem?.["modifiedTitles"];
+                    const titles = Array.isArray(raw)
+                      ? raw.filter((entry): entry is string => typeof entry === "string")
+                      : [];
+                    toast.error("Some items changed after this was applied.", {
+                      description:
+                        titles.length > 0
+                          ? titles.join(", ")
+                          : "Undo anyway will overwrite the newer edits.",
+                      action: {
+                        label: "Undo anyway",
+                        onClick: () => {
+                          void (async () => {
+                            try {
+                              await proposalsApi.undo(proposal.id, { force: true });
+                              await Promise.all([
+                                invalidateTaskQueries(queryClient),
+                                queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
+                                queryClient.invalidateQueries({
+                                  queryKey: proposalKeys.detail(proposal.id),
+                                }),
+                              ]);
+                              toast.success("Undone.");
+                            } catch (forceError) {
+                              toast.error(apiErrorMessage(forceError));
+                            }
+                          })();
+                        },
+                      },
+                    });
+                    return;
+                  }
+                  toast.error(apiErrorMessage(error));
+                }
+              })();
+            },
+          },
         },
       );
     },
@@ -101,8 +171,13 @@ export function useDismissProposal() {
 export function useUndoProposal() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (proposal: Proposal) => proposalsApi.undo(proposal.id),
-    onSuccess: async (result, proposal) => {
+    mutationFn: (input: Proposal | { proposal: Proposal; force?: boolean }) => {
+      const proposal = "proposal" in input ? input.proposal : input;
+      const force = "proposal" in input ? input.force : undefined;
+      return proposalsApi.undo(proposal.id, { force });
+    },
+    onSuccess: async (result, input) => {
+      const proposal = "proposal" in input ? input.proposal : input;
       await Promise.all([
         invalidateTaskQueries(queryClient),
         queryClient.invalidateQueries({ queryKey: proposalKeys.all }),

@@ -6,7 +6,6 @@ import { Toaster, toast } from "sonner";
 import { ApiError } from "@/api";
 import { App, ShellSkeleton } from "@/App";
 import { ErrorPage, NotFoundPage } from "@/pages/ErrorPages";
-import { CalendarPage } from "@/pages/CalendarPage";
 import { InboxPage } from "@/pages/InboxPage";
 import { InstallPage } from "@/pages/InstallPage";
 import { ListPage } from "@/pages/ListPage";
@@ -171,10 +170,12 @@ const logoutRoute = createRoute({
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, location }) => {
     const required = await setupRequired(context);
+    const review = new URLSearchParams(location.searchStr).get("review");
     throw redirect({
       to: required === true ? "/setup" : "/today",
+      ...(review && required !== true ? { search: { review } } : {}),
       replace: true,
     });
   },
@@ -230,12 +231,28 @@ const appRoute = createRoute({
 const todayRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/today",
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { review?: string } => ({
+    review: typeof search["review"] === "string" ? search["review"] : undefined,
+  }),
   component: TodayPage,
 });
 
 const upcomingRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/upcoming",
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { view?: "list" | "month"; date?: string } => ({
+    view:
+      search["view"] === "month"
+        ? "month"
+        : search["view"] === "list"
+          ? "list"
+          : undefined,
+    date: typeof search["date"] === "string" ? search["date"] : undefined,
+  }),
   component: UpcomingPage,
 });
 
@@ -245,10 +262,17 @@ const inboxRoute = createRoute({
   component: InboxPage,
 });
 
+/** v1.1 merges the calendar into Upcoming's Month mode. */
 const calendarRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/calendar",
-  component: CalendarPage,
+  beforeLoad: () => {
+    throw redirect({
+      to: "/upcoming",
+      search: { view: "month" },
+      replace: true,
+    });
+  },
 });
 
 const listsRoute = createRoute({

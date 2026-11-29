@@ -19,16 +19,16 @@ and digests. The default compose file never publishes `:3001`; use
   `/mcp`; an allowed user mints a token in **Settings → Hermes / MCP** and it
   works immediately without a restart.
 - `MCP_ENABLED=false` never starts the listener. That is the supported AI-off
-  deployment.
+  deployment. The in-app pocket is separately gated by `hermesMode = "off"`.
 - `REMINDERS_MCP_TOKEN` is an optional one-time bootstrap for the workspace
   owner. A revoked token is never resurrected by a restart, and a live restore
   clears `mcp_tokens`.
-- Every immediate write returns `undo.batchId`. `POST /api/assistant/undo`
-  accepts that batch from the authenticated web session. Activity rows carry
-  `activity.user_id` (migration `0025`), so in `per_user` mode an owner or
-  member undoes only their own batch; a foreign batch is a `404
-  undo_unavailable` with no mutation or existence leak. In the default `owner`
-  mode a member still receives `403 owner_only`.
+- Approved proposal batches remain undoable through
+  `POST /api/proposals/:id/undo`. Activity rows carry `activity.user_id`
+  (migration `0025`), so in `per_user` mode an owner or member undoes only their
+  own batch; a foreign batch is a `404 undo_unavailable` with no mutation or
+  existence leak. In the default `owner` mode a member still receives
+  `403 owner_only`.
 
 ## Transport and hardening
 
@@ -42,44 +42,78 @@ and digests. The default compose file never publishes `:3001`; use
 - The default compose publishes no `:3001` port. `compose.hermes.yaml` adds
   `127.0.0.1:${MORROW_MCP_PORT:-3001}:3001` for a host-run Hermes. A
   Docker-hosted Hermes should attach to the `agent` network and call
-  `http://app:3001/mcp`; add `app` to `MCP_ALLOWED_HOSTS`. The loopback
-  publish was verified on Docker 29.10 against the agent-bound listener;
-  agent-network attachment remains the stricter option because it publishes no
-  port.
+  `http://app:3001/mcp`; add `app` to `MCP_ALLOWED_HOSTS`.
 
 ## Tools
 
-Exactly eleven `reminders_*` tools; Hermes exposes them as
-`mcp_morrow_reminders_*`. There is no delete, shell, file, web, or browser tool.
+Exactly four coarse `morrow_*` tools; Hermes exposes them as
+`mcp_morrow_*`. There is no delete, shell, file, web, or browser tool.
 
-Reads: `reminders_list`, `reminders_get`, `reminders_search`,
-`reminders_lists`, `reminders_day`.
-
-Writes: `reminders_create`, `reminders_update`, `reminders_complete`,
-`reminders_snooze`, `reminders_skip`, `reminders_propose`.
+| Tool | Scope | Purpose |
+| --- | --- | --- |
+| `morrow_get_workspace` | `read` | One timezone-aware snapshot: local date/day, timezone, lists (mode, pinned, openCount), counts (overdue/today/upcoming/inbox), and up to 300 items with local due date, remind time, repeat summary, list, notes, completion and rev. Optional `includeCompletedDays` (0–14, default 2) and `limit` (default 150). |
+| `morrow_search_items` | `read` | Search titles and notes. Optional `limit` (max 100) and `includeCompleted`. |
+| `morrow_propose_changes` | `propose` | One batch of `create_item`, `update_item`, `complete_item`, `delete_item`, or `create_list`. Returns `proposalId`, `status`, `appliedImmediately`, `operationCount`, and `reviewUrl`. |
+| `morrow_get_proposals` | `read` | Review queue, default `pending`, with human-readable previews. |
 
 Every response includes a `clock` (`serverNowUtc`, `timezone`, `localDate`,
-`localTime`) inside the model-facing text. `reminders_propose` also returns an
-absolute `approvalUrl` (`${APP_URL}/proposal/<id>`).
+`localTime`) inside the model-facing text. `morrow_propose_changes` also returns
+an absolute `reviewUrl` (`${APP_URL}/?review=<id>`).
 
-### Required write fields
+### Operations
 
-- `reminders_update`, `reminders_complete`, `reminders_snooze`,
-  `reminders_skip`: `baseRev` is required. A stale revision returns `412`
-  `stale_revision` with only the task id and current rev; task text is never
-  interpolated into the error.
-- `reminders_create` and `reminders_propose`: optional `clientRequestId`
-  (1–128 chars, `[A-Za-z0-9._:-]`). The key is stored in `operations` inside
-  the same transaction as the write, deduped before quota, and retained for 7
-  days. A retry with the same payload returns the original result; a different
-  payload returns `409 idempotency_conflict`.
-- Server generates task ids; clients cannot supply one.
+- `create_item`: `title` required; optional `listId` or `listName`, `dueDate`
+  (`YYYY-MM-DD` local), `remindTime` (`HH:mm` local), `repeat`
+  (`none|daily|weekly|monthly` or an RRULE), `notes`, `completed`.
+- `update_item`: `itemId` required; optional title, list, schedule, repeat,
+  notes.
+- `complete_item`: `itemId`, `completed` (boolean).
+- `delete_item`: `itemId`.
+- `create_list`: `name`; optional `mode` (`tasks|checklist`) and `color`.
 
-### Quotas
+`listName` resolves case-insensitively against accessible lists, including a
+list created earlier in the same batch. Unknown names return `invalid_list_name`
+and unknown item ids return `not_found` before a proposal is stored. Dates and
+times are converted to UTC instants with the account timezone; a `remindTime`
+without a date defaults to the local today.
 
-Burst 10 immediate writes with one token refilled every 20 seconds, 20 proposal
-operations including pending, and 30 tool calls/minute. Idempotent replays do
-not consume quota.
+### Approval policy
+
+`hermesApprovalPolicy` is `always_review` (default) or
+`auto_apply_simple_adds`. The latter applies immediately, in one transaction
+with an Undo snapshot and `status = "applied"`, only when the batch has at most
+five operations and every operation is a `create_item` with `completed !== true`.
+Everything else is a pending proposal.
+
+### Idempotency and quotas
+
+`morrow_propose_changes` accepts an optional `clientRequestId` (1–128 chars,
+`[A-Za-z0-9._:-]`). The key is stored in `operations` inside the same
+transaction as the proposal, deduped before quota, and retained for 7 days. A
+retry with the same payload returns the original result; a different payload
+returns `409 idempotency_conflict`.
+
+Quotas: 20 proposal operations including pending, and 30 tool calls/minute.
+Idempotent replays do not consume quota.
+
+## In-app Hermes pocket
+
+`POST /api/hermes/ask` is a stateless single-turn endpoint for the right-rail
+pocket. It accepts `{ prompt, context: { activeView, activeListId?,
+selectedItemId? }, turns?: up to 3 }`, never stores a thread, and returns
+`{ reply, proposal, persisted: false }`.
+
+- `hermesMode = "off"` returns `409 hermes_off`; the UI hides the ask input but
+  keeps deterministic Plan my day.
+- `hermesMode = "direct_llm"` calls an OpenAI-compatible endpoint configured by
+  `HERMES_LLM_API_KEY` (or `OPENAI_API_KEY`), `HERMES_LLM_BASE_URL`, and
+  `HERMES_LLM_MODEL`. Missing credentials return `503 hermes_config_missing`.
+- `hermesMode = "hermes_gateway"` forwards prompt/turns/workspace to the
+  configured `hermesGatewayUrl`, guarded by `urlGuard.ts`. Private/loopback
+  hosts need `HERMES_GATEWAY_ALLOW_PRIVATE=1`; plain HTTP needs
+  `HERMES_GATEWAY_ALLOW_HTTP=1`.
+- Credentials are never returned by `/api/bootstrap`, `/api/settings`, or JSON
+  backups.
 
 ## Hermes configuration
 
@@ -101,20 +135,6 @@ add `app` to `MCP_ALLOWED_HOSTS`.
 MORROW_MCP_TOKEN=... HERMES_SMOKE_MUTATE=1 node scripts/hermes-smoke.mjs http://127.0.0.1:3001
 ```
 
-It checks `initialize`, the exact 11 tools, and (with
-`HERMES_SMOKE_MUTATE=1`) a create plus a proposal. CI uses the zero-service
-contract suite in `apps/server/test/mcp-contract.test.ts` instead.
-
-Live result on 2026-11-28 against an isolated `MCP_TENANCY=per_user` server
-(`PORT=4618`, MCP `127.0.0.1:4619`):
-
-```text
-ok  initialize + 11 tools
-ok  reminders_create carries clock
-ok  reminders_propose carries approvalUrl
-```
-
-The same run also minted an owner and a member bearer, created one immediate
-task per account, and verified through `/api/assistant/undo` that each account
-could undo its own batch while the cross-account attempt returned `404` and
-left the other task untouched.
+It checks `initialize`, the exact four tools, and (with
+`HERMES_SMOKE_MUTATE=1`) a proposal. CI uses the zero-service contract suite in
+`apps/server/test/mcp-contract.test.ts` instead.

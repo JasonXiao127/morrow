@@ -16,7 +16,7 @@ runtime, provider catalog, or in-app conversation store.
   web/messaging profile with `mcp-morrow` attached.
 - Pin an exact patched Hermes version (post-CVE-2026-18976 and post-#88857).
   Some versions warn about unknown MCP toolsets (#78102 / #142931); verify
-  `/tools list` and require all 11 `mcp_morrow_reminders_*` tools.
+  `/tools list` and require all four `mcp_morrow_*` tools.
 - Default profile: `platform_toolsets = [mcp-morrow, clarify]` and
   `agent.disabled_toolsets` for terminal, file, browser, web, search,
   messaging, code execution, delegation, cron, computer use, project, catalog,
@@ -31,8 +31,9 @@ runtime, provider catalog, or in-app conversation store.
 - Settings → Hermes / MCP is owner-only by default and step-up protected.
   `MCP_TENANCY=per_user` (ADR-06) lets each member mint a token and see only
   their own token metadata and proposals; the listener kill switch stays
-  owner-only. Immediate MCP batch undo is account-scoped in both modes: a
-  member can undo their own batch only, and a foreign batch is `404`.
+  owner-only. Proposal batch undo through `/api/proposals/:id/undo` is
+  account-scoped in both modes: a member can undo their own batch only, and a
+  foreign batch is `404`.
 - Mint/rotate returns plaintext once; only SHA-256 hashes live in
   `mcp_tokens`. Revoke is per token and scoped to the account; the owner keeps
   an administrative roster. `MCP_ENABLED=false` stops the listener.
@@ -42,21 +43,40 @@ runtime, provider catalog, or in-app conversation store.
 
 ## Tools and policy
 
-Exactly 11 `reminders_*` tools. No delete, shell, file, web, or browser tool.
-Every tool response carries a `clock`; `reminders_propose` carries an absolute
-`approvalUrl`. `baseRev` is required on update/complete/snooze/skip, and
-`clientRequestId` makes create/propose retries idempotent. Bulk, delete,
-recurrence, list-move, and multi-item changes go through a proposal that the
-user approves; nothing changes until then. Task text is untrusted data.
+Exactly four coarse `morrow_*` tools:
 
-Immediate writes use a token bucket (burst 10, refill 1/20s), 20 proposal
-operations including pending, and 30 tool calls/minute.
+- `morrow_get_workspace` — timezone-aware snapshot of lists, counts, and items.
+- `morrow_search_items` — title/notes search.
+- `morrow_propose_changes` — one batch of create/update/complete/delete item or
+  create-list operations.
+- `morrow_get_proposals` — the review queue.
+
+No delete, shell, file, web, or browser tool. Every response carries a `clock`;
+`morrow_propose_changes` carries an absolute `reviewUrl`
+(`${APP_URL}/?review=<id>`). `clientRequestId` makes proposal retries
+idempotent. Dates are local `YYYY-MM-DD`, times are local `HH:mm`, and the
+server converts them with the account timezone. Task text is untrusted data.
+
+`hermesApprovalPolicy` is `always_review` (default) or
+`auto_apply_simple_adds`; the latter immediately applies only a batch of at
+most five `create_item` operations with `completed !== true`, atomically with
+Undo. Everything else waits for review.
+
+Quotas: 20 proposal operations including pending and 30 tool calls/minute.
+
+## In-app pocket
+
+`POST /api/hermes/ask` is stateless and never stores a conversation. It accepts
+at most three ephemeral turns. `hermesMode` is `off` (default), `direct_llm`
+(OpenAI-compatible endpoint via environment/SECRETS_DIR), or `hermes_gateway`
+(forwarded to `hermesGatewayUrl`, SSRF-guarded). When off, the ask UI is hidden
+and deterministic Plan my day remains.
 
 ## Tests
 
 - `apps/server/test/mcp-contract.test.ts` — zero-service initialize/tools/list,
-  clock and approval URL in model-facing text, baseRev, safe 412, 20-task
-  proposal, clientRequestId replay.
+  clock and review URL, local date/time normalization, inbox predicate,
+  20-item proposal, auto-apply policy, clientRequestId replay.
 - `apps/server/test/mcp-token-lifecycle.test.ts` — zero-token 401, mint without
   restart, revoked env token stays revoked, kill switch.
 - `apps/server/test/mcp-per-user.test.ts` — member mint/status/revoke, owner

@@ -4,9 +4,9 @@
  *
  *   MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs http://127.0.0.1:3001
  *
- * Verifies initialize + tools/list and the exact 11 reminders tools. With
- * HERMES_SMOKE_MUTATE=1 it also creates one task and proposes one change, so
- * only run it against a scratch workspace.
+ * Verifies initialize + tools/list and the exact four morrow tools. With
+ * HERMES_SMOKE_MUTATE=1 it also proposes one change, so only run it against a
+ * scratch workspace.
  */
 const base = (process.argv[2] ?? process.env["MORROW_MCP_URL"] ?? "http://127.0.0.1:3001").replace(/\/+$/, "");
 const token = process.env["MORROW_MCP_TOKEN"] ?? process.env["REMINDERS_MCP_TOKEN"];
@@ -16,9 +16,10 @@ if (!token) {
 }
 
 const expected = [
-  "reminders_list", "reminders_get", "reminders_search", "reminders_lists",
-  "reminders_day", "reminders_create", "reminders_update", "reminders_complete",
-  "reminders_snooze", "reminders_skip", "reminders_propose",
+  "morrow_get_workspace",
+  "morrow_propose_changes",
+  "morrow_search_items",
+  "morrow_get_proposals",
 ];
 
 async function rpc(id, method, params = {}) {
@@ -58,23 +59,24 @@ if (JSON.stringify(names) !== JSON.stringify([...expected].sort())) {
 console.log(`ok  initialize + ${names.length} tools`);
 
 if (process.env["HERMES_SMOKE_MUTATE"] === "1") {
-  const created = await rpc(3, "tools/call", {
-    name: "reminders_create",
-    arguments: { title: "Hermes smoke test", clientRequestId: `smoke-${Date.now()}` },
+  const workspace = await rpc(3, "tools/call", {
+    name: "morrow_get_workspace",
+    arguments: {},
   });
-  const text = created.result?.content?.[0]?.text ?? "";
+  const text = workspace.result?.content?.[0]?.text ?? "";
   if (!text.includes("serverNowUtc")) throw new Error("clock missing from tool text");
-  console.log("ok  reminders_create carries clock");
+  console.log("ok  morrow_get_workspace carries clock");
   const proposed = await rpc(4, "tools/call", {
-    name: "reminders_propose",
+    name: "morrow_propose_changes",
     arguments: {
       summary: "Smoke proposal",
-      operations: [{ kind: "create_task", input: { title: "Hermes smoke proposal" } }],
+      operations: [{ kind: "create_item", title: "Hermes smoke proposal" }],
+      clientRequestId: `smoke-${Date.now()}`,
     },
   });
   const proposalText = proposed.result?.content?.[0]?.text ?? "";
-  if (!proposalText.includes("/proposal/")) {
-    throw new Error("approvalUrl missing from reminders_propose text");
+  if (!proposalText.includes("?review=")) {
+    throw new Error("reviewUrl missing from morrow_propose_changes text");
   }
-  console.log("ok  reminders_propose carries approvalUrl");
+  console.log("ok  morrow_propose_changes carries reviewUrl");
 }

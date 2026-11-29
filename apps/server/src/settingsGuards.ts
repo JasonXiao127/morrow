@@ -46,6 +46,12 @@ export function protectedSettingKey(key: string): ProtectedSetting | null {
         "In-app assistant settings were removed; use Settings → Hermes / MCP.",
     };
   }
+  if (key === "hermesGatewayToken" || key === "hermesLlmApiKey") {
+    return {
+      endpoint: null,
+      reason: "Hermes credentials are read from the server environment or SECRETS_DIR, never settings.",
+    };
+  }
   if (key === "mcp" || key.startsWith("mcp.")) {
     return {
       endpoint: MCP_KEYS[0]!,
@@ -136,6 +142,53 @@ export function validateSettingValue(
     case "timezone": {
       const parsed = timezoneSchema.safeParse(value);
       return parsed.success ? null : "timezone must be an IANA zone name.";
+    }
+    case "hermesMode": {
+      return value === "off" ||
+        value === "direct_llm" ||
+        value === "hermes_gateway"
+        ? null
+        : "hermesMode must be off|direct_llm|hermes_gateway.";
+    }
+    case "hermesApprovalPolicy": {
+      return value === "always_review" || value === "auto_apply_simple_adds"
+        ? null
+        : "hermesApprovalPolicy must be always_review|auto_apply_simple_adds.";
+    }
+    case "hermesGatewayUrl": {
+      if (typeof value !== "string") return "hermesGatewayUrl must be a string.";
+      const trimmed = value.trim();
+      // An empty value deliberately clears a previously configured gateway.
+      if (trimmed === "") return null;
+      if (trimmed.length > 2000) return "hermesGatewayUrl is too long.";
+      try {
+        guardUrl(trimmed, {
+          allowHttp:
+            env["HERMES_GATEWAY_ALLOW_HTTP"] === "1" ||
+            env["HERMES_ALLOW_HTTP"] === "1",
+          allowPrivate:
+            env["HERMES_GATEWAY_ALLOW_PRIVATE"] === "1" ||
+            env["HERMES_ALLOW_PRIVATE"] === "1" ||
+            env["HERMES_GATEWAY_ALLOW_LOOPBACK"] === "1",
+        });
+      } catch (err) {
+        if (err instanceof UrlGuardError) {
+          return `hermesGatewayUrl is not allowed: ${err.message}`;
+        }
+        return "hermesGatewayUrl is invalid.";
+      }
+      return null;
+    }
+    case "weekStartsOn": {
+      return value === 0 || value === 1
+        ? null
+        : "weekStartsOn must be 0 (Sunday) or 1 (Monday).";
+    }
+    case "defaultRemindTime": {
+      const parsed = wallTime.safeParse(value);
+      return parsed.success
+        ? null
+        : "defaultRemindTime must be a valid HH:mm wall time.";
     }
     case "quietHours": {
       const parsed = quietHoursSchema.safeParse(value);

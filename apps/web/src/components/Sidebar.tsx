@@ -14,6 +14,7 @@ import {
   Sun,
   Trash2,
 } from "lucide-react";
+import { usePushStatus } from "@/lib/push";
 import { toast } from "sonner";
 import {
   isOpenTask,
@@ -34,7 +35,6 @@ type NavPath =
   | "/today"
   | "/upcoming"
   | "/inbox"
-  | "/calendar"
   | "/lists"
   | "/settings"
   | "/trash";
@@ -46,6 +46,7 @@ function SidebarNavItem({
   count,
   active,
   collapsed,
+  indicator = false,
 }: {
   to: NavPath;
   label: string;
@@ -53,6 +54,7 @@ function SidebarNavItem({
   count?: number;
   active: boolean;
   collapsed: boolean;
+  indicator?: boolean;
 }) {
   const link = (
     <Link
@@ -60,8 +62,14 @@ function SidebarNavItem({
       className={cn("nav-item", collapsed && "justify-center px-0")}
       aria-current={active ? "page" : undefined}
     >
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden="true">
+      <span
+        className="relative flex h-5 w-5 shrink-0 items-center justify-center"
+        aria-hidden="true"
+      >
         {icon}
+        {indicator ? (
+          <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-warning" />
+        ) : null}
       </span>
       {collapsed ? (
         <span className="sr-only">
@@ -71,6 +79,13 @@ function SidebarNavItem({
       ) : (
         <>
           <span className="truncate">{label}</span>
+          {indicator ? (
+            <span
+              className="ml-auto h-1.5 w-1.5 rounded-full bg-warning"
+              title="Notifications need attention"
+              aria-label="Notifications need attention"
+            />
+          ) : null}
           {typeof count === "number" && count > 0 ? (
             <span className="ml-auto text-12 tabular-nums text-faint">{count}</span>
           ) : null}
@@ -93,13 +108,21 @@ function SidebarNavItem({
 export function Sidebar({
   collapsed,
   onToggle,
+  overlay = false,
 }: {
   collapsed: boolean;
   onToggle: () => void;
+  overlay?: boolean;
 }) {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const navigate = useNavigate();
   const { tasks, lists, tags, user } = useAppData();
+  const push = usePushStatus();
+  const notificationsNeedAttention =
+    !push.loading &&
+    push.supported &&
+    push.secureContext &&
+    !(push.permission === "granted" && push.subscribed);
   const [newListOpen, setNewListOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
@@ -115,7 +138,9 @@ export function Sidebar({
     const key = taskDayKey(task, zone);
     return Boolean(key && key > today);
   }).length;
-  const inboxCount = openTasks.filter((task) => !taskDayKey(task, zone)).length;
+  const inboxCount = openTasks.filter(
+    (task) => !task.listId && !taskDayKey(task, zone),
+  ).length;
   const listCounts = new Map<string, number>();
   for (const task of openTasks) {
     if (task.listId) listCounts.set(task.listId, (listCounts.get(task.listId) ?? 0) + 1);
@@ -140,8 +165,9 @@ export function Sidebar({
       <aside
         id="primary-sidebar"
         className={cn(
-          "hidden shrink-0 flex-col border-r border-hairline bg-surface transition-[width] duration-200 md:flex",
-          collapsed ? "w-[76px]" : "w-[252px]",
+          "shrink-0 flex-col border-r border-hairline bg-surface transition-[width] duration-200",
+          overlay ? "flex w-[236px]" : "hidden md:flex",
+          collapsed ? "w-[76px]" : "w-[236px]",
         )}
         aria-label="Primary"
       >
@@ -204,13 +230,6 @@ export function Sidebar({
               icon={<Inbox className="h-[18px] w-[18px]" />}
               count={inboxCount}
               active={pathname === "/inbox"}
-              collapsed={collapsed}
-            />
-            <SidebarNavItem
-              to="/calendar"
-              label="Calendar"
-              icon={<CalendarDays className="h-[18px] w-[18px]" />}
-              active={pathname === "/calendar"}
               collapsed={collapsed}
             />
           </div>
@@ -354,6 +373,7 @@ export function Sidebar({
               pathname.startsWith("/settings") || pathname === "/install"
             }
             collapsed={collapsed}
+            indicator={notificationsNeedAttention}
           />
 
           <DropdownMenu.Root>

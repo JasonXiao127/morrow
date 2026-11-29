@@ -5,7 +5,7 @@ Guidance for coding agents and orchestrators working on Morrow. Read this with
 `docs/ROADMAP.md`. Deep operator details live in `docs/RUNBOOK.md`; this file is
 the short map, the commands, and the invariants not to break.
 
-Morrow is a self-hosted reminders PWA (v1.0.0). Hermes is an optional,
+Morrow is a self-hosted reminders PWA (v1.1.0). Hermes is an optional,
 owner-only MCP client. Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with no agent running.
 
@@ -32,7 +32,7 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
   function takes an explicit DB handle. REST, CalDAV, capture, scheduler,
   timezone rebase, and the agent store all write through it.
 - `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
-  the 11 MCP tools. No chat runtime, model client, or provider catalog.
+  the four coarse `morrow_*` MCP tools. No chat runtime or provider catalog; the in-app Hermes pocket is a stateless server route.
 - `integrations/hermes/` — pinned Hermes config example, `SOUL.md`, and the
   opt-in `compose.hermes.yaml` loopback overlay; no secrets.
 - `deploy/` — env bootstrap, healthcheck, backup cron, and image pin/upgrade
@@ -71,8 +71,8 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 981 tests: server 619, web 171, shared 88, db 67, agent
-  33, domain 3. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 1016 tests: server 636, web 178, shared 88, db 69, agent
+  42, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
@@ -90,21 +90,26 @@ side effect of code changes. The local AI harness is documented in
 
 - **AI-off is first-class.** Never make Hermes, MCP, or a model required for
   reminders, recurrence, scheduler, push, backup/restore, search, or the PWA.
-  `MCP_ENABLED=false` must remain a supported AI-off deployment.
+  `MCP_ENABLED=false` and `hermesMode = "off"` must remain supported
 - **No autonomous delete.** There is no delete tool. Deletes and destructive
   changes are proposals that a user must approve; there is no silent delete
   path for proposals or plan-my-day.
 - **Proposals are required for bulk or structural changes.** Any batch, delete,
   recurrence change, list move, or more-than-one-item change goes through
-  `reminders_propose` / `POST /api/proposals/:id/apply`. `/proposals` may apply
+  `morrow_propose_changes` / `POST /api/proposals/:id/apply`. `/proposals` may apply
   each pending proposal in one explicit "Approve all" click and show inline
   Undo receipts, but every proposal still uses its own atomic apply with
   baseRev/payload checks; do not add a bulk bypass route.
-- **Single-item writes have undo.** Create/update/complete/snooze/skip are
-  audited and undoable. Preserve actor, session, before/after, batch ID, and
+- **Single-item REST writes have undo.** Create/update/complete/snooze/skip are
+  audited and undoable (the v1.1 MCP surface is proposal-first). Preserve actor, session, before/after, batch ID, and
   summary in activity. `activity.user_id` (migration `0025`) scopes immediate
   MCP batch undo; a foreign or unscoped batch must be `404` with no mutation,
   and owner mode must keep `403 owner_only` for members.
+- **Inbox is unfiled AND undated.** `view=inbox` and all client counts require
+  `list_id IS NULL` and no sort day; a list-assigned undated task belongs to
+  its list.
+- **Lists carry `mode` and `pinned`.** `tasks` and `checklist` are the only
+  modes; schema changes are forward-only (`0026`).
 - **Hermes/MCP is owner-only and workspace-global.** Members do not get
   tokens, proposals, global settings, backups, or MCP controls. Do not leak
   one account's proposals or activity into another.
@@ -143,7 +148,8 @@ side effect of code changes. The local AI harness is documented in
   `apps/web/src/lib/`. Keep it list-first, not chat-home.
 - Assistant tools/policy/prompt: `packages/agent/src/tools.ts`, `policy.ts`,
   `proposals.ts`, `quotas.ts`, and `packages/agent/prompts/reminders.md`. MCP
-  surface is `apps/server/src/mcp.ts`. Keep the 11-tool surface and its tests
+  surface is `apps/server/src/mcp.ts`; the in-app pocket is
+  `apps/server/src/routesHermes.ts`. Keep the four-tool surface and its tests
   in sync; no delete/shell/file/web tools.
 - MCP admin UI: `apps/server/src/routesMcp.ts`, `apps/web/src/lib/mcp.ts`, and
   the Settings → Hermes / MCP panel.

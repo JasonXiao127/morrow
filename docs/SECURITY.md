@@ -133,13 +133,18 @@ DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
   `SECRETS_DIR/reminders_mcp_token` (0600). A revoked bootstrap token is never
   resurrected by a restart; a live restore clears `mcp_tokens`.
 - Scopes: `read`, `write`, `propose`. Tool mapping:
-  - `read`: `reminders_list`, `reminders_get`, `reminders_search`,
-    `reminders_lists`, `reminders_day`
-  - `write`: `reminders_create`, `reminders_update`, `reminders_complete`,
-    `reminders_snooze`, `reminders_skip`
-  - `propose`: `reminders_propose`
-- There are exactly 11 tools and **no delete tool**. Deletion exists only as a
-  proposal operation that requires user approval in the app.
+  - `read`: `morrow_get_workspace`, `morrow_search_items`,
+    `morrow_get_proposals`
+  - `propose`: `morrow_propose_changes`
+  - `write` remains an accepted stored scope for older tokens but no v1.1 tool
+    requires it.
+- There are exactly four tools and **no delete tool**. Deletion exists only as
+  a `delete_item` operation inside `morrow_propose_changes`, which requires
+  user approval unless the owner explicitly opted into a small create-only
+  auto-apply policy.
+- The in-app pocket (`POST /api/hermes/ask`) reads model credentials only from
+  `HERMES_LLM_API_KEY`/`OPENAI_API_KEY` and related environment or SECRETS_DIR
+  files. They are never returned by bootstrap/settings or exported in backups.
 - Rotation (`POST /api/mcp/tokens/rotate`, step-up) returns the new plaintext
   once and revokes every previous live token, including the env bootstrap;
   update Hermes's bearer header.

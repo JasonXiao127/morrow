@@ -9,6 +9,8 @@ export interface ProblemOptions {
   type?: string;
   detail?: string;
   code?: string;
+  /** Structured fields merged into the problem body. */
+  details?: Record<string, unknown>;
 }
 
 export function sendProblem(

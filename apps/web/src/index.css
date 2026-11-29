@@ -47,9 +47,19 @@
   --font-display: "Newsreader", ui-serif, Georgia, "Times New Roman", serif;
   --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --sidebar-w: 252px;
+  --sidebar-w: 236px;
   --sidebar-rail-w: 76px;
-  --inspector-w: 372px;
+  --inspector-w: 360px;
+
+  /* v1.1 aliases mapped onto the v1.0 token names so existing components
+     keep rendering while new surfaces can speak the final palette. */
+  --bg-canvas: var(--canvas);
+  --bg-rail: var(--surface);
+  --bg-elevated: var(--raised);
+  --border: var(--hairline);
+  --text-1: var(--ink);
+  --text-2: var(--ink-soft);
+  --text-3: var(--muted);
 
   color-scheme: light;
 }
@@ -302,6 +312,63 @@ hr {
   .btn-danger:hover {
     background: var(--danger-soft);
     border-color: var(--danger);
+  }
+
+  /* v1.1 inline quick-add chips and segmented List/Month toggle. */
+  .chip {
+    display: inline-flex;
+    min-height: 28px;
+    align-items: center;
+    gap: 0.3rem;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 0 0.5rem;
+    font-size: 11px;
+    line-height: 1;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease,
+      color 120ms ease;
+  }
+  .chip:hover {
+    background: var(--selection);
+    color: var(--ink-soft);
+  }
+  .chip-active {
+    border-color: var(--hairline-strong);
+    background: var(--raised);
+    color: var(--ink);
+  }
+
+  .segmented {
+    display: inline-flex;
+    gap: 2px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    background: var(--surface);
+    padding: 2px;
+  }
+  .segmented-item {
+    display: inline-flex;
+    min-height: 36px;
+    align-items: center;
+    gap: 0.35rem;
+    border-radius: 9px;
+    padding: 0 0.65rem;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .segmented-item:hover {
+    color: var(--ink);
+  }
+  .segmented-item.is-active,
+  .segmented-item[aria-pressed="true"] {
+    background: var(--canvas);
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
   }
 
   .icon-btn {

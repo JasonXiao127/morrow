@@ -199,17 +199,10 @@ test("mcp: owner mints, copies, and lists a token after step-up", async ({
   await expect(snippet).toContainText("http://127.0.0.1:3001/mcp");
   await expect(snippet).toContainText(`Bearer ${token}`);
   for (const tool of [
-    "reminders_list",
-    "reminders_get",
-    "reminders_search",
-    "reminders_lists",
-    "reminders_day",
-    "reminders_create",
-    "reminders_update",
-    "reminders_complete",
-    "reminders_snooze",
-    "reminders_skip",
-    "reminders_propose",
+    "morrow_get_workspace",
+    "morrow_propose_changes",
+    "morrow_search_items",
+    "morrow_get_proposals",
   ]) {
     await expect(snippet).toContainText(tool);
   }

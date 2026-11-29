@@ -41,6 +41,8 @@ export interface TaskList {
   color?: string | null;
   sortKey?: string;
   isInbox?: boolean;
+  mode?: "tasks" | "checklist";
+  pinned?: boolean;
   shared?: boolean;
   ownerUsername?: string | null;
   rev?: number;
@@ -416,6 +418,9 @@ export function normalizeList(raw: unknown): TaskList {
     sortKey: pick<string>(row, "sortKey", "sort_key"),
     rev: numeric(pick<unknown>(row, "rev")),
     isInbox: boolean(pick<unknown>(row, "isInbox", "is_inbox")),
+    mode:
+      pick<unknown>(row, "mode") === "checklist" ? "checklist" : "tasks",
+    pinned: boolean(pick<unknown>(row, "pinned")),
     shared: boolean(pick<unknown>(row, "shared")),
     ownerUsername:
       pick<string>(row, "ownerUsername", "owner_username") ?? null,
@@ -726,11 +731,15 @@ export interface CreateListInput {
   id: string;
   name: string;
   color?: string;
+  mode?: "tasks" | "checklist";
+  pinned?: boolean;
 }
 
 export interface UpdateListInput {
   name?: string;
   color?: string | null;
+  mode?: "tasks" | "checklist";
+  pinned?: boolean;
 }
 
 export const listApi = {
@@ -742,6 +751,24 @@ export const listApi = {
     });
     const row = unwrapRecord(raw);
     return normalizeList(row["list"] ?? row["data"] ?? row);
+  },
+
+  async clearChecked(list: TaskList): Promise<{
+    cleared: number;
+    taskIds: string[];
+    batchId: string;
+    rev?: number;
+  }> {
+    return apiFetch(`/lists/${encodeURIComponent(list.id)}/clear-checked`, {
+      method: "POST",
+      headers: ifMatchHeaders(list.rev),
+    });
+  },
+
+  async undoClearChecked(batchId: string): Promise<{ undone: number }> {
+    return apiFetch(`/activity/batch/${encodeURIComponent(batchId)}/undo`, {
+      method: "POST",
+    });
   },
 
   async update(list: TaskList, patch: UpdateListInput): Promise<TaskList> {
@@ -1577,7 +1604,8 @@ export interface ProposalPreview {
     | "complete_task"
     | "snooze_task"
     | "skip_task"
-    | "delete_task";
+    | "delete_task"
+    | "create_list";
   taskId: string | null;
   title: string | null;
   detail: string;
@@ -1624,9 +1652,18 @@ export const proposalsApi = {
     id: string,
     input: {
       operations?: number[];
+      selectedIndices?: number[];
       operationIds?: string[];
       payloadHash?: string;
       baseRev?: number;
+      overrides?: Record<
+        number,
+        {
+          listId?: string | null;
+          dueDate?: string | null;
+          remindTime?: string | null;
+        }
+      >;
     },
   ): Promise<{
     proposal: Proposal;
@@ -1647,13 +1684,17 @@ export const proposalsApi = {
     });
   },
 
-  undo(id: string): Promise<{
+  undo(
+    id: string,
+    options: { force?: boolean } = {},
+  ): Promise<{
     proposal: Proposal;
     undone: number;
     batchId: string;
   }> {
     return apiFetch(`/proposals/${encodeURIComponent(id)}/undo`, {
       method: "POST",
+      body: options,
     });
   },
 

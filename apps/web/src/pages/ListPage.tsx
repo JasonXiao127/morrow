@@ -3,17 +3,22 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowLeft,
+  Check,
   List as ListIcon,
+  ListChecks,
   MoreHorizontal,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Share2,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiErrorMessage, authApi, listApi } from "@/api";
+import { apiErrorMessage, authApi, listApi, type Task } from "@/api";
 import { DialogFrame } from "@/components/DialogFrame";
 import { EmptyState } from "@/components/EmptyState";
+import { InlineQuickAdd } from "@/components/InlineQuickAdd";
 import { PageHeader } from "@/components/PageHeader";
 import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
@@ -28,7 +33,9 @@ import {
 } from "@/lib/format";
 import {
   useAppData,
+  useClearCheckedList,
   useDeleteList,
+  useTaskActions,
   useTaskListData,
   useUpdateList,
 } from "@/lib/queries";
@@ -41,6 +48,8 @@ export function ListPage() {
   const { openCapture } = useShell();
   const updateList = useUpdateList();
   const deleteList = useDeleteList();
+  const clearChecked = useClearCheckedList();
+  const { complete } = useTaskActions();
 
   const list = lists.find((candidate) => candidate.id === listId);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -236,6 +245,41 @@ export function ListPage() {
                       Rename list
                     </DropdownMenu.Item>
                   ) : null}
+                  {!list.shared ? (
+                    <DropdownMenu.Item
+                      onSelect={() =>
+                        updateList.mutate({
+                          list,
+                          patch: {
+                            mode:
+                              list.mode === "checklist" ? "tasks" : "checklist",
+                          },
+                        })
+                      }
+                      className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                    >
+                      <ListChecks className="h-4 w-4 text-muted" aria-hidden="true" />
+                      {list.mode === "checklist"
+                        ? "Switch to task list"
+                        : "Switch to checklist"}
+                    </DropdownMenu.Item>
+                  ) : null}
+                  <DropdownMenu.Item
+                    onSelect={() =>
+                      updateList.mutate({
+                        list,
+                        patch: { pinned: !list.pinned },
+                      })
+                    }
+                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                  >
+                    {list.pinned ? (
+                      <PinOff className="h-4 w-4 text-muted" aria-hidden="true" />
+                    ) : (
+                      <Pin className="h-4 w-4 text-muted" aria-hidden="true" />
+                    )}
+                    {list.pinned ? "Unpin from rail" : "Pin to rail"}
+                  </DropdownMenu.Item>
                   <DropdownMenu.Item
                     onSelect={() => setShareOpen(true)}
                     className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
@@ -262,7 +306,80 @@ export function ListPage() {
         }
       />
 
-      {view.isPending ? (
+      <div className="mt-5">
+        <InlineQuickAdd
+          listId={list.id}
+          defaultDate={null}
+          showListChip={false}
+          autoFocusKey
+          placeholder={
+            list.mode === "checklist"
+              ? "Add an item — press Enter for the next…"
+              : "Add to this list…"
+          }
+        />
+      </div>
+
+      {list.mode === "checklist" ? (
+        <div className="mt-5">
+          {open.length === 0 && completed.length === 0 ? (
+            <p className="rounded-md border border-dashed border-hairline-strong px-3 py-6 text-center text-12 text-muted">
+              Nothing here yet. Type above and press Enter; the input stays
+              ready for the next item.
+            </p>
+          ) : null}
+          <ul className="divide-y divide-hairline overflow-hidden rounded-md border border-hairline bg-surface/60">
+            {open.map((task: Task) => (
+              <li key={task.id} className="flex min-h-11 items-center gap-2 px-2">
+                <button
+                  type="button"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-hairline-strong text-transparent transition-colors hover:border-success hover:bg-success-soft hover:text-success"
+                  aria-label={`Check ${task.title}`}
+                  onClick={() => complete(task)}
+                >
+                  <Check className="h-4 w-4" aria-hidden="true" />
+                </button>
+                <Link
+                  to="/tasks/$taskId"
+                  params={{ taskId: task.id }}
+                  className="min-w-0 flex-1 truncate py-2 text-13 text-ink-soft hover:text-ink"
+                >
+                  {task.title}
+                </Link>
+              </li>
+            ))}
+          </ul>
+
+          {completed.length > 0 ? (
+            <details className="mt-3 rounded-md border border-hairline bg-canvas">
+              <summary className="cursor-pointer px-3 py-2.5 text-12 font-semibold text-muted">
+                Checked ({completed.length})
+              </summary>
+              <ul className="divide-y divide-hairline border-t border-hairline">
+                {completed.map((task: Task) => (
+                  <li key={task.id} className="flex items-center gap-2 px-3 py-2">
+                    <Check className="h-3.5 w-3.5 shrink-0 text-success" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate text-12 text-faint line-through">
+                      {task.title}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <div className="flex justify-end border-t border-hairline p-2">
+                <button
+                  type="button"
+                  className="btn btn-ghost min-h-9 px-2 text-12"
+                  disabled={clearChecked.isPending}
+                  aria-busy={clearChecked.isPending}
+                  onClick={() => clearChecked.mutate(list)}
+                >
+                  {clearChecked.isPending ? "Clearing…" : "Clear checked"}
+                </button>
+              </div>
+            </details>
+          ) : null}
+        </div>
+      ) : view.isPending ? (
         <TaskListSkeleton rows={4} />
       ) : view.isError && view.tasks.length === 0 ? (
         <TaskListError

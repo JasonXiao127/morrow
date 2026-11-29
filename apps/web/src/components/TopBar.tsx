@@ -1,13 +1,23 @@
-import { ClipboardCheck, Search } from "lucide-react";
-import { Link } from "@tanstack/react-router";
+import {
+  ClipboardCheck,
+  Menu,
+  PanelRight,
+  Search,
+  Settings,
+  Sparkles,
+} from "lucide-react";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { formatRelativeTime } from "@/lib/format";
 import { useNow, useOnline } from "@/lib/hooks";
+import { usePushStatus } from "@/lib/push";
 import { replayOutbox } from "@/lib/outbox";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useBootstrapQuery } from "@/lib/queries";
+import { usePendingProposals } from "@/lib/proposals";
+import { useHermesSettings } from "@/lib/hermes";
 import { cn } from "@/lib/utils";
+import { ActivityPopover } from "./ActivityPopover";
 import { BrandMark } from "./BrandMark";
-import { Hint } from "./Hint";
 import { ThemeToggle } from "./ThemeToggle";
 import { useShell } from "./shell-context";
 
@@ -36,8 +46,6 @@ function SyncStatus() {
     <button
       type="button"
       onClick={() => {
-        // Flush queued offline work before asking the server for a snapshot;
-        // otherwise the refetch hides pending creates/edits.
         void (async () => {
           await replayOutbox();
           await refetch();
@@ -56,12 +64,32 @@ function SyncStatus() {
 }
 
 export function TopBar() {
-  const { openPalette } = useShell();
+  const { openPalette, openSidebar, openProposal, openHermes, openRail } =
+    useShell();
   const { data: bootstrap } = useBootstrapQuery();
   const canUseProposals = canUseMcpProposals(bootstrap);
+  const { data: hermesSettings } = useHermesSettings(canUseProposals);
+  const pending = usePendingProposals(canUseProposals);
+  const firstPending = pending.data?.proposals[0] ?? null;
+  const navigate = useNavigate();
+  const push = usePushStatus();
+  const notificationsNeedAttention =
+    !push.loading &&
+    push.supported &&
+    push.secureContext &&
+    !(push.permission === "granted" && push.subscribed);
 
   return (
     <header className="safe-top flex min-h-14 shrink-0 items-center gap-1 border-b border-hairline bg-canvas px-2 md:gap-3 md:px-5">
+      <button
+        type="button"
+        className="icon-btn min-[1180px]:hidden"
+        aria-label="Open navigation"
+        onClick={openSidebar}
+      >
+        <Menu className="h-[18px] w-[18px]" aria-hidden="true" />
+      </button>
+
       <div className="flex min-h-11 items-center gap-2 pl-1 md:hidden">
         <BrandMark className="h-7 w-7" />
         <span className="serif text-17 leading-none">Morrow</span>
@@ -89,16 +117,68 @@ export function TopBar() {
           <Search className="h-[18px] w-[18px]" aria-hidden="true" />
         </button>
         {canUseProposals ? (
-          <Hint label="Proposal inbox" side="bottom">
-            <Link
-              to="/proposals"
-              className="icon-btn"
-              aria-label="Open proposal inbox"
-            >
-              <ClipboardCheck className="h-[18px] w-[18px]" aria-hidden="true" />
-            </Link>
-          </Hint>
+          <button
+            type="button"
+            className="icon-btn relative"
+            aria-label={
+              firstPending
+                ? `Review proposal: ${firstPending.summary}`
+                : "Open proposal inbox"
+            }
+            title="Proposal inbox"
+            onClick={() => {
+              if (firstPending) openProposal(firstPending.id);
+              else void navigate({ to: "/proposals" });
+            }}
+          >
+            <ClipboardCheck className="h-[18px] w-[18px]" aria-hidden="true" />
+            {firstPending ? (
+              <span
+                className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-accent"
+                aria-hidden="true"
+              />
+            ) : null}
+          </button>
         ) : null}
+        {canUseProposals && hermesSettings?.available ? (
+          <button
+            type="button"
+            className="icon-btn min-[1180px]:hidden"
+            aria-label="Ask Hermes"
+            title="Ask Hermes"
+            onClick={openHermes}
+          >
+            <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="icon-btn hidden min-[768px]:inline-flex min-[1180px]:hidden"
+          aria-label="Open overview panel"
+          title="Overview"
+          onClick={openRail}
+        >
+          <PanelRight className="h-[18px] w-[18px]" aria-hidden="true" />
+        </button>
+        <ActivityPopover />
+        <Link
+          to="/settings"
+          className="icon-btn relative min-[1180px]:hidden"
+          aria-label={
+            notificationsNeedAttention
+              ? "Settings. Notifications need attention."
+              : "Settings"
+          }
+          title="Settings"
+        >
+          <Settings className="h-[18px] w-[18px]" aria-hidden="true" />
+          {notificationsNeedAttention ? (
+            <span
+              className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning"
+              aria-hidden="true"
+            />
+          ) : null}
+        </Link>
         <ThemeToggle />
       </div>
     </header>

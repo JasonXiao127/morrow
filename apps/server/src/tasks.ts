@@ -856,9 +856,11 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (view !== "all") {
       where += " AND status = 'open'";
       if (view === "inbox") {
-        // No wall date and no ordering instant: the same rows the old
-        // `dayKey IS NULL` predicate selected.
-        where += " AND t.sort_day_key IS NULL AND t.sort_ts = ?";
+        // v1.1: the Inbox is only unfiled AND undated work. A task assigned
+        // to any list keeps its list identity even when it has no date; it no
+        // longer leaks into the virtual Inbox alongside list views.
+        where +=
+          " AND t.list_id IS NULL AND t.sort_day_key IS NULL AND t.sort_ts = ?";
         params.push(TASK_SORT_TS_MAX);
       } else {
         const today = todayKeyInTz(tz);

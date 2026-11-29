@@ -12,7 +12,7 @@ export function AuthLayout({ children }: { children: ReactNode }) {
         </div>
 
         <div className="max-w-xl">
-          <p className="label-caps">Self-hosted reminders · v0.3</p>
+          <p className="label-caps">Self-hosted reminders · v1.1</p>
           <p className="serif mt-5 text-[clamp(2.75rem,5vw,4.5rem)] leading-[1.02] text-ink">
             Capture it,{" "}
             <br />

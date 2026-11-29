@@ -49,7 +49,7 @@ import {
   writeActivityTx as writeActivityTxShared,
   type ConflictCurrent,
 } from "./httpSupport.js";
-import { taskMutationService } from "./taskWrites.js";
+import { taskMutationService, type TaskRow } from "./taskWrites.js";
 
 interface ListRow {
   id: string;
@@ -59,6 +59,8 @@ interface ListRow {
   icon: string | null;
   sort_key: string;
   is_inbox: number | boolean;
+  mode: "tasks" | "checklist";
+  pinned: number | boolean;
   caldav_slug: string | null;
   created_by: string | null;
   updated_by: string | null;
@@ -248,6 +250,88 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ lists: rows });
   });
 
+  // ---- POST /api/lists/:id/clear-checked ------------------------------------
+  // Checklist mode accumulates completed rows; this archives them in one
+  // transaction so the list stays readable. Each task still receives its own
+  // activity snapshot under one batch id, so the deletions are undoable.
+  app.post("/api/lists/:id/clear-checked", async (req, reply) => {
+    const auth = authed(req, reply);
+    if (!auth) return reply;
+    const id = (req.params as { id?: string }).id ?? "";
+    const existing = getList(auth.user.id, id);
+    if (!existing || existing.deleted_at !== null) return notFound(req, reply);
+    // ETag is honoured when supplied; older clients may clear without one.
+    if (req.headers["if-match"] !== undefined) {
+      if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
+    }
+
+    const checked = getDb()
+      .prepare(
+        "SELECT * FROM tasks WHERE list_id = ? AND status = 'done' AND deleted_at IS NULL ORDER BY updated_at ASC, id ASC",
+      )
+      .all(id) as TaskRow[];
+    const now = nowIso();
+    const batchId = newId();
+    const tx = getDb().transaction(() => {
+      for (const task of checked) {
+        const after: TaskRow = {
+          ...task,
+          deleted_at: now,
+          updated_at: now,
+          updated_by: "user",
+          rev: Number(task.rev) + 1,
+        };
+        taskMutationService.persistTask({
+          mode: "delete",
+          before: task,
+          after,
+          actor: "user",
+          actorId: auth.user.id,
+          action: "task.delete",
+          eventType: "task.delete",
+          summary: `cleared checked task "${task.title}"`,
+          deliveryPolicy: "all",
+          batchId,
+        });
+      }
+      getDb()
+        .prepare(
+          `UPDATE lists SET rev = rev + 1, updated_at = ?, updated_by = 'user'
+            WHERE id = ?`,
+        )
+        .run(now, id);
+      // Each deleted task gets its own `task.delete` activity row under the
+      // returned batch id. That is the undoable record; a list-level snapshot
+      // would not be replayable and would produce a broken Undo affordance.
+    });
+    tx();
+    const after = getList(auth.user.id, id) as ListRow;
+    publishAfterCommit({
+      type: "list.update",
+      entityKind: "list",
+      entityId: id,
+      rev: after.rev,
+    });
+    for (const task of checked) {
+      publishAfterCommit({
+        type: "task.delete",
+        entityKind: "task",
+        entityId: task.id,
+        rev: Number(task.rev) + 1,
+      });
+    }
+    return reply
+      .header("ETag", etagForRev(after.rev))
+      .send({
+        ok: true,
+        id,
+        cleared: checked.length,
+        taskIds: checked.map((task) => task.id),
+        batchId,
+        rev: after.rev,
+      });
+  });
+
   // ---- POST /api/lists ------------------------------------------------------
   app.post("/api/lists", async (req, reply) => {
     const auth = authed(req, reply);
@@ -274,6 +358,21 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       typeof body["icon"] === "string" && body["icon"].trim() !== ""
         ? body["icon"].slice(0, 64)
         : null;
+    const rawMode = body["mode"];
+    if (
+      rawMode !== undefined &&
+      rawMode !== "tasks" &&
+      rawMode !== "checklist"
+    ) {
+      return badRequest(req, reply, "mode must be tasks|checklist.");
+    }
+    const mode: "tasks" | "checklist" =
+      rawMode === "checklist" ? "checklist" : "tasks";
+    const rawPinned = body["pinned"];
+    if (rawPinned !== undefined && typeof rawPinned !== "boolean") {
+      return badRequest(req, reply, "pinned must be a boolean.");
+    }
+    const pinned = rawPinned === true ? 1 : 0;
 
     // Client-UUID replay: same id, live row → identical result (not a copy).
     if (rawId !== undefined) {
@@ -302,7 +401,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     if (!checkedKey.ok) return reply;
     const key = checkedKey.key;
     const opId = key ? `list:create:${auth.user.id}:${key}` : null;
-    const payloadHash = key ? payloadHashFor({ name, color, icon }) : null;
+    const payloadHash = key
+      ? payloadHashFor({ name, color, icon, mode, pinned })
+      : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash);
     if (replay) return replay;
 
@@ -323,6 +424,8 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       // client `isInbox` flag could create multiple inbox-mapped lists and
       // make the CalDAV inbox scope arbitrary.
       is_inbox: 0,
+      mode,
+      pinned,
       caldav_slug: null,
       created_by: "user",
       updated_by: "user",
@@ -335,9 +438,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       getDb()
         .prepare(
           `INSERT INTO lists
-             (id, user_id, name, color, icon, sort_key, is_inbox,
+             (id, user_id, name, color, icon, sort_key, is_inbox, mode, pinned,
               created_by, updated_by, rev, created_at, updated_at, deleted_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         )
         .run(
           row.id,
@@ -347,6 +450,8 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           row.icon,
           row.sort_key,
           row.is_inbox,
+          row.mode,
+          row.pinned,
           row.created_by,
           row.updated_by,
           row.rev,
@@ -413,7 +518,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
         : null;
     if (!body) return badRequest(req, reply, "Invalid list patch.");
 
-    const patch: Partial<Pick<ListRow, "name" | "color" | "icon" | "sort_key">> = {};
+    const patch: Partial<
+      Pick<ListRow, "name" | "color" | "icon" | "sort_key" | "mode" | "pinned">
+    > = {};
     if (body["name"] !== undefined) {
       const name = typeof body["name"] === "string" ? body["name"].trim() : "";
       if (name.length < 1 || name.length > 200) {
@@ -439,6 +546,18 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       }
       patch.sort_key = body["sortKey"].slice(0, 64);
     }
+    if (body["mode"] !== undefined) {
+      if (body["mode"] !== "tasks" && body["mode"] !== "checklist") {
+        return badRequest(req, reply, "mode must be tasks|checklist.");
+      }
+      patch.mode = body["mode"];
+    }
+    if (body["pinned"] !== undefined) {
+      if (typeof body["pinned"] !== "boolean") {
+        return badRequest(req, reply, "pinned must be a boolean.");
+      }
+      patch.pinned = body["pinned"] ? 1 : 0;
+    }
     if (Object.keys(patch).length === 0) {
       return badRequest(req, reply, "Empty list patch.");
     }
@@ -461,8 +580,8 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       getDb()
         .prepare(
           `UPDATE lists
-              SET name = ?, color = ?, icon = ?, sort_key = ?,
-                  updated_by = 'user', rev = rev + 1, updated_at = ?
+              SET name = ?, color = ?, icon = ?, sort_key = ?, mode = ?,
+                  pinned = ?, updated_by = 'user', rev = rev + 1, updated_at = ?
             WHERE id = ?`,
         )
         .run(
@@ -470,6 +589,8 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           patch.color !== undefined ? patch.color : existing.color,
           patch.icon !== undefined ? patch.icon : existing.icon,
           patch.sort_key ?? existing.sort_key,
+          patch.mode ?? existing.mode,
+          patch.pinned !== undefined ? patch.pinned : existing.pinned,
           now,
           id,
         );

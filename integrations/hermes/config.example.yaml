@@ -4,7 +4,7 @@
 # Hermes version you tested (post-CVE-2026-18976 and post-#88857) in your
 # deployment notes and re-verify /tools list after every upgrade: some versions
 # emit cosmetic "unknown toolset" warnings for MCP names (#78102 / #142931);
-# ignore the warning only when all 11 mcp_morrow_reminders_* tools are present.
+# ignore the warning only when all four mcp_morrow_* tools are present.
 #
 # Host Hermes: keep the loopback URL below and start Morrow with
 #   docker compose -f compose.yaml -f compose.hermes.yaml up -d --build app
@@ -18,17 +18,10 @@ mcp_servers:
       Authorization: "Bearer ${MORROW_MCP_TOKEN}"
     tools:
       include:
-        - reminders_list
-        - reminders_get
-        - reminders_search
-        - reminders_lists
-        - reminders_day
-        - reminders_create
-        - reminders_update
-        - reminders_complete
-        - reminders_snooze
-        - reminders_skip
-        - reminders_propose
+        - morrow_get_workspace
+        - morrow_propose_changes
+        - morrow_search_items
+        - morrow_get_proposals
 
 platform_toolsets:
   cli: [mcp-morrow, clarify]

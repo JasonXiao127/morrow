@@ -12,7 +12,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
-import { QuotaTracker, TaskStore, callTool, type McpToolContext } from "@morrow/agent";
+import {
+  QuotaTracker,
+  TaskStore,
+  applyProposal,
+  callTool,
+  type McpToolContext,
+} from "@morrow/agent";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 
@@ -658,12 +664,35 @@ describe("assistant write undo", () => {
     return row!.seq;
   }
 
-  it("undoes a task created through the MCP tool surface", async () => {
-    const created = await callTool(agentContext(), "reminders_create", {
-      title: "Created by the assistant",
+  async function applyToolProposal(
+    ctx: McpToolContext,
+    operations: Array<Record<string, unknown>>,
+  ): Promise<string> {
+    const proposed = await callTool(ctx, "morrow_propose_changes", {
+      summary: "test proposal",
+      operations,
     });
-    expect(created.ok, JSON.stringify(created)).toBe(true);
-    const taskId = (created.data as { task: { id: string } }).task.id;
+    expect(proposed.ok, JSON.stringify(proposed)).toBe(true);
+    const proposalId = (proposed.data as { proposalId: string }).proposalId;
+    const proposal = ctx.store.getProposal(proposalId);
+    const applied = applyProposal(ctx.store, proposalId, {
+      actorId: ctx.store.getUser().id,
+      baseRev: proposal?.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(1);
+    return proposalId;
+  }
+
+  it("undoes a task created through the MCP tool surface", async () => {
+    const ctx = agentContext();
+    await applyToolProposal(ctx, [
+      { kind: "create_item", title: "Created by the assistant" },
+    ]);
+    const taskId = (
+      getDb()
+        .prepare("SELECT id FROM tasks WHERE title = ?")
+        .get("Created by the assistant") as { id: string }
+    ).id;
 
     const res = await api("POST", `/api/activity/${await seqFor("task.create", taskId)}/undo`);
     expect(res.statusCode).toBe(200);
@@ -676,18 +705,16 @@ describe("assistant write undo", () => {
 
   it("undoes an update made through the MCP tool surface", async () => {
     const ctx = agentContext();
-    const created = await callTool(ctx, "reminders_create", {
-      title: "Before the rename",
-    });
-    expect(created.ok, JSON.stringify(created)).toBe(true);
-    const task = (created.data as { task: { id: string; rev: number } }).task;
+    await applyToolProposal(ctx, [
+      { kind: "create_item", title: "Before the rename" },
+    ]);
+    const task = getDb()
+      .prepare("SELECT id, rev FROM tasks WHERE title = 'Before the rename'")
+      .get() as { id: string; rev: number };
 
-    const updated = await callTool(ctx, "reminders_update", {
-      taskId: task.id,
-      patch: { title: "After the rename" },
-      baseRev: task.rev,
-    });
-    expect(updated.ok).toBe(true);
+    await applyToolProposal(ctx, [
+      { kind: "update_item", itemId: task.id, title: "After the rename" },
+    ]);
 
     const res = await api("POST", `/api/activity/${await seqFor("task.update", task.id)}/undo`);
     expect(res.statusCode).toBe(200);

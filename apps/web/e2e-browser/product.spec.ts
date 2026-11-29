@@ -46,8 +46,8 @@ test("product: tag, subtask, attachment, calendar, integrations", async ({ page 
     page.getByRole("link", { name: "e2e.txt", exact: true }),
   ).toBeVisible({ timeout: 15_000 });
 
-  await page.goto("/calendar");
-  await expect(page.getByRole("heading", { level: 1, name: "Calendar" })).toBeVisible();
+  await page.goto("/upcoming?view=month");
+  await expect(page.getByRole("heading", { level: 1, name: "Upcoming" })).toBeVisible();
   await expect(page.getByText(title).first()).toBeVisible();
 
   // Clicking a calendar day must seed the capture sheet on its first open

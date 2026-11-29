@@ -120,7 +120,7 @@ import { isMaintenanceActive } from "./maintenance.js";
 import { sseHandler } from "./sse.js";
 import { readWorkspaceEpoch } from "./workspaceEpoch.js";
 
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "1.1.0";
 
 
 /** Cookie name: __Host- prefix in secure contexts, plain fallback for http dev. */
@@ -277,9 +277,9 @@ function readSettings(): Record<string, unknown> {
 
 /**
  * Workspace-global settings are owner-only reads too (Round 3). Members still
- * get their per-user preferences; ntfy/digest/backup/MCP configuration
- * and reset advisories stay visible only to the owner. Writes were already
- * owner-gated in PATCH /api/settings.
+ * get the small non-sensitive UI preferences below; ntfy/digest/backup/MCP,
+ * Hermes, quiet-hours, and timezone configuration stay visible only to the
+ * owner. Writes are owner-gated in PATCH /api/settings.
  */
 const OWNER_ONLY_SETTING_KEYS = new Set([
   "ntfy",
@@ -289,6 +289,26 @@ const OWNER_ONLY_SETTING_KEYS = new Set([
   "mcp.enabled",
   "login_reset_required",
   "push_resubscribe_required",
+  "hermesMode",
+  "hermesApprovalPolicy",
+  "hermesGatewayUrl",
+  // Workspace-level time and notification behavior; these are not per-user
+  // rows in the settings table.
+  "timezone",
+  "quietHours",
+]);
+
+/**
+ * Preferences a member may change for themselves. Hermes/MCP configuration,
+ * quiet hours, and the workspace timezone are owner-only even under
+ * `MCP_TENANCY=per_user`: they live in the single global settings table and
+ * directly affect the owner's assistant and notification behavior.
+ */
+const PER_USER_PREFERENCE_KEYS = new Set([
+  "weekStartsOn",
+  "defaultRemindTime",
+  "locale",
+  "theme",
 ]);
 
 function settingsForUser(
@@ -1403,8 +1423,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.patch("/api/settings", async (req, reply) => {
-    const auth = requireOwner(req, reply);
-    if (!auth) return reply;
+    const auth = authenticateRequest(req);
+    if (!auth) return unauthorized(req, reply);
+    const owner = isOwner(auth.user);
+    const perUser = mcpTenancyMode() === "per_user";
+    if (!owner && !perUser) {
+      return forbidden(
+        req,
+        reply,
+        "owner_only",
+        "Only the workspace owner can change workspace settings.",
+      );
+    }
     const body = req.body as Record<string, unknown> | null;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return sendProblem(req, reply, 400, "Bad Request", {
@@ -1421,6 +1451,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           detail: `Invalid settings key: ${key.slice(0, 32)}.`,
           code: "invalid_settings",
         });
+      }
+      if (!owner) {
+        const allowed = PER_USER_PREFERENCE_KEYS.has(key);
+        if (!allowed) {
+          return forbidden(
+            req,
+            reply,
+            "owner_only",
+            `Only the workspace owner can change "${key}".`,
+          );
+        }
       }
       const protectedKey = protectedSettingKey(key);
       if (protectedKey) {
@@ -1481,7 +1522,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       entityId: "settings",
       summary: `Updated ${Object.keys(body).length} setting(s)`,
     });
-    return reply.send({ settings: stripSecretSettings(readSettings()) });
+    return reply.send({
+      settings: visibleSettings(isOwner(auth.user)),
+    });
   });
 
   // ---- GET /api/activity (seq cursor for SSE replay) ------------------------------

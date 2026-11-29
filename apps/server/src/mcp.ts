@@ -10,7 +10,7 @@
  * - Bearer token hashed at rest, scoped read|write|propose, expiry, revoke,
  *   last_used, kill switch, constant-time compare.
  * - Host/Origin allowlist, body cap, HTTP rate limits, and per-tool quotas.
- * - Only reminders_* tools are registered. There is no delete tool.
+ * - Only the four morrow_* tools are registered. There is no delete tool.
  */
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";

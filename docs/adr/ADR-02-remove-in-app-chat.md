@@ -29,15 +29,15 @@ Remove the in-app chat in v1:
 - Keep `ProposalCard`, `ProposalPage`, the Today proposal banner, and
   deterministic `Plan my day`.
 - Redirect `/assistant` to `/proposals` so old links do not break.
-- Hermes owns conversation. It sends `${APP_URL}/proposal/<id>` links for human
+- Hermes owns conversation. It sends `${APP_URL}/?review=<id>` links for human
   approval.
 
 ## Locked contract
 
-1. `reminders_propose` returns `approvalUrl: "${appUrl}/proposal/<id>"`.
+1. `morrow_propose_changes` returns `reviewUrl: "${appUrl}/?review=<id>"`.
 2. `/assistant` is a client-side redirect to `/proposals`; no chat route
    remains.
-3. Proposal review still supports item selection, apply, dismiss, and undo.
+3. Proposal review still supports item selection, overrides, apply, dismiss, and undo in the contextual rail/bottom sheet.
 4. Deterministic `Plan my day` remains available without a model.
 5. No proposal can be applied without an owner session and the existing
    `baseRev`/payload-hash checks.

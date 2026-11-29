@@ -36,13 +36,15 @@ truth.
 
 ## Locked contract
 
-- The MCP surface is exactly the 11 `reminders_*` tools; there is no delete,
+- The MCP surface is exactly four coarse `morrow_*` tools; there is no delete,
   shell, file, web, or arbitrary SQL tool.
-- `reminders_propose` is required for batches, deletes, recurrence changes,
-  list moves, and more-than-one-item changes. Approval is human.
-- Mutating tools require `baseRev`; create/propose accept an optional
-  `clientRequestId`. The tool descriptions state both.
-- `approvalUrl` and the clock block appear in model-facing text, not only in
+- `morrow_propose_changes` is required for creates, updates, completions,
+  deletes, list creation, and every batch. Nothing is applied without human
+  approval, except an explicitly opted-in batch of at most five simple,
+  non-completed creates, which applies atomically with Undo.
+- `morrow_propose_changes` accepts an optional `clientRequestId`; retries with
+  the same payload replay the original result.
+- `reviewUrl` and the clock block appear in model-facing text, not only in
   structured data. `structuredContent` is never emitted.
 - The MCP listener is not published by default. `compose.hermes.yaml` adds an
   opt-in loopback or `agent`-network attachment with documented
@@ -62,13 +64,13 @@ truth.
 ## Verification
 
 - Zero-external-service CI contract test: `initialize` + `tools/list` returns
-  exactly 11 tools; no delete/shell/file/web tools.
-- Clock and `approvalUrl` appear in `content[0].text`.
+  exactly four tools; no delete/shell/file/web tools.
+- Clock and `reviewUrl` appear in `content[0].text`.
 - `412` marker-forgery test.
 - DST/all-day create/snooze/complete test.
 - `clientRequestId` dedupe before quota, in the same transaction, surviving
   token rotation.
 - Burst/refill 10-step test and 20-task brain dump via one
-  `reminders_propose`.
+  `morrow_propose_changes`.
 - Live SSE for all six mutating tools plus REST apply/undo.
 - Manual `scripts/hermes-smoke.mjs` gate on the pinned version.

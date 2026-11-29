@@ -1,0 +1,535 @@
+/**
+ * MCP/Hermes operation normalization (v1.1).
+ *
+ * Models speak in user-facing operations (`create_item`, `listName`,
+ * `dueDate` + `remindTime`, `repeat`). The proposal engine speaks in the
+ * existing domain operations and UTC instants. This module is the single
+ * translation layer for both `morrow_propose_changes` and the in-app Hermes
+ * pocket, so a malformed model call fails with the same typed errors.
+ */
+import {
+  newId,
+  resolveWallTime,
+  wallDateInZone,
+  wallTimeInZone,
+} from "@morrow/shared";
+import { AgentError, type ProposalOperation, type TaskUpdateInput } from "./types.js";
+import type { TaskStore } from "./store.js";
+
+export const ITEM_OPERATION_KINDS = [
+  "create_item",
+  "update_item",
+  "complete_item",
+  "delete_item",
+  "create_list",
+] as const;
+
+export type ItemOperationKind = (typeof ITEM_OPERATION_KINDS)[number];
+
+export interface NormalizeOptions {
+  timezone?: string;
+  /** Local date used when only a remindTime is supplied. */
+  localDate?: string;
+  /** Reject operations above the per-proposal ceiling. */
+  maxOperations?: number;
+}
+
+function asRecord(value: unknown, index: number): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new AgentError(
+      "invalid_arguments",
+      `Operation ${index + 1} must be an object.`,
+      400,
+    );
+  }
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function optionalText(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") return undefined;
+  return value.trim() === "" ? null : value.trim();
+}
+
+function isWallDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+function normalizeTime(value: string): string {
+  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) {
+    throw new AgentError("invalid_time", "remindTime must be HH:mm.", 400);
+  }
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3] ?? 0);
+  if (hours > 23 || minutes > 59 || seconds > 59) {
+    throw new AgentError("invalid_time", "remindTime must be a valid HH:mm.", 400);
+  }
+  return `${match[1]}:${match[2]}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function repeatToRrule(repeat: string | null | undefined): string | null {
+  if (repeat === undefined || repeat === null) return null;
+  const value = repeat.trim().toLowerCase();
+  if (!value || value === "none" || value === "off" || value === "never") {
+    return null;
+  }
+  if (value === "daily") return "FREQ=DAILY";
+  if (value === "weekdays") return "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR";
+  if (value === "weekly") return "FREQ=WEEKLY";
+  if (value === "monthly") return "FREQ=MONTHLY";
+  if (value === "yearly") return "FREQ=YEARLY";
+  // An explicit RRULE is passed through; the store validates it.
+  if (value.includes("freq=")) return repeat.trim().toUpperCase();
+  throw new AgentError(
+    "invalid_repeat",
+    "repeat must be none|daily|weekly|monthly or an RRULE.",
+    400,
+  );
+}
+
+function localDateTimeFor(
+  dueDate: string,
+  remindTime: string | null | undefined,
+  timezone: string,
+): string {
+  const wall = `${dueDate}T${normalizeTime(remindTime ?? "09:00")}`;
+  return resolveWallTime(wall, timezone).wall.slice(0, 19);
+}
+
+interface ScheduleBits {
+  dueAt?: string | null;
+  dueDate?: string | null;
+  allDay?: boolean;
+  timezone?: string;
+  remindAt?: string | null;
+  reminderTimeLocal?: string | null;
+  rrule?: string | null;
+  dtstartLocal?: string | null;
+}
+
+/**
+ * Convert user-facing scheduling fields into stored task columns.
+ *
+ * - date only -> all-day date task
+ * - date + time -> timed task anchored to the local wall clock
+ * - time only -> today (or the supplied fallback local date)
+ */
+export function scheduleFields(
+  input: {
+    dueDate?: string | null;
+    remindTime?: string | null;
+    repeat?: string | null;
+  },
+  timezone: string,
+  fallbackDate: string,
+): ScheduleBits {
+  const bits: ScheduleBits = {};
+  const rawDate = input.dueDate;
+  const remindTime =
+    typeof input.remindTime === "string" ? input.remindTime.trim() : null;
+  if (remindTime !== null) {
+    bits.reminderTimeLocal = normalizeTime(remindTime);
+  }
+
+  let effectiveDate: string | null | undefined =
+    rawDate === undefined ? undefined : rawDate;
+  if (effectiveDate === null) {
+    bits.dueDate = null;
+    bits.dueAt = null;
+    bits.allDay = false;
+  } else if (typeof effectiveDate === "string") {
+    if (!isWallDate(effectiveDate)) {
+      throw new AgentError("invalid_date", "dueDate must be YYYY-MM-DD.", 400);
+    }
+    if (remindTime) {
+      const instant = resolveWallTime(
+        `${effectiveDate}T${normalizeTime(remindTime)}`,
+        timezone,
+      );
+      bits.dueAt = instant.instantIso;
+      bits.dueDate = null;
+      bits.allDay = false;
+      bits.remindAt = instant.instantIso;
+      bits.timezone = timezone;
+    } else {
+      bits.dueDate = effectiveDate;
+      bits.dueAt = null;
+      bits.allDay = true;
+      bits.timezone = timezone;
+    }
+  } else if (remindTime) {
+    effectiveDate = fallbackDate;
+    const instant = resolveWallTime(
+      `${effectiveDate}T${normalizeTime(remindTime)}`,
+      timezone,
+    );
+    bits.dueAt = instant.instantIso;
+    bits.dueDate = null;
+    bits.allDay = false;
+    bits.remindAt = instant.instantIso;
+    bits.timezone = timezone;
+  }
+
+  if (input.repeat !== undefined) {
+    const rrule = repeatToRrule(input.repeat);
+    bits.rrule = rrule;
+    if (rrule) {
+      const startDate =
+        typeof effectiveDate === "string"
+          ? effectiveDate
+          : bits.dueAt
+            ? wallDateInZone(bits.dueAt, timezone)
+            : fallbackDate;
+      const startTime =
+        remindTime ??
+        (bits.dueAt ? wallTimeInZone(bits.dueAt, timezone) : "09:00");
+      bits.dtstartLocal = localDateTimeFor(startDate, startTime, timezone);
+    } else {
+      bits.dtstartLocal = null;
+    }
+  }
+  return bits;
+}
+
+function resolveListId(
+  op: Record<string, unknown>,
+  store: TaskStore,
+  pendingLists: Map<string, string>,
+): string | null | undefined {
+  const listId = op["listId"];
+  if (listId !== undefined) {
+    if (listId !== null && typeof listId !== "string") {
+      throw new AgentError("invalid_list", "listId must be a string or null.", 400);
+    }
+    return listId as string | null;
+  }
+  const listName = text(op["listName"]);
+  if (!listName) return undefined;
+  const pending = pendingLists.get(listName.toLocaleLowerCase());
+  if (pending) return pending;
+  const list = store.findListByName(listName);
+  if (!list) {
+    throw new AgentError(
+      "invalid_list_name",
+      `No list named “${listName}”. Create it with create_list first, or use listId.`,
+      400,
+    );
+  }
+  return list.isInbox ? null : list.id;
+}
+
+function titleOf(op: Record<string, unknown>, store: TaskStore, id: string | null): string | undefined {
+  const explicit = optionalText(op["title"]);
+  if (explicit) return explicit;
+  if (id) {
+    const task = store.getTask(id);
+    if (task) return task.title;
+  }
+  return undefined;
+}
+
+/**
+ * Normalize a model/LLM operation list into domain proposal operations.
+ * Existing legacy operation kinds are accepted so the REST apply path and
+ * older stored proposals remain valid.
+ */
+export function normalizeItemOperations(
+  store: TaskStore,
+  rawOperations: unknown[],
+  options: NormalizeOptions = {},
+): ProposalOperation[] {
+  if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
+    throw new AgentError("invalid_proposal", "A proposal needs at least one operation.", 400);
+  }
+  const max = options.maxOperations ?? 20;
+  if (rawOperations.length > max) {
+    throw new AgentError(
+      "invalid_proposal",
+      `A proposal may contain at most ${max} operations.`,
+      400,
+    );
+  }
+  const timezone = options.timezone ?? store.timezone();
+  const fallbackDate =
+    options.localDate ?? wallDateInZone(new Date(), timezone);
+  const pendingLists = new Map<string, string>();
+  const usedIds = new Set<string>();
+  const normalized: ProposalOperation[] = [];
+
+  for (const [index, raw] of rawOperations.entries()) {
+    const op = asRecord(raw, index);
+    const kind = text(op["kind"]);
+    if (!kind) {
+      throw new AgentError(
+        "invalid_proposal",
+        `Operation ${index + 1} has no kind.`,
+        400,
+      );
+    }
+    const operationId =
+      text(op["operationId"]) ?? `op-${index + 1}`;
+    if (usedIds.has(operationId)) {
+      throw new AgentError(
+        "invalid_proposal",
+        `Duplicate operation id ${operationId}.`,
+        400,
+      );
+    }
+    usedIds.add(operationId);
+
+    if (kind === "create_list") {
+      const name = text(op["name"]);
+      if (!name) {
+        throw new AgentError(
+          "invalid_proposal",
+          `Operation ${operationId} needs a list name.`,
+          400,
+        );
+      }
+      if (name.length > 200) {
+        throw new AgentError("invalid_proposal", "List name is too long.", 400);
+      }
+      const mode = op["mode"] === "checklist" ? "checklist" : "tasks";
+      const color =
+        typeof op["color"] === "string" && op["color"].trim()
+          ? op["color"].trim().slice(0, 32)
+          : null;
+      const listId = text(op["listId"]) ?? newId();
+      pendingLists.set(name.toLocaleLowerCase(), listId);
+      normalized.push({
+        kind: "create_list",
+        operationId,
+        name,
+        mode,
+        color,
+        listId,
+        title: name,
+      });
+      continue;
+    }
+
+    if (kind === "create_item") {
+      const title = text(op["title"]);
+      if (!title) {
+        throw new AgentError(
+          "invalid_proposal",
+          `Operation ${operationId} needs a title.`,
+          400,
+        );
+      }
+      const listId = resolveListId(op, store, pendingLists);
+      const schedule = scheduleFields(
+        {
+          dueDate: op["dueDate"] as string | null | undefined,
+          remindTime: op["remindTime"] as string | null | undefined,
+          repeat: op["repeat"] as string | null | undefined,
+        },
+        timezone,
+        fallbackDate,
+      );
+      const notes = optionalText(op["notes"]);
+      const input: Record<string, unknown> = {
+        title: title.slice(0, 1000),
+        ...schedule,
+      };
+      if (listId !== undefined) input["listId"] = listId;
+      if (notes !== undefined) input["notes"] = notes?.slice(0, 100_000) ?? null;
+      if (op["completed"] === true) {
+        input["status"] = "done";
+        input["completedAt"] = new Date().toISOString();
+      }
+      normalized.push({
+        kind: "create_task",
+        operationId,
+        input: input as never,
+        title,
+      });
+      continue;
+    }
+
+    if (kind === "create_task") {
+      // Legacy/raw operation: keep the existing shape but resolve listName.
+      const input = asRecord(op["input"], index);
+      const listId = resolveListId(input, store, pendingLists);
+      const nextInput = { ...input } as Record<string, unknown>;
+      if (listId !== undefined) nextInput["listId"] = listId;
+      delete nextInput["listName"];
+      normalized.push({
+        kind: "create_task",
+        operationId,
+        input: nextInput as never,
+        title: text(op["title"]) ?? text(input["title"]) ?? undefined,
+      });
+      continue;
+    }
+
+    const itemId = text(op["itemId"]) ?? text(op["taskId"]);
+    if (!itemId) {
+      throw new AgentError(
+        "invalid_proposal",
+        `Operation ${operationId} needs an itemId.`,
+        400,
+      );
+    }
+    // Referential integrity at proposal time: an unknown id should be a clear
+    // validation error, not a 404 discovered halfway through apply.
+    const existing = store.getTask(itemId);
+    if (!existing) {
+      throw new AgentError(
+        "not_found",
+        `Item ${itemId} was not found.`,
+        404,
+      );
+    }
+    const title = titleOf(op, store, itemId);
+
+    if (kind === "update_item") {
+      const patch: Record<string, unknown> = {};
+      const nextTitle = optionalText(op["title"]);
+      if (nextTitle !== undefined) {
+        if (nextTitle === null) {
+          throw new AgentError("invalid_proposal", "A title cannot be empty.", 400);
+        }
+        patch["title"] = nextTitle.slice(0, 1000);
+      }
+      const notes = optionalText(op["notes"]);
+      if (notes !== undefined) patch["notes"] = notes;
+      const listId = resolveListId(op, store, pendingLists);
+      if (listId !== undefined) patch["listId"] = listId;
+      // A reminder-only update keeps the item's existing local date. Using
+      // "today" here would silently reschedule a task the user only wanted to
+      // nudge.
+      const updateFallback = existing.dueDate
+        ? existing.dueDate.slice(0, 10)
+        : existing.dueAt
+          ? wallDateInZone(existing.dueAt, timezone)
+          : fallbackDate;
+      const schedule = scheduleFields(
+        {
+          dueDate: op["dueDate"] as string | null | undefined,
+          remindTime: op["remindTime"] as string | null | undefined,
+          repeat: op["repeat"] as string | null | undefined,
+        },
+        timezone,
+        updateFallback,
+      );
+      Object.assign(patch, schedule);
+      if (Object.keys(patch).length === 0) {
+        throw new AgentError(
+          "invalid_proposal",
+          `Operation ${operationId} changes nothing.`,
+          400,
+        );
+      }
+      normalized.push({
+        kind: "update_task",
+        operationId,
+        taskId: itemId,
+        baseRev: existing.rev,
+        patch: patch as TaskUpdateInput,
+        title,
+      });
+      continue;
+    }
+
+    if (kind === "complete_item" || kind === "complete_task") {
+      const completed = op["completed"] !== false;
+      if (completed) {
+        normalized.push({
+          kind: "complete_task",
+          operationId,
+          taskId: itemId,
+          baseRev: existing.rev,
+          title,
+        });
+      } else {
+        normalized.push({
+          kind: "update_task",
+          operationId,
+          taskId: itemId,
+          baseRev: existing.rev,
+          patch: { status: "open", completedAt: null },
+          title,
+        });
+      }
+      continue;
+    }
+
+    if (kind === "delete_item" || kind === "delete_task") {
+      normalized.push({
+        kind: "delete_task",
+        operationId,
+        taskId: itemId,
+        baseRev: existing.rev,
+        title,
+      });
+      continue;
+    }
+
+    if (kind === "update_task") {
+      const patch = asRecord(op["patch"], index);
+      const nextPatch = { ...patch } as Record<string, unknown>;
+      const listId = resolveListId(nextPatch, store, pendingLists);
+      if (listId !== undefined) nextPatch["listId"] = listId;
+      delete nextPatch["listName"];
+      normalized.push({
+        kind: "update_task",
+        operationId,
+        taskId: itemId,
+        baseRev:
+          typeof op["baseRev"] === "number" ? op["baseRev"] : existing.rev,
+        patch: nextPatch as TaskUpdateInput,
+        title,
+      });
+      continue;
+    }
+
+    if (kind === "snooze_task" || kind === "skip_task") {
+      if (kind === "snooze_task" && !text(op["until"])) {
+        throw new AgentError(
+          "invalid_proposal",
+          `Operation ${operationId} needs an until timestamp.`,
+          400,
+        );
+      }
+      normalized.push({
+        kind,
+        operationId,
+        taskId: itemId,
+        baseRev:
+          typeof op["baseRev"] === "number" ? op["baseRev"] : existing.rev,
+        ...(kind === "snooze_task" ? { until: String(op["until"]) } : {}),
+        ...(text(op["occurrenceKey"])
+          ? { occurrenceKey: text(op["occurrenceKey"]) }
+          : {}),
+        title,
+      } as ProposalOperation);
+      continue;
+    }
+
+    throw new AgentError(
+      "invalid_proposal",
+      `Operation ${operationId} has an unsupported kind.`,
+      400,
+    );
+  }
+
+  return normalized;
+}

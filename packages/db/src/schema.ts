@@ -90,6 +90,15 @@ export const lists = sqliteTable(
     icon: text("icon"),
     sortKey: text("sort_key").notNull().default(""),
     isInbox: integer("is_inbox", { mode: "boolean" }).notNull().default(false),
+    /**
+     * v1.1 list presentation. `tasks` is a normal reminder list; `checklist`
+     * renders compact rows with a checked accordion and clear-checked action.
+     */
+    mode: text("mode", { enum: ["tasks", "checklist"] })
+      .notNull()
+      .default("tasks"),
+    /** Pinned lists appear in the desktop utility rail. */
+    pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
     caldavSlug: text("caldav_slug"),
     createdBy: text("created_by"),
     updatedBy: text("updated_by"),
@@ -100,6 +109,9 @@ export const lists = sqliteTable(
   },
   (t) => [
     index("lists_user_sort_idx").on(t.userId, t.sortKey),
+    index("lists_user_pinned_idx")
+      .on(t.userId, t.pinned)
+      .where(sql`${t.deletedAt} is null`),
     // Exactly one active Inbox per user. Partial so soft-deleted rows and
     // ordinary lists never collide.
     uniqueIndex("lists_user_inbox_unique")
@@ -109,6 +121,9 @@ export const lists = sqliteTable(
       .on(t.userId, t.caldavSlug)
       .where(sql`${t.caldavSlug} is not null and ${t.deletedAt} is null`),
     check("lists_rev_check", sql`${t.rev} >= 1`),
+    // `lists.mode` also has an inline CHECK in migration 0026. SQLite does not
+    // expose a name for an ALTER TABLE column constraint, so it is not
+    // restated here as a named Drizzle check.
   ],
 );
 

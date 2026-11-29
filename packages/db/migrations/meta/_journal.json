@@ -176,6 +176,13 @@
       "when": 1795842602522,
       "tag": "0025_activity_user",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1795929000000,
+      "tag": "0026_list_mode_and_pinned",
+      "breakpoints": true
     }
   ]
 }

@@ -31,10 +31,17 @@ with a proposal inbox and command palette, never a chat home.
   bearer and proposal inbox. Hermes is reactive. Hermes owns conversation;
   Morrow owns reminders, recurrence/DST, quiet hours, delivery, and digests.
   It talks to `:3001` over the internal `agent` network (or the opt-in loopback
-  publish in `compose.hermes.yaml`) and gets exactly the 11 `reminders_*`
-  tools. The strict profile and `SOUL.md` live in `integrations/hermes/`; there
-  is no delete, shell, file, web, or browser
+  publish in `compose.hermes.yaml`) and gets exactly the four coarse
+  `morrow_*` tools (`get_workspace`, `search_items`, `propose_changes`,
+  `get_proposals`). The strict profile and `SOUL.md` live in
+  `integrations/hermes/`; there is no delete, shell, file, web, or browser
   tool. `MCP_ENABLED=false` is a supported deployment with no MCP listener.
+
+  The in-app Hermes pocket is a separate stateless `POST /api/hermes/ask`
+  route: `hermesMode = "off"` (default), `direct_llm` (OpenAI-compatible
+  endpoint read from the environment/SECRETS_DIR), or `hermes_gateway`
+  (SSRF-guarded forward). It stores no conversation; the client keeps at most
+  three ephemeral turns.
 - **Product modules (v0.2+):** `tags`, `subtasks`, `attachments`, `captureTokens`
   (Shortcuts/email webhook), `caldav` (VEVENT feed + VTODO CalDAV collection),
   `ntfy`, and `digests` (morning/weekly briefs). `access.ts` is the single
@@ -44,7 +51,14 @@ with a proposal inbox and command palette, never a chat home.
 - **Inbox invariant:** exactly one active (`is_inbox = 1`, not deleted) Inbox
   row per user, enforced by a partial unique index. User creation seeds it,
   bootstrap uses the same idempotent helper, and restore dedupes legacy backups
-  that predate the invariant.
+  that predate the invariant. The available Inbox *view* is stricter than the
+  row: it contains open tasks that are both unfiled (`list_id IS NULL`) and
+  undated (`sort_day_key IS NULL`, no-date `sort_ts`), so a list-assigned
+  undated task never appears in two places.
+- **Lists:** `mode` (`tasks|checklist`, migration 0026) and `pinned` are part
+  of the list row and backup allowlist. Checklist mode renders compact rows,
+  keeps Enter-capture focus, and exposes `POST /api/lists/:id/clear-checked`
+  (soft delete + activity/undo, one list revision).
 - **PWA (React 19 + Vite + TanStack):** installable desktop/mobile, offline
   shell (precached), IndexedDB outbox (create/update/complete/snooze/skip/delete,
   FIFO, Web Locks, replay before bootstrap), TanStack Query persistence, push

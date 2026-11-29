@@ -4,22 +4,31 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import { Announcer } from "@/components/Announcer";
+import { BottomSheet } from "@/components/BottomSheet";
 import { BrandMark } from "@/components/BrandMark";
 import { CaptureSheet } from "@/components/CaptureSheet";
 import { CommandPalette } from "@/components/CommandPalette";
 import { ConflictDialog } from "@/components/ConflictDialog";
-import { DialogFrame } from "@/components/DialogFrame";
+import { ContextualPanelHost } from "@/components/ContextualPanelHost";
+import { HermesPocketBar } from "@/components/HermesPocketBar";
 import { MobileTabs, CaptureFab } from "@/components/MobileTabs";
 import { OfflineBanner } from "@/components/OfflineBanner";
 import { Sidebar } from "@/components/Sidebar";
-import { TaskDetail } from "@/components/TaskDetail";
-import { TaskListSkeleton } from "@/components/TaskListStates";
+import { SlideOver } from "@/components/SlideOver";
 import { TopBar } from "@/components/TopBar";
-import { ShellActionsProvider, type ShellActions } from "@/components/shell-context";
+import {
+  ShellActionsProvider,
+  focusQuickAdd,
+  type PanelKind,
+  type ShellActions,
+} from "@/components/shell-context";
 import { announce } from "@/lib/announce";
 import { updateAppBadge } from "@/lib/badge";
 import { subscribeConflict, type ConflictReport } from "@/lib/conflict";
 import { connectActivityStream } from "@/lib/events";
+import { isOpenTask, sortTasks } from "@/lib/format";
+import { canUseMcpProposals } from "@/lib/mcp";
+import { useHermesSettings } from "@/lib/hermes";
 import { useMediaQuery } from "@/lib/hooks";
 import { invalidateTaskQueries } from "@/lib/query";
 import {
@@ -41,7 +50,7 @@ export function ShellSkeleton() {
       aria-busy="true"
       aria-live="polite"
     >
-      <div className="hidden w-[252px] shrink-0 border-r border-hairline bg-surface p-4 md:block">
+      <div className="hidden w-[236px] shrink-0 border-r border-hairline bg-surface p-4 md:block">
         <div className="skeleton h-8 w-32" />
         <div className="mt-8 space-y-2">
           <div className="skeleton h-10 w-full" />
@@ -125,29 +134,63 @@ function routeTaskIdFrom(pathname: string): string | null {
   return raw ? decodeURIComponent(raw) : null;
 }
 
+const PANEL_TITLES: Record<Exclude<PanelKind, "default">, string> = {
+  task: "Task details",
+  proposal: "Proposal review",
+  hermes: "Hermes",
+};
+
+/** Pure priority resolver for the contextual rail. */
+export function resolvePanelKind(
+  proposalId: string | null,
+  hermesOpen: boolean,
+  selectedTaskId: string | null,
+): PanelKind {
+  if (proposalId) return "proposal";
+  if (hermesOpen) return "hermes";
+  if (selectedTaskId) return "task";
+  return "default";
+}
+
 export function App() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const searchStr = useRouterState({
+    select: (state) => state.location.searchStr,
+  });
   const { data, isPending, isError, error, refetch, isFetching } = useBootstrapQuery();
   const { complete, snooze } = useTaskActions();
 
-  const narrow = useMediaQuery("(max-width: 1279px)");
-  const isThreePane = !narrow;
-  const [collapsed, setCollapsed] = useState(narrow);
+  const desktop = useMediaQuery("(min-width: 1180px)");
+  const mobile = useMediaQuery("(max-width: 767px)");
+  const [collapsed, setCollapsed] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureListId, setCaptureListId] = useState<string | null>(null);
   const [captureSeed, setCaptureSeed] = useState<{ date?: string; title?: string }>({});
+  // The rail is a priority state machine, not "last click wins": a pending
+  // proposal review outranks the Hermes pocket, which outranks the inspector.
+  const [railOpen, setRailOpen] = useState(false);
+  const [proposalId, setProposalId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [hermesOpen, setHermesOpen] = useState(false);
   const [conflict, setConflict] = useState<ConflictReport | null>(null);
+  const canUseProposals = canUseMcpProposals(data, data?.user);
+  const hermesSettings = useHermesSettings(canUseProposals);
+  const activePanel = resolvePanelKind(
+    proposalId,
+    hermesOpen,
+    selectedTaskId,
+  );
+  const previousPath = useRef(pathname);
+  const previousSearch = useRef(searchStr);
 
   const tasks = data?.tasks ?? [];
   const lists = data?.lists ?? [];
+  const openTasks = tasks.filter(isOpenTask).sort(sortTasks);
 
-  // Keep the installed-app badge aligned with today's open work. The service
-  // worker updates it for push too; the page is the source of truth on launch.
   useEffect(() => {
     if (data) {
       void updateAppBadge(
@@ -172,22 +215,33 @@ export function App() {
     null;
   const keyboardTask = routeTaskId ? routeTask : selectedTask;
 
-  const inspectorSheetOpen = Boolean(selectedTask && inspectorOpen && !isThreePane);
-
+  // Deep links: `?review=<proposalId>` opens review over the active view.
   useEffect(() => {
-    setCollapsed(narrow);
-  }, [narrow]);
+    const params = new URLSearchParams(searchStr);
+    const review = params.get("review");
+    if (review) {
+      setProposalId(review);
+      setRailOpen(true);
+      previousSearch.current = searchStr;
+      return;
+    }
+    // A search-only change (for example Upcoming's List/Month toggle) must not
+    // close the inspector; real navigation or dropping `?review=` does.
+    const hadReview = new URLSearchParams(previousSearch.current).has(
+      "review",
+    );
+    if (previousPath.current !== pathname || hadReview) {
+      previousPath.current = pathname;
+      previousSearch.current = searchStr;
+      setProposalId(null);
+      setSelectedTaskId(null);
+      setHermesOpen(false);
+      setSidebarOpen(false);
+      setRailOpen(false);
+    }
+  }, [pathname, searchStr]);
 
-  // Clear inspector state when navigating away from a task/list view.
-  useEffect(() => {
-    // The full task page owns the screen; other routes deliberately close the
-    // inspector. This also avoids a duplicate editor on /tasks/:id.
-    setSelectedTaskId(null);
-    setInspectorOpen(false);
-  }, [pathname]);
-
-  // If a selected task disappears (completed elsewhere, deleted), close the
-  // inspector once its detail query has settled rather than showing stale UI.
+  // Clear a selected task when it disappears (completed elsewhere, deleted).
   useEffect(() => {
     if (
       selectedTaskId &&
@@ -196,12 +250,10 @@ export function App() {
       !selectedDetail.isPending
     ) {
       setSelectedTaskId(null);
-      setInspectorOpen(false);
     }
   }, [data, selectedDetail.isPending, selectedTask, selectedTaskId]);
 
-  // PWA share target / capture shortcut: /today?capture=1 opens the sheet
-  // once. Android share sheets pass title/text/url, which become the seed.
+  // PWA share target / capture shortcut.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const sharedTitle = params.get("title") ?? "";
@@ -224,8 +276,7 @@ export function App() {
     }
   }, []);
 
-  // SSE (M2 wire, M1 stub): task/list activity refreshes data without a
-  // full reload. Coalesce bursts so a scheduler tick cannot cause a refetch storm.
+  // SSE: coalesce bursts; proposals invalidate their own caches.
   const activityTimer = useRef<number | null>(null);
   const hasBootstrapData = Boolean(data);
   useEffect(() => {
@@ -233,7 +284,6 @@ export function App() {
     const handle = connectActivityStream({
       onEvent: (event) => {
         const kind = event.entity.kind;
-        // Proposals are owner-only and live outside the task query cache.
         if (kind === "proposal" || event.type.startsWith("proposal.")) {
           void queryClient.invalidateQueries({ queryKey: ["proposals"] });
           void queryClient.invalidateQueries({
@@ -259,7 +309,6 @@ export function App() {
         activityTimer.current = window.setTimeout(() => {
           activityTimer.current = null;
           void invalidateTaskQueries(queryClient);
-          // These panels are not part of the task list query.
           void queryClient.invalidateQueries({ queryKey: ["subtasks"] });
           void queryClient.invalidateQueries({ queryKey: ["attachments"] });
           void queryClient.invalidateQueries({ queryKey: ["tasks", "ledger"] });
@@ -275,7 +324,7 @@ export function App() {
     };
   }, [hasBootstrapData, queryClient]);
 
-  // Replay the outbox BEFORE refreshing bootstrap on reconnect/visibility.
+  // Replay the outbox before refreshing bootstrap on reconnect/visibility.
   useEffect(() => {
     let cancelled = false;
 
@@ -287,15 +336,11 @@ export function App() {
         if (result.stoppedBy === "conflict") {
           announce("Some queued changes need a decision.");
         }
-        // `empty` needs no refresh: nothing was applied and nothing changed,
-        // so invalidating here only made every tab switch refetch bootstrap.
         if (
           result.replayed > 0 ||
           result.stoppedBy === "conflict" ||
           result.stoppedBy === "error"
         ) {
-          // A conflicted/rejected op was NOT applied. Refresh to the server
-          // truth while keeping the queued change visible in the outbox panel.
           await invalidateTaskQueries(queryClient);
         }
       } catch {
@@ -320,14 +365,11 @@ export function App() {
     () =>
       subscribeConflict((report) => {
         setConflict(report);
-        announce(
-          report.title ?? report.message ?? "A change needs your decision.",
-        );
+        announce(report.title ?? report.message ?? "A change needs your decision.");
       }),
     [],
   );
 
-  // A 401 from any API call ends the local session for safety.
   useEffect(() => {
     let handled = false;
     const onExpired = () => {
@@ -342,7 +384,36 @@ export function App() {
     return () => window.removeEventListener("morrow:session-expired", onExpired);
   }, [navigate]);
 
-  // Keyboard path: N/C capture, D date, R repeat, S snooze, Space done, Cmd+Z undo.
+  const closePanel = () => {
+    setProposalId(null);
+    setSelectedTaskId(null);
+    setHermesOpen(false);
+    setRailOpen(false);
+    // A stale `?review=` would reopen an applied or dismissed proposal on the
+    // next refresh; closing the panel also clears the deep link through the
+    // router so its search state stays in sync.
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("review")) {
+        url.searchParams.delete("review");
+        void navigate({
+          href: `${url.pathname}${url.search}${url.hash}`,
+          replace: true,
+        });
+      }
+    }
+  };
+
+  const openHermes = () => {
+    setHermesOpen(true);
+    setRailOpen(true);
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new CustomEvent("morrow:focus-hermes"));
+    });
+  };
+
+  // Keyboard path: N quick add, Cmd+K palette, Cmd+J Hermes, Cmd+\ sidebar,
+  // 1–4 navigation, arrows select, Space complete, Esc closes panels.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const key = event.key.toLowerCase();
@@ -352,11 +423,22 @@ export function App() {
         const dialogOpen = document.querySelector(
           '[role="dialog"][data-state="open"]',
         );
-        // Don't stack the palette over capture/conflict/outbox; Cmd+K still
-        // closes the palette itself.
         if (dialogOpen && !paletteOpen) return;
         event.preventDefault();
         setPaletteOpen((open) => !open);
+        return;
+      }
+
+      if (command && key === "j") {
+        event.preventDefault();
+        if (canUseProposals && hermesSettings.data?.available) openHermes();
+        return;
+      }
+
+      if (command && (key === "\\" || event.code === "Backslash")) {
+        event.preventDefault();
+        if (desktop) setCollapsed((value) => !value);
+        else setSidebarOpen((value) => !value);
         return;
       }
 
@@ -369,20 +451,64 @@ export function App() {
       }
 
       if (command || event.altKey || event.repeat) return;
-      if (isEditableTarget(event.target)) return;
-      if (paletteOpen || captureOpen || inspectorSheetOpen) return;
+      if (paletteOpen || captureOpen) return;
 
-      if (key === "n" || key === "c") {
-        event.preventDefault();
-        setCaptureListId(null);
-        setCaptureOpen(true);
+      if (key === "escape") {
+        if (activePanel !== "default" || railOpen) {
+          closePanel();
+          return;
+        }
+        setSidebarOpen(false);
         return;
       }
 
-      if (key === "escape") {
-        if (selectedTaskId) {
-          setSelectedTaskId(null);
-          setInspectorOpen(false);
+      if (isEditableTarget(event.target)) return;
+
+      if (key === "n") {
+        event.preventDefault();
+        focusQuickAdd();
+        return;
+      }
+
+      if (key === "1") {
+        event.preventDefault();
+        void navigate({ to: "/today" });
+        return;
+      }
+      if (key === "2") {
+        event.preventDefault();
+        void navigate({ to: "/upcoming" });
+        return;
+      }
+      if (key === "3") {
+        event.preventDefault();
+        void navigate({ to: "/inbox" });
+        return;
+      }
+      if (key === "4") {
+        event.preventDefault();
+        void navigate({ to: "/lists" });
+        return;
+      }
+
+      if (key === "arrowdown" || key === "arrowup") {
+        if (openTasks.length === 0) return;
+        event.preventDefault();
+        const currentIndex = selectedTaskId
+          ? openTasks.findIndex((task) => task.id === selectedTaskId)
+          : -1;
+        const delta = key === "arrowdown" ? 1 : -1;
+        const nextIndex =
+          currentIndex < 0
+            ? delta > 0
+              ? 0
+              : openTasks.length - 1
+            : Math.max(0, Math.min(openTasks.length - 1, currentIndex + delta));
+        const next = openTasks[nextIndex];
+        if (next) {
+          setSelectedTaskId(next.id);
+          setHermesOpen(false);
+          setRailOpen(true);
         }
         return;
       }
@@ -424,19 +550,20 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    activePanel,
+    canUseProposals,
     captureOpen,
     complete,
-    inspectorSheetOpen,
+    desktop,
+    hermesSettings.data?.available,
     keyboardTask,
+    navigate,
+    openTasks,
     paletteOpen,
+    railOpen,
     selectedTaskId,
     snooze,
   ]);
-
-  const closeInspector = () => {
-    setInspectorOpen(false);
-    setSelectedTaskId(null);
-  };
 
   const actions: ShellActions = {
     openCapture: (listId, seed) => {
@@ -447,10 +574,28 @@ export function App() {
     openPalette: () => setPaletteOpen(true),
     selectTask: (taskId) => {
       setSelectedTaskId(taskId);
-      setInspectorOpen(true);
+      setHermesOpen(false);
+      setRailOpen(true);
     },
-    closeInspector,
+    closeInspector: closePanel,
     selectedTaskId,
+    activePanel,
+    proposalId,
+    openProposal: (id) => {
+      setProposalId(id);
+      setRailOpen(true);
+    },
+    openHermes,
+    openRail: () => {
+      setProposalId(null);
+      setSelectedTaskId(null);
+      setHermesOpen(false);
+      setRailOpen(true);
+    },
+    closePanel,
+    sidebarCollapsed: collapsed,
+    toggleSidebar: () => setCollapsed((value) => !value),
+    openSidebar: () => setSidebarOpen(true),
   };
 
   if (isPending && !data) return <ShellSkeleton />;
@@ -465,6 +610,15 @@ export function App() {
     );
   }
 
+  const panelOpen = activePanel !== "default";
+  const panelTitle = panelOpen
+    ? PANEL_TITLES[activePanel as Exclude<PanelKind, "default">]
+    : undefined;
+
+  const railContent = (
+    <ContextualPanelHost tasks={tasks} lists={lists} variant="rail" />
+  );
+
   return (
     <ShellActionsProvider value={actions}>
       <a href="#main" className="skip-link">
@@ -474,7 +628,12 @@ export function App() {
       <Announcer />
 
       <div className="safe-x flex h-[100dvh] overflow-hidden bg-canvas">
-        <Sidebar collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
+        {desktop ? (
+          <Sidebar
+            collapsed={collapsed}
+            onToggle={() => setCollapsed((value) => !value)}
+          />
+        ) : null}
 
         <div className="flex min-w-0 flex-1 flex-col">
           <TopBar />
@@ -489,35 +648,69 @@ export function App() {
               <Outlet />
             </main>
 
-            {selectedTask || selectedTaskId ? (
+            {desktop ? (
               <aside
-                className="hidden w-[372px] shrink-0 flex-col border-l border-hairline bg-surface xl:flex"
-                aria-label="Task details"
+                className="flex w-[360px] shrink-0 flex-col border-l border-hairline bg-surface"
+                aria-label="Contextual panel"
               >
-                {selectedTask ? (
-                  <TaskDetail
-                    task={selectedTask}
-                    lists={lists}
-                    onClose={closeInspector}
-                  />
-                ) : (
-                  <div className="px-4 py-5">
-                    <TaskListSkeleton rows={3} />
-                  </div>
-                )}
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  {railContent}
+                </div>
+                {activePanel !== "hermes" ? <HermesPocketBar /> : null}
               </aside>
             ) : null}
-
-            {pathname.startsWith("/tasks/") ||
-            pathname === "/settings" ||
-            pathname === "/calendar" ? null : (
-              <CaptureFab />
-            )}
           </div>
 
           <MobileTabs />
         </div>
       </div>
+
+      {!desktop ? (
+        <SlideOver
+          open={sidebarOpen}
+          onOpenChange={setSidebarOpen}
+          title="Navigation"
+          side="left"
+        >
+          <Sidebar
+            collapsed={false}
+            overlay
+            onToggle={() => setSidebarOpen(false)}
+          />
+        </SlideOver>
+      ) : null}
+
+      {!desktop && !mobile ? (
+        <SlideOver
+          open={panelOpen || railOpen}
+          onOpenChange={(open) => {
+            if (!open) closePanel();
+          }}
+          title={panelTitle ?? "Overview"}
+          side="right"
+        >
+          <div className="flex h-full min-h-0 flex-col">
+            <div className="min-h-0 flex-1 overflow-y-auto">{railContent}</div>
+            {activePanel !== "hermes" ? <HermesPocketBar /> : null}
+          </div>
+        </SlideOver>
+      ) : null}
+
+      {mobile ? (
+        <BottomSheet
+          open={panelOpen}
+          onOpenChange={(open) => {
+            if (!open) closePanel();
+          }}
+          title={panelTitle ?? "Details"}
+        >
+          <ContextualPanelHost tasks={tasks} lists={lists} variant="sheet" />
+        </BottomSheet>
+      ) : null}
+
+      {pathname.startsWith("/tasks/") || pathname === "/settings" ? null : (
+        <CaptureFab />
+      )}
 
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
 
@@ -530,29 +723,6 @@ export function App() {
       />
 
       <ConflictDialog report={conflict} onClose={() => setConflict(null)} />
-
-      <DialogFrame
-        open={Boolean(selectedTask && inspectorOpen && !isThreePane)}
-        onOpenChange={(open) => {
-          if (!open) closeInspector();
-        }}
-        title={selectedTask?.title ?? "Task details"}
-        kind="full"
-      >
-        {selectedTask ? (
-          <div className="safe-top h-[100dvh] bg-surface">
-            <TaskDetail
-              task={selectedTask}
-              lists={lists}
-              onClose={closeInspector}
-            />
-          </div>
-        ) : selectedTaskId ? (
-          <div className="safe-top h-[100dvh] bg-surface px-4 py-5">
-            <TaskListSkeleton rows={3} />
-          </div>
-        ) : null}
-      </DialogFrame>
     </ShellActionsProvider>
   );
 }

@@ -1,4 +1,4 @@
-# API (v0.3 contract: v0.1 §5 + product surfaces)
+# API (v1.1 contract: v0.1 §5 + product surfaces)
 
 Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` concurrency, `Idempotency-Key` replay, `application/problem+json` errors, and an SSE envelope `{v:1,id,type,at,entity,data}` with `Last-Event-ID` replay; see also `/healthz` (liveness) and `/readyz` (DB, schema, scheduler). `/readyz` answers `503 {status:"maintenance"}` while a live restore holds the maintenance gate.
 
@@ -25,14 +25,31 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   default; with `MCP_TENANCY=per_user` any authenticated user plans from their
   own tasks.
 - `GET /api/proposals?status=pending`, `GET /api/proposals/:id`,
-  `POST /api/proposals/:id/apply` (selected operations, payload/base-rev checks,
-  atomic), `POST /api/proposals/:id/dismiss`, `POST /api/proposals/:id/undo`.
+  `POST /api/proposals/:id/apply` accepts `operations`, `operationIds`,
+  `selectedIndices`, `payloadHash`, `baseRev`, and optional `overrides`
+  (`{ [index]: { listId?, dueDate?, remindTime? } }`); payload/base-rev checks
+  stay atomic. `POST /api/proposals/:id/dismiss` and
+  `POST /api/proposals/:id/undo { force? }`; undo returns `409 undo_conflict`
+  with `modifiedTitles` when an affected item changed after `appliedAt`, and
+  `force: true` completes the revert. `create_list` operations are applied and
+  undone with the batch.
   Rows are scoped to `proposals.user_id`; a foreign id returns `404`. The
   default owner-only mode keeps the previous `403 owner_only` matrix.
   `/proposals` can apply each pending proposal in one explicit “Approve all”
   action (still one atomic `/apply` request per proposal) and keeps an inline
   Undo receipt for recently applied proposals; there is no bulk bypass route.
-- `POST /api/assistant/undo` — undo one immediate MCP tool batch. The activity
+- `POST /api/lists/:id/clear-checked` — checklist mode archive. Accepts an
+  optional `If-Match` on the list, soft-deletes checked items in one
+  transaction with per-task activity/undo and one list revision. The response
+  carries a `batchId`; `POST /api/activity/batch/:batchId/undo` restores it.
+- `POST /api/hermes/ask` — stateless in-app pocket. Body
+  `{ prompt, context: { activeView, activeListId?, selectedItemId? },
+  turns?: max 3 }`; returns `{ reply, proposal, mode, persisted: false }`.
+  `409 hermes_off` when `hermesMode` is off, `503 hermes_config_missing` when
+  direct LLM credentials or a gateway URL are absent.
+- `GET /api/hermes/settings` — non-secret mode/policy/gateway metadata and
+  `llmConfigured`; credentials are never returned.
+- `POST /api/assistant/undo` — undo one MCP-created batch. The activity
   rows carry `user_id` (migration `0025`), so the route scopes the batch to the
   authenticated account: an owner or member can undo their own MCP batch in
   `MCP_TENANCY=per_user`, while a foreign or unscoped batch returns `404
@@ -57,7 +74,10 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - `PATCH /api/tags/:id` `{ name?, color? }`; requires `If-Match`.
 - `DELETE /api/tags/:id`; soft-delete + unlink; requires `If-Match`.
 - `GET/PUT /api/tasks/:id/tags`; PUT replaces with `{ tagIds: [...] }` (max 20).
-- `GET /api/tasks?...&tagId=…` filters task views.
+- `GET /api/tasks?...&tagId=…` filters task views. `view=inbox` is open work
+  that is both unfiled (`list_id IS NULL`) and undated; list-assigned undated
+  tasks stay in their list. `GET /api/bootstrap` exposes list `mode`
+  (`tasks|checklist`) and `pinned`.
 
 ### Subtasks and attachments
 
@@ -103,8 +123,12 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - `PATCH /api/settings` writes non-secret preferences only. MCP configuration,
   internal sync state, and reset advisories are rejected with
   `403 protected_setting` and a named endpoint: use `/api/mcp`. `timezone`,
-  `quietHours`, `digest` and `ntfy` are validated on write, including the ntfy
-  URL against the same SSRF guard the sender uses.
+  `quietHours`, `digest`, `ntfy`, `hermesMode` (`off|direct_llm|hermes_gateway`),
+  `hermesApprovalPolicy` (`always_review|auto_apply_simple_adds`),
+  `hermesGatewayUrl` (SSRF-guarded), `weekStartsOn` (`0|1`), and
+  `defaultRemindTime` (`HH:mm`) are validated on write. In `per_user` tenancy a
+  member may write their own Hermes preferences; workspace-global keys remain
+  owner-only.
 - During a live restore, every other `/api` request (including a second
   `POST /api/backup/import` and an import dry run, `?dryRun=1`) returns `503`
   problem+json with code `maintenance` and `Retry-After: 5`. `GET /readyz`

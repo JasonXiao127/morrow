@@ -1,8 +1,8 @@
-# Morrow v1.0 — self-hosted reminders PWA
+# Morrow v1.1 — self-hosted reminders PWA
 
 Self-hosted reminders that keep up, with an optional Hermes MCP integration that proposes
 and never surprises. List-first and useful with AI off: lists/tasks, due dates,
-recurrence, Today/Upcoming/Inbox/Calendar, tags, subtasks, attachments,
+recurrence, Today/Upcoming (List or Month), Inbox, Lists, tags, subtasks, attachments,
 capture, reminders with Web Push + ntfy, morning/weekly briefs, offline
 create/edit/complete/snooze/skip/delete, encrypted JSON backup/restore,
 multi-account support with shared lists, CalDAV + an iCalendar feed,
@@ -10,11 +10,14 @@ email/Shortcuts capture, and a proposal inbox (owner-only by default, with an
 opt-in per-user mode). Hermes is optional and never required for the reminder
 core.
 
-## Release status (v1.0.0)
+## Release status (v1.1.0)
 
-This repository is at **v1.0.0** (see `package.json`). Hermes is optional, beta,
+This repository is at **v1.1.0** (see `package.json`). Hermes is optional, beta,
 and owner-only by default; setting `MCP_TENANCY=per_user` gives each account
-its own bearer, proposal inbox, and own-batch immediate undo. Reminders,
+its own bearer, proposal inbox, and own-batch undo. The v1.1 shell adds a
+three-pane desktop layout, Upcoming List/Month modes, first-class checklist
+lists, contextual proposal review, and an off-by-default stateless Hermes
+pocket. Reminders,
 proposals, undo, offline use, push, CalDAV, capture, and backup/restore all work
 with AI off. The automated suite, encrypted restore drill (`pnpm drill:restore`),
 browser E2E, and CalDAV pre-flight pass; real-device push and physical CalDAV
@@ -123,7 +126,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   `compose.hermes.yaml` is the opt-in loopback overlay.
 - `apps/server` — Fastify + SQLite + scheduler + push/ntfy + backup + MCP
   :3001 + CalDAV/ICS + account/list sharing + capture/CalDAV tokens.
-- `apps/web` — React PWA (Today/Upcoming/Inbox/Calendar, tags, subtasks,
+- `apps/web` — React PWA (Today/Upcoming with Month, Inbox, Lists, tags, subtasks,
   attachments, capture, TaskDetail with reminder offset/recurrence-end
   control, offline outbox, SSE, delivery ledger).
 - `packages/shared` — time/recurrence/reminder derivation (DST via Temporal
@@ -133,7 +136,8 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   delivery cancellation, activity, undo, and snapshot restore. Every writer
   (REST, CalDAV, capture, scheduler, agent store) goes through it.
 - `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
-  the 11 MCP tools.
+  the four `morrow_*` MCP tools. The in-app Hermes pocket is a stateless
+  `POST /api/hermes/ask` route (off by default).
 - `docs/` — `ARCHITECTURE.md`, `API.md`, `MCP.md`, `AGENT.md`, `RUNBOOK.md`,
   `PWA.md`, `SECURITY.md`, `ROADMAP.md`.
 
@@ -144,11 +148,11 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (981 tests: server 619, web 171, shared 88, db 67, agent 33, domain 3).
-- `pnpm e2e` / `./e2e.sh` — fresh DB + Node API (28 pass, 0 pending) + real
-  Playwright browser gate (23 passed, 17 expected project skips; desktop +
-  mobile 390px, reminder firing via ledger, AI-off honesty, keyboard path,
-  tags/subtasks/attachments/calendar/settings, proposal Approve all/undo).
+- `pnpm test` — Vitest unit/integration (1016 tests: server 636, web 178, shared 88, db 69, agent 42, domain 3).
+- `pnpm e2e` / `./e2e.sh` — fresh DB + Node API + real Playwright browser
+  gate (desktop + mobile 390px, reminder firing via ledger, AI-off honesty,
+  keyboard path, tags/subtasks/attachments/Upcoming month/settings, proposal
+  review/undo).
   Artifacts in `/tmp/morrow-playwright`.
 - `QA_CHAOS=1 npx playwright test --config=playwright.config.ts
   e2e-browser/chaos-state-machine.spec.ts --project=desktop` (from `apps/web`)
@@ -157,7 +161,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   server/DB/port pairs. This is a bug-finder, not a release oracle; artifacts
   are written under `/tmp/morrow-qa/` only on failure.
 - `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs` — manual live Hermes
-  MCP gate (11 tools, clock, approval URL).
+  MCP gate (4 tools, clock, review URL).
 - `MORROW_URL=... MORROW_CALDAV_TOKEN=... node scripts/caldav-smoke.mjs` —
   dependency-free CalDAV discovery/VTODO/ETag/sync pre-flight. It does not
   replace the physical-client matrix in `docs/CALDAV-INTEROP.md`, which remains
@@ -172,8 +176,8 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
 The Hermes gate is manual: mint a token in Settings → Hermes / MCP, load
 `integrations/hermes/config.example.yaml`, and run
 `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs`. It checks initialize,
-the exact 11 tools, and (with `HERMES_SMOKE_MUTATE=1`) a create and proposal.
-## v0.3 scope and limits
+the exact four tools, and (with `HERMES_SMOKE_MUTATE=1`) a proposal.
+## Background: v0.3 scope and limits
 
 Shipped in v0.3:
 
@@ -245,7 +249,7 @@ Still intentionally not included:
   bulk/delete/recurrence edits require proposal approval, and there is no
   autonomous delete.
 
-## Release gate (v1.0.0)
+## Release gate (v1.1.0)
 
 Core must be true before tagging: due-date/all-day/offset/timezone reminders
 arm and fire (scheduler tests + `reminder-arming.test.ts`); fresh clone boots

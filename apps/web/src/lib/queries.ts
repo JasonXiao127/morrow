@@ -219,7 +219,8 @@ function taskMatchesBootstrapView(
   if (params.view === "today") return Boolean(day && day <= today);
   if (params.view === "upcoming") return Boolean(day && day > today);
   if (params.view === "inbox") {
-    return !day && isOpenTask(task);
+    // v1.1: only unfiled AND undated work is in the virtual Inbox.
+    return !task.listId && !day && isOpenTask(task);
   }
   return true;
 }
@@ -958,6 +959,40 @@ export function useCreateList() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
       announce(`Created list ${list.name ?? "Untitled"}.`);
       toast.success(`“${list.name || list.title || "List"}” added.`);
+    },
+    onError: (error) => toast.error(apiErrorMessage(error)),
+  });
+}
+
+export function useClearCheckedList() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (list: TaskList) => listApi.clearChecked(list),
+    onSuccess: async (result) => {
+      await invalidateTaskQueries(queryClient);
+      if (result.cleared === 0) {
+        toast.success("Nothing checked to clear.");
+        return;
+      }
+      toast.success(
+        `Cleared ${result.cleared} checked ${result.cleared === 1 ? "item" : "items"}.`,
+        {
+          action: {
+            label: "Undo",
+            onClick: () => {
+              void (async () => {
+                try {
+                  await listApi.undoClearChecked(result.batchId);
+                  await invalidateTaskQueries(queryClient);
+                  toast.success("Restored.");
+                } catch (error) {
+                  toast.error(apiErrorMessage(error));
+                }
+              })();
+            },
+          },
+        },
+      );
     },
     onError: (error) => toast.error(apiErrorMessage(error)),
   });

@@ -310,7 +310,8 @@ describe("agent store inbox view and search escaping", () => {
       db
         .prepare(
           `SELECT id FROM tasks
-            WHERE status = 'open' AND sort_day_key IS NULL AND sort_ts = ?
+            WHERE status = 'open' AND list_id IS NULL
+              AND sort_day_key IS NULL AND sort_ts = ?
               AND deleted_at IS NULL
             ORDER BY id`,
         )
@@ -321,7 +322,8 @@ describe("agent store inbox view and search escaping", () => {
 
     expect(ids).toEqual(expected);
     expect(ids).toContain(inboxTask.id);
-    expect(ids).toContain(listTask.id);
+    // v1.1: a list-assigned undated task belongs to its list, not Inbox.
+    expect(ids).not.toContain(listTask.id);
     expect(ids).not.toContain(dated.id);
     expect(ids).not.toContain(completed.id);
   });

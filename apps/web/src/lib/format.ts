@@ -91,6 +91,23 @@ const colorAliases: Record<string, string> = {
   rose: "rose",
   red: "rose",
   pink: "rose",
+  // v1.1 palette names map onto the same six accessible list colours.
+  terra: "persimmon",
+  clay: "persimmon",
+  coral: "rose",
+  blush: "rose",
+  wine: "plum",
+  fig: "plum",
+  sage: "moss",
+  olive: "moss",
+  fern: "moss",
+  sand: "ochre",
+  honey: "ochre",
+  apricot: "ochre",
+  denim: "slate",
+  sky: "slate",
+  teal: "slate",
+  ink: "slate",
 };
 
 export function listColorSlug(color: string | null | undefined): string {

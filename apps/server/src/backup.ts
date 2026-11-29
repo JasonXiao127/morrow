@@ -60,7 +60,7 @@ import { Decrypter, Encrypter } from "age-encryption";
 export const BACKUP_FORMAT = "morrow.backup" as const;
 export const BACKUP_VERSION = 1 as const;
 export const BACKUP_SCHEMA_VERSION = 3 as const;
-export const BACKUP_APP_VERSION = "1.0.0" as const;
+export const BACKUP_APP_VERSION = "1.1.0" as const;
 export const BACKUP_MAX_BYTES = 25 * 1024 * 1024;
 export const BACKUP_MAX_MB_DEFAULT = 25;
 /**
@@ -168,6 +168,8 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "icon",
     "sort_key",
     "is_inbox",
+    "mode",
+    "pinned",
     "caldav_slug",
     "created_by",
     "updated_by",
@@ -351,6 +353,11 @@ export const BACKUP_SETTINGS_ALLOWLIST = [
   "reminderDefaults",
   "notification_defaults",
   "notificationDefaults",
+  "weekStartsOn",
+  "defaultRemindTime",
+  "hermesMode",
+  "hermesApprovalPolicy",
+  "hermesGatewayUrl",
   "backup",
   "agent",
   "ntfy",

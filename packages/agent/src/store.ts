@@ -24,6 +24,7 @@ import {
   deriveReminder,
   hasReminderIntent,
   initialSortKey,
+  isSortKey,
   newId,
   nextOccurrenceForMode,
   normalizeWallTime,
@@ -378,15 +379,119 @@ export class TaskStore {
                    l.sort_key ASC, l.created_at ASC`,
       )
       .all(userId, userId, userId) as ListRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      color: (row["color"] as string | null) ?? null,
-      isInbox: row["is_inbox"] === 1 || row["is_inbox"] === true,
-      rev: Number(row.rev),
-      createdAt: String(row["created_at"]),
-      updatedAt: String(row["updated_at"]),
-    }));
+    return rows.map((row) => {
+      const open = this.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM tasks WHERE list_id = ? AND status = 'open' AND deleted_at IS NULL",
+        )
+        .get(row.id) as { n: number } | undefined;
+      return {
+        id: row.id,
+        name: row.name,
+        color: (row["color"] as string | null) ?? null,
+        isInbox: row["is_inbox"] === 1 || row["is_inbox"] === true,
+        mode:
+          row["mode"] === "checklist"
+            ? ("checklist" as const)
+            : ("tasks" as const),
+        pinned: row["pinned"] === 1 || row["pinned"] === true,
+        openCount: Number(open?.n ?? 0),
+        rev: Number(row.rev),
+        createdAt: String(row["created_at"]),
+        updatedAt: String(row["updated_at"]),
+      };
+    });
+  }
+
+  /** Resolve a list name case-insensitively within the actor's access scope. */
+  findListByName(name: string): TaskListRecord | null {
+    const needle = name.trim().toLocaleLowerCase();
+    if (!needle) return null;
+    return (
+      this.listLists().find(
+        (list) => list.name.trim().toLocaleLowerCase() === needle,
+      ) ?? null
+    );
+  }
+
+  createList(input: {
+    name: string;
+    mode?: "tasks" | "checklist";
+    color?: string | null;
+    id?: string;
+  }): TaskListRecord {
+    const userId = this.getUser().id;
+    const now = nowIso();
+    const id = input.id ?? newId();
+    const sortRow = this.db
+      .prepare(
+        "SELECT sort_key FROM lists WHERE user_id = ? AND deleted_at IS NULL ORDER BY sort_key DESC, created_at DESC LIMIT 1",
+      )
+      .get(userId) as { sort_key: string } | undefined;
+    let sortKey = initialSortKey();
+    if (sortRow?.sort_key && isSortKey(sortRow.sort_key)) {
+      try {
+        sortKey = sortKeyAfter(sortRow.sort_key);
+      } catch {
+        sortKey = initialSortKey();
+      }
+    }
+    this.db
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, color, icon, sort_key, is_inbox, mode, pinned,
+            caldav_slug, created_by, updated_by, rev, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, NULL, ?, 0, ?, 0, NULL, 'agent', 'agent', 1, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        userId,
+        input.name.slice(0, 200),
+        input.color ?? null,
+        sortKey,
+        input.mode ?? "tasks",
+        now,
+        now,
+      );
+    const list = this.getList(id);
+    if (!list) {
+      throw new AgentError("write_failed", "List was not persisted.", 500);
+    }
+    return {
+      id,
+      name: String(list["name"]),
+      color: (list["color"] as string | null) ?? null,
+      isInbox: false,
+      mode: list["mode"] === "checklist" ? "checklist" : "tasks",
+      pinned: false,
+      openCount: 0,
+      rev: Number(list["rev"]),
+      createdAt: String(list["created_at"]),
+      updatedAt: String(list["updated_at"]),
+    };
+  }
+
+  /** Undo helper: soft-delete a list created by an approved proposal. */
+  softDeleteList(id: string): void {
+    const userId = this.getUser().id;
+    const list = this.getList(id);
+    if (!list) {
+      throw new AgentError("not_found", "List was not found.", 404);
+    }
+    if (list["is_inbox"] === 1 || list["is_inbox"] === true) {
+      throw new AgentError(
+        "protected_list",
+        "The Inbox is virtual and cannot be deleted.",
+        409,
+      );
+    }
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE lists SET deleted_at = ?, updated_at = ?, updated_by = 'agent',
+           rev = rev + 1 WHERE id = ? AND user_id = ?`,
+      )
+      .run(now, now, id, userId);
   }
 
   getList(id: string | null | undefined): ListRow | null {
@@ -510,15 +615,15 @@ export class TaskStore {
         args.push(today, today);
       }
     } else if (filters.view === "inbox") {
-      // REST/PWA semantics: inbox is open tasks with no day key (no wall date
-      // and the no-date sort sentinel). This must stay open even when the
-      // caller asks for status "all", and it excludes dated tasks even if they
-      // live in a user list rather than the Inbox list.
+      // REST/PWA semantics (v1.1): the Inbox is open work that is both
+      // unfiled (`list_id IS NULL`) and undated. A list-assigned task without
+      // a date belongs to its list, not the virtual Inbox.
       where.push("t.status = 'open'");
+      where.push("t.list_id IS NULL");
       where.push("t.sort_day_key IS NULL AND t.sort_ts = ?");
       args.push(TASK_SORT_TS_MAX);
     }
-    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
+    const limit = Math.max(1, Math.min(300, filters.limit ?? 50));
     const rows = this.db
       .prepare(
         `SELECT t.* FROM tasks t WHERE ${where.join(" AND ")}
@@ -527,6 +632,63 @@ export class TaskStore {
       )
       .all(...args, limit) as TaskRow[];
     return rows.map(toTaskView);
+  }
+
+  /**
+   * Workspace-wide open counts for the snapshot, independent of the 300-item
+   * page limit. Mirrors the REST view predicates (generated sort columns).
+   */
+  workspaceCounts(today: string, timezone: string): {
+    overdue: number;
+    today: number;
+    upcoming: number;
+    inbox: number;
+  } {
+    const access = this.accessClause("t");
+    const startMs = Date.parse(
+      startOfWallDate(today, timezone).instantIso,
+    );
+    const endMs = Date.parse(
+      endOfWallDateExclusive(today, timezone).instantIso,
+    );
+    const row = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN t.list_id IS NULL AND t.sort_day_key IS NULL
+                     AND t.sort_ts = ? THEN 1 ELSE 0 END) AS inbox,
+           SUM(CASE WHEN (t.sort_day_key IS NOT NULL AND t.sort_day_key < ?)
+                      OR (t.sort_day_key IS NULL AND t.sort_ts < ?
+                          AND t.sort_ts <> ?) THEN 1 ELSE 0 END) AS overdue,
+           SUM(CASE WHEN (t.sort_day_key = ?)
+                      OR (t.sort_day_key IS NULL AND t.sort_ts >= ?
+                          AND t.sort_ts < ?) THEN 1 ELSE 0 END) AS today,
+           SUM(CASE WHEN (t.sort_day_key IS NOT NULL AND t.sort_day_key > ?)
+                      OR (t.sort_day_key IS NULL AND t.sort_ts >= ?
+                          AND t.sort_ts < ?) THEN 1 ELSE 0 END) AS upcoming
+         FROM tasks t
+        WHERE ${access.sql} AND t.deleted_at IS NULL AND t.status = 'open'`,
+      )
+      .get(
+        TASK_SORT_TS_MAX,
+        today,
+        startMs,
+        TASK_SORT_TS_MAX,
+        today,
+        startMs,
+        endMs,
+        today,
+        endMs,
+        TASK_SORT_TS_MAX,
+        ...access.args,
+      ) as
+      | { inbox: number | null; overdue: number | null; today: number | null; upcoming: number | null }
+      | undefined;
+    return {
+      overdue: Number(row?.overdue ?? 0),
+      today: Number(row?.today ?? 0),
+      upcoming: Number(row?.upcoming ?? 0),
+      inbox: Number(row?.inbox ?? 0),
+    };
   }
 
   getTask(id: string): TaskView | null {
@@ -1056,6 +1218,75 @@ export class TaskStore {
     const after = this.getTaskRow(id);
     if (!after) throw new AgentError("write_failed", "Task was not persisted.", 500);
     return { before: toTaskView(row), after: toTaskView(after) };
+  }
+
+  /**
+   * Reverse a completion enough for `complete_item { completed: false }`:
+   * remove the live completion checkpoint(s) and reopen the row. Recurring
+   * series keep their advanced anchor; the user can edit the date if needed.
+   */
+  reopenTask(
+    id: string,
+    expectedRev?: number,
+  ): { after: TaskView; completions: Array<Record<string, unknown>> } {
+    const row = this.getTaskRow(id);
+    this.assertWritable(row, id, expectedRev);
+    const completions = this.db
+      .prepare(
+        "SELECT * FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
+      )
+      .all(id) as Array<Record<string, unknown>>;
+    for (const completion of completions) {
+      this.softDeleteCompletion(String(completion["id"]), id);
+    }
+    this.updateTask(
+      id,
+      { status: "open", completedAt: null },
+      expectedRev,
+    );
+    const after = this.getTaskRow(id);
+    if (!after) {
+      throw new AgentError("write_failed", "Task was not persisted.", 500);
+    }
+    return { after: toTaskView(after), completions };
+  }
+
+  /** Restore a completion row captured by a reopen activity snapshot. */
+  restoreCompletion(row: Record<string, unknown>, taskId: string): void {
+    const id = row["id"];
+    if (typeof id !== "string" || !id) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "Completion snapshot is missing an id.",
+        400,
+      );
+    }
+    const occurrenceKey = row["occurrence_key"];
+    const status = row["status"];
+    const source = row["source"];
+    if (
+      typeof occurrenceKey !== "string" ||
+      (status !== "completed" && status !== "skipped" && status !== "missed") ||
+      (source !== "user" && source !== "scheduler" && source !== "import")
+    ) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "Completion snapshot is malformed.",
+        400,
+      );
+    }
+    this.db
+      .prepare(
+        `UPDATE task_completions
+            SET deleted_at = NULL, completed_at = ?, source = ?, rev = rev + 1
+          WHERE id = ? AND task_id = ? AND deleted_at IS NOT NULL`,
+      )
+      .run(
+        typeof row["completed_at"] === "string" ? row["completed_at"] : null,
+        source,
+        id,
+        taskId,
+      );
   }
 
   completeTask(
@@ -1708,9 +1939,9 @@ export class TaskStore {
     const now = nowIso();
     const result = this.db
       .prepare(
-        "UPDATE proposals SET status = 'expired', rev = rev + 1, updated_at = ? WHERE status = 'pending' AND expires_at <= ?",
+        "UPDATE proposals SET status = 'expired', rev = rev + 1, updated_at = ? WHERE user_id = ? AND status = 'pending' AND expires_at <= ?",
       )
-      .run(now, now);
+      .run(now, this.getUser().id, now);
     return result.changes;
   }
 

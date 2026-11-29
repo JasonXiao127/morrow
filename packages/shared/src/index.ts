@@ -542,7 +542,14 @@ export interface ProblemDetail {
 export function problem(
   status: number,
   title: string,
-  opts: { type?: string; detail?: string; code?: string; traceId?: string } = {},
+  opts: {
+    type?: string;
+    detail?: string;
+    code?: string;
+    traceId?: string;
+    /** Structured problem fields (e.g. `modifiedTitles` on undo conflicts). */
+    details?: Record<string, unknown>;
+  } = {},
 ): ProblemDetail {
   return {
     type: opts.type ?? `https://morrow.local/problems/${status}`,
@@ -551,7 +558,8 @@ export function problem(
     ...(opts.detail !== undefined ? { detail: opts.detail } : {}),
     ...(opts.code !== undefined ? { code: opts.code } : {}),
     ...(opts.traceId !== undefined ? { traceId: opts.traceId } : {}),
-  };
+    ...(opts.details ?? {}),
+  } as ProblemDetail;
 }
 
 // ---------------------------------------------------------------------------

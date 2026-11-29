@@ -26,14 +26,59 @@ import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./er
 import { mcpTenancyMode } from "./mcp.js";
 import { publishLatestActivity } from "./sse.js";
 
+function isRealWallDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+function isRealWallTime(value: string): boolean {
+  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) return false;
+  return (
+    Number(match[1]) <= 23 &&
+    Number(match[2]) <= 59 &&
+    Number(match[3] ?? 0) <= 59
+  );
+}
+
+const applyOverrideSchema = z.object({
+  listId: z.string().min(1).max(64).nullable().optional(),
+  dueDate: z
+    .string()
+    .refine(isRealWallDate, "dueDate must be a real YYYY-MM-DD date.")
+    .nullable()
+    .optional(),
+  remindTime: z
+    .string()
+    .refine(isRealWallTime, "remindTime must be a real HH:mm time.")
+    .nullable()
+    .optional(),
+});
+
 const applySchema = z.object({
   operations: z.array(z.number().int().min(0)).max(20).optional(),
+  // v1.1 name used by the context-rail review panel.
+  selectedIndices: z.array(z.number().int().min(0)).max(20).optional(),
   operationIds: z.array(z.string().min(1).max(100)).max(20).optional(),
   payloadHash: z
     .string()
     .regex(/^[0-9a-f]{64}$/i)
     .optional(),
   baseRev: z.number().int().min(0).optional(),
+  overrides: z.record(z.string(), applyOverrideSchema).optional(),
+});
+
+const undoProposalSchema = z.object({
+  force: z.boolean().optional(),
 });
 
 const planSchema = z.object({
@@ -109,7 +154,11 @@ function problemFromError(
               : error.status >= 500
                 ? "Service Unavailable"
                 : "Bad Request",
-      { detail: error.message, code: error.code },
+      {
+        detail: error.message,
+        code: error.code,
+        ...(error.details ? { details: error.details } : {}),
+      },
     );
   }
   throw error;
@@ -206,12 +255,35 @@ export async function registerProposalRoutes(
     }
     const store = userStore(auth.user.id);
     try {
+      const overrides: Record<number, {
+        listId?: string | null;
+        dueDate?: string | null;
+        remindTime?: string | null;
+      }> = {};
+      for (const [key, value] of Object.entries(parsed.data.overrides ?? {})) {
+        const index = Number.parseInt(key, 10);
+        if (
+          !Number.isSafeInteger(index) ||
+          index < 0 ||
+          String(index) !== key
+        ) {
+          return badRequest(
+            req,
+            reply,
+            "Override keys must be operation indices.",
+            "invalid_request",
+          );
+        }
+        overrides[index] = value;
+      }
       const result = applyProposal(store.withActor("user"), id, {
         actorId: auth.user.id,
-        selectedIndexes: parsed.data.operations,
+        selectedIndexes:
+          parsed.data.selectedIndices ?? parsed.data.operations,
         selectedOperationIds: parsed.data.operationIds,
         payloadHash: parsed.data.payloadHash,
         baseRev: parsed.data.baseRev,
+        overrides,
       });
       publishLatestActivity("proposal", id);
       return reply.send(result);
@@ -241,12 +313,37 @@ export async function registerProposalRoutes(
     if (!auth) return;
     const id = (req.params as { id?: string }).id;
     if (!id) return notFound(req, reply);
+    const parsed = undoProposalSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return badRequest(req, reply, "Check the undo request.", "invalid_request");
+    }
     const store = userStore(auth.user.id);
     try {
       const user = store.getUser();
-      const result = undoProposal(store, id, user.id);
+      const result = undoProposal(store, id, user.id, {
+        force: parsed.data.force === true,
+      });
       publishLatestActivity("proposal", id);
       return reply.send(result);
+    } catch (error) {
+      return problemFromError(req, reply, error);
+    }
+  });
+
+  // Generic own-batch undo for single-user actions such as Clear checked.
+  // `activityForBatch` is scoped to the authenticated account, so a foreign
+  // batch is indistinguishable from a missing one.
+  app.post("/api/activity/batch/:batchId/undo", async (req, reply) => {
+    const auth = authenticateRequest(req);
+    if (!auth) return unauthorized(req, reply);
+    const batchId = (req.params as { batchId?: string }).batchId ?? "";
+    if (!batchId || batchId.length > 100) {
+      return notFound(req, reply);
+    }
+    try {
+      return reply.send(
+        undoActivityBatch(userStore(auth.user.id), batchId, auth.user.id),
+      );
     } catch (error) {
       return problemFromError(req, reply, error);
     }

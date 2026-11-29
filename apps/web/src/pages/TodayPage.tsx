@@ -1,11 +1,9 @@
 import { Plus, Sparkles, Sun } from "lucide-react";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { ArmedState } from "@/components/ArmedState";
 import { EmptyState } from "@/components/EmptyState";
+import { InlineQuickAdd } from "@/components/InlineQuickAdd";
 import { PageHeader } from "@/components/PageHeader";
 import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
-import { ProposalCard } from "@/components/ProposalCard";
 import { useShell } from "@/components/shell-context";
 import {
   dateKeyInZone,
@@ -21,26 +19,17 @@ import {
 } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useAppData, useTaskListData } from "@/lib/queries";
-import { usePlanMyDay, useProposals } from "@/lib/proposals";
+import { usePendingProposals, usePlanMyDay } from "@/lib/proposals";
 
 export function TodayPage() {
   const { tasks: bootstrapTasks, lists, user, bootstrap } = useAppData();
   const canUseProposals = canUseMcpProposals(bootstrap, user);
   const zone = user?.timezone ?? undefined;
   const view = useTaskListData({ view: "today" });
-  const { openCapture } = useShell();
-  const navigate = useNavigate();
+  const { openCapture, openProposal } = useShell();
   const plan = usePlanMyDay();
-  const recentProposals = useProposals("all", canUseProposals);
-  const pending = (recentProposals.data?.proposals ?? []).filter(
-    (proposal) => proposal.status === "pending",
-  );
-  const recentlyApplied = (recentProposals.data?.proposals ?? []).find(
-    (proposal) =>
-      proposal.status === "applied" &&
-      Date.now() - Date.parse(proposal.updatedAt) < 15 * 60_000,
-  );
-  const nextProposal = pending[0] ?? recentlyApplied ?? null;
+  const pendingProposals = usePendingProposals(canUseProposals);
+  const pending = pendingProposals.data?.proposals ?? [];
   const now = new Date();
 
   const open = view.tasks.filter(isOpenTask).sort(sortTasks);
@@ -50,8 +39,6 @@ export function TodayPage() {
       isTaskDueToday(task, now, zone) &&
       !isTaskBeforeToday(task, now, zone),
   );
-  // The Today view is open work; completed-today comes from the real bootstrap
-  // snapshot (invalidated after every write) until the server includes it.
   const completedToday = bootstrapTasks
     .filter((task) => {
       if (!isDoneTask(task) || !task.completedAt) return false;
@@ -75,15 +62,13 @@ export function TodayPage() {
         }`;
 
   const planMyDay = () => {
-    // Plan in the account's zone: the browser's may differ from the one the
-    // server resolves occurrences in.
     plan.mutate({
       timezone: zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
   };
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
+    <div className="mx-auto w-full max-w-[820px] px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
         bordered={false}
         eyebrow={
@@ -123,27 +108,28 @@ export function TodayPage() {
             </button>
           </>
         }
-      >
-        <ArmedState />
-      </PageHeader>
+      />
 
-      {nextProposal ? (
-        <div className="mt-5">
-          <ProposalCard
-            proposal={nextProposal}
-            compact
-            onReview={() => void navigate({ to: "/proposals" })}
-          />
-          {pending.length > 1 ? (
-            <Link
-              to="/proposals"
-              className="mt-2 inline-block text-12 text-accent underline underline-offset-2"
-            >
-              {pending.length - 1} more proposal
-              {pending.length - 1 === 1 ? "" : "s"} in the proposal inbox
-            </Link>
-          ) : null}
-        </div>
+      <div className="mt-5">
+        <InlineQuickAdd
+          defaultDate={todayKeyInZone(zone, now)}
+          autoFocusKey
+          placeholder="Add a reminder for today…"
+        />
+      </div>
+
+      {pending.length > 0 ? (
+        <button
+          type="button"
+          className="mt-3 flex w-full items-center gap-2 rounded-md border border-hairline bg-surface/60 px-3 py-2 text-left text-12 text-muted hover:border-hairline-strong hover:bg-selection/50"
+          onClick={() => openProposal(pending[0]!.id)}
+        >
+          <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+          <span className="font-medium text-ink-soft">
+            {pending.length} proposal{pending.length === 1 ? "" : "s"} waiting
+          </span>
+          <span className="ml-auto text-faint">Review in the rail →</span>
+        </button>
       ) : null}
 
       {view.isPending ? (

@@ -1,10 +1,9 @@
 /**
- * Phase 2 MCP contract: exact tool surface, model-facing clock/approval URL,
- * required baseRev, safe 412s, and clientRequestId replay.
+ * v1.1 MCP contract: four coarse morrow_* tools, model-facing clock and
+ * review URL, local-list/date normalization, and approval policies.
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import { openDatabase } from "@morrow/db";
-import { TASK_SORT_TS_MAX } from "@morrow/shared";
 import {
   buildMcpApp,
   mcpStatus,
@@ -61,6 +60,23 @@ async function rpc(payload: Record<string, unknown>) {
   return { status: response.statusCode, body: parseRpc(response) };
 }
 
+function untrustedJson(text: string): Record<string, unknown> {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  return JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>;
+}
+
+async function call(name: string, args: Record<string, unknown>) {
+  const response = await rpc({
+    method: "tools/call",
+    params: { name, arguments: args },
+  });
+  return response.body["result"] as {
+    isError?: boolean;
+    content: Array<{ text: string }>;
+  };
+}
+
 beforeEach(async () => {
   const opened = openDatabase({ path: ":memory:" });
   db = opened.sqlite;
@@ -74,34 +90,29 @@ beforeEach(async () => {
 });
 
 describe("MCP contract", () => {
-  it("exposes exactly eleven reminders tools and no destructive surface", async () => {
+  it("exposes exactly four morrow tools and no destructive surface", async () => {
     const listed = await rpc({ method: "tools/list", params: {} });
-    const tools = (listed.body["result"] as { tools: Array<Record<string, unknown>> })
-      .tools;
+    const tools = (
+      listed.body["result"] as { tools: Array<Record<string, unknown>> }
+    ).tools;
     expect(tools.map((tool) => tool["name"]).sort()).toEqual(
       [...MCP_TOOL_NAMES].sort(),
     );
+    expect(tools).toHaveLength(4);
     expect(
       tools.some((tool) =>
         /delete|shell|exec|file|web|browser/i.test(String(tool["name"])),
       ),
     ).toBe(false);
     const descriptions = tools.map((tool) => String(tool["description"]));
-    expect(descriptions.some((text) => text.includes("baseRev"))).toBe(true);
-    expect(
-      descriptions.some((text) => text.includes("clientRequestId")),
-    ).toBe(true);
+    expect(descriptions.some((text) => text.includes("clientRequestId"))).toBe(
+      true,
+    );
     expect(mcpStatus(db).tokens).toHaveLength(1);
   });
 
   it("puts the server clock inside model-facing text", async () => {
-    const called = await rpc({
-      method: "tools/call",
-      params: { name: "reminders_lists", arguments: {} },
-    });
-    const result = called.body["result"] as {
-      content: Array<{ type: string; text: string }>;
-    };
+    const result = await call("morrow_get_workspace", {});
     const text = result.content[0]?.text ?? "";
     expect(text).toContain("clock");
     expect(text).toContain("serverNowUtc");
@@ -109,253 +120,180 @@ describe("MCP contract", () => {
     expect(text).not.toContain("structuredContent");
   });
 
-  it("returns approvalUrl inside model-facing text", async () => {
-    const called = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_propose",
-        arguments: {
-          summary: "One task",
-          operations: [{ kind: "create_task", input: { title: "Proposed" } }],
-        },
-      },
+  it("returns the canonical review URL inside model-facing text", async () => {
+    const result = await call("morrow_propose_changes", {
+      summary: "One task",
+      operations: [{ kind: "create_item", title: "Proposed" }],
     });
-    const text = (
-      called.body["result"] as { content: Array<{ text: string }> }
-    ).content[0]?.text;
-    expect(text).toContain("https://morrow.example/proposal/");
+    const text = result.content[0]?.text ?? "";
+    expect(text).toContain("https://morrow.example/?review=");
   });
 
-  it("rejects a stale baseRev without leaking the task title", async () => {
-    const created = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_create",
-        arguments: { title: "Secret title" },
-      },
-    });
-    const createdText = (
-      created.body["result"] as { content: Array<{ text: string }> }
-    ).content[0]?.text ?? "";
-    const taskId = /"id": "([^"]+)"/.exec(createdText)?.[1] as string;
-    expect(taskId).toBeTruthy();
-
-    const stale = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_update",
-        arguments: { taskId, baseRev: 999, patch: { title: "Renamed" } },
-      },
-    });
-    const staleResult = stale.body["result"] as {
-      isError?: boolean;
-      content: Array<{ text: string }>;
-    };
-    const text = staleResult.content[0]?.text ?? "";
-    expect(text).toContain("stale_revision");
-    expect(text).not.toContain("Secret title");
-  });
-
-  it("rejects a non-IANA timezone as invalid arguments", async () => {
-    const called = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_create",
-        arguments: { title: "Bad zone", timezone: "Not/A_Zone" },
-      },
-    });
-    const result = called.body["result"] as {
-      isError?: boolean;
-      content: Array<{ text: string }>;
-    };
-    expect(result.isError).toBe(true);
-    const error = JSON.parse(result.content[0]?.text ?? "{}") as {
-      ok: boolean;
-      error: { code: string; status: number };
-    };
-    expect(error.ok).toBe(false);
-    expect(error.error.code).toBe("invalid_arguments");
-    expect(error.error.status).toBe(400);
-  });
-
-  it("does not spend the write burst on stale revisions", async () => {
-    const created = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_create",
-        arguments: { title: "Quota target" },
-      },
-    });
-    expect(created.status).toBe(200);
-    const row = db
-      .prepare("SELECT id, rev FROM tasks WHERE title = 'Quota target'")
-      .get() as { id: string; rev: number };
-    expect(row.id).toBeTruthy();
-
-    for (let i = 0; i < 11; i += 1) {
-      const stale = await rpc({
-        method: "tools/call",
-        params: {
-          name: "reminders_update",
-          arguments: {
-            taskId: row.id,
-            baseRev: row.rev + 100 + i,
-            patch: { title: `Stale rename ${i}` },
-          },
-        },
+  it("rejects invalid local dates and times as invalid arguments", async () => {
+    for (const operation of [
+      { kind: "create_item", title: "Bad date", dueDate: "12/01/2026" },
+      { kind: "create_item", title: "Bad time", remindTime: "9am" },
+    ]) {
+      const result = await call("morrow_propose_changes", {
+        summary: "Bad schedule",
+        operations: [operation],
       });
-      const result = stale.body["result"] as {
-        isError?: boolean;
-        content: Array<{ text: string }>;
-      };
       expect(result.isError).toBe(true);
       const error = JSON.parse(result.content[0]?.text ?? "{}") as {
         ok: boolean;
         error: { code: string; status: number };
       };
-      expect(error.error.code).toBe("stale_revision");
-      expect(error.error.status).toBe(412);
-      expect(error.error.code).not.toBe("quota_writes");
+      expect(error.ok).toBe(false);
+      expect(error.error.code).toBe("invalid_arguments");
+      expect(error.error.status).toBe(400);
     }
-
-    const unchanged = db
-      .prepare("SELECT rev FROM tasks WHERE id = ?")
-      .get(row.id) as { rev: number };
-    expect(unchanged.rev).toBe(row.rev);
-
-    const updated = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_update",
-        arguments: {
-          taskId: row.id,
-          baseRev: unchanged.rev,
-          patch: { title: "Renamed after stale attempts" },
-        },
-      },
-    });
-    const result = updated.body["result"] as {
-      isError?: boolean;
-      content: Array<{ text: string }>;
-    };
-    expect(result.isError).toBeFalsy();
-    expect(result.content[0]?.text).toContain("Renamed after stale attempts");
   });
 
-  it("returns the REST inbox ids through reminders_list", async () => {
+  it("keeps the Inbox unfiled plus undated in the workspace snapshot", async () => {
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO lists (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
        VALUES ('work', ?, 'Work', 'V00000000000001', 0, 1, ?, ?)`,
     ).run(USER_ID, now, now);
-
-    const create = async (arguments_: Record<string, unknown>) => {
-      const called = await rpc({
-        method: "tools/call",
-        params: { name: "reminders_create", arguments: arguments_ },
-      });
-      const text = (
-        called.body["result"] as { content: Array<{ text: string }> }
-      ).content[0]?.text ?? "";
-      return /"id": "([^"]+)"/.exec(text)?.[1] as string;
+    const insert = (id: string, title: string, listId: string | null, due: string | null) => {
+      db.prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, due_date, all_day,
+            occurrence_seq, recurrence_mode, clamp_policy, missed_count,
+            sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'open', 0, ?, 1, 0, 'schedule', 'skip', 0,
+           ?, 1, ?, ?)`,
+      ).run(id, USER_ID, listId, title, due, id.slice(-4), now, now);
     };
+    insert("01900000-0000-7000-8000-000000000101", "Inbox undated", null, null);
+    insert("01900000-0000-7000-8000-000000000102", "List undated", "work", null);
+    insert("01900000-0000-7000-8000-000000000103", "Dated", null, "2026-12-01");
 
-    const inboxTask = await create({ title: "Inbox undated" });
-    const listTask = await create({ title: "List undated", listId: "work" });
-    const dated = await create({
-      title: "Dated",
-      dueDate: "2026-12-01",
-    });
-    const completed = await create({ title: "Completed" });
-    const completedCall = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_complete",
-        arguments: { taskId: completed, baseRev: 1 },
-      },
-    });
-    expect(
-      (completedCall.body["result"] as { isError?: boolean }).isError,
-    ).toBeFalsy();
-
-    const listed = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_list",
-        arguments: { view: "inbox", status: "all" },
-      },
-    });
-    const text = (
-      listed.body["result"] as { content: Array<{ text: string }> }
-    ).content[0]?.text ?? "";
-    const ids = [...text.matchAll(/"id": "([^"]+)"/g)]
-      .map((match) => match[1])
-      .sort();
-    const expected = (
-      db
-        .prepare(
-          `SELECT id FROM tasks
-            WHERE status = 'open' AND sort_day_key IS NULL AND sort_ts = ?
-              AND deleted_at IS NULL
-            ORDER BY id`,
-        )
-        .all(TASK_SORT_TS_MAX) as Array<{ id: string }>
-    )
-      .map((row) => row.id)
-      .sort();
-
-    expect(ids).toEqual(expected);
-    expect(ids).toContain(inboxTask);
-    expect(ids).toContain(listTask);
-    expect(ids).not.toContain(dated);
-    expect(ids).not.toContain(completed);
+    const result = await call("morrow_get_workspace", {});
+    const data = untrustedJson(result.content[0]?.text ?? "") as {
+      counts: { inbox: number };
+      items: Array<{ id: string; dueDate: string | null }>;
+    };
+    expect(data.counts.inbox).toBe(1);
+    const ids = data.items.map((item) => item.id);
+    expect(ids).toContain("01900000-0000-7000-8000-000000000102");
+    expect(ids).toContain("01900000-0000-7000-8000-000000000103");
   });
 
-  it("accepts a 20-task brain dump in one proposal", async () => {
+  it("resolves listName and converts local date/time using the account zone", async () => {
+    const result = await call("morrow_propose_changes", {
+      summary: "Groceries",
+      operations: [
+        { kind: "create_list", name: "Groceries" },
+        {
+          kind: "create_item",
+          title: "Oat milk",
+          listName: "groceries",
+          dueDate: "2026-11-05",
+          remindTime: "09:30",
+        },
+      ],
+    });
+    expect(result.isError).toBeFalsy();
+    const text = result.content[0]?.text ?? "";
+    const proposalId = /[?&]review=([0-9a-zA-Z-]+)/.exec(text)?.[1] as string;
+    const proposed = db
+      .prepare("SELECT operations_json FROM proposals WHERE id = ?")
+      .get(proposalId) as { operations_json: string };
+    const operations = JSON.parse(proposed.operations_json) as Array<
+      Record<string, unknown>
+    >;
+    const item = operations.find((operation) => operation["kind"] === "create_task");
+    const input = item?.["input"] as Record<string, unknown>;
+    expect(input["dueAt"]).toBe("2026-11-05T09:30:00.000Z");
+    expect(input["reminderTimeLocal"]).toBe("09:30:00");
+    expect(input["listId"]).toBeTruthy();
+  });
+
+  it("accepts a 20-item brain dump in one proposal", async () => {
     const operations = Array.from({ length: 20 }, (_, index) => ({
-      kind: "create_task",
-      input: { title: `Dump ${index + 1}` },
+      kind: "create_item",
+      title: `Dump ${index + 1}`,
     }));
-    const called = await rpc({
-      method: "tools/call",
-      params: {
-        name: "reminders_propose",
-        arguments: { summary: "Brain dump", operations },
-      },
+    const result = await call("morrow_propose_changes", {
+      summary: "Brain dump",
+      operations,
     });
-    const text = (
-      called.body["result"] as { content: Array<{ text: string }> }
-    ).content[0]?.text ?? "";
-    expect(text).toContain('"operationCount": 20');
+    expect(result.content[0]?.text).toContain('"operationCount": 20');
   });
 
-  it("replays a clientRequestId without creating a second task", async () => {
+  it("auto-applies up to five simple creates under the opt-in policy", async () => {
+    db.prepare(
+      `INSERT INTO settings (key, value, rev, updated_at)
+       VALUES ('hermesApprovalPolicy', ?, 1, ?)`,
+    ).run(JSON.stringify("auto_apply_simple_adds"), new Date().toISOString());
+
+    const result = await call("morrow_propose_changes", {
+      summary: "Two adds",
+      operations: [
+        { kind: "create_item", title: "Auto one" },
+        { kind: "create_item", title: "Auto two" },
+      ],
+    });
+    const text = result.content[0]?.text ?? "";
+    expect(text).toContain('"appliedImmediately": true');
+    expect(text).toContain('"status": "applied"');
+    const count = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM tasks WHERE title IN ('Auto one','Auto two') AND deleted_at IS NULL",
+      )
+      .get() as { n: number };
+    expect(count.n).toBe(2);
+
+    const six = await call("morrow_propose_changes", {
+      summary: "Six adds",
+      operations: Array.from({ length: 6 }, (_, index) => ({
+        kind: "create_item",
+        title: `Too many ${index}`,
+      })),
+    });
+    expect(six.content[0]?.text).toContain('"appliedImmediately": false');
+    const pending = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM proposals WHERE status = 'pending' AND deleted_at IS NULL",
+      )
+      .get() as { n: number };
+    expect(pending.n).toBe(1);
+  });
+
+  it("replays a clientRequestId without creating a second proposal", async () => {
     const args = {
-      title: "Only once",
+      summary: "Only once",
+      operations: [{ kind: "create_item", title: "Only once" }],
       clientRequestId: "req-123",
     };
-    const first = await rpc({
-      method: "tools/call",
-      params: { name: "reminders_create", arguments: args },
-    });
-    const second = await rpc({
-      method: "tools/call",
-      params: { name: "reminders_create", arguments: args },
-    });
-    expect(first.status).toBe(200);
-    expect(second.status).toBe(200);
+    const first = await call("morrow_propose_changes", args);
+    const second = await call("morrow_propose_changes", args);
+    expect(first.content[0]?.text).toContain("proposalId");
+    const firstData = untrustedJson(first.content[0]?.text ?? "");
+    const secondData = untrustedJson(second.content[0]?.text ?? "");
+    expect(secondData["proposalId"]).toBe(firstData["proposalId"]);
     const count = db
-      .prepare("SELECT COUNT(*) AS n FROM tasks WHERE title = 'Only once'")
+      .prepare(
+        "SELECT COUNT(*) AS n FROM proposals WHERE summary = 'Only once' AND deleted_at IS NULL",
+      )
       .get() as { n: number };
     expect(count.n).toBe(1);
-    expect(
-      (await rpc({
-        method: "tools/call",
-        params: {
-          name: "reminders_create",
-          arguments: { title: "Different", clientRequestId: "req-123" },
-        },
-      })).body["result"],
-    ).toMatchObject({ isError: true });
+    const conflicting = await call("morrow_propose_changes", {
+      ...args,
+      operations: [{ kind: "create_item", title: "Different" }],
+    });
+    expect(conflicting.isError).toBe(true);
+    expect(conflicting.content[0]?.text).toContain("idempotency_conflict");
+  });
+
+  it("lists pending proposals through morrow_get_proposals", async () => {
+    await call("morrow_propose_changes", {
+      summary: "Review me",
+      operations: [{ kind: "create_item", title: "Review me" }],
+    });
+    const result = await call("morrow_get_proposals", {});
+    expect(result.content[0]?.text).toContain("Review me");
+    expect(result.content[0]?.text).toContain('"status": "pending"');
   });
 });

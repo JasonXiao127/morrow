@@ -49,7 +49,7 @@ redirect, deterministic Plan my day, and the owner-only Hermes / MCP panel.
 | 2. Capture + task CRUD | `core.spec.ts` | create via API, edit/complete through the UI, API-vs-UI parity |
 | 3. Lists, tags, subtasks, attachments | `product.spec.ts` | tag/subtask/attachment flows; list seed via API |
 | 4. Reminders + delivery ledger | `reminder.spec.ts` | due-now task, scheduler enqueue, honest ledger |
-| 5. Calendar + integrations | `product.spec.ts` | calendar day → capture seed; Settings integrations |
+| 5. Upcoming month + integrations | `product.spec.ts` | month day → capture seed; Settings integrations |
 | 6. Search + command palette | `core.spec.ts`, `product.spec.ts` | list/task navigation; palette entry points |
 | 7. Offline + conflict stop | `offline-conflict.spec.ts` | queued edit loses to 412; Keep mine / Discard |
 | 8. Mobile layout + keyboard | `mobile.spec.ts` | 390px tabs/FAB, skip link, no horizontal overflow |

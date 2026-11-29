@@ -46,6 +46,8 @@ export interface TaskPersistInput {
   deliveryPolicy?: TaskDeliveryPolicy;
   completion?: TaskCompletionInput | null;
   opId?: string | null;
+  /** Group several task writes under one undoable activity batch. */
+  batchId?: string | null;
   /** Extra statements that must commit/rollback with the task row. */
   txWork?: (persistedAfter: TaskRow) => void;
 }
@@ -629,7 +631,7 @@ export class TaskMutationService {
       }
       input.txWork?.(persistedAfter);
       writeActivityTx(db, {
-        batchId: `task-write-${taskId}-${now}`,
+        batchId: input.batchId ?? `task-write-${taskId}-${now}`,
         opId: input.opId ?? null,
         actorId: input.actorId,
         actor: input.actor,

@@ -1,6 +1,6 @@
 # Runbook
 
-Operator path for a self-hosted Morrow v0.3 instance. Fresh boot is
+Operator path for a self-hosted Morrow v1.1 instance. Fresh boot is
 `cp .env.example .env && ./deploy/init-env.sh && sg docker -c 'docker compose up -d --build'`,
 then setup-token → password → login, a restore drill, and a nightly backup.
 
@@ -723,5 +723,5 @@ unaffected.
 MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs http://127.0.0.1:3001
 ```
 
-It checks `initialize`, the exact 11 `reminders_*` tools, and (with
-`HERMES_SMOKE_MUTATE=1`) a create plus a proposal.
+It checks `initialize`, the exact four `morrow_*` tools, and (with
+`HERMES_SMOKE_MUTATE=1`) a proposal.

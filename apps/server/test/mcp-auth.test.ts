@@ -100,7 +100,7 @@ describe("internal MCP auth", () => {
     }
   });
 
-  it("accepts the configured token and exposes only reminders_* tools", async () => {
+  it("accepts the configured token and exposes only morrow_* tools", async () => {
     const app = await buildMcpApp({ db: database.sqlite });
     try {
       const init = await app.inject({
@@ -141,7 +141,7 @@ describe("internal MCP auth", () => {
     }
   });
 
-  it("carries clock and approvalUrl in model-facing text and enforces baseRev", async () => {
+  it("carries clock and reviewUrl in model-facing text and rejects unknown items", async () => {
     process.env["APP_URL"] = "https://morrow.example";
     const app = await buildMcpApp({ db: database.sqlite });
     const call = async (name: string, args: Record<string, unknown>) => {
@@ -168,39 +168,34 @@ describe("internal MCP auth", () => {
       return parsed.result ?? {};
     };
     try {
-      const created = await call("reminders_create", { title: "Clock test" });
-      const createdText = created.content?.[0]?.text ?? "";
-      expect(createdText).toContain('"clock"');
-      expect(createdText).toContain('"serverNowUtc"');
-      expect(createdText).toContain('"localDate"');
-      const taskId = /"id": "([^"]+)"/.exec(createdText)?.[1] as string;
-      expect(taskId).toBeTruthy();
+      const workspace = await call("morrow_get_workspace", {});
+      const workspaceText = workspace.content?.[0]?.text ?? "";
+      expect(workspaceText).toContain('"clock"');
+      expect(workspaceText).toContain('"serverNowUtc"');
+      expect(workspaceText).toContain('"localDate"');
+      expect(workspaceText).toContain('"lists"');
 
-      const missingRev = await call("reminders_update", {
-        taskId,
-        patch: { title: "No rev" },
+      const unknown = await call("morrow_propose_changes", {
+        summary: "Touch a ghost",
+        operations: [
+          {
+            kind: "update_item",
+            itemId: "01900000-0000-7000-8000-000000000999",
+            title: "Ghost renamed",
+          },
+        ],
       });
-      expect(missingRev.isError).toBe(true);
-      expect(missingRev.content?.[0]?.text ?? "").toContain("baseRev");
+      expect(unknown.isError).toBe(true);
+      expect(unknown.content?.[0]?.text ?? "").toContain("not_found");
 
-      const stale = await call("reminders_update", {
-        taskId,
-        baseRev: 999,
-        patch: { title: "Stale" },
-      });
-      const staleText = stale.content?.[0]?.text ?? "";
-      expect(stale.isError).toBe(true);
-      expect(staleText).toContain("stale_revision");
-      expect(staleText).not.toContain("Clock test");
-
-      const proposed = await call("reminders_propose", {
+      const proposed = await call("morrow_propose_changes", {
         summary: "One change",
-        operations: [{ kind: "create_task", input: { title: "Proposed" } }],
+        operations: [{ kind: "create_item", title: "Proposed" }],
         clientRequestId: "contract-propose-1",
       });
       const proposedText = proposed.content?.[0]?.text ?? "";
       expect(proposedText).toContain(
-        "https://morrow.example/proposal/",
+        "https://morrow.example/?review=",
       );
     } finally {
       await app.close();
@@ -225,14 +220,14 @@ describe("internal MCP auth", () => {
           accept: "application/json, text/event-stream",
           "mcp-protocol-version": "2026-07-28",
           "mcp-method": "tools/call",
-          "mcp-name": "reminders_lists",
+          "mcp-name": "morrow_get_workspace",
         },
         payload: {
           jsonrpc: "2.0",
           id: 9,
           method: "tools/call",
           params: {
-            name: "reminders_lists",
+            name: "morrow_get_workspace",
             arguments: {},
             _meta: envelope,
           },

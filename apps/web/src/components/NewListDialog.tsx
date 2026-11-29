@@ -23,6 +23,7 @@ export function NewListDialog({
 }) {
   const [name, setName] = useState("");
   const [color, setColor] = useState<string>("persimmon");
+  const [mode, setMode] = useState<"tasks" | "checklist">("tasks");
   const [error, setError] = useState<string | null>(null);
   const createList = useCreateList();
 
@@ -30,6 +31,7 @@ export function NewListDialog({
     if (open) {
       setName("");
       setColor("persimmon");
+      setMode("tasks");
       setError(null);
     }
   }, [open]);
@@ -42,7 +44,12 @@ export function NewListDialog({
     }
     setError(null);
     try {
-      await createList.mutateAsync({ id: uuidv7(), name: trimmed, color });
+      await createList.mutateAsync({
+        id: uuidv7(),
+        name: trimmed,
+        color,
+        mode,
+      });
       onOpenChange(false);
     } catch (submitError) {
       setError(apiErrorMessage(submitError));
@@ -111,6 +118,36 @@ export function NewListDialog({
                 <span className="list-dot h-4 w-4" aria-hidden="true" />
               </button>
             ))}
+          </div>
+        </fieldset>
+
+        <fieldset className="mt-5">
+          <legend className="field-label">Style</legend>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              className="rounded-md border border-hairline-strong bg-canvas px-3 py-2 text-left text-13 text-ink data-[active=true]:border-accent data-[active=true]:bg-accent-soft"
+              data-active={mode === "tasks"}
+              aria-pressed={mode === "tasks"}
+              onClick={() => setMode("tasks")}
+            >
+              <span className="block font-semibold">Task list</span>
+              <span className="mt-0.5 block text-12 text-muted">
+                Full reminder rows with dates and notes.
+              </span>
+            </button>
+            <button
+              type="button"
+              className="rounded-md border border-hairline-strong bg-canvas px-3 py-2 text-left text-13 text-ink data-[active=true]:border-accent data-[active=true]:bg-accent-soft"
+              data-active={mode === "checklist"}
+              aria-pressed={mode === "checklist"}
+              onClick={() => setMode("checklist")}
+            >
+              <span className="block font-semibold">Checklist</span>
+              <span className="mt-0.5 block text-12 text-muted">
+                Compact rows, continuous add, clear checked.
+              </span>
+            </button>
           </div>
         </fieldset>
 

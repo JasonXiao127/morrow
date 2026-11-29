@@ -18,6 +18,7 @@ import {
   type TaskUpdateInput,
 } from "./types.js";
 import { isStructuralTaskUpdate } from "./util.js";
+import { wallDateInZone, wallTimeInZone } from "@morrow/shared";
 
 export const MAX_PROPOSAL_OPERATIONS = 20;
 
@@ -28,6 +29,8 @@ export const PROPOSAL_KINDS: readonly ProposalOperationKind[] = [
   "snooze_task",
   "skip_task",
   "delete_task",
+  "delete_item",
+  "create_list",
 ];
 
 export interface PolicyDecision {
@@ -51,11 +54,18 @@ export function decidePolicy(
       reason: "More than one item changes at once.",
     };
   }
-  if (kind === "delete_task") {
+  if (kind === "delete_task" || kind === "delete_item") {
     return {
       immediate: false,
       requiresProposal: true,
       reason: "Deletes always require approval.",
+    };
+  }
+  if (kind === "create_list") {
+    return {
+      immediate: false,
+      requiresProposal: true,
+      reason: "Creating a list is a structural change.",
     };
   }
   if (kind === "update_task") {
@@ -87,7 +97,7 @@ export function assertImmediateAllowed(
   if (!decision.immediate) {
     throw new AgentError(
       "proposal_required",
-      `${decision.reason ?? "This change is too broad."} Use reminders_propose; nothing has been changed.`,
+      `${decision.reason ?? "This change is too broad."} Use morrow_propose_changes; nothing has been changed.`,
       409,
     );
   }
@@ -140,6 +150,28 @@ export function validateOperations(
       }
       continue;
     }
+    if (kind === "delete_item") {
+      if (!nonEmptyString(op["itemId"])) {
+        throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs an itemId.`);
+      }
+      continue;
+    }
+    if (kind === "create_list") {
+      if (!nonEmptyString(op["name"])) {
+        throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs a list name.`);
+      }
+      if (
+        op["mode"] !== undefined &&
+        op["mode"] !== "tasks" &&
+        op["mode"] !== "checklist"
+      ) {
+        throw new AgentError(
+          "invalid_proposal",
+          `Operation ${resolvedId} has an invalid list mode.`,
+        );
+      }
+      continue;
+    }
     if (!nonEmptyString(op["taskId"])) {
       throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs a taskId.`);
     }
@@ -167,14 +199,19 @@ function clip(value: string, max = 80): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
-function previewDue(input: {
-  dueAt?: string | null;
-  dueDate?: string | null;
-  allDay?: boolean;
-}): string | null {
+function previewDue(
+  input: {
+    dueAt?: string | null;
+    dueDate?: string | null;
+    allDay?: boolean;
+  },
+  timezone: string,
+): string | null {
   if (input.allDay && input.dueDate) return `all-day ${input.dueDate}`;
   if (input.dueDate) return `due ${input.dueDate}`;
-  if (input.dueAt) return `due ${input.dueAt}`;
+  if (input.dueAt) {
+    return `due ${wallDateInZone(input.dueAt, timezone)} ${wallTimeInZone(input.dueAt, timezone)}`;
+  }
   return null;
 }
 
@@ -215,26 +252,29 @@ function previewReminder(input: {
   return null;
 }
 
-function previewTaskBits(input: {
-  dueAt?: string | null;
-  dueDate?: string | null;
-  allDay?: boolean;
-  priority?: number;
-  notes?: string | null;
-  rrule?: string | null;
-  dtstartLocal?: string | null;
-  recurrenceUntilUtc?: string | null;
-  recurrenceUntilDate?: string | null;
-  recurrenceCount?: number | null;
-  wkst?: string | null;
-  recurrenceMode?: "schedule" | "completion";
-  clampPolicy?: "skip" | "last-day";
-  remindAt?: string | null;
-  reminderTimeLocal?: string | null;
-  remindOffsetMinutes?: number | null;
-}): string[] {
+function previewTaskBits(
+  input: {
+    dueAt?: string | null;
+    dueDate?: string | null;
+    allDay?: boolean;
+    priority?: number;
+    notes?: string | null;
+    rrule?: string | null;
+    dtstartLocal?: string | null;
+    recurrenceUntilUtc?: string | null;
+    recurrenceUntilDate?: string | null;
+    recurrenceCount?: number | null;
+    wkst?: string | null;
+    recurrenceMode?: "schedule" | "completion";
+    clampPolicy?: "skip" | "last-day";
+    remindAt?: string | null;
+    reminderTimeLocal?: string | null;
+    remindOffsetMinutes?: number | null;
+  },
+  timezone: string,
+): string[] {
   const bits: string[] = [];
-  const due = previewDue(input);
+  const due = previewDue(input, timezone);
   if (due) bits.push(due);
   if (input.allDay && !input.dueDate) bits.push("all-day");
   if (input.priority) bits.push(`priority ${input.priority}`);
@@ -246,9 +286,34 @@ function previewTaskBits(input: {
   return bits;
 }
 
-export function previewOperation(op: ProposalOperation): ProposalPreview {
+export function previewOperation(
+  op: ProposalOperation,
+  timezone: string,
+): ProposalPreview {
+  if (op.kind === "create_list") {
+    const detail =
+      op.mode === "checklist"
+        ? `Create checklist “${op.name}”`
+        : `Create list “${op.name}”`;
+    return {
+      operationId: op.operationId,
+      kind: op.kind,
+      taskId: null,
+      title: op.name,
+      detail,
+      before: null,
+      after: {
+        name: op.name,
+        mode: op.mode ?? "tasks",
+        color: op.color ?? null,
+      },
+    };
+  }
   if (op.kind === "create_task") {
-    const bits = [`Create “${op.input.title}”`, ...previewTaskBits(op.input)];
+    const bits = [
+      `Create “${op.input.title}”`,
+      ...previewTaskBits(op.input, timezone),
+    ];
     return {
       operationId: op.operationId,
       kind: op.kind,
@@ -281,11 +346,14 @@ export function previewOperation(op: ProposalOperation): ProposalPreview {
       changed.includes("allDay");
     if (dueChanged) {
       bits.push(`Reschedule ${title ? `“${title}”` : "task"}`);
-      const due = previewDue({
-        dueAt: patch.dueAt,
-        dueDate: patch.dueDate,
-        allDay: patch.allDay,
-      });
+      const due = previewDue(
+        {
+          dueAt: patch.dueAt,
+          dueDate: patch.dueDate,
+          allDay: patch.allDay,
+        },
+        timezone,
+      );
       if (due) bits.push(due);
     }
     if (recurrenceChanged) {
@@ -313,6 +381,10 @@ export function previewOperation(op: ProposalOperation): ProposalPreview {
           "dueDate",
           "allDay",
           "listId",
+          "timezone",
+          "nextOccurrenceAt",
+          "nextOccurrenceLocal",
+          "completedAt",
           ...recurrenceKeys,
         ].includes(key),
     );
@@ -332,13 +404,13 @@ export function previewOperation(op: ProposalOperation): ProposalPreview {
       after: { ...patch },
     };
   }
-  if (op.kind === "delete_task") {
+  if (op.kind === "delete_task" || op.kind === "delete_item") {
     return {
       operationId: op.operationId,
       kind: op.kind,
-      taskId: op.taskId,
+      taskId: op.kind === "delete_task" ? op.taskId : op.itemId,
       title: op.title ?? null,
-      detail: `Delete ${op.title ? `“${op.title}”` : "task"}`,
+      detail: `Delete ${op.title ? `“${op.title}”` : "item"}`,
       before: null,
       after: null,
     };
@@ -376,6 +448,9 @@ export function previewOperation(op: ProposalOperation): ProposalPreview {
   };
 }
 
-export function previewOperations(operations: ProposalOperation[]): ProposalPreview[] {
-  return operations.map(previewOperation);
+export function previewOperations(
+  operations: ProposalOperation[],
+  timezone: string,
+): ProposalPreview[] {
+  return operations.map((operation) => previewOperation(operation, timezone));
 }

@@ -50,17 +50,10 @@ export function canUseMcpProposals(
 
 /** The exact tool surface Hermes is allowed to carry (no delete/shell/web). */
 export const MCP_TOOL_NAMES = [
-  "reminders_list",
-  "reminders_get",
-  "reminders_search",
-  "reminders_lists",
-  "reminders_day",
-  "reminders_create",
-  "reminders_update",
-  "reminders_complete",
-  "reminders_snooze",
-  "reminders_skip",
-  "reminders_propose",
+  "morrow_get_workspace",
+  "morrow_propose_changes",
+  "morrow_search_items",
+  "morrow_get_proposals",
 ] as const;
 
 export const MCP_DEFAULT_URL = "http://127.0.0.1:3001/mcp";
@@ -150,7 +143,7 @@ export function useRevokeMcpToken() {
   });
 }
 
-/** Copyable Hermes snippet with the exact URL, bearer, and 11 tools. */
+/** Copyable Hermes snippet with the exact URL, bearer, and 4 tools. */
 export function hermesConfigSnippet(
   token: string | null = null,
   url: string = MCP_DEFAULT_URL,

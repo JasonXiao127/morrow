@@ -159,7 +159,7 @@ export function taskMatchesListKey(
     case "upcoming":
       return Boolean(day && day > today);
     case "inbox":
-      return !day;
+      return !task.listId && !day;
     default:
       return true;
   }

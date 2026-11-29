@@ -18,7 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
-import { QuotaTracker, TaskStore, callTool } from "@morrow/agent";
+import { QuotaTracker, TaskStore, applyProposal, callTool } from "@morrow/agent";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 
@@ -305,21 +305,48 @@ describe("Phase 3 path parity", () => {
       actorId: "assistant",
       now: new Date(),
     };
-    const created = await callTool(ctx, "reminders_create", {
-      title: "MCP milk",
-      dueAt: "2026-11-03T09:00:00.000Z",
+    const createdProposal = await callTool(ctx, "morrow_propose_changes", {
+      summary: "MCP milk",
+      operations: [
+        {
+          kind: "create_item",
+          title: "MCP milk",
+          dueDate: "2026-11-03",
+          remindTime: "09:00",
+        },
+      ],
     });
-    expect(created.ok).toBe(true);
-    const task = (created.data as { task: { id: string; rev: number } }).task;
+    expect(createdProposal.ok).toBe(true);
+    const proposalId = (createdProposal.data as { proposalId: string }).proposalId;
+    const proposal = store.getProposal(proposalId);
+    const applied = applyProposal(store, proposalId, {
+      actorId: store.getUser().id,
+      baseRev: proposal?.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(1);
+    const task = (
+      getDb()
+        .prepare("SELECT id, rev FROM tasks WHERE title = 'MCP milk'")
+        .get() as { id: string; rev: number }
+    );
     expect(journalCount(task.id)).toBeGreaterThanOrEqual(1);
     const createActivity = latestActivity(task.id, "task.create");
     expect(JSON.parse(String(createActivity["after_json"]))["id"]).toBe(task.id);
 
-    const completed = await callTool(ctx, "reminders_complete", {
-      taskId: task.id,
-      baseRev: task.rev,
+    const completeProposal = await callTool(ctx, "morrow_propose_changes", {
+      summary: "Complete MCP milk",
+      operations: [
+        { kind: "complete_item", itemId: task.id, completed: true },
+      ],
     });
-    expect(completed.ok).toBe(true);
+    expect(completeProposal.ok).toBe(true);
+    const completeId = (completeProposal.data as { proposalId: string }).proposalId;
+    const completeRecord = store.getProposal(completeId);
+    const completed = applyProposal(store, completeId, {
+      actorId: store.getUser().id,
+      baseRev: completeRecord?.baseRev ?? undefined,
+    });
+    expect(completed.applied).toBe(1);
     const completeActivity = latestActivity(task.id, "task.complete");
     const after = JSON.parse(String(completeActivity["after_json"])) as {
       status?: string;

@@ -1,5 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { CalendarDays, List, Plus, Settings, Sun } from "lucide-react";
+import { CalendarDays, Inbox, List, Plus, Sun } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useShell } from "./shell-context";
 
@@ -10,6 +10,7 @@ function tabClass(active: boolean): string {
   );
 }
 
+/** Four-tab mobile bottom bar (v1.1). Settings and Hermes live in the top bar. */
 export function MobileTabs() {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const listsActive = pathname === "/lists" || pathname.startsWith("/lists/");
@@ -36,14 +37,6 @@ export function MobileTabs() {
         <span>Upcoming</span>
       </Link>
       <Link
-        to="/calendar"
-        className={tabClass(pathname === "/calendar")}
-        aria-current={pathname === "/calendar" ? "page" : undefined}
-      >
-        <CalendarDays className="h-5 w-5" aria-hidden="true" />
-        <span>Calendar</span>
-      </Link>
-      <Link
         to="/lists"
         className={tabClass(listsActive)}
         aria-current={listsActive ? "page" : undefined}
@@ -52,18 +45,12 @@ export function MobileTabs() {
         <span>Lists</span>
       </Link>
       <Link
-        to="/settings"
-        className={tabClass(
-          pathname.startsWith("/settings") || pathname === "/install",
-        )}
-        aria-current={
-          pathname.startsWith("/settings") || pathname === "/install"
-            ? "page"
-            : undefined
-        }
+        to="/inbox"
+        className={tabClass(pathname === "/inbox")}
+        aria-current={pathname === "/inbox" ? "page" : undefined}
       >
-        <Settings className="h-5 w-5" aria-hidden="true" />
-        <span>Settings</span>
+        <Inbox className="h-5 w-5" aria-hidden="true" />
+        <span>Inbox</span>
       </Link>
     </nav>
   );

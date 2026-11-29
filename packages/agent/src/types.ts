@@ -43,6 +43,10 @@ export interface TaskListRecord {
   name: string;
   color: string | null;
   isInbox: boolean;
+  mode: "tasks" | "checklist";
+  pinned: boolean;
+  /** Open tasks in this list, computed for the workspace snapshot. */
+  openCount: number;
   rev: number;
   createdAt: string;
   updatedAt: string;
@@ -147,6 +151,24 @@ export type ProposalOperation =
       taskId: string;
       baseRev?: number;
       title?: string;
+    }
+  | {
+      /** v1.1 alias emitted by models; normalized to delete_task on apply. */
+      kind: "delete_item";
+      operationId: string;
+      itemId: string;
+      baseRev?: number;
+      title?: string;
+    }
+  | {
+      kind: "create_list";
+      operationId: string;
+      name: string;
+      mode?: "tasks" | "checklist";
+      color?: string | null;
+      /** Generated at proposal time so later create_item ops can reference it. */
+      listId?: string;
+      title?: string;
     };
 
 export type ProposalOperationKind = ProposalOperation["kind"];
@@ -204,8 +226,8 @@ export interface McpToolContext {
   sessionId: string | null;
   actorId: string;
   /**
-   * Canonical public origin. `reminders_propose` returns an absolute approval
-   * link built from it; the model-facing text carries the link.
+   * Canonical public origin. `morrow_propose_changes` returns an absolute
+   * review link built from it; the model-facing text carries the link.
    */
   appUrl?: string;
   emit?: (event: {
@@ -219,11 +241,19 @@ export interface McpToolContext {
 export class AgentError extends Error {
   readonly code: string;
   readonly status: number;
+  /** Structured problem fields merged into the RFC 9457 response. */
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, message: string, status = 400) {
+  constructor(
+    code: string,
+    message: string,
+    status = 400,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "AgentError";
     this.code = code;
     this.status = status;
+    this.details = details;
   }
 }

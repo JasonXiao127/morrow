@@ -103,7 +103,7 @@ export class QuotaTracker {
     if (session.writeTokens < 1) {
       throw new AgentError(
         "quota_writes",
-        `Write quota exhausted (burst ${this.limits.writesPerRun}, refill 1/20s). Use reminders_propose for the remaining changes.`,
+        `Write quota exhausted (burst ${this.limits.writesPerRun}, refill 1/20s). Use morrow_propose_changes for structural changes.`,
         429,
       );
     }

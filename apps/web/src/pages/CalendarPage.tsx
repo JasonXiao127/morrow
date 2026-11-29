@@ -29,10 +29,12 @@ function monthLabel(date: Date): string {
   return date.toLocaleDateString(undefined, { month: "long", year: "numeric" });
 }
 
-function monthGrid(anchor: Date): Date[] {
+function monthGrid(anchor: Date, weekStartsOn = 0): Date[] {
   const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
   const start = new Date(first);
-  start.setDate(first.getDate() - first.getDay());
+  start.setDate(
+    first.getDate() - ((first.getDay() - weekStartsOn + 7) % 7),
+  );
   return Array.from({ length: 42 }, (_, index) => {
     const date = new Date(start);
     date.setDate(start.getDate() + index);
@@ -79,11 +81,16 @@ function CalendarTask({
   );
 }
 
-export function CalendarPage() {
+export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
   const { openCapture } = useShell();
-  const { tasks, lists, user } = useAppData();
+  const { tasks, lists, user, settings } = useAppData();
   const zone = user?.timezone ?? undefined;
+  const weekStartsOn = settings["weekStartsOn"] === 1 ? 1 : 0;
+  const weekdays =
+    weekStartsOn === 1
+      ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+      : WEEKDAYS;
   // Build the wall-calendar month from the account's current day, not the
   // browser's. Around midnight the two can be different dates.
   const today = parseDateKey(todayKeyInZone(zone)) ?? new Date();
@@ -111,7 +118,7 @@ export function CalendarPage() {
     return map;
   }, [tasks, zone]);
 
-  const days = monthGrid(anchor);
+  const days = monthGrid(anchor, weekStartsOn);
   const todayKey = dayKey(today);
   const month = anchor.getMonth();
 
@@ -120,7 +127,8 @@ export function CalendarPage() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-5xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
+    <div className={embedded ? "w-full" : "mx-auto w-full max-w-5xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8"}>
+      {!embedded ? (
       <PageHeader
         eyebrow={<span className="label-caps">Month view</span>}
         title="Calendar"
@@ -161,10 +169,41 @@ export function CalendarPage() {
           </div>
         }
       />
+      ) : null}
 
-      <div className="mt-6 flex items-center justify-between">
+      <div className={embedded ? "mt-0 flex items-center justify-between" : "mt-6 flex items-center justify-between"}>
         <h2 className="serif text-22">{monthLabel(anchor)}</h2>
-        <span className="mono text-11 text-faint">
+        <div className="flex items-center gap-1">
+          {embedded ? (
+            <>
+              <button
+                type="button"
+                className="icon-btn h-9 w-9"
+                aria-label="Previous month"
+                onClick={() => shift(-1)}
+              >
+                <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost min-h-9 px-2 text-[11px]"
+                onClick={() =>
+                  setAnchor(new Date(today.getFullYear(), today.getMonth(), 1))
+                }
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                className="icon-btn h-9 w-9"
+                aria-label="Next month"
+                onClick={() => shift(1)}
+              >
+                <ChevronRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </>
+          ) : null}
+          <span className="mono text-11 text-faint">
           {[...byDay.values()]
             .flat()
             .filter((task) => {
@@ -174,12 +213,13 @@ export function CalendarPage() {
               );
             }).length}{" "}
           scheduled
-        </span>
+          </span>
+        </div>
       </div>
 
       <div className="mt-3 overflow-hidden rounded-lg border border-hairline bg-surface">
         <div className="grid grid-cols-7 border-b border-hairline bg-canvas">
-          {WEEKDAYS.map((day) => (
+          {weekdays.map((day) => (
             <div
               key={day}
               className="px-1 py-2 text-center text-[10px] font-semibold uppercase tracking-wide text-faint"
@@ -257,4 +297,9 @@ export function CalendarPage() {
       </div>
     </div>
   );
+}
+
+/** Legacy route component; `/calendar` redirects to `/upcoming?view=month`. */
+export function CalendarPage() {
+  return <MonthView />;
 }

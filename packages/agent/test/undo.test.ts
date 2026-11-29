@@ -9,6 +9,8 @@ import { newId } from "@morrow/shared";
 import {
   QuotaTracker,
   TaskStore,
+  activitySnapshot,
+  applyProposal,
   callTool,
   undoActivityBatch,
   type McpToolContext,
@@ -45,6 +47,26 @@ function taskRow(database: MorrowDatabase, id = TASK_ID) {
   return database.sqlite
     .prepare("SELECT * FROM tasks WHERE id = ?")
     .get(id) as Record<string, unknown>;
+}
+
+async function proposeAndApply(
+  ctx: McpToolContext,
+  operations: Array<Record<string, unknown>>,
+  actorId = USER_ID,
+): Promise<{ batchId: string; proposalId: string }> {
+  const proposed = await callTool(ctx, "morrow_propose_changes", {
+    summary: "test proposal",
+    operations,
+  });
+  if (!proposed.ok) throw new Error(JSON.stringify(proposed.error));
+  const proposalId = (proposed.data as { proposalId: string }).proposalId;
+  const proposal = ctx.store.getProposal(proposalId);
+  if (!proposal) throw new Error("proposal missing");
+  const applied = applyProposal(ctx.store, proposalId, {
+    actorId,
+    baseRev: proposal.baseRev ?? undefined,
+  });
+  return { batchId: applied.batchId, proposalId };
 }
 
 function toolContext(database: MorrowDatabase): McpToolContext {
@@ -213,13 +235,17 @@ describe("agent batch undo provenance", () => {
           scopes: ["read", "write", "propose"],
         },
       };
-      const created = await callTool(memberCtx, "reminders_create", {
-        title: "Member immediate task",
-      });
-      expect(created.ok).toBe(true);
-      const createdId = (created.data as { task: { id: string } }).task.id;
-      const batchId = (created.data as { undo: { batchId: string } }).undo
-        .batchId;
+      const applied = await proposeAndApply(
+        memberCtx,
+        [{ kind: "create_item", title: "Member proposal task" }],
+        memberId,
+      );
+      const createdRow = database.sqlite
+        .prepare("SELECT id FROM tasks WHERE title = ?")
+        .get("Member proposal task") as { id: string } | undefined;
+      const createdId = createdRow?.id as string;
+      const batchId = applied.batchId;
+      expect(createdId).toBeTruthy();
 
       const provenance = database.sqlite
         .prepare("SELECT user_id FROM activity WHERE batch_id = ?")
@@ -284,13 +310,10 @@ describe("agent batch completion undo", () => {
     const database = seed();
     try {
       const ctx = toolContext(database);
-      const first = await callTool(ctx, "reminders_complete", {
-        taskId: TASK_ID,
-        baseRev: 1,
-      });
-      expect(first.ok).toBe(true);
-      const batchId = (first.data as { undo: { batchId: string } }).undo
-        .batchId;
+      const first = await proposeAndApply(ctx, [
+        { kind: "complete_item", itemId: TASK_ID, completed: true },
+      ]);
+      const batchId = first.batchId;
       expect(taskRow(database)["status"]).toBe("done");
 
       const undone = undoActivityBatch(ctx.store, batchId, USER_ID);
@@ -310,11 +333,10 @@ describe("agent batch completion undo", () => {
       expect(completions).toHaveLength(1);
       expect(completions[0]?.deleted_at).not.toBeNull();
 
-      const again = await callTool(ctx, "reminders_complete", {
-        taskId: TASK_ID,
-        baseRev: Number(reopened["rev"]),
-      });
-      expect(again.ok).toBe(true);
+      const again = await proposeAndApply(ctx, [
+        { kind: "complete_item", itemId: TASK_ID, completed: true },
+      ]);
+      expect(again.batchId).toBeTruthy();
       const live = database.sqlite
         .prepare(
           "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
@@ -345,13 +367,10 @@ describe("agent batch completion undo", () => {
         )
         .run(recurringId, USER_ID, LIST_ID, NOW, NOW);
       const ctx = toolContext(database);
-      const first = await callTool(ctx, "reminders_complete", {
-        taskId: recurringId,
-        baseRev: 1,
-      });
-      expect(first.ok).toBe(true);
-      const batchId = (first.data as { undo: { batchId: string } }).undo
-        .batchId;
+      const first = await proposeAndApply(ctx, [
+        { kind: "complete_item", itemId: recurringId, completed: true },
+      ]);
+      const batchId = first.batchId;
       const completed = taskRow(database, recurringId);
       expect(completed["next_occurrence_at"]).toBe(
         "2026-11-03T09:00:00.000Z",
@@ -371,11 +390,9 @@ describe("agent batch completion undo", () => {
         .get(recurringId) as { n: number };
       expect(live.n).toBe(0);
 
-      const again = await callTool(ctx, "reminders_complete", {
-        taskId: recurringId,
-        baseRev: Number(reopened["rev"]),
-      });
-      expect(again.ok).toBe(true);
+      await proposeAndApply(ctx, [
+        { kind: "complete_item", itemId: recurringId, completed: true },
+      ]);
       expect(taskRow(database, recurringId)["next_occurrence_at"]).toBe(
         "2026-11-03T09:00:00.000Z",
       );
@@ -394,13 +411,22 @@ describe("agent batch completion undo", () => {
     const database = seed();
     try {
       const ctx = toolContext(database);
-      const first = await callTool(ctx, "reminders_skip", {
-        taskId: TASK_ID,
-        baseRev: 1,
+      // v1.1 has no skip tool; exercise the same undo path with the store
+      // write plus the activity snapshot an immediate writer produces.
+      const before = taskRow(database);
+      const skipped = ctx.store.skipTask(TASK_ID, undefined, 1);
+      const batchId = newId();
+      ctx.store.insertActivity({
+        actor: "agent",
+        actorId: "assistant",
+        batchId,
+        action: "task.skip",
+        entityType: "task",
+        entityId: TASK_ID,
+        before: activitySnapshot(before, null),
+        after: activitySnapshot(taskRow(database), skipped.completion),
+        summary: "Skipped “Milk”",
       });
-      expect(first.ok).toBe(true);
-      const batchId = (first.data as { undo: { batchId: string } }).undo
-        .batchId;
       expect(taskRow(database)["status"]).toBe("cancelled");
 
       undoActivityBatch(ctx.store, batchId, USER_ID);
@@ -413,11 +439,7 @@ describe("agent batch completion undo", () => {
         .get(TASK_ID) as { n: number };
       expect(live.n).toBe(0);
 
-      const again = await callTool(ctx, "reminders_skip", {
-        taskId: TASK_ID,
-        baseRev: Number(reopened["rev"]),
-      });
-      expect(again.ok).toBe(true);
+      ctx.store.skipTask(TASK_ID, undefined, Number(reopened["rev"]));
       expect(taskRow(database)["status"]).toBe("cancelled");
       const liveAfter = database.sqlite
         .prepare(

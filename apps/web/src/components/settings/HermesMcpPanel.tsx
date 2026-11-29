@@ -4,6 +4,7 @@ import * as Switch from "@radix-ui/react-switch";
 import { Copy, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage, authApi } from "@/api";
+import { useAppData, useUpdateSettings } from "@/lib/queries";
 import {
   Panel,
   Row,
@@ -103,6 +104,23 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   const [password, setPassword] = useState("");
   const [plaintext, setPlaintext] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const { settings } = useAppData();
+  const updateSettings = useUpdateSettings();
+  const [mode, setMode] = useState(
+    typeof settings["hermesMode"] === "string"
+      ? (settings["hermesMode"] as string)
+      : "off",
+  );
+  const [approvalPolicy, setApprovalPolicy] = useState(
+    typeof settings["hermesApprovalPolicy"] === "string"
+      ? (settings["hermesApprovalPolicy"] as string)
+      : "always_review",
+  );
+  const [gatewayUrl, setGatewayUrl] = useState(
+    typeof settings["hermesGatewayUrl"] === "string"
+      ? (settings["hermesGatewayUrl"] as string)
+      : "",
+  );
 
   const status = statusQuery.data;
   const tokens = status?.tokens ?? [];
@@ -160,7 +178,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   return (
     <Panel
       title="Hermes / MCP"
-      description="Hermes is an external agent. Morrow exposes its 11 reminder tools over MCP and keeps every bulk change as a proposal you approve; there is no delete, shell, file, or web tool."
+      description="Hermes is optional. Morrow exposes four coarse morrow_* tools over MCP and keeps structural changes as proposals you approve. AI-off remains a supported deployment."
     >
       {statusQuery.isPending ? (
         <div className="space-y-2" aria-busy="true" aria-live="polite">
@@ -180,6 +198,90 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
         </div>
       ) : (
         <>
+          {isOwner ? (
+            <div className="mb-4 rounded-md border border-hairline bg-canvas px-3 py-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p className="text-13 font-medium text-ink">
+                    In-app Hermes
+                  </p>
+                  <p className="mt-0.5 text-12 leading-relaxed text-muted">
+                    Off by default. Direct LLM uses HERMES_LLM_API_KEY (or
+                    OPENAI_API_KEY); the gateway forwards to an owner-configured
+                    endpoint. Credentials never enter bootstrap, settings, or
+                    backups.
+                  </p>
+                </div>
+                <StatusPill tone={mode === "off" ? "muted" : "success"}>
+                  {mode === "off" ? "off" : "on"}
+                </StatusPill>
+              </div>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                <label className="grid gap-1">
+                  <span className="field-label">Mode</span>
+                  <select
+                    className="select"
+                    value={mode}
+                    onChange={(event) => setMode(event.target.value)}
+                    aria-label="Hermes mode"
+                  >
+                    <option value="off">Off (AI disabled)</option>
+                    <option value="direct_llm">Direct LLM</option>
+                    <option value="hermes_gateway">Hermes gateway</option>
+                  </select>
+                </label>
+                <label className="grid gap-1">
+                  <span className="field-label">Approval policy</span>
+                  <select
+                    className="select"
+                    value={approvalPolicy}
+                    onChange={(event) => setApprovalPolicy(event.target.value)}
+                    aria-label="Hermes approval policy"
+                  >
+                    <option value="always_review">Always review</option>
+                    <option value="auto_apply_simple_adds">
+                      Auto-apply up to 5 simple adds
+                    </option>
+                  </select>
+                </label>
+              </div>
+              {mode === "hermes_gateway" ? (
+                <label className="mt-2 grid gap-1">
+                  <span className="field-label">Gateway URL</span>
+                  <input
+                    className="input mono text-12"
+                    value={gatewayUrl}
+                    onChange={(event) => setGatewayUrl(event.target.value)}
+                    placeholder="https://hermes.example.ts.net/ask"
+                    aria-label="Hermes gateway URL"
+                  />
+                  <span className="field-help">
+                    HTTPS only by default. Private/loopback hosts need
+                    HERMES_GATEWAY_ALLOW_PRIVATE=1; plain HTTP needs
+                    HERMES_GATEWAY_ALLOW_HTTP=1.
+                  </span>
+                </label>
+              ) : null}
+              <div className="mt-3 flex justify-end">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={updateSettings.isPending}
+                  aria-busy={updateSettings.isPending}
+                  onClick={() =>
+                    updateSettings.mutate({
+                      hermesMode: mode,
+                      hermesApprovalPolicy: approvalPolicy,
+                      hermesGatewayUrl: gatewayUrl.trim(),
+                    })
+                  }
+                >
+                  {updateSettings.isPending ? "Saving…" : "Save Hermes settings"}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="rounded-md border border-hairline bg-canvas px-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
@@ -220,7 +322,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
               />
               <Row
                 label="Tool surface"
-                value={`${MCP_TOOL_NAMES.length} reminders_* tools · propose-only for bulk changes`}
+                value={`${MCP_TOOL_NAMES.length} morrow_* tools · propose-first for structural changes`}
               />
               <Row
                 label="Scope"

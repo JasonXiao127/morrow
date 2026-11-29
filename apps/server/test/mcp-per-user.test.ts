@@ -119,7 +119,7 @@ async function mcpStatus(token: string): Promise<number> {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "reminders_lists", arguments: {} },
+      params: { name: "morrow_get_workspace", arguments: {} },
     },
   });
   return response.statusCode;
@@ -273,11 +273,38 @@ describe("per-user MCP tenancy", () => {
     const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
     const ownerToken = await mintToken(ownerCookie, OWNER_PASSWORD);
 
-    const created = await mcpCall(memberToken, "reminders_create", {
-      title: "Member-only task",
+    const proposed = await mcpCall(memberToken, "morrow_propose_changes", {
+      summary: "Member-only task",
+      operations: [{ kind: "create_item", title: "Member-only task" }],
     });
-    expect(created.isError).toBeFalsy();
-    const taskId = /"id": "([^"]+)"/.exec(created.text)?.[1] as string;
+    expect(proposed.isError).toBeFalsy();
+    const proposalId = /[?&]review=([0-9a-zA-Z-]+)/.exec(proposed.text)?.[1] as string;
+    expect(proposalId).toBeTruthy();
+    const detail = await api("GET", `/api/proposals/${proposalId}`, {
+      cookie: memberCookie,
+    });
+    const proposal = (detail.json() as {
+      proposal: { baseRev: number | null; payloadHash: string };
+    }).proposal;
+    const applied = await api("POST", `/api/proposals/${proposalId}/apply`, {
+      cookie: memberCookie,
+      payload: {
+        baseRev: proposal.baseRev ?? undefined,
+        payloadHash: proposal.payloadHash,
+      },
+    });
+    expect(applied.statusCode).toBe(200);
+    const taskId = (applied.json() as { activityIds: number[] }).activityIds.length
+      ? (
+          getDb()
+            .prepare(
+              "SELECT entity_id AS id FROM activity WHERE batch_id = ? AND action = 'task.create' LIMIT 1",
+            )
+            .get((applied.json() as { batchId: string }).batchId) as {
+            id: string;
+          }
+        ).id
+      : "";
     expect(taskId).toBeTruthy();
 
     const memberRead = await api("GET", `/api/tasks/${taskId}`, {
@@ -291,9 +318,11 @@ describe("per-user MCP tenancy", () => {
     const ownerRead = await api("GET", `/api/tasks/${taskId}`);
     expect([403, 404]).toContain(ownerRead.statusCode);
 
-    const agentRead = await mcpCall(ownerToken, "reminders_get", { taskId });
-    expect(agentRead.isError).toBe(true);
-    expect(agentRead.text).not.toContain("Member-only task");
+    const agentRead = await mcpCall(ownerToken, "morrow_search_items", {
+      query: "Member-only task",
+    });
+    expect(agentRead.isError).toBeFalsy();
+    expect(agentRead.text).toContain("\"count\": 0");
   });
 
   it("rejects a member bearer when tenancy falls back to owner-only", async () => {
@@ -313,7 +342,7 @@ describe("per-user MCP tenancy", () => {
       else process.env["MCP_TENANCY"] = saved;
     }
 
-    const allowed = await mcpCall(memberToken, "reminders_lists", {});
+    const allowed = await mcpCall(memberToken, "morrow_get_workspace", {});
     expect(allowed.isError).toBeFalsy();
   });
 
@@ -337,24 +366,19 @@ describe("per-user MCP tenancy", () => {
         .run(memberId);
     }
 
-    const allowed = await mcpCall(memberToken, "reminders_lists", {});
+    const allowed = await mcpCall(memberToken, "morrow_get_workspace", {});
     expect(allowed.isError).toBeFalsy();
   });
 
   it("keeps a member's proposals invisible to the owner", async () => {
     const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
 
-    const proposed = await mcpCall(memberToken, "reminders_propose", {
+    const proposed = await mcpCall(memberToken, "morrow_propose_changes", {
       summary: "Member plan",
-      operations: [
-        {
-          kind: "create_task",
-          input: { title: "Member proposal task" },
-        },
-      ],
+      operations: [{ kind: "create_item", title: "Member proposal task" }],
     });
     expect(proposed.isError).toBeFalsy();
-    const proposalId = /\/proposal\/([0-9a-zA-Z-]+)/.exec(
+    const proposalId = /[?&]review=([0-9a-zA-Z-]+)/.exec(
       proposed.text,
     )?.[1] as string;
     expect(proposalId).toBeTruthy();
@@ -392,52 +416,87 @@ describe("per-user MCP tenancy", () => {
     const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
     const ownerToken = await mintToken(ownerCookie, OWNER_PASSWORD);
 
-    const memberCreated = await mcpCall(memberToken, "reminders_create", {
-      title: "Member undo probe",
-    });
-    expect(memberCreated.isError).toBeFalsy();
-    const memberTaskId = /"id": "([^"]+)"/.exec(memberCreated.text)?.[1] as string;
-    const memberBatchId = /"batchId": "([^"]+)"/.exec(memberCreated.text)?.[1] as string;
-    expect(memberTaskId).toBeTruthy();
-    expect(memberBatchId).toBeTruthy();
+    const proposeAndApply = async (
+      token: string,
+      cookie: string,
+      title: string,
+    ): Promise<{ taskId: string; batchId: string }> => {
+      const proposed = await mcpCall(token, "morrow_propose_changes", {
+        summary: title,
+        operations: [{ kind: "create_item", title }],
+      });
+      expect(proposed.isError).toBeFalsy();
+      const proposalId = /[?&]review=([0-9a-zA-Z-]+)/.exec(
+        proposed.text,
+      )?.[1] as string;
+      const detail = await api("GET", `/api/proposals/${proposalId}`, {
+        cookie,
+      });
+      const proposal = (detail.json() as {
+        proposal: { baseRev: number | null; payloadHash: string };
+      }).proposal;
+      const applied = await api("POST", `/api/proposals/${proposalId}/apply`, {
+        cookie,
+        payload: {
+          baseRev: proposal.baseRev ?? undefined,
+          payloadHash: proposal.payloadHash,
+        },
+      });
+      expect(applied.statusCode).toBe(200);
+      const batchId = (applied.json() as { batchId: string }).batchId;
+      const taskId = (
+        getDb()
+          .prepare(
+            "SELECT entity_id AS id FROM activity WHERE batch_id = ? AND action = 'task.create' LIMIT 1",
+          )
+          .get(batchId) as { id: string } | undefined
+      )?.id as string;
+      expect(taskId).toBeTruthy();
+      return { taskId, batchId };
+    };
+
+    const member = await proposeAndApply(
+      memberToken,
+      memberCookie,
+      "Member undo probe",
+    );
 
     // The owner cannot see or undo the member's batch: 404, no mutation.
     const ownerCrossUndo = await api("POST", "/api/assistant/undo", {
-      payload: { batchId: memberBatchId },
+      payload: { batchId: member.batchId },
     });
     expect(ownerCrossUndo.statusCode).toBe(404);
     expect((ownerCrossUndo.json() as { code?: string }).code).toBe(
       "undo_unavailable",
     );
-    const stillThere = await api("GET", `/api/tasks/${memberTaskId}`, {
+    const stillThere = await api("GET", `/api/tasks/${member.taskId}`, {
       cookie: memberCookie,
     });
     expect(stillThere.statusCode).toBe(200);
 
     const memberUndo = await api("POST", "/api/assistant/undo", {
       cookie: memberCookie,
-      payload: { batchId: memberBatchId },
+      payload: { batchId: member.batchId },
     });
     expect(memberUndo.statusCode).toBe(200);
     expect((memberUndo.json() as { undone: number }).undone).toBe(1);
 
     // The reverse direction fails closed too.
-    const ownerCreated = await mcpCall(ownerToken, "reminders_create", {
-      title: "Owner undo probe",
-    });
-    expect(ownerCreated.isError).toBeFalsy();
-    const ownerTaskId = /"id": "([^"]+)"/.exec(ownerCreated.text)?.[1] as string;
-    const ownerBatchId = /"batchId": "([^"]+)"/.exec(ownerCreated.text)?.[1] as string;
+    const owner = await proposeAndApply(
+      ownerToken,
+      ownerCookie,
+      "Owner undo probe",
+    );
     const memberCrossUndo = await api("POST", "/api/assistant/undo", {
       cookie: memberCookie,
-      payload: { batchId: ownerBatchId },
+      payload: { batchId: owner.batchId },
     });
     expect(memberCrossUndo.statusCode).toBe(404);
-    const ownerTask = await api("GET", `/api/tasks/${ownerTaskId}`);
+    const ownerTask = await api("GET", `/api/tasks/${owner.taskId}`);
     expect(ownerTask.statusCode).toBe(200);
 
     const ownerUndo = await api("POST", "/api/assistant/undo", {
-      payload: { batchId: ownerBatchId },
+      payload: { batchId: owner.batchId },
     });
     expect(ownerUndo.statusCode).toBe(200);
     expect((ownerUndo.json() as { undone: number }).undone).toBe(1);
@@ -477,6 +536,40 @@ describe("per-user MCP tenancy", () => {
     expect(mcpTenancyMode({ MCP_TENANCY: "PER_USER" })).toBe("per_user");
     expect(mcpTenancyMode({ MCP_TENANCY: "per-user" })).toBe("owner");
     expect(mcpTenancyMode({ MCP_TENANCY: "true" })).toBe("owner");
+  });
+
+  it("keeps Hermes, quiet hours, and timezone owner-only for members", async () => {
+    for (const body of [
+      { hermesMode: "direct_llm" },
+      { hermesApprovalPolicy: "auto_apply_simple_adds" },
+      { hermesGatewayUrl: "https://gateway.example/ask" },
+      { quietHours: { enabled: true, start: "22:00", end: "07:00" } },
+      { timezone: "UTC" },
+    ]) {
+      const res = await api("PATCH", "/api/settings", {
+        cookie: memberCookie,
+        payload: body,
+      });
+      expect(res.statusCode).toBe(403);
+      expect((res.json() as { code?: string }).code).toBe("owner_only");
+    }
+
+    // A member can still change a harmless UI preference.
+    const preference = await api("PATCH", "/api/settings", {
+      cookie: memberCookie,
+      payload: { weekStartsOn: 1 },
+    });
+    expect(preference.statusCode).toBe(200);
+
+    const visible = await api("GET", "/api/settings", {
+      cookie: memberCookie,
+    });
+    const settings = (visible.json() as { settings: Record<string, unknown> })
+      .settings;
+    expect(settings["hermesMode"]).toBeUndefined();
+    expect(settings["hermesGatewayUrl"]).toBeUndefined();
+    expect(settings["quietHours"]).toBeUndefined();
+    expect(settings["timezone"]).toBeUndefined();
   });
 
   it("shows proposal activity only to the proposing account", () => {

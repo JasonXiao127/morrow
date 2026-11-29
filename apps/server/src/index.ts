@@ -52,6 +52,7 @@ import {
 import { startMcpServer, stopMcpServer } from "./mcp.js";
 import { registerRoutes } from "./routes.js";
 import { registerProposalRoutes } from "./routesProposals.js";
+import { registerHermesRoutes } from "./routesHermes.js";
 import { registerMcpRoutes } from "./routesMcp.js";
 import { registerAttachmentRoutes } from "./attachments.js";
 import { registerCalendarRoutes } from "./caldav.js";
@@ -191,7 +192,7 @@ export async function buildApp() {
   if (cfg.nodeEnv !== "production") {
     await app.register(swagger, {
       openapi: {
-        info: { title: "Morrow API", version: "1.0.0" },
+        info: { title: "Morrow API", version: "1.1.0" },
       },
     });
   }
@@ -331,6 +332,7 @@ export async function buildApp() {
 
   // Proposal inbox and MCP admin are independent of any AI runtime.
   await registerProposalRoutes(app);
+  await registerHermesRoutes(app);
   await registerMcpRoutes(app);
 
   // v0.2 product surfaces. These must register before routes.ts installs the
