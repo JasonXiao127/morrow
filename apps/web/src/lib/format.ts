@@ -137,6 +137,56 @@ export function isCancelledTask(task: Task): boolean {
   return task.status === "cancelled";
 }
 
+/**
+ * True when the task's latest completion happened on the account-local day.
+ * One-off done tasks and recurring routines both use `completed_at`.
+ */
+export function isTaskCompletedToday(
+  task: Task,
+  timeZone?: string,
+  now = new Date(),
+): boolean {
+  if (!task.completedAt) return false;
+  const completed = new Date(task.completedAt);
+  if (Number.isNaN(completed.getTime())) return false;
+  return (
+    dateKeyInZone(completed, timeZone) === todayKeyInZone(timeZone, now)
+  );
+}
+
+/**
+ * A recurring task keeps `status: "open"` after an occurrence is completed;
+ * `completed_at` marks the occurrence the user finished. Treat that occurrence
+ * as completed for the rest of the account-local day so Today can show it in
+ * the Completed group and offer a clean reopen.
+ */
+export function isCompletedOccurrenceToday(
+  task: Task,
+  timeZone?: string,
+  now = new Date(),
+): boolean {
+  return Boolean(task.rrule) && isTaskCompletedToday(task, timeZone, now);
+}
+
+/**
+ * Tasks that belong in Today's Completed group: one-off done tasks and
+ * recurring routines whose latest occurrence was completed today in the
+ * account timezone. Newest completion first.
+ */
+export function completedTodayTasks(
+  tasks: Task[],
+  timeZone?: string,
+  now = new Date(),
+): Task[] {
+  return tasks
+    .filter(
+      (task) =>
+        (isDoneTask(task) || Boolean(task.rrule)) &&
+        isTaskCompletedToday(task, timeZone, now),
+    )
+    .sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""));
+}
+
 /** A queued offline create that has not reached the server yet. */
 export function isPendingSyncTask(task: Task): boolean {
   return task.pendingSync === true;

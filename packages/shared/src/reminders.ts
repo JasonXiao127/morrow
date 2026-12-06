@@ -471,6 +471,12 @@ export interface RecurrenceAdvancePlan {
  * Resolve one occurrence key, ask the recurrence engine for the next one, and
  * re-arm its reminder. Returns null when the key/rule cannot be resolved so
  * callers can keep the task open for repair.
+ *
+ * `completedAtIso` always anchors completion mode; schedule mode uses it too
+ * when the caller is completing an overdue routine, so the next occurrence is
+ * the first RRULE grid slot after the completion rather than after the stale
+ * boundary. Callers that consume an uncompleted boundary pass the occurrence
+ * instant only (see scheduler exception handling).
  */
 export function planRecurrenceAdvance(
   input: RecurrenceAdvanceInput,

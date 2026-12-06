@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clock3,
   Cloud,
+  FileText,
   Flag,
   List as ListIcon,
   MoreHorizontal,
@@ -23,6 +24,7 @@ import type { Task, TaskList, UpdateTaskInput } from "@/api";
 import {
   formatTaskDate,
   formatTimestamp,
+  isCompletedOccurrenceToday,
   isDoneTask,
   isPendingSyncTask,
   isTaskOverdue,
@@ -99,7 +101,9 @@ export function TaskDetail({
   const { user } = useAppData();
   const accountTimezone =
     user?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const done = isDoneTask(task);
+  const done =
+    isDoneTask(task) ||
+    isCompletedOccurrenceToday(task, accountTimezone);
   const overdue = isTaskOverdue(task, new Date(), accountTimezone);
   const snoozed = isTaskSnoozed(task);
   const pendingSync = isPendingSyncTask(task);
@@ -152,10 +156,35 @@ export function TaskDetail({
   );
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [noteEditing, setNoteEditing] = useState(false);
+  const [noteDraft, setNoteDraft] = useState(task.notes ?? "");
+  const [noteError, setNoteError] = useState<string | null>(null);
 
   const titleRef = useRef<HTMLInputElement>(null);
   const dateRef = useRef<HTMLInputElement>(null);
   const repeatRef = useRef<HTMLSelectElement>(null);
+  const noteRef = useRef<HTMLTextAreaElement>(null);
+
+  // Keep the inline note draft in sync with the task prop (SSE, undo, and the
+  // full edit form all update the same cached task).
+  useEffect(() => {
+    if (noteEditing) return;
+    setNoteDraft(task.notes ?? "");
+    setNoteError(null);
+  }, [noteEditing, task.notes]);
+
+  useEffect(() => {
+    if (!noteEditing) return;
+    const input = noteRef.current;
+    if (!input) return;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }, [noteEditing]);
+
+  useEffect(() => {
+    setNoteEditing(false);
+    setNoteError(null);
+  }, [task.id]);
 
   // Reset the editor when the selected task identity or revision changes and
   // we are not mid-edit.
@@ -221,6 +250,7 @@ export function TaskDetail({
   }, [editing, task]);
 
   const beginEdit = (field: "title" | "date" | "repeat" = "title") => {
+    setNoteEditing(false);
     if (!editing) setEditingTask(task);
     setEditing(true);
     setFormError(null);
@@ -229,6 +259,39 @@ export function TaskDetail({
       else if (field === "date") dateRef.current?.focus();
       else titleRef.current?.focus();
     });
+  };
+
+  const beginNoteEdit = () => {
+    setNoteDraft(task.notes ?? "");
+    setNoteError(null);
+    setNoteEditing(true);
+  };
+
+  const cancelNoteEdit = () => {
+    setNoteEditing(false);
+    setNoteDraft(task.notes ?? "");
+    setNoteError(null);
+  };
+
+  const saveNote = async () => {
+    const next = noteDraft.trim() ? noteDraft : null;
+    if (next === (task.notes ?? null)) {
+      setNoteEditing(false);
+      return;
+    }
+    setNoteError(null);
+    try {
+      await updateTask.mutateAsync({
+        task,
+        patch: { notes: next },
+        label: next ? "Note saved." : "Note cleared.",
+      });
+      setNoteEditing(false);
+    } catch (err) {
+      setNoteError(
+        err instanceof Error ? err.message : "Could not save the note.",
+      );
+    }
   };
 
   const save = async () => {
@@ -918,15 +981,94 @@ export function TaskDetail({
         <AttachmentSection task={task} />
 
         <section className="mt-7" aria-labelledby="task-notes-heading">
-          <h3 id="task-notes-heading" className="label-caps mb-2">
-            Notes
-          </h3>
-          {task.notes ? (
-            <Markdown>{task.notes}</Markdown>
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h3 id="task-notes-heading" className="label-caps">
+              Notes
+            </h3>
+            {!noteEditing && !editing ? (
+              <button
+                type="button"
+                className="btn btn-ghost min-h-9 px-2 text-12"
+                onClick={beginNoteEdit}
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                {task.notes ? "Edit note" : "Add note"}
+              </button>
+            ) : null}
+          </div>
+          {noteEditing ? (
+            <div
+              className="rounded-md border border-hairline bg-canvas p-3"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <textarea
+                ref={noteRef}
+                className="textarea min-h-24 w-full text-13"
+                aria-label={`Note for ${task.title}`}
+                value={noteDraft}
+                maxLength={100_000}
+                autoFocus
+                placeholder="A thought, place, or detail…"
+                onChange={(event) => setNoteDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    cancelNoteEdit();
+                  } else if (
+                    event.key === "Enter" &&
+                    (event.metaKey || event.ctrlKey)
+                  ) {
+                    event.preventDefault();
+                    void saveNote();
+                  }
+                }}
+              />
+              {noteError ? (
+                <p role="alert" className="mt-2 text-13 text-danger">
+                  {noteError}
+                </p>
+              ) : null}
+              <div className="mt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  className="btn btn-ghost min-h-9 px-2 text-12"
+                  onClick={cancelNoteEdit}
+                  disabled={updateTask.isPending}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary min-h-9 px-3 text-12"
+                  onClick={() => void saveNote()}
+                  disabled={updateTask.isPending}
+                  aria-busy={updateTask.isPending}
+                >
+                  {updateTask.isPending ? "Saving…" : "Save note"}
+                </button>
+              </div>
+            </div>
+          ) : task.notes ? (
+            <div
+              className="cursor-text rounded-md border border-transparent bg-canvas/60 p-3 transition-colors hover:border-hairline"
+              onClick={(event) => {
+                if (editing) return;
+                if ((event.target as HTMLElement).closest("a")) return;
+                beginNoteEdit();
+              }}
+            >
+              <Markdown>{task.notes}</Markdown>
+            </div>
           ) : (
-            <p className="text-13 text-muted">
-              No notes. Keep the task light.
-            </p>
+            <button
+              type="button"
+              className="flex min-h-16 w-full items-center gap-2 rounded-md border border-dashed border-hairline px-3 text-left text-13 text-muted transition-colors hover:border-hairline-strong hover:text-ink-soft"
+              onClick={beginNoteEdit}
+              disabled={editing}
+            >
+              <FileText className="h-4 w-4" aria-hidden="true" />
+              Add a note…
+            </button>
           )}
         </section>
 

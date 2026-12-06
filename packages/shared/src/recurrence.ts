@@ -16,7 +16,10 @@
  *
  * Advancement anchors:
  *  - schedule mode: the next occurrence is strictly after the SCHEDULED
- *    occurrence. The scheduler logs `missed` rows for every skipped boundary.
+ *    occurrence. When a completion instant is supplied (completing an overdue
+ *    routine) the grid is anchored on max(occurrence, completed_at) instead,
+ *    so already-passed boundaries are skipped without drifting off the RRULE.
+ *    The scheduler itself never advances an uncompleted boundary.
  *  - completion mode: anchor = max(completed_at, occurrence_instant); the next
  *    occurrence is the first valid occurrence strictly after that anchor.
  *    Completion mode never creates `missed` rows. Completing early therefore
@@ -874,14 +877,23 @@ export function completionAnchor(
 }
 
 /**
- * Schedule mode: advance from the scheduled occurrence, regardless of when or
- * whether the user completed it. The caller records missed boundaries.
+ * Schedule mode: advance from the scheduled occurrence. When `completedAt` is
+ * supplied (completing an overdue routine), anchor on
+ * `max(occurrence, completedAt)` instead, so the next occurrence is the first
+ * one after the completion while the RRULE grid stays fixed (daily 09:00 ->
+ * tomorrow 09:00, weekly Thursday -> next Thursday). Callers that consume an
+ * uncompleted boundary (snooze, exception resolution) omit it.
  */
 export function nextScheduledOccurrence(
   input: RecurrenceInput,
   occurrenceInstant: InstantInput,
+  completedAt?: InstantInput | null,
 ): Occurrence | null {
-  return nextOccurrenceAfter(input, occurrenceInstant);
+  const anchor =
+    completedAt == null
+      ? occurrenceInstant
+      : completionAnchor(completedAt, occurrenceInstant);
+  return nextOccurrenceAfter(input, anchor);
 }
 
 /**
@@ -902,7 +914,10 @@ export function nextCompletionOccurrence(
 export interface AdvanceParams {
   mode: RecurrenceMode;
   occurrenceInstant: InstantInput;
-  /** Required for completion mode. */
+  /**
+   * Required for completion mode. Optional schedule-mode anchor when
+   * completing an overdue occurrence; omitted when consuming a boundary.
+   */
   completedAt?: InstantInput | null;
 }
 
@@ -915,7 +930,11 @@ export function nextOccurrenceForMode(
   params: AdvanceParams,
 ): Occurrence | null {
   if (params.mode === "schedule") {
-    return nextScheduledOccurrence(input, params.occurrenceInstant);
+    return nextScheduledOccurrence(
+      input,
+      params.occurrenceInstant,
+      params.completedAt ?? null,
+    );
   }
   if (params.completedAt == null) {
     throw new RangeError("completedAt is required for completion mode");

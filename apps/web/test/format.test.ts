@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   addDays,
+  completedTodayTasks,
   dateKey,
   dateKeyInZone,
   deliveryNextLabel,
@@ -14,12 +15,14 @@ import {
   formatTime,
   groupTasksByDay,
   isCancelledTask,
+  isCompletedOccurrenceToday,
   isDoneTask,
   isHighPriority,
   isOpenTask,
   isPendingSyncTask,
   isTaskAfterToday,
   isTaskBeforeToday,
+  isTaskCompletedToday,
   isTaskDueToday,
   isTaskOverdue,
   isTaskSnoozed,
@@ -239,6 +242,62 @@ describe("task day selection", () => {
     expect(isCancelledTask(makeTask({ status: "cancelled" }))).toBe(true);
     expect(isPendingSyncTask(makeTask({ pendingSync: true }))).toBe(true);
     expect(isPendingSyncTask(makeTask())).toBe(false);
+  });
+
+  it("keeps a recurring completion visible for the account-local day only", () => {
+    const now = new Date("2026-12-06T12:00:00.000Z");
+    const routine = makeTask({
+      id: "routine",
+      rrule: "RRULE:FREQ=DAILY",
+      status: "open",
+      completedAt: "2026-12-06T09:00:00.000Z",
+    });
+    expect(isTaskCompletedToday(routine, "UTC", now)).toBe(true);
+    expect(isCompletedOccurrenceToday(routine, "UTC", now)).toBe(true);
+
+    expect(
+      isCompletedOccurrenceToday(
+        { ...routine, completedAt: "2026-12-05T09:00:00.000Z" },
+        "UTC",
+        now,
+      ),
+    ).toBe(false);
+    // One-off done tasks are handled by isDoneTask, not the routine helper.
+    expect(
+      isCompletedOccurrenceToday(
+        makeTask({
+          status: "done",
+          completedAt: "2026-12-06T09:00:00.000Z",
+        }),
+        "UTC",
+        now,
+      ),
+    ).toBe(false);
+    // 02:00Z is still Dec 5 in New York.
+    expect(
+      isTaskCompletedToday(
+        { ...routine, completedAt: "2026-12-06T02:00:00.000Z" },
+        "America/New_York",
+        now,
+      ),
+    ).toBe(false);
+
+    const doneOneOff = makeTask({
+      id: "done-today",
+      status: "done",
+      completedAt: "2026-12-06T08:00:00.000Z",
+    });
+    const oldRoutine = makeTask({
+      id: "old-routine",
+      rrule: "RRULE:FREQ=DAILY",
+      completedAt: "2026-12-05T09:00:00.000Z",
+    });
+    const group = completedTodayTasks(
+      [routine, doneOneOff, oldRoutine, makeTask({ id: "open" })],
+      "UTC",
+      now,
+    );
+    expect(group.map((task) => task.id)).toEqual(["routine", "done-today"]);
   });
 });
 

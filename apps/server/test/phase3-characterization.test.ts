@@ -200,7 +200,12 @@ describe("Phase 3 path parity", () => {
     const task = getDb()
       .prepare("SELECT * FROM tasks WHERE id = ?")
       .get(id) as Record<string, unknown>;
-    expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
+    const nextOccurrence = String(task["next_occurrence_at"]);
+    // Completion anchors on max(occurrence, completed_at), so the next daily
+    // boundary is the first future 09:00 on the fixed grid rather than the
+    // immediately following day of the stale occurrence.
+    expect(Date.parse(nextOccurrence)).toBeGreaterThan(Date.now());
+    expect(nextOccurrence.slice(11, 19)).toBe("09:00:00");
     expect(liveCompletions(id)).toBe(1);
     const deliveries = getDb()
       .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ?")

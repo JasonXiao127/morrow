@@ -265,7 +265,11 @@ describe("scheduler enqueue", () => {
       ),
     ).toBe(1);
     const task = getTask(database, taskId);
+    // Only the exception-resolved prefix is consumed; the series does not
+    // auto-advance past an uncompleted occurrence.
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
+    expect(task["occurrence_seq"]).toBe(1);
+    expect(task["missed_count"]).toBe(0);
   });
 
   it("suppresses a pre-due reminder for a completed recurring exception", () => {
@@ -525,7 +529,7 @@ describe("scheduler enqueue", () => {
     expect(row["next_attempt_at"]).toBeNull();
   });
 
-  it("folds 10 missed days into one digest, 10 missed rows, and advances", () => {
+  it("folds 10 missed days into one digest and keeps the boundary pinned", () => {
     const database = setup();
     insertSubscription(database);
     const taskId = insertTask(database, {
@@ -549,30 +553,29 @@ describe("scheduler enqueue", () => {
     ).toBe(10);
 
     const task = getTask(database, taskId);
-    expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
-    expect(task["next_occurrence_local"]).toBe("2026-11-03T09:00:00");
+    // The uncompleted routine stays on the first missed boundary; only the
+    // missed counter moves so the digest title stays honest.
+    expect(task["next_occurrence_at"]).toBe("2026-10-24T09:00:00.000Z");
+    expect(task["next_occurrence_local"]).toBe("2026-10-24T09:00:00");
     expect(task["missed_count"]).toBe(10);
-    expect(task["occurrence_seq"]).toBe(10);
+    expect(task["occurrence_seq"]).toBe(0);
     expect(result.activities).toBeGreaterThanOrEqual(11);
     const state = database.sqlite
       .prepare("SELECT last_catchup_at FROM scheduler_state WHERE id = 1")
       .get() as { last_catchup_at: string | null };
     expect(state.last_catchup_at).toBe("2026-11-02T12:00:00.000Z");
 
-    // Replaying the same boundary must not duplicate rows (INSERT OR IGNORE
-    // plus the delivery unique key).
-    database.sqlite
-      .prepare(
-        `UPDATE tasks SET next_occurrence_at = ?, next_occurrence_local = ?
-         WHERE id = ?`,
-      )
-      .run("2026-10-24T09:00:00.000Z", "2026-10-24T09:00:00", taskId);
+    // Replaying the same boundaries must not duplicate rows (INSERT OR IGNORE
+    // plus the delivery unique key) or bump the task rev.
+    const revAfterFirst = task["rev"];
     const replay = enqueueDueWork(database.sqlite, { now });
     expect(replay.deliveriesInserted).toBe(0);
     expect(replay.missedInserted).toBe(0);
+    expect(getTask(database, taskId)["rev"]).toBe(revAfterFirst);
+    expect(getTask(database, taskId)["missed_count"]).toBe(10);
   });
 
-  it("sends one digest when a single occurrence is more than 30 minutes late", () => {
+  it("sends one reminder for a lone overdue occurrence and keeps the boundary", () => {
     const database = setup();
     insertSubscription(database);
     const taskId = insertTask(database, {
@@ -583,19 +586,31 @@ describe("scheduler enqueue", () => {
       nextOccurrenceLocal: "2026-11-02T11:00:00",
     });
 
-    const result = enqueueDueWork(database.sqlite, {
-      now: new Date("2026-11-02T12:00:00.000Z"),
-    });
+    const now = new Date("2026-11-02T12:00:00.000Z");
+    const result = enqueueDueWork(database.sqlite, { now });
 
-    expect(result.digests).toBe(1);
-    expect(result.missedInserted).toBe(1);
+    // A lone late occurrence is not a downtime catch-up: send a reminder, not
+    // a digest, and do not record it as missed while it is still open.
+    expect(result.deliveriesInserted).toBe(1);
+    expect(result.digests).toBe(0);
+    expect(result.missedInserted).toBe(0);
     const delivery = database.sqlite
       .prepare("SELECT kind FROM deliveries WHERE task_id = ?")
       .get(taskId) as { kind: string };
-    expect(delivery.kind).toBe("digest");
+    expect(delivery.kind).toBe("reminder");
+    expect(count(database, "task_completions")).toBe(0);
     expect(getTask(database, taskId)["next_occurrence_at"]).toBe(
-      "2026-11-03T11:00:00.000Z",
+      "2026-11-02T11:00:00.000Z",
     );
+
+    // Crossing the old 30-minute lateness threshold is still the same
+    // occurrence: the unique delivery key keeps the repeat tick a no-op.
+    const repeat = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:31:00.000Z"),
+    });
+    expect(repeat.deliveriesInserted).toBe(0);
+    expect(repeat.digests).toBe(0);
+    expect(count(database, "deliveries")).toBe(1);
   });
 
   it("fires remind_at for a future occurrence without advancing it early", () => {
@@ -616,9 +631,9 @@ describe("scheduler enqueue", () => {
     expect(first.deliveriesInserted).toBe(1);
     let task = getTask(database, taskId);
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
-    // Intent stays armed so the advance can re-arm the offset for the next
-    // occurrence. The delivery unique key, not a cleared remind_at, is what
-    // prevents a repeat push.
+    // Intent stays armed so a later completion can re-arm the offset for the
+    // next occurrence. The delivery unique key, not a cleared remind_at, is
+    // what prevents a repeat push.
     expect(task["remind_at"]).toBe("2026-11-02T12:00:00.000Z");
     expect(task["occurrence_seq"]).toBe(0);
 
@@ -632,20 +647,21 @@ describe("scheduler enqueue", () => {
     expect(getTask(database, taskId)["rev"]).toBe(revAfterFirst);
 
     // When the occurrence catches up, the same occurrence key means no second
-    // push, but the recurrence still advances and re-arms.
+    // push and the open routine keeps its boundary.
     const second = enqueueDueWork(database.sqlite, {
       now: new Date("2026-11-03T09:00:00.000Z"),
     });
     expect(second.deliveriesInserted).toBe(0);
     task = getTask(database, taskId);
-    expect(task["next_occurrence_at"]).toBe("2026-11-04T09:00:00.000Z");
+    expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
+    expect(task["occurrence_seq"]).toBe(0);
   });
 
-  it("re-arms the reminder offset after a downtime catch-up", () => {
+  it("re-arms the reminder offset when an exception resolves the boundary", () => {
     const database = setup();
     insertSubscription(database);
     const taskId = insertTask(database, {
-      title: "Offset survives catch-up",
+      title: "Offset survives exception advance",
       rrule: "FREQ=DAILY",
       dtstartLocal: "2026-11-01T09:00:00",
       nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
@@ -653,15 +669,31 @@ describe("scheduler enqueue", () => {
       remindAt: null,
       remindOffsetMinutes: -10,
     });
+    database.sqlite
+      .prepare(
+        `INSERT INTO task_recurrence_exceptions
+           (id, task_id, user_id, recurrence_id, caldav_href, patch_json,
+            status, completed_at, ical_extra_json, rev, created_at,
+            updated_at, deleted_at)
+         VALUES ('exc-offset', ?, ?, '2026-11-02T09:00:00.000Z', 'exc.ics', '{}',
+                 'done', '2026-11-02T09:05:00.000Z', NULL, 1, ?, ?, NULL)`,
+      )
+      .run(
+        taskId,
+        USER_ID,
+        "2026-11-02T09:05:00.000Z",
+        "2026-11-02T09:05:00.000Z",
+      );
 
-    enqueueDueWork(database.sqlite, {
+    const result = enqueueDueWork(database.sqlite, {
       now: new Date("2026-11-02T12:00:00.000Z"),
     });
 
+    expect(result.deliveriesInserted).toBe(0);
     const task = getTask(database, taskId);
+    // The resolved occurrence is consumed and the -10 minute offset is
+    // re-armed for the next boundary instead of being silently lost.
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
-    // The -10 minute offset was silently lost before: clearRemindAt nulled it
-    // and nothing re-armed it for the next boundary.
     expect(task["remind_at"]).toBe("2026-11-03T08:50:00.000Z");
   });
 
@@ -688,6 +720,50 @@ describe("scheduler enqueue", () => {
     const task = getTask(database, taskId);
     expect(task["next_occurrence_at"]).toBe("2026-10-24T09:00:00.000Z");
     expect(task["occurrence_seq"]).toBe(0);
+  });
+
+  it("keeps an uncompleted routine on its occurrence boundary across ticks", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Meditate",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+    });
+
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T09:01:00.000Z"),
+    });
+    expect(first.deliveriesInserted).toBe(1);
+    let task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-02T09:00:00.000Z");
+    expect(task["next_occurrence_local"]).toBe("2026-11-02T09:00:00");
+    expect(task["occurrence_seq"]).toBe(0);
+    expect(task["missed_count"]).toBe(0);
+    expect(task["status"]).toBe("open");
+    expect(count(database, "deliveries")).toBe(1);
+    expect(count(database, "task_completions")).toBe(0);
+
+    // A repeat tick, and a later tick past the old lateness threshold, are the
+    // same occurrence: the unique delivery key keeps them inert.
+    const revAfterFirst = task["rev"];
+    for (const now of [
+      "2026-11-02T09:16:00.000Z",
+      "2026-11-02T10:00:00.000Z",
+    ]) {
+      const repeat = enqueueDueWork(database.sqlite, { now: new Date(now) });
+      expect(repeat.deliveriesInserted).toBe(0);
+      expect(repeat.digests).toBe(0);
+      expect(repeat.missedInserted).toBe(0);
+    }
+    task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-02T09:00:00.000Z");
+    expect(task["status"]).toBe("open");
+    expect(task["rev"]).toBe(revAfterFirst);
+    expect(count(database, "deliveries")).toBe(1);
+    expect(count(database, "task_completions")).toBe(0);
   });
 
   it("holds non-urgent reminders through quiet hours and lets urgent ones through", () => {
@@ -933,7 +1009,7 @@ describe("scheduler enqueue", () => {
     ).toBe("2026-11-01T05:30:00.000Z");
   });
 
-  it("advances a spring-forward 02:30 occurrence to 03:30", () => {
+  it("keeps a spring-forward 02:30 boundary while recording both misses", () => {
     const database = setup();
     insertSubscription(database);
     const taskId = insertTask(database, {
@@ -945,17 +1021,32 @@ describe("scheduler enqueue", () => {
       nextOccurrenceLocal: "2026-03-07T02:30:00",
     });
 
-    enqueueDueWork(database.sqlite, {
+    const result = enqueueDueWork(database.sqlite, {
       now: new Date("2026-03-08T07:31:00.000Z"),
     });
 
+    expect(result.digests).toBe(1);
+    expect(result.missedInserted).toBe(2);
     const task = getTask(database, taskId);
-    expect(task["next_occurrence_at"]).toBe("2026-03-09T06:30:00.000Z");
-    expect(task["next_occurrence_local"]).toBe("2026-03-09T02:30:00");
-    expect(count(database, "task_completions", "WHERE status = 'missed'")).toBe(2);
+    // The routine keeps its occurrence boundary; the spring-forward gap still
+    // resolves the next occurrence at 03:30 EDT.
+    expect(task["next_occurrence_at"]).toBe("2026-03-07T07:30:00.000Z");
+    expect(task["next_occurrence_local"]).toBe("2026-03-07T02:30:00");
+    expect(task["missed_count"]).toBe(2);
+    const missed = database.sqlite
+      .prepare(
+        `SELECT occurrence_key FROM task_completions
+          WHERE task_id = ? AND status = 'missed'
+          ORDER BY occurrence_key`,
+      )
+      .all(taskId) as Array<{ occurrence_key: string }>;
+    expect(missed.map((row) => row.occurrence_key)).toEqual([
+      "2026-03-07T07:30:00.000Z",
+      "2026-03-08T07:30:00.000Z",
+    ]);
   });
 
-  it("uses the first fold for a fall-back 01:30 recurrence", () => {
+  it("uses the first fold for a fall-back 01:30 occurrence", () => {
     const database = setup();
     insertSubscription(database);
     const taskId = insertTask(database, {
@@ -967,13 +1058,27 @@ describe("scheduler enqueue", () => {
       nextOccurrenceLocal: "2026-10-31T01:30:00",
     });
 
-    enqueueDueWork(database.sqlite, {
+    const result = enqueueDueWork(database.sqlite, {
       now: new Date("2026-11-01T05:31:00.000Z"),
     });
 
+    expect(result.missedInserted).toBe(2);
     const task = getTask(database, taskId);
-    expect(task["next_occurrence_at"]).toBe("2026-11-02T06:30:00.000Z");
-    expect(task["next_occurrence_local"]).toBe("2026-11-02T01:30:00");
+    expect(task["next_occurrence_at"]).toBe("2026-10-31T05:30:00.000Z");
+    expect(task["next_occurrence_local"]).toBe("2026-10-31T01:30:00");
+    expect(task["missed_count"]).toBe(2);
+    const missed = database.sqlite
+      .prepare(
+        `SELECT occurrence_key FROM task_completions
+          WHERE task_id = ? AND status = 'missed'
+          ORDER BY occurrence_key`,
+      )
+      .all(taskId) as Array<{ occurrence_key: string }>;
+    // Both 01:30 occurrences resolve to the first fold (05:30Z).
+    expect(missed.map((row) => row.occurrence_key)).toEqual([
+      "2026-10-31T05:30:00.000Z",
+      "2026-11-01T05:30:00.000Z",
+    ]);
   });
 });
 
@@ -1355,7 +1460,7 @@ describe("push payload / endpoint guards", () => {
     );
   });
 
-  it("documents the digest downtime threshold", () => {
+  it("keeps the legacy digest downtime threshold documented", () => {
     expect(DIGEST_DOWNTIME_MS).toBe(30 * 60 * 1000);
   });
 

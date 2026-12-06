@@ -6,7 +6,7 @@
  * live series to DTSTART, and its advance never re-armed `remind_at` or cleared
  * it on a one-off.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase, type MorrowDatabase } from "@morrow/db";
 import { newId, TASK_SORT_TS_MAX } from "@morrow/shared";
 import { TaskStore } from "../src/index.js";
@@ -14,6 +14,15 @@ import { TaskStore } from "../src/index.js";
 const USER_ID = "01900000-0000-7000-8000-000000000001";
 const LIST_ID = "01900000-0000-7000-8000-000000000002";
 const NOW = "2026-11-02T12:00:00.000Z";
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(NOW));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function seed(): MorrowDatabase {
   const database = openDatabase({ path: ":memory:" });
@@ -57,8 +66,8 @@ describe("agent store schedule handling", () => {
       created.rev,
     );
 
-    expect(done.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
-    expect(done.after.remindAt).toBe("2026-11-02T08:50:00.000Z");
+    expect(done.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
+    expect(done.after.remindAt).toBe("2026-11-03T08:50:00.000Z");
   });
 
   it("does not rewind a live series on a timezone-only edit", () => {
@@ -70,7 +79,7 @@ describe("agent store schedule handling", () => {
       created.nextOccurrenceAt as string,
       created.rev,
     );
-    expect(done.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    expect(done.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
 
     const patched = store.updateTask(
       created.id,
@@ -80,7 +89,7 @@ describe("agent store schedule handling", () => {
 
     // The stored occurrence survives; deriveReminder would have returned the
     // first DTSTART occurrence (2026-11-01).
-    expect(patched.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    expect(patched.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
   });
 
   it("re-resolves the reminder for the stored occurrence on an offset edit", () => {
@@ -99,8 +108,8 @@ describe("agent store schedule handling", () => {
       done.after.rev,
     );
 
-    expect(patched.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
-    expect(patched.after.remindAt).toBe("2026-11-02T08:30:00.000Z");
+    expect(patched.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
+    expect(patched.after.remindAt).toBe("2026-11-03T08:30:00.000Z");
   });
 
   it("re-anchors when the rule itself changes", () => {
@@ -215,7 +224,7 @@ describe("agent store completion parity", () => {
     );
 
     expect(done.after.snoozedUntil).toBeNull();
-    expect(done.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    expect(done.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
     const row = database.sqlite
       .prepare("SELECT snoozed_until FROM tasks WHERE id = ?")
       .get(created.id) as { snoozed_until: string | null };
@@ -234,7 +243,7 @@ describe("agent store completion parity", () => {
     );
 
     expect(skipped.after.completedAt).toBeNull();
-    expect(skipped.after.nextOccurrenceAt).toBe("2026-11-02T09:00:00.000Z");
+    expect(skipped.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
   });
 
   it("leaves an existing completed_at untouched on a continuing skip", () => {

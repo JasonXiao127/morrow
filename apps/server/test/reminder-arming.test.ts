@@ -291,7 +291,7 @@ describe("scheduler due-date fallback", () => {
  * occupies a slot.
  */
 describe("all-day occurrence key stability", () => {
-  it("keeps the wall date as the key across advances", () => {
+  it("keeps the wall date as the key while the boundary is pinned", () => {
     const db = setup();
     const taskId = insertTask(db, {
       title: "Daily all-day",
@@ -316,9 +316,10 @@ describe("all-day occurrence key stability", () => {
       next_occurrence_at: string;
       next_occurrence_local: string;
     };
-    // Selection instant is real, the key stays a wall date.
-    expect(advanced.next_occurrence_at).toBe("2026-11-03T09:00:00.000Z");
-    expect(advanced.next_occurrence_local).toBe("2026-11-03");
+    // An uncompleted routine stays on its wall-date boundary; selection uses
+    // the resolved instant and the dedupe key keeps the wall date.
+    expect(advanced.next_occurrence_at).toBe("2026-11-02T09:00:00.000Z");
+    expect(advanced.next_occurrence_local).toBe("2026-11-02");
 
     const keys = (
       db.sqlite
@@ -368,6 +369,7 @@ describe("all-day occurrence key stability", () => {
     const advanced = db.sqlite
       .prepare("SELECT next_occurrence_local FROM tasks WHERE id = ?")
       .get(taskId) as { next_occurrence_local: string };
-    expect(advanced.next_occurrence_local).toBe("2026-11-03T09:00:00");
+    // The uncompleted occurrence keeps its resolved wall datetime.
+    expect(advanced.next_occurrence_local).toBe("2026-11-02T09:00:00");
   });
 });

@@ -11,9 +11,12 @@
  *   3. SEND      outside both transactions (network never holds SQLite)
  *
  * ## Enqueue
- * - Schedule mode: every boundary that passed while the server was down is
- *   written as a `task_completions` row with status `missed`, then
- *   `next_occurrence_*` advances using the shared recurrence engine.
+ * - Schedule mode: a multi-boundary downtime catch-up writes each passed
+ *   boundary as a `task_completions` row with status `missed`, but
+ *   `next_occurrence_*` stays on the current occurrence. Only an explicit
+ *   complete/skip (anchored on `max(occurrence, completed_at)`), a snooze that
+ *   consumes a stale boundary, or a CalDAV recurrence exception advances the
+ *   series, so an open routine stays on Today until the user handles it.
  * - Completion mode: the scheduler never advances `next_occurrence_*` and
  *   never writes `missed` rows. The occurrence stays due until the user
  *   completes or skips it; the delivery unique key prevents repeat pushes.
@@ -22,11 +25,13 @@
  *   the same tick (crash, duplicate process, repeated catch-up) is a no-op.
  *
  * ## Catch-up / digest
- * A single tick with `>= 2` due boundaries, or one boundary more than 30
- * minutes late, is a downtime event: the missed rows are recorded and ONE
- * `digest` delivery is enqueued instead of N reminder pushes. Catch-up is
- * capped at `catchupLimit` occurrences per task per tick; the remaining
- * boundaries are folded into the next digest rather than growing unbounded.
+ * A single tick with `>= 2` due boundaries is a downtime event: the missed
+ * rows are recorded and ONE `digest` delivery is enqueued instead of N
+ * reminder pushes. Catch-up is capped at `catchupLimit` occurrences per task
+ * per tick, which bounds the work for a routine that stays open for a long
+ * time. A lone overdue occurrence stays a `reminder`, not a digest: a
+ * schedule-mode routine that remains open is not downtime, and a digest would
+ * duplicate the reminder for the same occurrence key.
  *
  * ## Quiet hours
  * `settings.quietHours` = `{enabled, start, end}` in the user's timezone.
@@ -84,6 +89,10 @@ import {
 export const SCHEDULER_TICK_MS = 15_000;
 export const MAX_CLAIM_PER_TICK = 50;
 export const DEFAULT_LEASE_MS = 60_000;
+/**
+ * Legacy single-occurrence lateness threshold. Schedule-mode digests now
+ * require `>= 2` due occurrences; kept because it documents the old contract.
+ */
 export const DIGEST_DOWNTIME_MS = 30 * 60 * 1000;
 export const URGENT_PRIORITY = 3;
 
@@ -195,11 +204,6 @@ function resolveNow(now?: Date | (() => Date)): Date {
 
 function asIso(now: Date): string {
   return toUtcIso(now);
-}
-
-function parseMs(value: string | null | undefined): number {
-  if (!value) return Number.NaN;
-  return Date.parse(value);
 }
 
 function safeTimezone(task: TaskRow): string {
@@ -999,8 +1003,8 @@ function processRecurringTask(
   );
   if (rawDue.length === 0) {
     // The stored boundary is not a valid occurrence (e.g. a timezone change
-    // left an old instant behind). Deliver that boundary once and advance
-    // from now, rather than losing the reminder.
+    // left an old instant behind). Deliver that boundary once rather than
+    // losing the reminder; it is not a normal scheduled routine.
     rawDue = [
       {
         occurrenceKey: storedOccurrenceKey(task),
@@ -1014,13 +1018,20 @@ function processRecurringTask(
   // reminder for that occurrence. The exception's own completion row keeps
   // the series history honest; open overridden occurrences still use the base
   // reminder timing in this MVP.
+  // Only a leading run of resolved occurrences may be consumed below: an
+  // unresolved earlier occurrence keeps its own boundary.
+  let resolvedPrefix = 0;
+  let stillPrefix = true;
   const due = rawDue.filter((occurrence) => {
     const exception = exceptionForOccurrence(
       db,
       task.id,
       occurrence.occurrenceKey,
     );
-    if (!exception || exception.status === "open") return true;
+    if (!exception || exception.status === "open") {
+      stillPrefix = false;
+      return true;
+    }
     if (exception.status === "done" || exception.status === "cancelled") {
       recordExceptionResolution(
         db,
@@ -1030,8 +1041,10 @@ function processRecurringTask(
         exception.completedAt ?? ctx.nowIso,
         ctx.nowIso,
       );
+      if (stillPrefix) resolvedPrefix += 1;
       return false;
     }
+    stillPrefix = false;
     return true;
   });
 
@@ -1071,8 +1084,11 @@ function processRecurringTask(
   }
 
   if (due.length > 0) {
-    const lateMs = ctx.now.getTime() - parseMs(due[0]!.instantIso);
-    const digest = due.length >= 2 || lateMs > DIGEST_DOWNTIME_MS;
+    // With schedule-mode routines kept on their boundary until completion,
+    // lateness alone cannot distinguish downtime from an open routine (and
+    // would enqueue a second `digest` push for an occurrence that already got
+    // a `reminder`). Only a real multi-occurrence catch-up is a digest.
+    const digest = due.length >= 2;
     const insertion = digest ? due[due.length - 1]! : due[0]!;
 
     if (digest) {
@@ -1144,34 +1160,49 @@ function processRecurringTask(
     }
   }
 
-  const next = nextOccurrenceAfter(input, ctx.nowIso);
-  const rearm = rearmAfterAdvance({
-    next,
-    timezone: safeTimezone(task),
-    reminderTimeLocal: task.reminder_time_local,
-    remindOffsetMinutes: task.remind_offset_minutes,
-    hadReminderIntent: hasReminderIntent({
-      remindAt: task.remind_at,
-      remindOffsetMinutes: task.remind_offset_minutes,
+  // An uncompleted schedule-mode routine keeps its occurrence boundary and
+  // sequence. Only a leading run of exception-resolved occurrences may be
+  // consumed, so a CalDAV complete/cancel does not pin the series forever.
+  if (resolvedPrefix > 0) {
+    const lastResolved = rawDue[resolvedPrefix - 1]!;
+    const next = nextOccurrenceAfter(input, lastResolved.instantIso);
+    const rearm = rearmAfterAdvance({
+      next,
+      timezone: safeTimezone(task),
       reminderTimeLocal: task.reminder_time_local,
-    }),
-  });
-  updateTaskRow(
+      remindOffsetMinutes: task.remind_offset_minutes,
+      hadReminderIntent: hasReminderIntent({
+        remindAt: task.remind_at,
+        remindOffsetMinutes: task.remind_offset_minutes,
+        reminderTimeLocal: task.reminder_time_local,
+      }),
+    });
+    updateTaskRow(
       db,
-    task.id,
-    {
-      next_occurrence_at: rearm.nextOccurrenceAt,
-      next_occurrence_local: rearm.nextOccurrenceLocal,
-      remind_at: rearm.remindAt,
-      occurrence_seq: rearm.occurrenceSeq ?? task.occurrence_seq,
-      missed_count: task.missed_count + result.missed,
-      series_ended_at:
-        rearm.nextOccurrenceAt === null
-          ? ctx.nowIso
-          : task.series_ended_at,
-    },
-    { updatedAt: ctx.nowIso, requireLive: true },
-  );
+      task.id,
+      {
+        next_occurrence_at: rearm.nextOccurrenceAt,
+        next_occurrence_local: rearm.nextOccurrenceLocal,
+        remind_at: rearm.remindAt,
+        occurrence_seq: rearm.occurrenceSeq ?? task.occurrence_seq,
+        missed_count: task.missed_count + result.missed,
+        series_ended_at:
+          rearm.nextOccurrenceAt === null
+            ? ctx.nowIso
+            : task.series_ended_at,
+      },
+      { updatedAt: ctx.nowIso, requireLive: true },
+    );
+  } else if (result.missed > 0) {
+    // Keep the boundary pinned, but the digest payload derives its
+    // "N reminders while you were away" title from missed_count.
+    updateTaskRow(
+      db,
+      task.id,
+      { missed_count: task.missed_count + result.missed },
+      { updatedAt: ctx.nowIso, requireLive: true },
+    );
+  }
 
   return result;
 }

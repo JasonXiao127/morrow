@@ -178,7 +178,8 @@ function getCompletion(taskId: string, occurrenceKey: string): CompletionRow | n
   const row = getDb()
     .prepare(
       `SELECT * FROM task_completions
-        WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL`,
+        WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL
+          AND status IN ('completed', 'skipped')`,
     )
     .get(taskId, occurrenceKey) as CompletionRow | undefined;
   return row ?? null;
@@ -229,6 +230,91 @@ function retireCompletionForReopen(
   if (row) {
     softDeleteTaskCompletion(db, row.id, now, taskId);
   }
+}
+
+type ReopenScheduleField =
+  | "next_occurrence_at"
+  | "next_occurrence_local"
+  | "remind_at"
+  | "occurrence_seq"
+  | "series_ended_at"
+  | "missed_count"
+  | "snoozed_until";
+
+type ReopenSchedule = Partial<Pick<TaskRow, ReopenScheduleField>>;
+
+function parseActivitySnapshot(
+  value: string | null,
+): Record<string, unknown> | null {
+  if (value === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function snapshotNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+/**
+ * Schedule fields a completion advanced. Reopening restores them from the
+ * completion's own before snapshot, but only when that snapshot's completed_at
+ * still matches the live row, so a stale/older completion cannot rewind a
+ * newer one. Returns {} when there is no usable snapshot.
+ */
+function reopenScheduleSnapshot(
+  taskId: string,
+  completedAt: string,
+): ReopenSchedule {
+  const row = getDb()
+    .prepare(
+      `SELECT before_json, after_json FROM activity
+        WHERE entity_type = 'task' AND entity_id = ? AND action = 'task.complete'
+        ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(taskId) as
+    | { before_json: string | null; after_json: string | null }
+    | undefined;
+  if (!row) return {};
+  const before = parseActivitySnapshot(row.before_json);
+  const after = parseActivitySnapshot(row.after_json);
+  if (!before || !after || after["completed_at"] !== completedAt) return {};
+  const restored: ReopenSchedule = {};
+  if ("next_occurrence_at" in before) {
+    restored.next_occurrence_at = snapshotNullableString(
+      before["next_occurrence_at"],
+    );
+  }
+  if ("next_occurrence_local" in before) {
+    restored.next_occurrence_local = snapshotNullableString(
+      before["next_occurrence_local"],
+    );
+  }
+  if ("remind_at" in before) {
+    restored.remind_at = snapshotNullableString(before["remind_at"]);
+  }
+  if ("occurrence_seq" in before && typeof before["occurrence_seq"] === "number") {
+    restored.occurrence_seq = before["occurrence_seq"];
+  }
+  if ("series_ended_at" in before) {
+    restored.series_ended_at = snapshotNullableString(
+      before["series_ended_at"],
+    );
+  }
+  if ("missed_count" in before && typeof before["missed_count"] === "number") {
+    restored.missed_count = before["missed_count"];
+  }
+  if ("snoozed_until" in before) {
+    restored.snoozed_until = snapshotNullableString(before["snoozed_until"]);
+  }
+  return restored;
 }
 
 function liveList(userId: string, listId: string): boolean {
@@ -1037,18 +1123,39 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       patch.remindAt !== undefined ||
       patch.nextOccurrenceAt !== undefined ||
       patch.nextOccurrenceLocal !== undefined;
+    // Reopening a completed occurrence (a done one-off, or a recurring routine
+    // that stayed `open` with completed_at set) restores the schedule fields
+    // its completion advanced. Without this, a recurring task would stay on
+    // tomorrow's occurrence and a one-off would come back disarmed.
+    const reopening =
+      patch.status === "open" &&
+      (existing.status === "done" || existing.completed_at !== null);
+    const reopenSchedule =
+      reopening && existing.completed_at !== null
+        ? reopenScheduleSnapshot(id, existing.completed_at)
+        : {};
     let finalRemindAt: string | null =
-      patch.remindAt !== undefined ? patch.remindAt : existing.remind_at;
+      patch.remindAt !== undefined
+        ? patch.remindAt
+        : reopenSchedule.remind_at !== undefined
+          ? reopenSchedule.remind_at
+          : existing.remind_at;
     let finalNextAt: string | null =
       patch.nextOccurrenceAt !== undefined
         ? patch.nextOccurrenceAt
-        : existing.next_occurrence_at;
+        : reopenSchedule.next_occurrence_at !== undefined
+          ? reopenSchedule.next_occurrence_at
+          : existing.next_occurrence_at;
     let finalNextLocal: string | null =
       patch.nextOccurrenceLocal !== undefined
         ? patch.nextOccurrenceLocal
-        : existing.next_occurrence_local;
+        : reopenSchedule.next_occurrence_local !== undefined
+          ? reopenSchedule.next_occurrence_local
+          : existing.next_occurrence_local;
     let finalSeq: number =
-      patch.occurrenceSeq ?? existing.occurrence_seq;
+      patch.occurrenceSeq ??
+      reopenSchedule.occurrence_seq ??
+      existing.occurrence_seq;
     let rescheduled = false;
     let seriesReanchored = false;
     if (scheduleTouched) {
@@ -1175,8 +1282,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const now = nowIso();
     const nextStatus = patch.status ?? existing.status;
     const statusChanged = nextStatus !== existing.status;
-    const reopened =
-      statusChanged && existing.status === "done" && nextStatus === "open";
     const listChanged =
       targetListId !== undefined &&
       (targetListId ?? null) !== existing.list_id;
@@ -1199,7 +1304,11 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       }
     }
     let completedAt = existing.completed_at;
-    if (statusChanged) {
+    if (reopening) {
+      // Reopening clears the completion clock even when a recurring task
+      // stayed `open` and only completed_at marked the occurrence done.
+      completedAt = null;
+    } else if (statusChanged) {
       if (nextStatus === "done") {
         completedAt = patch.completedAt ?? now;
       } else {
@@ -1235,7 +1344,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       snoozed_until:
         patch.snoozedUntil !== undefined
           ? patch.snoozedUntil
-          : existing.snoozed_until,
+          : reopenSchedule.snoozed_until !== undefined
+            ? reopenSchedule.snoozed_until
+            : existing.snoozed_until,
       dtstart_local: merged.dtstart_local,
       next_occurrence_at: finalNextAt,
       next_occurrence_local: finalNextLocal,
@@ -1250,8 +1361,13 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       series_ended_at:
         patch.seriesEndedAt !== undefined
           ? patch.seriesEndedAt
-          : existing.series_ended_at,
-      missed_count: patch.missedCount ?? existing.missed_count,
+          : reopenSchedule.series_ended_at !== undefined
+            ? reopenSchedule.series_ended_at
+            : existing.series_ended_at,
+      missed_count:
+        patch.missedCount ??
+        reopenSchedule.missed_count ??
+        existing.missed_count,
       completed_at: completedAt,
       sort_key: patch.sortKey ?? existing.sort_key,
       updated_by: "user",
@@ -1285,10 +1401,10 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           : null,
       opId: key,
       txWork: (persisted) => {
-        if (reopened) {
+        if (reopening) {
           retireCompletionForReopen(
             id,
-            defaultTaskOccurrenceKey(existing, userTz),
+            defaultTaskOccurrenceKey(after, userTz),
             now,
           );
         }
@@ -1489,7 +1605,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       mode: "update",
       before: existing,
       after,
-      activityAfter: { ...after, completion: completionRow },
       actor: "user",
       actorId: auth.user.id,
       action: "task.complete",
@@ -1715,7 +1830,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       mode: "update",
       before: existing,
       after,
-      activityAfter: { ...after, completion: completionRow },
       actor: "user",
       actorId: auth.user.id,
       action: "task.skip",

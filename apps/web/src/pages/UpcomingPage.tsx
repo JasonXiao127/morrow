@@ -161,23 +161,14 @@ export function UpcomingPage() {
           ) : (
             <div className="mt-7">
               {groups.map((group) => (
-                <div key={group.key}>
-                  <TaskGroup
-                    title={formatGroupDate(group.key, now, zone)}
-                    tasks={group.tasks}
-                    lists={lists}
-                    showList
-                    variant="day"
-                  />
-                  <div className="mb-4 pl-9">
-                    <InlineQuickAdd
-                      defaultDate={group.key}
-                      showListChip
-                      placeholder={`Add to ${formatGroupDate(group.key, now, zone)}…`}
-                      className="border-dashed bg-transparent"
-                    />
-                  </div>
-                </div>
+                <TaskGroup
+                  key={group.key}
+                  title={formatGroupDate(group.key, now, zone)}
+                  tasks={group.tasks}
+                  lists={lists}
+                  showList
+                  variant="day"
+                />
               ))}
               <LoadMoreButton
                 hasNextPage={view.hasNextPage}

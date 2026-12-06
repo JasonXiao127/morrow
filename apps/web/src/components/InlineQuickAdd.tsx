@@ -1,10 +1,48 @@
 import { useEffect, useRef, useState } from "react";
-import { CalendarDays, Bell, FileText, List as ListIcon, Plus, X } from "lucide-react";
+import { CalendarDays, Bell, List as ListIcon, Plus, X } from "lucide-react";
 import { captureApi, type ParsedCapture } from "@/api";
 import { useAppData, useCreateTask } from "@/lib/queries";
-import { scheduleFields } from "@/lib/schedule";
+import { scheduleFields, toDateTimeLocalInZone } from "@/lib/schedule";
 import { listDisplayName, todayKeyInZone } from "@/lib/format";
 import { uuidv7, cn } from "@/lib/utils";
+
+const WEEKDAY_TEXT =
+  /\b(?:sun(?:day)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r?s?(?:day)?)?|fri(?:day)?|sat(?:urday)?)\b/i;
+const MONTH_TEXT =
+  /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
+const NUMERIC_DATE_TEXT =
+  /\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b/;
+
+/**
+ * Whether the capture text names its own date (or relative date). Those words
+ * must outrank a page-provided `defaultDate` such as Today; a bare time should
+ * stay on the current page's date.
+ */
+function hasExplicitDateText(raw: string): boolean {
+  return (
+    /\b(?:today|tonight|tomorrow)\b/i.test(raw) ||
+    /\bnext\s+(?:week|month|year)\b/i.test(raw) ||
+    /\bin\s+\d+\s*(?:days?|d|weeks?|w)\b/i.test(raw) ||
+    // A relative minute/hour offset is an exact instant; re-anchoring it on
+    // the default date would move it into the past across midnight.
+    /\bin\s+\d+\s*(?:minutes?|mins?|m|hours?|hrs?|hr|h)\b/i.test(raw) ||
+    WEEKDAY_TEXT.test(raw) ||
+    MONTH_TEXT.test(raw) ||
+    NUMERIC_DATE_TEXT.test(raw)
+  );
+}
+
+/** Parsed clock time in the account zone, without the date. */
+function parsedClockTime(
+  parsed: ParsedCapture | null,
+  timezone: string,
+): string | null {
+  // `dtstartLocal` is also set for all-day series (with a default 09:00
+  // clock), so only a parsed dueAt proves the user typed a time.
+  if (!parsed?.dueAt || parsed.allDay) return null;
+  const local = toDateTimeLocalInZone(parsed.dueAt, timezone);
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(local) ? local.slice(11, 16) : null;
+}
 
 /**
  * Context-aware inline capture (v1.1).
@@ -46,12 +84,11 @@ export function InlineQuickAdd({
   const [date, setDate] = useState<string>("");
   const [dateCleared, setDateCleared] = useState(false);
   const [time, setTime] = useState("");
-  const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [selectedList, setSelectedList] = useState<string | null>(listId);
   const [chipsOpen, setChipsOpen] = useState<
-    "date" | "remind" | "note" | "list" | null
+    "date" | "remind" | "list" | null
   >(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,7 +107,6 @@ export function InlineQuickAdd({
     setDate("");
     setDateCleared(false);
     setTime("");
-    setNote("");
     setChipsOpen(null);
     setError(null);
     // Keep the chosen list: continuous capture usually targets one list.
@@ -79,7 +115,6 @@ export function InlineQuickAdd({
   const submit = async () => {
     const raw = title.trim();
     if (!raw || submittingRef.current) return;
-    const noteValue = note.trim();
     // Claim the submission and clear the input before awaiting so a double
     // Enter cannot create two tasks and the next item can be typed while the
     // first request is still in flight.
@@ -94,9 +129,20 @@ export function InlineQuickAdd({
       parsed = null;
     }
     const parsedDate = parsed?.dueDate ? parsed.dueDate.slice(0, 10) : null;
-    const chosenDate =
-      date || (dateCleared ? null : parsedDate) || (dateCleared ? null : defaultDate);
+    const explicitDate = hasExplicitDateText(raw);
+    // A chip date wins. Without one, a date word in the text wins; otherwise
+    // the page's default date (Today) anchors the initial occurrence.
+    const fallbackDate =
+      explicitDate || !defaultDate ? (parsedDate ?? defaultDate) : defaultDate;
+    const chosenDate = date || (dateCleared ? null : fallbackDate);
     const recurrence = parsed?.rrule ?? null;
+    // The parser rolls a time that already passed to tomorrow. On a page with
+    // a default date, a time with no explicit date belongs to that date,
+    // re-resolved in the account timezone.
+    const parsedTime =
+      !date && !time && !dateCleared && !explicitDate && defaultDate
+        ? parsedClockTime(parsed, timezone)
+        : null;
 
     let schedule: ReturnType<typeof scheduleFields>;
     if (time) {
@@ -110,6 +156,13 @@ export function InlineQuickAdd({
       schedule = scheduleFields({
         dateLocal: date,
         allDay: true,
+        rrule: recurrence,
+        timezone,
+      });
+    } else if (parsedTime && defaultDate) {
+      schedule = scheduleFields({
+        dateTimeLocal: `${defaultDate}T${parsedTime}`,
+        allDay: false,
         rrule: recurrence,
         timezone,
       });
@@ -132,7 +185,6 @@ export function InlineQuickAdd({
         id: uuidv7(),
         title: parsed?.title?.trim() || raw,
         listId: selectedList ?? null,
-        notes: noteValue ? noteValue : null,
         ...schedule,
       });
       resetSchedule();
@@ -210,15 +262,6 @@ export function InlineQuickAdd({
           <Bell className="h-3.5 w-3.5" aria-hidden="true" />
           {time || "Remind"}
         </button>
-        <button
-          type="button"
-          className={cn("chip", note.trim() && "chip-active")}
-          aria-expanded={chipsOpen === "note"}
-          onClick={() => setChipsOpen(chipsOpen === "note" ? null : "note")}
-        >
-          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-          {note.trim() ? "Note" : "Add note"}
-        </button>
         {showListChip ? (
           <button
             type="button"
@@ -237,7 +280,7 @@ export function InlineQuickAdd({
               : "List"}
           </button>
         ) : null}
-        {date || time || note || selectedList ? (
+        {date || time || selectedList ? (
           <button
             type="button"
             className="chip text-faint"
@@ -245,7 +288,6 @@ export function InlineQuickAdd({
               setDate("");
               setDateCleared(false);
               setTime("");
-              setNote("");
               setSelectedList(listId);
             }}
           >
@@ -312,19 +354,6 @@ export function InlineQuickAdd({
           >
             Clear
           </button>
-        </div>
-      ) : null}
-
-      {chipsOpen === "note" ? (
-        <div className="border-t border-hairline px-2 py-2">
-          <input
-            className="input min-h-10 text-13"
-            value={note}
-            maxLength={100_000}
-            onChange={(event) => setNote(event.target.value)}
-            aria-label="Quick note"
-            placeholder="A short note for this reminder…"
-          />
         </div>
       ) : null}
 

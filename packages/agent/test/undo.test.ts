@@ -3,7 +3,7 @@
  * batch undo must remove the exact task_completions row so complete → undo →
  * re-complete works for one-shot and recurring tasks.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase, type MorrowDatabase } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import {
@@ -20,6 +20,15 @@ const USER_ID = "01900000-0000-7000-8000-000000000001";
 const LIST_ID = "01900000-0000-7000-8000-000000000002";
 const TASK_ID = "01900000-0000-7000-8000-000000000003";
 const NOW = "2026-11-02T12:00:00.000Z";
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(NOW));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function seed(): MorrowDatabase {
   const database = openDatabase({ path: ":memory:" });

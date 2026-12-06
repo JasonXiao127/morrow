@@ -486,6 +486,22 @@ export function insertTaskCompletion(
 ): TaskCompletionRow | null {
   const id =
     input.id ?? `tc_${input.taskId}_${input.occurrenceKey}`.slice(0, 200);
+  // A scheduler `missed` row may already occupy the occurrence key. The user
+  // can still resolve that occurrence: upgrade the row in place instead of
+  // letting the partial unique index ignore the completion.
+  const live = getTaskCompletionRow(db, input.taskId, input.occurrenceKey);
+  if (live) {
+    if (live.status === input.status) return live;
+    if (live.status === "missed") {
+      db.prepare(
+        `UPDATE task_completions
+            SET status = ?, completed_at = ?, source = ?, rev = rev + 1
+          WHERE id = ? AND deleted_at IS NULL`,
+      ).run(input.status, input.at, input.source, live.id);
+      return getTaskCompletionRow(db, input.taskId, input.occurrenceKey);
+    }
+    return live;
+  }
   const existing = db
     .prepare("SELECT * FROM task_completions WHERE id = ?")
     .get(id) as TaskCompletionRow | undefined;

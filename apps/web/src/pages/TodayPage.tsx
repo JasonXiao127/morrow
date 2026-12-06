@@ -6,9 +6,8 @@ import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
 import { useShell } from "@/components/shell-context";
 import {
-  dateKeyInZone,
+  completedTodayTasks,
   formatLongDate,
-  isDoneTask,
   isOpenTask,
   isTaskBeforeToday,
   isTaskDueToday,
@@ -39,16 +38,7 @@ export function TodayPage() {
       isTaskDueToday(task, now, zone) &&
       !isTaskBeforeToday(task, now, zone),
   );
-  const completedToday = bootstrapTasks
-    .filter((task) => {
-      if (!isDoneTask(task) || !task.completedAt) return false;
-      const completed = new Date(task.completedAt);
-      return (
-        !Number.isNaN(completed.getTime()) &&
-        dateKeyInZone(completed, zone) === todayKeyInZone(zone, now)
-      );
-    })
-    .sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""));
+  const completedToday = completedTodayTasks(bootstrapTasks, zone, now);
 
   const total = overdue.length + dueToday.length;
   const overdueCount = open.filter((task) =>

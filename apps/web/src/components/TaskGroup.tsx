@@ -88,6 +88,7 @@ export function CompletedGroup({
             task={task}
             lists={lists}
             showList={showList}
+            completedOccurrence
           />
         ))}
       </div>

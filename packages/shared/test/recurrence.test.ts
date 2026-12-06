@@ -293,6 +293,48 @@ describe("schedule vs completion anchors", () => {
     expect(next?.instantIso).toBe("2026-02-28T14:00:00.000Z");
   });
 
+  it("schedule mode anchors an overdue completion on the completion instant", () => {
+    const daily: RecurrenceInput = {
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+    };
+    // Completing Monday's overdue occurrence on Thursday afternoon moves to
+    // Friday 09:00, not to the Tuesday boundary the grid already passed.
+    expect(
+      nextOccurrenceForMode(daily, {
+        mode: "schedule",
+        occurrenceInstant: "2026-11-02T09:00:00.000Z",
+        completedAt: "2026-11-05T10:00:00.000Z",
+      })?.instantIso,
+    ).toBe("2026-11-06T09:00:00.000Z");
+
+    // Completing before the scheduled instant still anchors on the occurrence
+    // itself, so an early completion does not drift the grid backwards.
+    expect(
+      nextOccurrenceForMode(daily, {
+        mode: "schedule",
+        occurrenceInstant: "2026-11-02T09:00:00.000Z",
+        completedAt: "2026-11-02T08:00:00.000Z",
+      })?.instantIso,
+    ).toBe("2026-11-03T09:00:00.000Z");
+
+    const weekly: RecurrenceInput = {
+      rrule: "FREQ=WEEKLY;BYDAY=TH",
+      dtstartLocal: "2026-11-05T09:00:00",
+      timezone: "UTC",
+    };
+    // 2026-11-05 is a Thursday; completing it the following Monday keeps the
+    // next Thursday on the same RRULE grid.
+    expect(
+      nextOccurrenceForMode(weekly, {
+        mode: "schedule",
+        occurrenceInstant: "2026-11-05T09:00:00.000Z",
+        completedAt: "2026-11-09T10:00:00.000Z",
+      })?.instantIso,
+    ).toBe("2026-11-12T09:00:00.000Z");
+  });
+
   it("completion mode advances from an early completion anchor", () => {
     const first = listOccurrences(monthly31("last-day"), 1)[0]!;
     const next = nextCompletionOccurrence(

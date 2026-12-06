@@ -26,7 +26,7 @@ import { announce } from "@/lib/announce";
 import { updateAppBadge } from "@/lib/badge";
 import { subscribeConflict, type ConflictReport } from "@/lib/conflict";
 import { connectActivityStream } from "@/lib/events";
-import { isDoneTask, isOpenTask, sortTasks } from "@/lib/format";
+import { isCompletedOccurrenceToday, isDoneTask, isOpenTask, sortTasks } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useHermesSettings } from "@/lib/hermes";
 import { useMediaQuery } from "@/lib/hooks";
@@ -526,7 +526,11 @@ export function App() {
         if (isInteractiveTarget(event.target)) return;
         event.preventDefault();
         if (isDoneTask(keyboardTask)) reopen(keyboardTask);
-        else complete(keyboardTask);
+        else if (
+          isCompletedOccurrenceToday(keyboardTask, data?.user?.timezone ?? undefined)
+        ) {
+          reopen(keyboardTask);
+        } else complete(keyboardTask);
         return;
       }
 
@@ -555,6 +559,7 @@ export function App() {
     canUseProposals,
     captureOpen,
     complete,
+    data?.user?.timezone,
     desktop,
     hermesSettings.data?.available,
     keyboardTask,

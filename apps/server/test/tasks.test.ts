@@ -413,6 +413,8 @@ describe("complete / snooze / skip", () => {
       payload: { id, title: "Reopen me", dueAt },
     });
     expect(created.statusCode).toBe(201);
+    const createdBody = created.json() as Record<string, unknown>;
+    expect(createdBody["remind_at"]).toBe(dueAt);
 
     const done = await api("POST", `/api/tasks/${id}/complete`, {
       payload: {},
@@ -431,6 +433,7 @@ describe("complete / snooze / skip", () => {
     const openBody = reopened.json() as Record<string, unknown>;
     expect(openBody["status"]).toBe("open");
     expect(openBody["completed_at"]).toBeNull();
+    expect(openBody["remind_at"]).toBe(createdBody["remind_at"]);
     expect(Number(openBody["rev"])).toBe(Number(doneBody["rev"]) + 1);
 
     const activity = getDb()
@@ -487,6 +490,167 @@ describe("complete / snooze / skip", () => {
     const completedAgainBody = completedAgain.json() as Record<string, unknown>;
     expect(completedAgainBody["status"]).toBe("done");
     expect(typeof completedAgainBody["completed_at"]).toBe("string");
+  });
+
+  it("reopens a completed recurring occurrence back onto today and can complete it again", async () => {
+    const id = newId();
+    const today = todayKey();
+    const tomorrow = shiftDay(1);
+    const dueAt = `${today}T09:00:00.000Z`;
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Daily routine reopen",
+        dueAt,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: `${today}T09:00:00`,
+        timezone: "UTC",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    const doneBody = done.json() as Record<string, unknown>;
+    expect(doneBody["status"]).toBe("open");
+    expect(typeof doneBody["completed_at"]).toBe("string");
+    expect(doneBody["next_occurrence_at"]).toBe(`${tomorrow}T09:00:00.000Z`);
+
+    const reopened = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": revOf(done)! },
+    });
+    expect(reopened.statusCode).toBe(200);
+    const openBody = reopened.json() as Record<string, unknown>;
+    expect(openBody["status"]).toBe("open");
+    expect(openBody["completed_at"]).toBeNull();
+    expect(openBody["next_occurrence_at"]).toBe(dueAt);
+    expect(Number(openBody["rev"])).toBe(Number(doneBody["rev"]) + 1);
+
+    const liveCompletion = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM task_completions
+          WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL`,
+      )
+      .get(id, dueAt) as { n: number };
+    expect(liveCompletion.n).toBe(0);
+
+    const latest = await api("GET", `/api/tasks/${id}`);
+    expect(latest.statusCode).toBe(200);
+    const completedAgain = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": revOf(latest)! },
+    });
+    expect(completedAgain.statusCode).toBe(200);
+    const completedAgainBody = completedAgain.json() as Record<string, unknown>;
+    expect(completedAgainBody["status"]).toBe("open");
+    expect(typeof completedAgainBody["completed_at"]).toBe("string");
+    expect(completedAgainBody["next_occurrence_at"]).toBe(
+      `${tomorrow}T09:00:00.000Z`,
+    );
+  });
+
+  it("completing an overdue routine advances from completion onto the fixed grid", async () => {
+    const id = newId();
+    const start = shiftDay(-3);
+    const dueAt = `${start}T09:00:00.000Z`;
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Overdue routine",
+        dueAt,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: `${start}T09:00:00`,
+        timezone: "UTC",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    const body = done.json() as Record<string, unknown>;
+    expect(body["status"]).toBe("open");
+    const next = String(body["next_occurrence_at"]);
+    // The next boundary is the first 09:00 grid slot after the completion, not
+    // the day after the original (already overdue) occurrence.
+    expect(Date.parse(next)).toBeGreaterThan(Date.now());
+    expect(next.slice(11, 19)).toBe("09:00:00");
+    expect(next).not.toBe(`${shiftDay(-2)}T09:00:00.000Z`);
+  });
+
+  it("lets the user complete a pinned occurrence the scheduler marked missed", async () => {
+    const id = newId();
+    const start = shiftDay(-2);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Catch-up routine",
+        dueAt: `${start}T09:00:00.000Z`,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: `${start}T09:00:00`,
+        timezone: "UTC",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    // A multi-occurrence catch-up records missed rows, including the pinned
+    // first occurrence, without advancing the routine.
+    const enqueued = enqueueDueWork(getDb(), { now: new Date() });
+    expect(enqueued.missedInserted).toBeGreaterThan(0);
+
+    const current = await api("GET", `/api/tasks/${id}`);
+    expect(current.statusCode).toBe(200);
+    const completed = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": revOf(current)! },
+    });
+    expect(completed.statusCode).toBe(200);
+    const body = completed.json() as Record<string, unknown>;
+    expect(body["status"]).toBe("open");
+    expect(typeof body["completed_at"]).toBe("string");
+
+    const live = getDb()
+      .prepare(
+        `SELECT status FROM task_completions
+          WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL`,
+      )
+      .get(id, `${start}T09:00:00.000Z`) as { status: string } | undefined;
+    expect(live?.status).toBe("completed");
+
+    const completionActivity = getDb()
+      .prepare(
+        `SELECT seq FROM activity
+          WHERE entity_id = ? AND action = 'task.complete'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(id) as { seq: number } | undefined;
+    expect(completionActivity).toBeDefined();
+    const undone = await api(
+      "POST",
+      `/api/activity/${completionActivity!.seq}/undo`,
+    );
+    expect(undone.statusCode).toBe(200);
+    const afterUndo = await api("GET", `/api/tasks/${id}`);
+    expect(afterUndo.statusCode).toBe(200);
+    const afterUndoBody = afterUndo.json() as Record<string, unknown>;
+    expect(afterUndoBody["status"]).toBe("open");
+    expect(afterUndoBody["completed_at"]).toBeNull();
+    expect(afterUndoBody["next_occurrence_at"]).toBe(
+      `${start}T09:00:00.000Z`,
+    );
+    const liveAfterUndo = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM task_completions
+          WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL`,
+      )
+      .get(id, `${start}T09:00:00.000Z`) as { n: number };
+    expect(liveAfterUndo.n).toBe(0);
   });
 
   it("does not resurrect a future occurrence on a finished series", async () => {
@@ -906,6 +1070,38 @@ describe("all-day recurring grouping", () => {
     };
     expect(body.next_occurrence_at).toBe("2026-03-08T07:30:00.000Z");
     expect(body.next_occurrence_local).toBe("2026-03-08T03:30:00");
+  });
+});
+
+describe("scheduled routines on Today", () => {
+  it("keeps a due daily routine in today's view after a scheduler tick", async () => {
+    const id = newId();
+    const today = todayKey();
+    const dueAt = `${today}T09:00:00.000Z`;
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Routine stays on today",
+        dueAt,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: `${today}T09:00:00`,
+        timezone: "UTC",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    // Just after the scheduled time. Schedule-mode routines must stay on the
+    // current occurrence until the user completes/skips them, so the tick must
+    // not auto-advance next_occurrence_at to tomorrow.
+    enqueueDueWork(getDb(), {
+      now: new Date(Date.parse(dueAt) + 60_000),
+      owner: `tasks-test-${id}`,
+    });
+
+    const res = await api("GET", "/api/tasks?view=today&limit=200");
+    expect(res.statusCode).toBe(200);
+    const row = itemsOf<{ id: string }>(res.json()).find((t) => t.id === id);
+    expect(row).toBeDefined();
   });
 });
 

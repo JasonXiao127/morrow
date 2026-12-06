@@ -23,6 +23,7 @@ import {
 import type { ReactNode } from "react";
 import {
   formatTaskDate,
+  isCompletedOccurrenceToday,
   isDoneTask,
   isOpenTask,
   listColorSlug,
@@ -291,7 +292,14 @@ export function CommandPalette({
             <PaletteItem
               icon={<Undo2 className="h-4 w-4" />}
               value="mark incomplete reopen selected task"
-              disabled={!selectedTask || !isDoneTask(selectedTask)}
+              disabled={
+                !selectedTask ||
+                (!isDoneTask(selectedTask) &&
+                  !isCompletedOccurrenceToday(
+                    selectedTask,
+                    user?.timezone ?? undefined,
+                  ))
+              }
               onSelect={() =>
                 go(() => {
                   if (selectedTask) reopen(selectedTask);

@@ -129,6 +129,10 @@ describe("recurrence values and labels", () => {
       "RRULE:FREQ=DAILY;COUNT=3",
     );
     expect(rruleForValue("custom", "   ")).toBeNull();
+    expect(rruleForValue("RRULE:FREQ=DAILY")).toBe("RRULE:FREQ=DAILY");
+    expect(rruleForValue("FREQ=WEEKLY;BYDAY=MO")).toBe(
+      "RRULE:FREQ=WEEKLY;BYDAY=MO",
+    );
   });
 
   it("keeps the public recurrence options unique by id and rrule", () => {
@@ -240,6 +244,30 @@ describe("schedule payloads", () => {
     });
     expect(noRepeat.rrule).toBeNull();
     expect(noRepeat.dtstartLocal).toBeNull();
+  });
+
+  it("keeps a raw capture RRULE and gives it a DTSTART", () => {
+    // Regression: InlineQuickAdd passes parsed.rrule (an RRULE string) into
+    // scheduleFields; treating it as an unknown preset silently dropped it.
+    const daily = scheduleFields({
+      dateTimeLocal: "2026-12-01T09:00",
+      allDay: false,
+      rrule: "RRULE:FREQ=DAILY",
+      timezone: "UTC",
+    });
+    expect(daily.rrule).toBe("RRULE:FREQ=DAILY");
+    expect(daily.dueAt).toBe("2026-12-01T09:00:00.000Z");
+    expect(daily.dtstartLocal).toBe("2026-12-01T09:00:00");
+
+    const weekly = scheduleFields({
+      dateLocal: "2026-12-07",
+      allDay: true,
+      rrule: "FREQ=WEEKLY;BYDAY=MO",
+      timezone: "UTC",
+    });
+    expect(weekly.rrule).toBe("RRULE:FREQ=WEEKLY;BYDAY=MO");
+    expect(weekly.dueDate).toBe("2026-12-07");
+    expect(weekly.dtstartLocal).toBe("2026-12-07");
   });
 });
 

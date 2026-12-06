@@ -316,6 +316,31 @@ describe("planRecurrenceAdvance", () => {
     expect(plan?.seq).toBe(1);
   });
 
+  it("anchors a schedule-mode overdue completion on completedAt", () => {
+    const plan = planRecurrenceAdvance({
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+      count: null,
+      untilUtc: null,
+      untilDate: null,
+      wkst: null,
+      clampPolicy: "skip",
+      allDay: false,
+      reminderTimeLocal: null,
+      remindOffsetMinutes: -10,
+      remindAt: "2026-11-02T08:50:00.000Z",
+      recurrenceMode: "schedule",
+      occurrenceKey: "2026-11-02T09:00:00.000Z",
+      completedAtIso: "2026-11-05T10:00:00.000Z",
+    });
+    // Completing an overdue routine today moves to tomorrow's grid slot, not
+    // to the boundaries the RRULE already passed.
+    expect(plan?.nextAt).toBe("2026-11-06T09:00:00.000Z");
+    expect(plan?.remindAt).toBe("2026-11-06T08:50:00.000Z");
+    expect(plan?.seq).toBe(4);
+  });
+
   it("returns null for an unresolvable occurrence key", () => {
     expect(
       planRecurrenceAdvance({

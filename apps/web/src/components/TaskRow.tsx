@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import type { Task, TaskList } from "@/api";
 import {
-  formatTime,
+  isCompletedOccurrenceToday,
   isDoneTask,
   isHighPriority,
   isPendingSyncTask,
@@ -42,24 +42,17 @@ import { useShell } from "./shell-context";
 
 const SWIPE_THRESHOLD = 64;
 
-/** One compact line for the row; the full markdown lives in TaskDetail. */
-function notePreviewText(notes: string | null | undefined): string | null {
-  if (!notes) return null;
-  const line = notes
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .find(Boolean);
-  return line ? line.slice(0, 160) : null;
-}
-
 export function TaskRow({
   task,
   lists,
   showList = false,
+  completedOccurrence = false,
 }: {
   task: Task;
   lists: TaskList[];
   showList?: boolean;
+  /** Show a recurring task's completed-today occurrence as checked. */
+  completedOccurrence?: boolean;
 }) {
   const navigate = useNavigate();
   const {
@@ -72,9 +65,13 @@ export function TaskRow({
     reopening,
   } = useTaskActions();
   const deleteTask = useDeleteTask();
+  const updateTask = useUpdateTask();
   const { user } = useAppData();
   const { selectedTaskId, selectTask } = useShell();
-  const done = isDoneTask(task);
+  const done =
+    isDoneTask(task) ||
+    (completedOccurrence &&
+      isCompletedOccurrenceToday(task, user?.timezone ?? undefined));
   const overdue = isTaskOverdue(task, new Date(), user?.timezone ?? undefined);
   const snoozed = isTaskSnoozed(task);
   const list = taskList(task, lists);
@@ -83,12 +80,59 @@ export function TaskRow({
   const recurrence = recurrenceLabel(task.rrule);
   const highPriority = isHighPriority(task.priority);
   const pendingSync = isPendingSyncTask(task);
-  const notePreview = notePreviewText(task.notes);
+  const notePreview = task.notes?.trim() ? task.notes.trim() : null;
   const [swipeX, setSwipeX] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteEditing, setNoteEditing] = useState(false);
+  const [noteDraft, setNoteDraft] = useState(task.notes ?? "");
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement>(null);
   const touch = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const suppressClick = useRef(false);
+
+  useEffect(() => {
+    if (noteEditing) return;
+    setNoteDraft(task.notes ?? "");
+  }, [noteEditing, task.notes]);
+
+  useEffect(() => {
+    if (!noteEditing) return;
+    const input = noteInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }, [noteEditing]);
+
+  const beginNoteEdit = () => {
+    setNoteDraft(task.notes ?? "");
+    setNoteError(null);
+    setNoteEditing(true);
+  };
+
+  const cancelNoteEdit = () => {
+    setNoteEditing(false);
+    setNoteDraft(task.notes ?? "");
+    setNoteError(null);
+  };
+
+  const saveNote = async () => {
+    const next = noteDraft.trim() ? noteDraft : null;
+    if (next === (task.notes ?? null)) {
+      setNoteEditing(false);
+      return;
+    }
+    setNoteError(null);
+    try {
+      await updateTask.mutateAsync({
+        task,
+        patch: { notes: next },
+        label: next ? "Note saved." : "Note cleared.",
+      });
+      setNoteEditing(false);
+    } catch (err) {
+      setNoteError(err instanceof Error ? err.message : "Could not save the note.");
+    }
+  };
 
   const openDetails = () => {
     void navigate({ to: "/tasks/$taskId", params: { taskId: task.id } });
@@ -215,41 +259,133 @@ export function TaskRow({
             </span>
           </button>
 
-          <button
-            type="button"
-            className="flex min-h-11 min-w-0 flex-1 flex-col justify-center py-2 pr-2 text-left"
-            onClick={() => selectTask(task.id)}
-            aria-current={selected ? "true" : undefined}
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              {highPriority ? (
-                <Flag
-                  className="h-3 w-3 shrink-0 fill-accent text-accent"
-                  aria-label="High priority"
-                />
-              ) : null}
-              <span
-                className={cn(
-                  "truncate text-15",
-                  done ? "text-faint line-through" : "text-ink",
-                )}
+          <div className="flex min-h-11 min-w-0 flex-1 flex-col justify-center py-2 pr-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <button
+                type="button"
+                className="min-w-0 flex-1 text-left"
+                onClick={() => selectTask(task.id)}
+                aria-current={selected ? "true" : undefined}
               >
-                {task.title}
-              </span>
-              {pendingSync ? (
-                <Cloud
-                  className="h-3 w-3 shrink-0 text-warning"
-                  aria-label="Saved on this device, not synced yet"
-                />
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {highPriority ? (
+                    <Flag
+                      className="h-3 w-3 shrink-0 fill-accent text-accent"
+                      aria-label="High priority"
+                    />
+                  ) : null}
+                  <span
+                    className={cn(
+                      "truncate text-15",
+                      done ? "text-faint line-through" : "text-ink",
+                    )}
+                  >
+                    {task.title}
+                  </span>
+                  {pendingSync ? (
+                    <Cloud
+                      className="h-3 w-3 shrink-0 text-warning"
+                      aria-label="Saved on this device, not synced yet"
+                    />
+                  ) : null}
+                </span>
+              </button>
+              {!noteEditing ? (
+                <button
+                  type="button"
+                  className={cn(
+                    "icon-btn h-11 w-11 shrink-0 text-muted opacity-70 transition-opacity hover:opacity-100 focus-visible:opacity-100 md:h-8 md:w-8",
+                    "md:opacity-0 md:group-hover:opacity-70 md:group-focus-within:opacity-100",
+                  )}
+                  aria-label={
+                    task.notes
+                      ? `Edit note: ${task.title}`
+                      : `Add note: ${task.title}`
+                  }
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    beginNoteEdit();
+                  }}
+                >
+                  <FileText className="h-4 w-4" aria-hidden="true" />
+                </button>
               ) : null}
-            </span>
-            {notePreview ? (
-              <span className="mt-0.5 block truncate text-12 text-muted">
+            </div>
+            {noteEditing ? (
+              <div
+                className="mt-2 rounded-md border border-hairline bg-canvas p-2"
+                data-note-editor
+                onClick={(event) => event.stopPropagation()}
+                onKeyDown={(event) => event.stopPropagation()}
+                onTouchStart={(event) => event.stopPropagation()}
+                onTouchMove={(event) => event.stopPropagation()}
+                onTouchEnd={(event) => event.stopPropagation()}
+              >
+                <textarea
+                  ref={noteInputRef}
+                  className="textarea min-h-16 w-full resize-y text-13"
+                  aria-label={`Note for ${task.title}`}
+                  value={noteDraft}
+                  maxLength={100_000}
+                  autoFocus
+                  placeholder="A thought, place, or detail…"
+                  onChange={(event) => setNoteDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    event.stopPropagation();
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      cancelNoteEdit();
+                    } else if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      void saveNote();
+                    }
+                  }}
+                />
+                {noteError ? (
+                  <p role="alert" className="mt-1 text-12 text-danger">
+                    {noteError}
+                  </p>
+                ) : null}
+                <div className="mt-1.5 flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    className="btn btn-ghost min-h-8 px-2 text-12"
+                    onClick={cancelNoteEdit}
+                    disabled={updateTask.isPending}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary min-h-8 px-2.5 text-12"
+                    onClick={() => void saveNote()}
+                    disabled={updateTask.isPending}
+                    aria-busy={updateTask.isPending}
+                  >
+                    {updateTask.isPending ? "Saving…" : "Save"}
+                  </button>
+                </div>
+              </div>
+            ) : notePreview ? (
+              <button
+                type="button"
+                className="mt-0.5 block w-full whitespace-pre-wrap break-words text-left text-12 leading-snug text-muted line-clamp-2 hover:text-ink-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  beginNoteEdit();
+                }}
+                aria-label={`Edit note preview: ${task.title}`}
+                title={notePreview}
+              >
                 {notePreview}
-              </span>
+              </button>
             ) : null}
             {time || (showList && list) || recurrence || snoozed ? (
-              <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-12 text-muted">
+              <button
+                type="button"
+                className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-left text-12 text-muted"
+                onClick={() => selectTask(task.id)}
+              >
                 {time ? (
                   <span className={cn("mono text-12", overdue && !done && "text-danger")}>
                     {time}
@@ -280,9 +416,9 @@ export function TaskRow({
                     <span className="truncate">{listDisplayName(list)}</span>
                   </span>
                 ) : null}
-              </span>
+              </button>
             ) : null}
-          </button>
+          </div>
 
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
@@ -308,7 +444,7 @@ export function TaskRow({
                   Open details
                 </DropdownMenu.Item>
                 <DropdownMenu.Item
-                  onSelect={() => setNoteOpen(true)}
+                  onSelect={beginNoteEdit}
                   className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
                 >
                   <FileText className="h-4 w-4 text-muted" aria-hidden="true" />
@@ -423,141 +559,6 @@ export function TaskRow({
           </div>
         </div>
       </DialogFrame>
-
-      <QuickNoteDialog
-        task={task}
-        open={noteOpen}
-        onOpenChange={setNoteOpen}
-      />
     </>
-  );
-}
-
-/**
- * Lightweight note editor for a row. The full markdown editor remains in
- * TaskDetail; this dialog saves through the same update mutation so both
- * surfaces stay in sync.
- */
-export function QuickNoteDialog({
-  task,
-  open,
-  onOpenChange,
-}: {
-  task: Task;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const updateTask = useUpdateTask();
-  const [draft, setDraft] = useState(task.notes ?? "");
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setDraft(task.notes ?? "");
-    setError(null);
-  }, [open, task.notes]);
-
-  const save = async () => {
-    const next = draft.trim() ? draft : null;
-    if (next === (task.notes ?? null)) {
-      onOpenChange(false);
-      return;
-    }
-    setError(null);
-    try {
-      await updateTask.mutateAsync({
-        task,
-        patch: { notes: next },
-        label: next ? "Note saved." : "Note cleared.",
-      });
-      onOpenChange(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save the note.");
-    }
-  };
-
-  return (
-    <DialogFrame
-      open={open}
-      onOpenChange={onOpenChange}
-      title={`Note for ${task.title}`}
-      description="Keep a short note on this reminder without opening the full task."
-    >
-      <form
-        className="p-5 md:p-6"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void save();
-        }}
-        aria-label="Task note"
-      >
-        <h2 className="serif text-22">Small note</h2>
-        <p className="mt-1 text-13 text-muted">
-          The first line appears under the reminder. Markdown still renders in
-          the full task view.
-        </p>
-        <label htmlFor={`task-note-${task.id}`} className="field-label mt-4">
-          Note
-        </label>
-        <textarea
-          id={`task-note-${task.id}`}
-          className="textarea min-h-28"
-          value={draft}
-          maxLength={100_000}
-          autoFocus
-          onChange={(event) => setDraft(event.target.value)}
-          placeholder="A thought, place, or detail…"
-        />
-        {error ? (
-          <p role="alert" className="mt-2 text-13 text-danger">
-            {error}
-          </p>
-        ) : null}
-        <div className="mt-5 flex flex-wrap justify-end gap-2">
-          {task.notes ? (
-            <button
-              type="button"
-              className="btn btn-ghost text-danger"
-              disabled={updateTask.isPending}
-              onClick={() => {
-                setDraft("");
-                void updateTask
-                  .mutateAsync({
-                    task,
-                    patch: { notes: null },
-                    label: "Note cleared.",
-                  })
-                  .then(() => onOpenChange(false))
-                  .catch((err: unknown) => {
-                    setError(
-                      err instanceof Error
-                        ? err.message
-                        : "Could not clear the note.",
-                    );
-                  });
-              }}
-            >
-              Clear note
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => onOpenChange(false)}
-            disabled={updateTask.isPending}
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={updateTask.isPending}
-            aria-busy={updateTask.isPending}
-          >
-            {updateTask.isPending ? "Saving…" : "Save note"}
-          </button>
-        </div>
-      </form>
-    </DialogFrame>
   );
 }

@@ -786,6 +786,14 @@ export function useReopenTask() {
         action: "task.update",
         fallback: async () => {
           const latest = await freshTask(queryClient, reopened.id);
+          if (latest.rrule) {
+            const completed = await taskApi.complete(
+              latest,
+              taskOccurrenceKey(latest),
+            );
+            upsertTaskInCaches(queryClient, completed);
+            return;
+          }
           const closed = await taskApi.update(latest, { status: "done" });
           upsertTaskInCaches(queryClient, closed);
         },

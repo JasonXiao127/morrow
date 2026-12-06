@@ -171,9 +171,18 @@ export function reminderFormChanged(
   return currentTime !== baseTime;
 }
 
+/**
+ * Resolve a recurrence picker value to an RRULE. Besides preset ids and the
+ * `custom` editor value, accept a raw rule from the deterministic capture
+ * parser (`RRULE:FREQ=DAILY` or a bare `FREQ=WEEKLY;BYDAY=MO`); otherwise an
+ * inline capture with a Date/Remind chip silently dropped typed recurrence.
+ */
 export function rruleForValue(value: string, custom?: string | null): string | null {
   if (value === "custom") return custom?.trim() || null;
-  return RECURRENCE_OPTIONS.find((option) => option.id === value)?.rrule ?? null;
+  const preset = RECURRENCE_OPTIONS.find((option) => option.id === value);
+  if (preset) return preset.rrule;
+  const raw = /^(?:RRULE:)?\s*(FREQ=.*)$/i.exec(value.trim());
+  return raw ? `RRULE:${raw[1]!.trim()}` : null;
 }
 
 /** `datetime-local` value in the browser's local timezone. */

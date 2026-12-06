@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { openDatabase, type MorrowDatabase } from "@morrow/db";
 import {
   AgentError,
@@ -118,9 +118,14 @@ import { parseCapture } from "../src/captureParse.js";
 describe("agent policy gate", () => {
   let database: MorrowDatabase;
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW));
     database = seed();
   });
-  afterEach(() => database.close());
+  afterEach(() => {
+    vi.useRealTimers();
+    database.close();
+  });
 
   it("exposes exactly four coarse tools and no destructive surface", () => {
     expect([...MCP_TOOL_NAMES]).toEqual([
@@ -642,6 +647,14 @@ describe("proposal apply atomicity and undo", () => {
 });
 
 describe("agent recurrence writes stay consistent with M1", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("computes the first occurrence when a proposal creates a recurring task", async () => {
     const database = seed();
     const ctx = toolContext(database);

@@ -83,13 +83,14 @@ Object.defineProperty(Element.prototype, "scrollIntoView", {
 });
 
 import { CompletedGroup } from "@/components/TaskGroup";
-import { QuickNoteDialog, TaskRow } from "@/components/TaskRow";
+import { TaskRow } from "@/components/TaskRow";
 import { makeTask } from "./helpers.js";
 
 afterEach(() => {
   cleanup();
   mocks.complete.mockClear();
   mocks.reopen.mockClear();
+  mocks.navigate.mockClear();
   mocks.update.mutateAsync.mockReset();
 });
 
@@ -116,6 +117,46 @@ describe("completed reminder reopen", () => {
     expect(mocks.reopen).not.toHaveBeenCalled();
   });
 
+  it("treats a recurring routine completed today as done in the Completed group and reopens it", () => {
+    render(
+      <CompletedGroup
+        tasks={[
+          makeTask({
+            title: "Meditate",
+            status: "open",
+            rrule: "RRULE:FREQ=DAILY",
+            completedAt: new Date().toISOString(),
+          }),
+        ]}
+        lists={[]}
+      />,
+    );
+    const checkbox = screen.getByRole("button", {
+      name: "Mark incomplete: Meditate",
+    });
+    expect(checkbox.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(checkbox);
+    expect(mocks.reopen).toHaveBeenCalledTimes(1);
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
+
+  it("keeps tomorrow's occurrence of that routine open outside the Completed group", () => {
+    render(
+      <TaskRow
+        task={makeTask({
+          title: "Meditate",
+          status: "open",
+          rrule: "RRULE:FREQ=DAILY",
+          completedAt: new Date().toISOString(),
+        })}
+        lists={[]}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Complete: Meditate" }),
+    ).toBeTruthy();
+  });
+
   it("allows reopening from the Completed group used by Today and lists", () => {
     render(
       <CompletedGroup
@@ -130,23 +171,106 @@ describe("completed reminder reopen", () => {
   });
 });
 
-describe("small notes on reminders", () => {
-  it("renders only a compact first-line note preview", () => {
+describe("inline notes on reminders", () => {
+  it("renders a note preview and opens an inline editor when clicked", () => {
     render(
       <TaskRow
         task={makeTask({
           title: "Packed bag",
-          notes: "Passport and charger\nSecond line is hidden",
+          notes: "Passport and charger\nSecond line is visible",
         })}
         lists={[]}
       />,
     );
-    expect(screen.getByText("Passport and charger")).toBeTruthy();
-    expect(screen.queryByText("Second line is hidden")).toBeNull();
+
+    const preview = screen.getByRole("button", {
+      name: "Edit note preview: Packed bag",
+    });
+    expect(preview.textContent).toContain("Passport and charger");
+    expect(preview.textContent).toContain("Second line is visible");
+
+    fireEvent.click(preview);
+
+    const editor = screen.getByRole("textbox", {
+      name: "Note for Packed bag",
+    }) as HTMLTextAreaElement;
+    expect(editor.value).toBe("Passport and charger\nSecond line is visible");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("edits a note from the row action menu", async () => {
+  it("saves on Enter without Shift", async () => {
     mocks.update.mutateAsync.mockResolvedValue({});
+    render(
+      <TaskRow
+        task={makeTask({ title: "Call Sam", notes: "Old note" })}
+        lists={[]}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit note preview: Call Sam" }),
+    );
+    const editor = screen.getByRole("textbox", { name: "Note for Call Sam" });
+    fireEvent.change(editor, { target: { value: "Ask about Saturday" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(mocks.update.mutateAsync).toHaveBeenCalledWith({
+        task: expect.objectContaining({ id: "task-1" }),
+        patch: { notes: "Ask about Saturday" },
+        label: "Note saved.",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Note for Call Sam" }),
+      ).toBeNull(),
+    );
+  });
+
+  it("cancels on Escape without saving", () => {
+    render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add note: Call Sam" }),
+    );
+    const editor = screen.getByRole("textbox", { name: "Note for Call Sam" });
+    fireEvent.change(editor, { target: { value: "Draft only" } });
+    fireEvent.keyDown(editor, { key: "Escape" });
+
+    expect(
+      screen.queryByRole("textbox", { name: "Note for Call Sam" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Add note: Call Sam" })).toBeTruthy();
+    expect(mocks.update.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("clears the note when saving only whitespace", async () => {
+    mocks.update.mutateAsync.mockResolvedValue({});
+    render(
+      <TaskRow
+        task={makeTask({ title: "Call Sam", notes: "Old note" })}
+        lists={[]}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit note preview: Call Sam" }),
+    );
+    const editor = screen.getByRole("textbox", { name: "Note for Call Sam" });
+    fireEvent.change(editor, { target: { value: "   " } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(mocks.update.mutateAsync).toHaveBeenCalledWith({
+        task: expect.objectContaining({ id: "task-1" }),
+        patch: { notes: null },
+        label: "Note cleared.",
+      }),
+    );
+  });
+
+  it("opens the same inline editor from the actions menu", async () => {
     render(
       <TaskRow
         task={makeTask({ title: "Call Sam", notes: "Old note" })}
@@ -159,42 +283,10 @@ describe("small notes on reminders", () => {
     );
     fireEvent.click(await screen.findByText("Edit note"));
 
-    expect(await screen.findByRole("dialog")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Note"), {
-      target: { value: "Ask about Saturday" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
-
-    await waitFor(() =>
-      expect(mocks.update.mutateAsync).toHaveBeenCalledWith(
-        expect.objectContaining({
-          patch: { notes: "Ask about Saturday" },
-        }),
-      ),
-    );
-  });
-
-  it("saves a note from the standalone quick editor", async () => {
-    mocks.update.mutateAsync.mockResolvedValue({});
-    const onOpenChange = vi.fn();
-    render(
-      <QuickNoteDialog
-        task={makeTask({ id: "task-note", title: "Note task" })}
-        open
-        onOpenChange={onOpenChange}
-      />,
-    );
-    fireEvent.change(screen.getByLabelText("Note"), {
-      target: { value: "Bring the blue folder" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
-    await waitFor(() =>
-      expect(mocks.update.mutateAsync).toHaveBeenCalledWith(
-        expect.objectContaining({
-          patch: { notes: "Bring the blue folder" },
-        }),
-      ),
-    );
-    expect(onOpenChange).toHaveBeenCalledWith(false);
+    const editor = (await screen.findByRole("textbox", {
+      name: "Note for Call Sam",
+    })) as HTMLTextAreaElement;
+    expect(editor.value).toBe("Old note");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
