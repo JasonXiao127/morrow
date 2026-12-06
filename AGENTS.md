@@ -71,8 +71,8 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 1070 tests: server 652, web 212, shared 90, db 71, agent
-  42, domain 3. Counts may grow; do not weaken or delete tests to pass.
+- The current suite is 1092 tests: server 653, web 224, shared 90, db 71, agent
+  51, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.

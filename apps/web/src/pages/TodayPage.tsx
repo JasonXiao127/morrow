@@ -1,4 +1,5 @@
 import { Plus, Sparkles, Sun } from "lucide-react";
+import { DailyScratchpad } from "@/components/DailyScratchpad";
 import { EmptyState } from "@/components/EmptyState";
 import { InlineQuickAdd } from "@/components/InlineQuickAdd";
 import { PageHeader } from "@/components/PageHeader";
@@ -17,6 +18,7 @@ import {
   todayKeyInZone,
 } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
+import { useHermesSettings } from "@/lib/hermes";
 import { useAppData, useTaskListData } from "@/lib/queries";
 import { usePendingProposals, usePlanMyDay } from "@/lib/proposals";
 
@@ -25,8 +27,14 @@ export function TodayPage() {
   const canUseProposals = canUseMcpProposals(bootstrap, user);
   const zone = user?.timezone ?? undefined;
   const view = useTaskListData({ view: "today" });
-  const { openCapture, openProposal } = useShell();
+  const {
+    openCapture,
+    openProposal,
+    openHermesWithPrompt,
+    openCalendar,
+  } = useShell();
   const plan = usePlanMyDay();
+  const hermes = useHermesSettings(canUseProposals);
   const pendingProposals = usePendingProposals(canUseProposals);
   const pending = pendingProposals.data?.proposals ?? [];
   const now = new Date();
@@ -52,6 +60,15 @@ export function TodayPage() {
         }`;
 
   const planMyDay = () => {
+    // With Hermes available, open the conversational planner so it can read
+    // today's scratchpad, list notes, overdue work, and upcoming deadlines.
+    // With AI off, the deterministic proposal keeps the same button working.
+    if (hermes.data?.available) {
+      openHermesWithPrompt(
+        "Plan my day. Use my daily scratchpad, list notes, Inbox, overdue reminders, and upcoming deadlines. Propose the smallest useful set of changes and explain the shape of the day.",
+      );
+      return;
+    }
     plan.mutate({
       timezone: zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
@@ -62,41 +79,36 @@ export function TodayPage() {
       <PageHeader
         bordered={false}
         eyebrow={
-          <span className="serif text-17 text-muted">
+          <button
+            type="button"
+            className="serif text-17 text-muted hover:text-ink"
+            onClick={openCalendar}
+            title="Open the calendar panel"
+          >
             {formatLongDate(now, zone)}
-          </span>
+          </button>
         }
         title="Today"
         description={summary}
         actions={
-          <>
-            {canUseProposals ? (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={planMyDay}
-                disabled={plan.isPending}
-                aria-busy={plan.isPending}
-                title="Propose a plan for today without changing anything"
-              >
-                <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
-                <span className="hidden sm:inline">
-                  {plan.isPending ? "Planning…" : "Plan my day"}
-                </span>
-                <span className="sm:hidden">
-                  {plan.isPending ? "…" : "Plan"}
-                </span>
-              </button>
-            ) : null}
+          canUseProposals ? (
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={() => openCapture()}
+              className="btn btn-secondary"
+              onClick={planMyDay}
+              disabled={plan.isPending}
+              aria-busy={plan.isPending}
+              title="Propose a plan for today without changing anything"
             >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              Add
+              <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
+              <span className="hidden sm:inline">
+                {plan.isPending ? "Planning…" : "Plan my day"}
+              </span>
+              <span className="sm:hidden">
+                {plan.isPending ? "…" : "Plan"}
+              </span>
             </button>
-          </>
+          ) : null
         }
       />
 
@@ -147,6 +159,7 @@ export function TodayPage() {
               </button>
             }
           />
+          <DailyScratchpad date={todayKeyInZone(zone, now)} />
         </div>
       ) : (
         <div className="mt-7">
@@ -158,6 +171,7 @@ export function TodayPage() {
             tone="overdue"
           />
           <TaskGroup title="Today" tasks={dueToday} lists={lists} showList />
+          <DailyScratchpad date={todayKeyInZone(zone, now)} />
           <CompletedGroup tasks={completedToday} lists={lists} showList />
           <LoadMoreButton
             hasNextPage={view.hasNextPage}

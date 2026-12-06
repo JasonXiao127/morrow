@@ -18,7 +18,7 @@ import {
   type TaskUpdateInput,
 } from "./types.js";
 import { isStructuralTaskUpdate } from "./util.js";
-import { wallDateInZone, wallTimeInZone } from "@morrow/shared";
+import { isWallDate, wallDateInZone, wallTimeInZone } from "@morrow/shared";
 
 export const MAX_PROPOSAL_OPERATIONS = 20;
 
@@ -31,6 +31,10 @@ export const PROPOSAL_KINDS: readonly ProposalOperationKind[] = [
   "delete_task",
   "delete_item",
   "create_list",
+  "update_task_note",
+  "uncomplete_task",
+  "update_daily_note",
+  "update_list_note",
 ];
 
 export interface PolicyDecision {
@@ -107,6 +111,33 @@ function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function assertNoteFields(
+  op: Record<string, unknown>,
+  resolvedId: string,
+  field: "note" | "content",
+): void {
+  const content = op[field];
+  if (typeof content !== "string" || content.length > 100_000) {
+    throw new AgentError(
+      "invalid_proposal",
+      `Operation ${resolvedId} needs ${field === "note" ? "a note" : "content"} of at most 100000 characters.`,
+    );
+  }
+  const mode = op["mode"];
+  if (mode !== undefined && mode !== "append" && mode !== "replace") {
+    throw new AgentError(
+      "invalid_proposal",
+      `Operation ${resolvedId} mode must be append|replace.`,
+    );
+  }
+  if (mode === "append" && !content.trim()) {
+    throw new AgentError(
+      "invalid_proposal",
+      `Operation ${resolvedId} cannot append an empty note.`,
+    );
+  }
+}
+
 export function validateOperations(
   operations: unknown,
 ): asserts operations is ProposalOperation[] {
@@ -172,8 +203,31 @@ export function validateOperations(
       }
       continue;
     }
+    if (kind === "update_daily_note") {
+      if (typeof op["date"] !== "string" || !isWallDate(op["date"])) {
+        throw new AgentError(
+          "invalid_date",
+          `Operation ${resolvedId} needs a date in YYYY-MM-DD.`,
+        );
+      }
+      assertNoteFields(op, resolvedId, "content");
+      continue;
+    }
+    if (kind === "update_list_note") {
+      if (!nonEmptyString(op["listId"])) {
+        throw new AgentError(
+          "invalid_proposal",
+          `Operation ${resolvedId} needs a listId.`,
+        );
+      }
+      assertNoteFields(op, resolvedId, "content");
+      continue;
+    }
     if (!nonEmptyString(op["taskId"])) {
       throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs a taskId.`);
+    }
+    if (kind === "update_task_note") {
+      assertNoteFields(op, resolvedId, "note");
     }
     if (kind === "update_task") {
       const patch = op["patch"];
@@ -435,6 +489,56 @@ export function previewOperation(
       detail: `Complete ${op.title ? `“${op.title}”` : "task"}`,
       before: null,
       after: { status: "done" },
+    };
+  }
+  if (op.kind === "update_task_note") {
+    return {
+      operationId: op.operationId,
+      kind: op.kind,
+      taskId: op.taskId,
+      title: op.title ?? null,
+      detail:
+        op.mode === "append"
+          ? `Append to note on ${op.title ? `“${op.title}”` : "task"}`
+          : `Update note on ${op.title ? `“${op.title}”` : "task"}`,
+      before: null,
+      after: { note: op.note },
+    };
+  }
+  if (op.kind === "uncomplete_task") {
+    return {
+      operationId: op.operationId,
+      kind: op.kind,
+      taskId: op.taskId,
+      title: op.title ?? null,
+      detail: `Reopen ${op.title ? `“${op.title}”` : "task"}`,
+      before: null,
+      after: { status: "open" },
+    };
+  }
+  if (op.kind === "update_daily_note") {
+    return {
+      operationId: op.operationId,
+      kind: op.kind,
+      taskId: null,
+      title: op.title ?? null,
+      detail:
+        op.mode === "append"
+          ? `Append to scratchpad for ${op.date}`
+          : `Update scratchpad for ${op.date}`,
+      before: null,
+      after: { content: op.content },
+    };
+  }
+  if (op.kind === "update_list_note") {
+    return {
+      operationId: op.operationId,
+      kind: op.kind,
+      taskId: null,
+      title: op.title ?? "list",
+      detail: `Update note on list “${op.title ?? "list"}”`,
+      before: null,
+      after: { content: op.content },
     };
   }
   return {

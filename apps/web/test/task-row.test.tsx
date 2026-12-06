@@ -12,10 +12,15 @@ const mocks = vi.hoisted(() => ({
   selectTask: vi.fn(),
   state: { selectedTaskId: null as string | null },
   update: {
+    mutate: vi.fn(),
     mutateAsync: vi.fn(),
     isPending: false,
   },
   remove: {
+    mutate: vi.fn(),
+    isPending: false,
+  },
+  triage: {
     mutate: vi.fn(),
     isPending: false,
   },
@@ -38,7 +43,11 @@ vi.mock("@/lib/queries", () => ({
   }),
   useDeleteTask: () => mocks.remove,
   useUpdateTask: () => mocks.update,
-  useAppData: () => ({ user: { id: "u1", timezone: "UTC" } }),
+  useSendTaskToScratchpad: () => mocks.triage,
+  useAppData: () => ({
+    user: { id: "u1", timezone: "UTC" },
+    dailyNotes: [],
+  }),
 }));
 
 vi.mock("@/components/shell-context", () => ({
@@ -96,6 +105,8 @@ afterEach(() => {
   mocks.selectTask.mockClear();
   mocks.state.selectedTaskId = null;
   mocks.update.mutateAsync.mockReset();
+  mocks.update.mutate.mockClear();
+  mocks.triage.mutate.mockClear();
 });
 
 describe("completed reminder reopen", () => {
@@ -421,5 +432,56 @@ describe("inline quick rename", () => {
       "A reminder needs a title.",
     );
     expect(mocks.update.mutateAsync).not.toHaveBeenCalled();
+  });
+});
+
+describe("Inbox triage actions", () => {
+  it("sends a reminder and its note to today's scratchpad", () => {
+    render(
+      <TaskRow
+        task={makeTask({
+          title: "Sort mail",
+          notes: "Keep the stamped envelope",
+        })}
+        lists={[]}
+        triage
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Send Sort mail to today’s scratchpad",
+      }),
+    );
+
+    expect(mocks.triage.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        existing: "",
+        date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        task: expect.objectContaining({ id: "task-1" }),
+      }),
+    );
+  });
+
+  it("schedules from the quick calendar menu", async () => {
+    render(
+      <TaskRow task={makeTask({ title: "Plan the week" })} lists={[]} triage />,
+    );
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Schedule Plan the week" }),
+    );
+    fireEvent.click(await screen.findByText("Tomorrow"));
+
+    expect(mocks.update.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        task: expect.objectContaining({ id: "task-1" }),
+        patch: expect.objectContaining({
+          allDay: true,
+          dueDate: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        }),
+        label: "Scheduled.",
+      }),
+    );
   });
 });

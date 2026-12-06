@@ -139,6 +139,52 @@ const itemOperationSchema = z.union([
     .strict(),
   z
     .object({
+      kind: z.literal("update_task_note"),
+      operationId: z.string().min(1).max(100).optional(),
+      itemId: z.string().min(1).max(64).optional(),
+      taskId: z.string().min(1).max(64).optional(),
+      note: z.string().max(100_000),
+      mode: z.enum(["append", "replace"]).optional(),
+    })
+    .strict()
+    .refine((value) => Boolean(value.itemId ?? value.taskId), {
+      message: "itemId or taskId is required",
+    }),
+  z
+    .object({
+      kind: z.literal("uncomplete_task"),
+      operationId: z.string().min(1).max(100).optional(),
+      itemId: z.string().min(1).max(64).optional(),
+      taskId: z.string().min(1).max(64).optional(),
+    })
+    .strict()
+    .refine((value) => Boolean(value.itemId ?? value.taskId), {
+      message: "itemId or taskId is required",
+    }),
+  z
+    .object({
+      kind: z.literal("update_daily_note"),
+      operationId: z.string().min(1).max(100).optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      content: z.string().max(100_000),
+      mode: z.enum(["append", "replace"]).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("update_list_note"),
+      operationId: z.string().min(1).max(100).optional(),
+      listId: z.string().min(1).max(64).optional(),
+      listName: z.string().trim().min(1).max(200).optional(),
+      content: z.string().max(100_000),
+      mode: z.enum(["append", "replace"]).optional(),
+    })
+    .strict()
+    .refine((value) => Boolean(value.listId ?? value.listName), {
+      message: "listId or listName is required",
+    }),
+  z
+    .object({
       kind: z.literal("create_list"),
       operationId: z.string().min(1).max(100).optional(),
       name: z.string().trim().min(1).max(200),
@@ -588,7 +634,7 @@ const toolConfigs: Record<
   },
   morrow_propose_changes: {
     description:
-      "Propose one batch of item/list operations for user approval: create_item, update_item, complete_item, delete_item, create_list. Use listName or listId; dueDate is YYYY-MM-DD local, remindTime is HH:mm local, repeat is none|daily|weekly|monthly or an RRULE. Pass clientRequestId to make retries idempotent. Small create-only batches may auto-apply when the owner selected that policy. Returns proposalId, status, appliedImmediately, operationCount and reviewUrl.",
+      "Propose one batch of item/list operations for user approval: create_item, update_item, complete_item, delete_item, create_list, update_task_note, uncomplete_task, update_daily_note, update_list_note. Use listName or listId; dueDate is YYYY-MM-DD local, remindTime is HH:mm local, repeat is none|daily|weekly|monthly or an RRULE. Note operations take note/content plus mode append|replace. Pass clientRequestId to make retries idempotent. Small create-only batches may auto-apply when the owner selected that policy. Returns proposalId, status, appliedImmediately, operationCount and reviewUrl.",
     schema: proposeRegistrationSchema,
     readOnly: false,
   },

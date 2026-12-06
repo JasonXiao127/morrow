@@ -208,14 +208,17 @@ describe("InlineQuickAdd", () => {
     expect(input["allDay"]).toBe(false);
   });
 
-  it("does not offer a note chip or send notes", async () => {
+  it("offers a note field and sends notes with the reminder", async () => {
     mocks.parse.mockResolvedValue({ title: "Book the room" });
     render(<InlineQuickAdd listId={null} showListChip={false} />);
-    expect(screen.queryByLabelText("Quick note")).toBeNull();
-    expect(screen.queryByRole("button", { name: /Add note/ })).toBeNull();
+    expect(screen.queryByLabelText("Quick add note")).toBeNull();
 
     fireEvent.change(screen.getByLabelText("Quick add title"), {
       target: { value: "Book the room" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Add note/ }));
+    fireEvent.change(screen.getByLabelText("Quick add note"), {
+      target: { value: "Ask for the quiet side." },
     });
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
 
@@ -224,6 +227,6 @@ describe("InlineQuickAdd", () => {
       string,
       unknown
     >;
-    expect(input).not.toHaveProperty("notes");
+    expect(input["notes"]).toBe("Ask for the quiet side.");
   });
 });

@@ -38,7 +38,7 @@ export function MiniCalendar({
   onSelectDate?: (date: string) => void;
 }) {
   const navigate = useNavigate();
-  const { user, settings } = useAppData();
+  const { user, settings, dailyNotes } = useAppData();
   const zone = user?.timezone ?? undefined;
   const weekStartsOn = settings["weekStartsOn"] === 1 ? 1 : 0;
   const weekdays =
@@ -61,6 +61,15 @@ export function MiniCalendar({
     return map;
   }, [tasks, zone]);
 
+  const noteDates = useMemo(
+    () =>
+      new Set(
+        dailyNotes
+          .filter((note) => note.content.trim() !== "")
+          .map((note) => note.date),
+      ),
+    [dailyNotes],
+  );
   const days = monthGrid(anchor, weekStartsOn);
   const month = anchor.getMonth();
   const todayKey = dateKey(today);
@@ -114,12 +123,15 @@ export function MiniCalendar({
           const inMonth = date.getMonth() === month;
           const isToday = key === todayKey;
           const count = scheduled.get(key) ?? 0;
+          const hasNote = noteDates.has(key);
           return (
             <button
               key={key}
               type="button"
               onClick={() => select(key)}
-              aria-label={`${key}${count ? `, ${count} scheduled` : ""}`}
+              aria-label={`${key}${count ? `, ${count} scheduled` : ""}${
+                hasNote ? ", has scratchpad note" : ""
+              }`}
               aria-current={isToday ? "date" : undefined}
               className={cn(
                 "relative flex h-9 items-center justify-center rounded-md text-[11px] tabular-nums transition-colors hover:bg-selection",
@@ -132,8 +144,17 @@ export function MiniCalendar({
               {count > 0 ? (
                 <span
                   className={cn(
-                    "absolute bottom-1 h-1 w-1 rounded-full",
+                    "absolute bottom-1.5 h-1 w-1 rounded-full",
                     isToday ? "bg-accent-ink" : "bg-accent",
+                  )}
+                  aria-hidden="true"
+                />
+              ) : null}
+              {hasNote ? (
+                <span
+                  className={cn(
+                    "absolute bottom-0.5 h-0.5 w-2 rounded-full",
+                    isToday ? "bg-accent-ink/60" : "bg-ink/30",
                   )}
                   aria-hidden="true"
                 />
@@ -143,7 +164,7 @@ export function MiniCalendar({
         })}
       </div>
       <p className="mt-1 px-1 text-[10px] leading-relaxed text-faint">
-        Dots mark scheduled days. Click a day to open it.
+        Dots mark scheduled days; bars mark scratchpads. Click a day to open it.
       </p>
     </section>
   );

@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { CalendarDays, Bell, List as ListIcon, Plus, X } from "lucide-react";
+import {
+  CalendarDays,
+  Bell,
+  FileText,
+  List as ListIcon,
+  Plus,
+  X,
+} from "lucide-react";
 import { captureApi, type ParsedCapture } from "@/api";
 import { useAppData, useCreateTask } from "@/lib/queries";
 import { scheduleFields, toDateTimeLocalInZone } from "@/lib/schedule";
@@ -59,6 +66,8 @@ export function InlineQuickAdd({
   placeholder = "Add a reminder…",
   className,
   autoFocusKey = false,
+  autoFocusOnMount = false,
+  onDismiss,
 }: {
   listId?: string | null;
   /** `YYYY-MM-DD` used when the user picks only a time. */
@@ -67,6 +76,9 @@ export function InlineQuickAdd({
   placeholder?: string;
   className?: string;
   autoFocusKey?: boolean;
+  autoFocusOnMount?: boolean;
+  /** Called when Esc or an empty blur collapses a transient composer. */
+  onDismiss?: () => void;
 }) {
   const { user, lists, settings } = useAppData();
   const timezone =
@@ -91,6 +103,10 @@ export function InlineQuickAdd({
     "date" | "remind" | "list" | null
   >(null);
   const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const noteRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     setSelectedList(listId);
@@ -103,13 +119,31 @@ export function InlineQuickAdd({
     return () => window.removeEventListener("morrow:focus-quick-add", focus);
   }, [autoFocusKey]);
 
+  useEffect(() => {
+    if (!autoFocusOnMount) return;
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  }, [autoFocusOnMount]);
+
   const resetSchedule = () => {
     setDate("");
     setDateCleared(false);
     setTime("");
     setChipsOpen(null);
+    setNotesOpen(false);
+    setNote("");
     setError(null);
     // Keep the chosen list: continuous capture usually targets one list.
+  };
+
+  const isEmptyDraft = () =>
+    !title.trim() && !note.trim() && !date && !time;
+
+  const collapse = () => {
+    setChipsOpen(null);
+    setNotesOpen(false);
+    setExpanded(false);
+    inputRef.current?.blur();
+    if (onDismiss && isEmptyDraft()) onDismiss();
   };
 
   const submit = async () => {
@@ -184,6 +218,7 @@ export function InlineQuickAdd({
       await createTask.mutateAsync({
         id: uuidv7(),
         title: parsed?.title?.trim() || raw,
+        notes: note.trim() ? note : null,
         listId: selectedList ?? null,
         ...schedule,
       });
@@ -204,12 +239,27 @@ export function InlineQuickAdd({
   return (
     <form
       className={cn(
-        "rounded-lg border border-hairline bg-surface/70 p-1.5 transition-colors focus-within:border-hairline-strong focus-within:bg-surface",
+        "rounded-lg border px-1.5 py-0.5 transition-all duration-150",
+        expanded
+          ? "border-hairline bg-surface/70 py-1.5 shadow-sm"
+          : "border-transparent bg-transparent hover:border-hairline/70",
         className,
       )}
       onSubmit={(event) => {
         event.preventDefault();
         void submit();
+      }}
+      onFocusCapture={() => setExpanded(true)}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          return;
+        }
+        if (isEmptyDraft()) {
+          setExpanded(false);
+          setChipsOpen(null);
+          setNotesOpen(false);
+          onDismiss?.();
+        }
       }}
       aria-label="Quick add"
     >
@@ -218,83 +268,126 @@ export function InlineQuickAdd({
         <input
           ref={inputRef}
           value={title}
-          onChange={(event) => setTitle(event.target.value)}
+          onChange={(event) => {
+            setTitle(event.target.value);
+            setExpanded(true);
+          }}
           placeholder={placeholder}
           aria-label="Quick add title"
           className="min-h-11 min-w-0 flex-1 bg-transparent px-1 text-15 text-ink outline-none placeholder:text-faint"
           onKeyDown={(event) => {
             if (event.key === "Escape") {
-              inputRef.current?.blur();
-              setChipsOpen(null);
+              event.preventDefault();
+              collapse();
             }
           }}
           data-quick-add
         />
-        <button
-          type="submit"
-          className="btn btn-primary min-h-9 px-3 text-12"
-          disabled={submitting || createTask.isPending || !title.trim()}
-          aria-busy={submitting || createTask.isPending}
-        >
-          {submitting || createTask.isPending ? "Adding…" : "Add"}
-        </button>
+        {expanded ? (
+          <button
+            type="submit"
+            className="btn btn-primary min-h-9 px-3 text-12"
+            disabled={submitting || createTask.isPending || !title.trim()}
+            aria-busy={submitting || createTask.isPending}
+          >
+            {submitting || createTask.isPending ? "Adding…" : "Add"}
+          </button>
+        ) : (
+          <kbd className="kbd mr-2 hidden md:inline-flex">↵</kbd>
+        )}
       </div>
 
-      <div className="mt-1 flex flex-wrap items-center gap-1 px-1 pb-0.5">
-        <button
-          type="button"
-          className={cn("chip", date && "chip-active")}
-          aria-expanded={chipsOpen === "date"}
-          onClick={() => setChipsOpen(chipsOpen === "date" ? null : "date")}
-        >
-          <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
-          {date ||
-            (defaultDate && defaultDate === todayKeyInZone(timezone)
-              ? "Today"
-              : "Date")}
-        </button>
-        <button
-          type="button"
-          className={cn("chip", time && "chip-active")}
-          aria-expanded={chipsOpen === "remind"}
-          onClick={() => setChipsOpen(chipsOpen === "remind" ? null : "remind")}
-        >
-          <Bell className="h-3.5 w-3.5" aria-hidden="true" />
-          {time || "Remind"}
-        </button>
-        {showListChip ? (
+      {notesOpen ? (
+        <textarea
+          ref={noteRef}
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          rows={2}
+          maxLength={100_000}
+          placeholder="Add a note to this reminder…"
+          aria-label="Quick add note"
+          className="mt-1 w-full resize-none border-0 bg-transparent px-3 py-1 text-13 leading-relaxed text-ink-soft outline-none placeholder:text-faint"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              collapse();
+            } else if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+        />
+      ) : null}
+
+      {expanded ? (
+        <div className="mt-1 flex flex-wrap items-center gap-1 px-1 pb-0.5">
           <button
             type="button"
-            className={cn("chip", selectedList && "chip-active")}
-            aria-expanded={chipsOpen === "list"}
-            onClick={() => setChipsOpen(chipsOpen === "list" ? null : "list")}
+            className={cn("chip", (date || dateCleared) && "chip-active")}
+            aria-expanded={chipsOpen === "date"}
+            onClick={() => setChipsOpen(chipsOpen === "date" ? null : "date")}
           >
-            <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
-            {selectedList
-              ? (listDisplayName(
-                  lists.find((list) => list.id === selectedList) ?? {
-                    id: selectedList,
-                    name: "List",
-                  },
-                ) || "List")
-              : "List"}
+            <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+            {date ||
+              (defaultDate && defaultDate === todayKeyInZone(timezone)
+                ? "Today"
+                : "Date")}
           </button>
-        ) : null}
-        {date || time || selectedList ? (
           <button
             type="button"
-            className="chip text-faint"
+            className={cn("chip", time && "chip-active")}
+            aria-expanded={chipsOpen === "remind"}
+            onClick={() => setChipsOpen(chipsOpen === "remind" ? null : "remind")}
+          >
+            <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+            {time || "Remind"}
+          </button>
+          <button
+            type="button"
+            className={cn("chip", notesOpen && "chip-active")}
+            aria-expanded={notesOpen}
             onClick={() => {
-              setDate("");
-              setDateCleared(false);
-              setTime("");
-              setSelectedList(listId);
+              setNotesOpen((open) => !open);
+              window.requestAnimationFrame(() => noteRef.current?.focus());
             }}
           >
-            <X className="h-3.5 w-3.5" aria-hidden="true" /> Clear
+            <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+            Add note
           </button>
-        ) : null}
-      </div>
+          {showListChip ? (
+            <button
+              type="button"
+              className={cn("chip", selectedList && "chip-active")}
+              aria-expanded={chipsOpen === "list"}
+              onClick={() => setChipsOpen(chipsOpen === "list" ? null : "list")}
+            >
+              <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
+              {selectedList
+                ? (listDisplayName(
+                    lists.find((list) => list.id === selectedList) ?? {
+                      id: selectedList,
+                      name: "List",
+                    },
+                  ) || "List")
+                : "List"}
+            </button>
+          ) : null}
+          {date || dateCleared || time || selectedList !== listId ? (
+            <button
+              type="button"
+              className="chip text-faint"
+              onClick={() => {
+                setDate("");
+                setDateCleared(false);
+                setTime("");
+                setSelectedList(listId);
+              }}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" /> Clear
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {chipsOpen === "date" ? (
         <div className="flex flex-wrap items-center gap-2 border-t border-hairline px-2 py-2">

@@ -28,6 +28,51 @@ import { activitySnapshot, hashPayload } from "./util.js";
 interface ActivityEnvelope {
   task: Record<string, unknown> | null;
   completion: Record<string, unknown> | null;
+  dailyNote: Record<string, unknown> | null;
+  list: Record<string, unknown> | null;
+}
+
+const TASK_TARGET_KINDS = new Set([
+  "update_task",
+  "complete_task",
+  "snooze_task",
+  "skip_task",
+  "delete_task",
+  "delete_item",
+  "update_task_note",
+  "uncomplete_task",
+]);
+
+type TaskTargetOperation = Extract<
+  ProposalOperation,
+  {
+    kind:
+      | "update_task"
+      | "complete_task"
+      | "snooze_task"
+      | "skip_task"
+      | "delete_task"
+      | "delete_item"
+      | "update_task_note"
+      | "uncomplete_task";
+  }
+>;
+
+/**
+ * The task id an operation targets, or null for list/note-only operations.
+ * `delete_item` is a legacy alias whose id lives under `itemId`.
+ */
+function taskTargetId(operation: ProposalOperation): string | null {
+  if (!hasTaskTarget(operation)) return null;
+  return operation.kind === "delete_item"
+    ? operation.itemId
+    : operation.taskId;
+}
+
+function hasTaskTarget(
+  operation: ProposalOperation,
+): operation is TaskTargetOperation {
+  return TASK_TARGET_KINDS.has(operation.kind);
 }
 
 export interface ProposalOverride {
@@ -56,6 +101,15 @@ export interface ApplyProposalResult {
 
 function proposalExpiry(): string {
   return new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+}
+
+/** Append with a single newline; blank existing notes are treated as empty. */
+function joinNotes(
+  existing: string | null | undefined,
+  addition: string,
+): string {
+  if (!existing || !existing.trim()) return addition;
+  return `${existing}\n${addition}`;
 }
 
 function attachPreview(
@@ -88,23 +142,19 @@ export function createProposal(
     ),
   );
   const operations = input.operations.map((operation) => {
-    if (
-      operation.kind === "create_task" ||
-      operation.kind === "create_list" ||
-      operation.kind === "delete_item"
-    ) {
-      return operation;
-    }
+    if (!hasTaskTarget(operation)) return operation;
     if (operation.baseRev !== undefined) return operation;
-    const task = store.getTask(operation.taskId);
+    const targetId = taskTargetId(operation);
+    if (targetId === null) return operation;
+    const task = store.getTask(targetId);
     if (!task) {
       // A later operation may target an explicit id created earlier in this
       // same proposal. There is no revision to snapshot; apply-time ordering
       // supplies the revision produced by the create.
-      if (createdIds.has(operation.taskId)) return operation;
+      if (createdIds.has(targetId)) return operation;
       throw new AgentError(
         "not_found",
-        `Task ${operation.taskId} was not found.`,
+        `Task ${targetId} was not found.`,
         404,
       );
     }
@@ -196,9 +246,13 @@ function withOverride(
     schedule = { remindAt: null, reminderTimeLocal: null };
   } else if (hasDate || hasTime) {
     const taskId =
-      operation.kind !== "create_task" &&
-      operation.kind !== "create_list" &&
-      operation.kind !== "delete_item"
+      operation.kind === "update_task" ||
+      operation.kind === "complete_task" ||
+      operation.kind === "snooze_task" ||
+      operation.kind === "skip_task" ||
+      operation.kind === "delete_task" ||
+      operation.kind === "update_task_note" ||
+      operation.kind === "uncomplete_task"
         ? operation.taskId
         : null;
     const fallbackDate = currentLocalDateFor(store, taskId, timezone);
@@ -427,6 +481,73 @@ export function applyProposal(
         continue;
       }
 
+      if (operation.kind === "update_daily_note") {
+        const beforeNote = store.getDailyNoteRow(operation.date);
+        const current =
+          typeof beforeNote?.["content"] === "string"
+            ? String(beforeNote["content"])
+            : "";
+        const next =
+          operation.mode === "append"
+            ? joinNotes(current, operation.content)
+            : operation.content;
+        const written = store.writeDailyNote(operation.date, next);
+        const seq = store.insertActivity({
+          actor: "user",
+          actorId: options.actorId,
+          batchId,
+          opId,
+          action: "daily_note.update",
+          entityType: "daily_note",
+          entityId: operation.date,
+          before: { dailyNote: written.before },
+          after: { dailyNote: written.after },
+          summary: `Updated the scratchpad for ${operation.date} via approved proposal`,
+        });
+        activityIds.push(seq);
+        applied += 1;
+        continue;
+      }
+
+      if (operation.kind === "update_list_note") {
+        const beforeList = store.getList(operation.listId);
+        if (!beforeList) {
+          throw new AgentError(
+            "not_found",
+            `List ${operation.listId} was not found.`,
+            404,
+          );
+        }
+        const current =
+          typeof beforeList["header_note"] === "string"
+            ? String(beforeList["header_note"])
+            : null;
+        const joined =
+          operation.mode === "append"
+            ? joinNotes(current, operation.content)
+            : operation.content;
+        const written = store.writeListHeaderNote(
+          operation.listId,
+          joined.trim() ? joined : null,
+        );
+        const listName = String(written.after["name"] ?? "list");
+        const seq = store.insertActivity({
+          actor: "user",
+          actorId: options.actorId,
+          batchId,
+          opId,
+          action: "list.note",
+          entityType: "list",
+          entityId: operation.listId,
+          before: { list: written.before },
+          after: { list: written.after },
+          summary: `Updated note on “${listName}” via approved proposal`,
+        });
+        activityIds.push(seq);
+        applied += 1;
+        continue;
+      }
+
       const taskId = operation.taskId;
       if (operation.kind === "update_task") {
         const beforeRow = store.getTaskRow(taskId);
@@ -547,6 +668,68 @@ export function applyProposal(
         continue;
       }
 
+      if (operation.kind === "update_task_note") {
+        const beforeRow = store.getTaskRow(taskId);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        const existingTask = store.getTask(taskId);
+        if (!existingTask) {
+          throw new AgentError(
+            "not_found",
+            `Task ${taskId} was not found.`,
+            404,
+          );
+        }
+        const nextNotes =
+          operation.mode === "append"
+            ? joinNotes(existingTask.notes, operation.note)
+            : operation.note;
+        store.updateTask(
+          taskId,
+          { notes: nextNotes || null },
+          expectedRev,
+        );
+        const afterRow = store.getTaskRow(taskId);
+        const seq = store.insertActivity({
+          actor: "user",
+          actorId: options.actorId,
+          batchId,
+          opId,
+          action: "task.note",
+          entityType: "task",
+          entityId: taskId,
+          before: activitySnapshot(beforeRow, null),
+          after: activitySnapshot(afterRow, null),
+          summary: `Updated note on “${title ?? existingTask.title}” via approved proposal`,
+        });
+        activityIds.push(seq);
+        applied += 1;
+        continue;
+      }
+
+      if (operation.kind === "uncomplete_task") {
+        const beforeRow = store.getTaskRow(taskId);
+        const expectedRev = revisionFor(taskId, operation.baseRev);
+        touchedTargets.add(taskId);
+        const reopened = store.reopenTask(taskId, expectedRev);
+        const afterRow = store.getTaskRow(taskId);
+        const seq = store.insertActivity({
+          actor: "user",
+          actorId: options.actorId,
+          batchId,
+          opId,
+          action: "task.reopen",
+          entityType: "task",
+          entityId: taskId,
+          before: activitySnapshot(beforeRow, reopened.completions[0] ?? null),
+          after: activitySnapshot(afterRow, null),
+          summary: `Reopened “${title ?? String(afterRow?.["title"] ?? "task")}” via approved proposal`,
+        });
+        activityIds.push(seq);
+        applied += 1;
+        continue;
+      }
+
       if (operation.kind === "snooze_task") {
         const beforeRow = store.getTaskRow(taskId);
         const expectedRev = revisionFor(taskId, operation.baseRev);
@@ -653,17 +836,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const ENVELOPE_KEYS = new Set(["task", "completion"]);
+const ENVELOPE_KEYS = new Set([
+  "task",
+  "completion",
+  "dailyNote",
+  "list",
+]);
+
+function envelopeRow(
+  value: unknown,
+  key: string,
+): Record<string, unknown> | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) {
+    throw new AgentError(
+      "invalid_snapshot",
+      `Activity snapshot ${key} must be an object or null.`,
+      400,
+    );
+  }
+  return value;
+}
 
 /**
  * Activity snapshots are untrusted input (they can arrive through sync or a
- * restored backup). Only the two documented envelope keys are accepted, and
- * each must be an object or null; anything else fails closed with a typed
- * error instead of being replayed as a partial row.
+ * restored backup). Only documented envelope keys are accepted, and each must
+ * be an object or null; anything else fails closed with a typed error instead
+ * of being replayed as a partial row.
  */
 function parseEnvelope(json: unknown): ActivityEnvelope {
+  const empty: ActivityEnvelope = {
+    task: null,
+    completion: null,
+    dailyNote: null,
+    list: null,
+  };
   if (json === null || json === undefined || json === "") {
-    return { task: null, completion: null };
+    return empty;
   }
   if (typeof json !== "string") {
     throw new AgentError(
@@ -682,7 +891,7 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
       400,
     );
   }
-  if (parsed === null) return { task: null, completion: null };
+  if (parsed === null) return empty;
   if (!isRecord(parsed)) {
     throw new AgentError(
       "invalid_snapshot",
@@ -690,10 +899,15 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
       400,
     );
   }
-  // Legacy envelopes wrapped the row: { task, completion }. Current writers
-  // store the flat task row, matching the REST path, with `completion` beside
-  // it. Both are accepted so rows written before the change stay undoable.
-  if (Object.prototype.hasOwnProperty.call(parsed, "task")) {
+  // Legacy/current wrappers carry one or more named rows: { task, completion },
+  // { dailyNote }, or { list }. Current task writers also store the flat row,
+  // matching the REST path, with `completion` beside it. Both forms are
+  // accepted so rows written before the change stay undoable.
+  if (
+    Object.prototype.hasOwnProperty.call(parsed, "task") ||
+    Object.prototype.hasOwnProperty.call(parsed, "dailyNote") ||
+    Object.prototype.hasOwnProperty.call(parsed, "list")
+  ) {
     for (const key of Object.keys(parsed)) {
       if (!ENVELOPE_KEYS.has(key)) {
         throw new AgentError(
@@ -703,44 +917,20 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
         );
       }
     }
-    const task = parsed["task"];
-    const completion = parsed["completion"];
-    if (task !== undefined && task !== null && !isRecord(task)) {
-      throw new AgentError(
-        "invalid_snapshot",
-        "Activity snapshot task must be an object or null.",
-        400,
-      );
-    }
-    if (
-      completion !== undefined &&
-      completion !== null &&
-      !isRecord(completion)
-    ) {
-      throw new AgentError(
-        "invalid_snapshot",
-        "Activity snapshot completion must be an object or null.",
-        400,
-      );
-    }
     return {
-      task: (task as Record<string, unknown> | null | undefined) ?? null,
-      completion:
-        (completion as Record<string, unknown> | null | undefined) ?? null,
+      task: envelopeRow(parsed["task"], "task"),
+      completion: envelopeRow(parsed["completion"], "completion"),
+      dailyNote: envelopeRow(parsed["dailyNote"], "dailyNote"),
+      list: envelopeRow(parsed["list"], "list"),
     };
   }
 
   const { completion, ...row } = parsed;
-  if (completion !== undefined && completion !== null && !isRecord(completion)) {
-    throw new AgentError(
-      "invalid_snapshot",
-      "Activity snapshot completion must be an object or null.",
-      400,
-    );
-  }
   return {
     task: row as Record<string, unknown>,
-    completion: isRecord(completion) ? completion : null,
+    completion: envelopeRow(completion, "completion"),
+    dailyNote: null,
+    list: null,
   };
 }
 
@@ -830,6 +1020,36 @@ export function undoProposal(
             modified.push({
               id: entityId,
               title: String(afterList?.["name"] ?? live["name"] ?? "list"),
+            });
+          }
+          continue;
+        }
+
+        if (entityType === "daily_note") {
+          const live = store.getDailyNoteRow(entityId);
+          const after = parseEnvelope(row["after_json"]);
+          const expectedRev = after.dailyNote
+            ? Number(after.dailyNote["rev"])
+            : 0;
+          const liveRev = live ? Number(live["rev"]) : 0;
+          if (Number.isFinite(expectedRev) && liveRev !== expectedRev) {
+            modified.push({ id: entityId, title: entityId });
+          }
+          continue;
+        }
+
+        if (action === "list.note") {
+          const live = store.getList(entityId);
+          if (!live) continue;
+          const after = parseEnvelope(row["after_json"]);
+          const expectedRev = Number(after.list?.["rev"]);
+          if (
+            Number.isFinite(expectedRev) &&
+            Number(live["rev"]) !== expectedRev
+          ) {
+            modified.push({
+              id: entityId,
+              title: String(live["name"] ?? after.list?.["name"] ?? "list"),
             });
           }
           continue;
@@ -937,6 +1157,43 @@ export function undoProposal(
         }
         continue;
       }
+      const entityType = String(row["entity_type"] ?? "");
+      if (entityType === "daily_note") {
+        store.restoreDailyNote(before.dailyNote, entityId);
+        store.insertActivity({
+          actor: "user",
+          actorId,
+          batchId: undoBatchId,
+          action: "daily_note.update.undo",
+          entityType: "daily_note",
+          entityId,
+          before: { dailyNote: after.dailyNote },
+          after: { dailyNote: before.dailyNote },
+          summary: "Undid a scratchpad update from approved proposal",
+        });
+        undone += 1;
+        continue;
+      }
+      if (action === "list.note") {
+        const headerNote = before.list?.["header_note"];
+        store.restoreListHeaderNote(
+          entityId,
+          headerNote === undefined ? null : (headerNote as string | null),
+        );
+        store.insertActivity({
+          actor: "user",
+          actorId,
+          batchId: undoBatchId,
+          action: "list.note.undo",
+          entityType: "list",
+          entityId,
+          before: { list: after.list },
+          after: { list: before.list },
+          summary: "Undid a list note update from approved proposal",
+        });
+        undone += 1;
+        continue;
+      }
       const currentRow = store.getTaskRow(entityId);
       if (before.task) {
         store.restoreTaskRow(before.task, entityId);
@@ -1028,6 +1285,69 @@ export function undoActivityBatch(
             undone += 1;
           }
         }
+        continue;
+      }
+      const entityType = String(row["entity_type"] ?? "");
+      if (entityType === "daily_note") {
+        const live = store.getDailyNoteRow(entityId);
+        const expectedRev = after.dailyNote
+          ? Number(after.dailyNote["rev"])
+          : 0;
+        const liveRev = live ? Number(live["rev"]) : 0;
+        if (Number.isFinite(expectedRev) && liveRev !== expectedRev) {
+          throw new AgentError(
+            "undo_conflict",
+            "That note changed after the agent write; nothing was undone.",
+            409,
+          );
+        }
+        store.restoreDailyNote(before.dailyNote, entityId);
+        store.insertActivity({
+          actor: "user",
+          actorId,
+          batchId: undoBatchId,
+          action: "daily_note.update.undo",
+          entityType: "daily_note",
+          entityId,
+          before: { dailyNote: after.dailyNote },
+          after: { dailyNote: before.dailyNote },
+          summary: "Undid a scratchpad update from an agent change",
+        });
+        undone += 1;
+        continue;
+      }
+      if (action === "list.note") {
+        const live = store.getList(entityId);
+        if (live) {
+          const expectedRev = Number(after.list?.["rev"]);
+          if (
+            Number.isFinite(expectedRev) &&
+            Number(live["rev"]) !== expectedRev
+          ) {
+            throw new AgentError(
+              "undo_conflict",
+              "That list note changed after the agent write; nothing was undone.",
+              409,
+            );
+          }
+        }
+        const headerNote = before.list?.["header_note"];
+        store.restoreListHeaderNote(
+          entityId,
+          headerNote === undefined ? null : (headerNote as string | null),
+        );
+        store.insertActivity({
+          actor: "user",
+          actorId,
+          batchId: undoBatchId,
+          action: "list.note.undo",
+          entityType: "list",
+          entityId,
+          before: { list: after.list },
+          after: { list: before.list },
+          summary: "Undid a list note update from an agent change",
+        });
+        undone += 1;
         continue;
       }
       if (before.task) {

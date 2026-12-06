@@ -72,6 +72,14 @@ at most three ephemeral turns. `hermesMode` is `off` (default), `direct_llm`
 (forwarded to `hermesGatewayUrl`, SSRF-guarded). When off, the ask UI is hidden
 and deterministic Plan my day remains.
 
+The request context includes the active view/list/date, selected reminder and
+its notes, the active daily scratchpad, and the active list header note. The
+server prompt also adds Inbox/overdue counts plus open reminders for the week
+and upcoming deadlines. Note edits and reopens are proposal operations
+(`update_task_note`, `update_daily_note`, `update_list_note`,
+`uncomplete_task`), so they apply atomically with the rest of a batch and are
+covered by the same Undo receipt.
+
 ## Tests
 
 - `apps/server/test/mcp-contract.test.ts` — zero-service initialize/tools/list,

@@ -25,6 +25,7 @@ import {
   hasReminderIntent,
   initialSortKey,
   isSortKey,
+  isWallDate,
   newId,
   nextOccurrenceForMode,
   normalizeWallTime,
@@ -78,6 +79,15 @@ interface ListRow extends Record<string, unknown> {
   user_id: string;
   name: string;
   rev: number;
+}
+
+/** One per-account scratchpad row, keyed by wall date. */
+export interface DailyNoteRecord {
+  date: string;
+  content: string;
+  rev: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TaskFilters {
@@ -508,6 +518,218 @@ export class TaskStore {
       )
       .get(id, userId, userId) as ListRow | undefined;
     return row ?? null;
+  }
+
+  private assertWallDate(date: unknown): asserts date is string {
+    if (typeof date !== "string" || !isWallDate(date)) {
+      throw new AgentError("invalid_date", "date must be YYYY-MM-DD.", 400);
+    }
+  }
+
+  /** Raw daily note row for activity snapshots and optimistic checks. */
+  getDailyNoteRow(date: string): Record<string, unknown> | null {
+    this.assertWallDate(date);
+    const userId = this.getUser().id;
+    return (
+      (this.db
+        .prepare("SELECT * FROM daily_notes WHERE user_id = ? AND date = ?")
+        .get(userId, date) as Record<string, unknown> | undefined) ?? null
+    );
+  }
+
+  getDailyNote(date: string): DailyNoteRecord | null {
+    const row = this.getDailyNoteRow(date);
+    if (!row) return null;
+    return {
+      date: String(row["date"]),
+      content: String(row["content"] ?? ""),
+      rev: Number(row["rev"] ?? 1),
+      createdAt: String(row["created_at"] ?? ""),
+      updatedAt: String(row["updated_at"] ?? ""),
+    };
+  }
+
+  /**
+   * Upsert one wall-date scratchpad. Empty content deletes the row, matching
+   * the REST autosave. Returns the raw rows for activity snapshots.
+   */
+  writeDailyNote(
+    date: string,
+    content: string,
+  ): {
+    before: Record<string, unknown> | null;
+    after: Record<string, unknown> | null;
+  } {
+    this.assertWallDate(date);
+    if (typeof content !== "string" || content.length > 100_000) {
+      throw new AgentError(
+        "invalid_note",
+        "Daily note content must be a string of at most 100000 characters.",
+        400,
+      );
+    }
+    const userId = this.getUser().id;
+    const before = this.getDailyNoteRow(date);
+    const now = nowIso();
+    if (!content.trim()) {
+      this.db
+        .prepare("DELETE FROM daily_notes WHERE user_id = ? AND date = ?")
+        .run(userId, date);
+      return { before, after: null };
+    }
+    this.db
+      .prepare(
+        `INSERT INTO daily_notes
+           (user_id, date, content, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 1, ?, ?)
+         ON CONFLICT (user_id, date) DO UPDATE SET
+           content = excluded.content,
+           rev = daily_notes.rev + 1,
+           updated_at = excluded.updated_at`,
+      )
+      .run(userId, date, content, now, now);
+    return { before, after: this.getDailyNoteRow(date) };
+  }
+
+  /**
+   * Undo helper for a daily note. The snapshot's revision must not collide
+   * with a later live write: take the larger of the two and bump past live.
+   */
+  restoreDailyNote(
+    row: Record<string, unknown> | null,
+    date: string,
+  ): void {
+    this.assertWallDate(date);
+    const userId = this.getUser().id;
+    if (row === null) {
+      this.db
+        .prepare("DELETE FROM daily_notes WHERE user_id = ? AND date = ?")
+        .run(userId, date);
+      return;
+    }
+    const content = row["content"];
+    const givenRev = Number(row["rev"]);
+    if (
+      typeof content !== "string" ||
+      !content.trim() ||
+      content.length > 100_000
+    ) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "Daily note snapshot is malformed.",
+        400,
+      );
+    }
+    if (!Number.isInteger(givenRev) || givenRev < 1) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "Daily note snapshot has an invalid revision.",
+        400,
+      );
+    }
+    const live = this.getDailyNoteRow(date);
+    const liveRev = live ? Number(live["rev"]) : 0;
+    const rev = Math.max(
+      givenRev,
+      (Number.isFinite(liveRev) ? liveRev : 0) + 1,
+    );
+    const createdAt =
+      typeof row["created_at"] === "string" && row["created_at"]
+        ? row["created_at"]
+        : nowIso();
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO daily_notes
+           (user_id, date, content, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (user_id, date) DO UPDATE SET
+           content = excluded.content,
+           rev = excluded.rev,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(userId, date, content, rev, createdAt, now);
+  }
+
+  /**
+   * Update only the list header note. Name, mode, pinned, ordering, and the
+   * collapsed flag stay untouched. Returns raw rows for activity snapshots.
+   */
+  writeListHeaderNote(
+    listId: string,
+    headerNote: string | null,
+  ): {
+    before: Record<string, unknown>;
+    after: Record<string, unknown>;
+  } {
+    if (typeof headerNote !== "string" && headerNote !== null) {
+      throw new AgentError("invalid_note", "List note must be a string or null.", 400);
+    }
+    if (typeof headerNote === "string" && headerNote.length > 100_000) {
+      throw new AgentError("invalid_note", "List note is too long.", 400);
+    }
+    const before = this.getList(listId);
+    if (!before) {
+      throw new AgentError("not_found", "List was not found.", 404);
+    }
+    if (before["is_inbox"] === 1 || before["is_inbox"] === true) {
+      throw new AgentError(
+        "protected_list",
+        "The Inbox is virtual and has no list note.",
+        409,
+      );
+    }
+    const userId = this.getUser().id;
+    const now = nowIso();
+    const result = this.db
+      .prepare(
+        `UPDATE lists SET header_note = ?, rev = rev + 1, updated_at = ?,
+           updated_by = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+      )
+      .run(headerNote, now, this.actor, listId, userId);
+    if (result.changes === 0) {
+      throw new AgentError("not_found", "List was not found.", 404);
+    }
+    const after = this.getList(listId);
+    if (!after) throw new AgentError("write_failed", "List was not persisted.", 500);
+    return { before, after };
+  }
+
+  /** Undo helper for a list header note; touches no other list columns. */
+  restoreListHeaderNote(listId: string, headerNote: string | null): void {
+    if (typeof listId !== "string" || !listId || listId.length > 64) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "List note snapshot is missing a valid list id.",
+        400,
+      );
+    }
+    if (headerNote !== null && typeof headerNote !== "string") {
+      throw new AgentError(
+        "invalid_snapshot",
+        "List note snapshot is malformed.",
+        400,
+      );
+    }
+    if (typeof headerNote === "string" && headerNote.length > 100_000) {
+      throw new AgentError(
+        "invalid_snapshot",
+        "List note snapshot is too long.",
+        400,
+      );
+    }
+    const userId = this.getUser().id;
+    const now = nowIso();
+    const result = this.db
+      .prepare(
+        `UPDATE lists SET header_note = ?, rev = rev + 1, updated_at = ?,
+           updated_by = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+      )
+      .run(headerNote, now, this.actor, listId, userId);
+    if (result.changes === 0) {
+      throw new AgentError("not_found", "List was not found.", 404);
+    }
   }
 
   private canonicalListId(listId: string | null | undefined): string | null {

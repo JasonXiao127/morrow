@@ -11,11 +11,13 @@ import {
   ApiError,
   api,
   apiErrorMessage,
+  dailyNotesApi,
   isApiError,
   isConcurrencyError,
   isMissingRoute,
   listApi,
   taskApi,
+  trashApi,
   type BootstrapData,
   type CreateListInput,
   type CreateTaskInput,
@@ -463,6 +465,8 @@ export function useUpdateTask() {
       task: Task;
       patch: UpdateTaskInput;
       label?: string;
+      /** Autosave path: no toast, no undo-stack entry per keystroke. */
+      silent?: boolean;
       onResolved?: () => void;
     }) => {
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -538,16 +542,19 @@ export function useUpdateTask() {
       }
       toast.error(apiErrorMessage(error));
     },
-    onSuccess: async (updated, { task, patch, label }) => {
+    onSuccess: async (updated, { task, patch, label, silent }) => {
       upsertTaskInCaches(queryClient, updated);
       if (isPendingSync(updated)) {
-        announce(`Saved ${updated.title} on this device.`);
-        toast("Saved on this device", {
-          description: "The edit will sync when Morrow reconnects.",
-        });
+        if (!silent) {
+          announce(`Saved ${updated.title} on this device.`);
+          toast("Saved on this device", {
+            description: "The edit will sync when Morrow reconnects.",
+          });
+        }
         return;
       }
       await invalidateTaskQueries(queryClient);
+      if (silent) return;
 
       const previous = task as unknown as Record<string, unknown>;
       const revert: Record<string, unknown> = {};
@@ -1178,6 +1185,174 @@ export function useDeleteList() {
         return;
       }
       toast.error(apiErrorMessage(error));
+    },
+  });
+}
+
+/**
+ * List header-note autosave. Deliberately quiet: no "List saved." toast on
+ * every debounce, and the bootstrap cache is patched in place so the editor
+ * does not remount while typing.
+ */
+export function useUpdateListNote() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      list,
+      patch,
+    }: {
+      list: TaskList;
+      patch: Pick<UpdateListInput, "headerNote" | "headerNoteCollapsed">;
+    }) => listApi.update(list, patch),
+    onSuccess: (updated) => {
+      const bootstrap =
+        queryClient.getQueryData<BootstrapData>(queryKeys.bootstrap);
+      if (bootstrap) {
+        queryClient.setQueryData(queryKeys.bootstrap, {
+          ...bootstrap,
+          lists: bootstrap.lists.map((list) =>
+            list.id === updated.id ? updated : list,
+          ),
+        });
+      }
+    },
+    onError: (error) => toast.error(apiErrorMessage(error)),
+  });
+}
+
+/** Daily scratchpad autosave; keeps bootstrap's calendar/search index fresh. */
+export function useSaveDailyNote() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      date,
+      content,
+    }: {
+      date: string;
+      content: string;
+    }) => dailyNotesApi.save(date, content),
+    onSuccess: (note, { date, content }) => {
+      const bootstrap =
+        queryClient.getQueryData<BootstrapData>(queryKeys.bootstrap);
+      if (!bootstrap) return;
+      const existing = bootstrap.dailyNotes ?? [];
+      const dailyNotes = content.trim()
+        ? [...existing.filter((candidate) => candidate.date !== date), note].sort(
+            (left, right) => left.date.localeCompare(right.date),
+          )
+        : existing.filter((candidate) => candidate.date !== date);
+      queryClient.setQueryData(queryKeys.bootstrap, {
+        ...bootstrap,
+        dailyNotes,
+      });
+    },
+    onError: (error) => toast.error(apiErrorMessage(error)),
+  });
+}
+
+/**
+ * Soft-delete used by Inbox → Scratchpad. The caller owns the toast and the
+ * combined note+task undo entry, so this hook stays silent.
+ */
+export function useArchiveTask() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (task: Task) => taskApi.remove(task),
+    onMutate: async (task) => {
+      await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
+      const snapshot = snapshotTaskCaches(queryClient);
+      removeTaskFromCaches(queryClient, task.id);
+      return { snapshot };
+    },
+    onError: (error, _task, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
+    onSuccess: async () => {
+      await invalidateTaskQueries(queryClient);
+    },
+  });
+}
+
+/**
+ * Inbox triage: append a bullet to today's scratchpad, archive the reminder,
+ * and register one combined undo that restores the text and the task.
+ */
+export function useSendTaskToScratchpad() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      task,
+      date,
+      existing,
+    }: {
+      task: Task;
+      date: string;
+      existing: string;
+    }) => {
+      const noteLines = (task.notes ?? "")
+        .trim()
+        .split("\n")
+        .filter((line) => line.trim() !== "")
+        .map((line) => `  ${line}`)
+        .join("\n");
+      const bullet = `- ${task.title}${noteLines ? `\n${noteLines}` : ""}`;
+      const content = existing.trim()
+        ? `${existing.trimEnd()}\n${bullet}`
+        : bullet;
+      const saved = await dailyNotesApi.save(date, content);
+      try {
+        await taskApi.remove(task);
+      } catch (error) {
+        // The note write is not part of the task delete; compensate so a
+        // failed archive cannot leave duplicated scratchpad text.
+        await dailyNotesApi.save(date, existing).catch(() => {});
+        throw error;
+      }
+      return { saved, content };
+    },
+    onMutate: async (input) => {
+      await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
+      const snapshot = snapshotTaskCaches(queryClient);
+      removeTaskFromCaches(queryClient, input.task.id);
+      return { snapshot };
+    },
+    onError: (error, _input, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
+    onSuccess: async (result, input) => {
+      const bootstrap =
+        queryClient.getQueryData<BootstrapData>(queryKeys.bootstrap);
+      if (bootstrap) {
+        const dailyNotes = [
+          ...(bootstrap.dailyNotes ?? []).filter(
+            (note) => note.date !== input.date,
+          ),
+          result.saved,
+        ].sort((left, right) => left.date.localeCompare(right.date));
+        queryClient.setQueryData(queryKeys.bootstrap, {
+          ...bootstrap,
+          dailyNotes,
+        });
+      }
+      await invalidateTaskQueries(queryClient);
+      const undoId = pushUndo({
+        label: `send “${input.task.title}” to today’s scratchpad`,
+        fallback: async () => {
+          await dailyNotesApi.save(input.date, input.existing);
+          await trashApi.restoreTask(input.task.id);
+        },
+      });
+      toast.success("Sent to today’s scratchpad.", {
+        description: `${input.task.title} became a bullet on ${input.date}.`,
+        action: {
+          label: "Undo",
+          onClick: () => {
+            void undoById(undoId);
+          },
+        },
+      });
     },
   });
 }

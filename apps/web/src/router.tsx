@@ -6,6 +6,7 @@ import { Toaster, toast } from "sonner";
 import { ApiError } from "@/api";
 import { App, ShellSkeleton } from "@/App";
 import { ErrorPage, NotFoundPage } from "@/pages/ErrorPages";
+import { DayPage } from "@/pages/DayPage";
 import { InboxPage } from "@/pages/InboxPage";
 import { InstallPage } from "@/pages/InstallPage";
 import { ListPage } from "@/pages/ListPage";
@@ -262,6 +263,12 @@ const inboxRoute = createRoute({
   component: InboxPage,
 });
 
+const dayRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/day/$date",
+  component: DayPage,
+});
+
 /** v1.1 merges the calendar into Upcoming's Month mode. */
 const calendarRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -363,6 +370,7 @@ const routeTree = rootRoute.addChildren([
     todayRoute,
     upcomingRoute,
     inboxRoute,
+    dayRoute,
     calendarRoute,
     listsRoute,
     listRoute,

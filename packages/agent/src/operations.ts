@@ -22,6 +22,10 @@ export const ITEM_OPERATION_KINDS = [
   "complete_item",
   "delete_item",
   "create_list",
+  "update_task_note",
+  "uncomplete_task",
+  "update_daily_note",
+  "update_list_note",
 ] as const;
 
 export type ItemOperationKind = (typeof ITEM_OPERATION_KINDS)[number];
@@ -245,6 +249,58 @@ function titleOf(op: Record<string, unknown>, store: TaskStore, id: string | nul
   return undefined;
 }
 
+const NOTE_MAX_CHARS = 100_000;
+
+function noteMode(
+  op: Record<string, unknown>,
+  operationId: string,
+): "append" | "replace" {
+  const mode = op["mode"];
+  if (mode === undefined) return "replace";
+  if (mode === "append" || mode === "replace") return mode;
+  throw new AgentError(
+    "invalid_proposal",
+    `Operation ${operationId} mode must be append|replace.`,
+    400,
+  );
+}
+
+/** Note/content must be a real string; replace may be empty, append may not. */
+function noteContent(
+  op: Record<string, unknown>,
+  operationId: string,
+  keys: readonly string[],
+): string {
+  let value: unknown;
+  for (const key of keys) {
+    if (op[key] !== undefined) {
+      value = op[key];
+      break;
+    }
+  }
+  if (typeof value !== "string" || value.length > NOTE_MAX_CHARS) {
+    throw new AgentError(
+      "invalid_note",
+      `Operation ${operationId} needs a note string of at most ${NOTE_MAX_CHARS} characters.`,
+      400,
+    );
+  }
+  return value;
+}
+
+function assertAppendContent(
+  content: string,
+  operationId: string,
+): void {
+  if (!content.trim()) {
+    throw new AgentError(
+      "invalid_note",
+      `Operation ${operationId} cannot append an empty note.`,
+      400,
+    );
+  }
+}
+
 /**
  * Normalize a model/LLM operation list into domain proposal operations.
  * Existing legacy operation kinds are accepted so the REST apply path and
@@ -380,6 +436,99 @@ export function normalizeItemOperations(
       continue;
     }
 
+    if (kind === "update_daily_note") {
+      const date = text(op["date"]);
+      if (!date || !isWallDate(date)) {
+        throw new AgentError(
+          "invalid_date",
+          `Operation ${operationId} needs a valid date (YYYY-MM-DD).`,
+          400,
+        );
+      }
+      const content = noteContent(op, operationId, ["content", "note"]);
+      const mode = noteMode(op, operationId);
+      if (mode === "append") assertAppendContent(content, operationId);
+      normalized.push({
+        kind: "update_daily_note",
+        operationId,
+        date,
+        content,
+        mode,
+        title: optionalText(op["title"]) ?? undefined,
+      });
+      continue;
+    }
+
+    if (kind === "update_list_note") {
+      const content = noteContent(op, operationId, ["content", "note"]);
+      const mode = noteMode(op, operationId);
+      if (mode === "append") assertAppendContent(content, operationId);
+      let listId: string;
+      let listTitle: string;
+      const rawListId = op["listId"];
+      if (rawListId !== undefined && rawListId !== null) {
+        if (typeof rawListId !== "string" || !rawListId.trim()) {
+          throw new AgentError(
+            "invalid_list",
+            "listId must be a non-empty string.",
+            400,
+          );
+        }
+        const list = store.getList(rawListId);
+        if (!list) {
+          throw new AgentError(
+            "not_found",
+            `List ${rawListId} was not found.`,
+            404,
+          );
+        }
+        if (list["is_inbox"] === 1 || list["is_inbox"] === true) {
+          throw new AgentError(
+            "protected_list",
+            "The Inbox is virtual and has no list note.",
+            409,
+          );
+        }
+        listId = String(list["id"]);
+        listTitle = String(list["name"]);
+      } else {
+        const listName = text(op["listName"]);
+        if (!listName) {
+          throw new AgentError(
+            "invalid_list_name",
+            `Operation ${operationId} needs a listId or listName.`,
+            400,
+          );
+        }
+        const list = store.findListByName(listName);
+        if (!list) {
+          throw new AgentError(
+            "invalid_list_name",
+            `No list named “${listName}”. Use listId or create the list first.`,
+            400,
+          );
+        }
+        if (list.isInbox) {
+          throw new AgentError(
+            "protected_list",
+            "The Inbox is virtual and has no list note.",
+            409,
+          );
+        }
+        listId = list.id;
+        listTitle = list.name;
+      }
+      normalized.push({
+        kind: "update_list_note",
+        operationId,
+        listId,
+        content,
+        mode,
+        title: optionalText(op["title"]) ?? listTitle,
+      });
+      continue;
+    }
+
     const itemId = text(op["itemId"]) ?? text(op["taskId"]);
     if (!itemId) {
       throw new AgentError(
@@ -469,6 +618,33 @@ export function normalizeItemOperations(
           title,
         });
       }
+      continue;
+    }
+
+    if (kind === "update_task_note") {
+      const note = noteContent(op, operationId, ["note", "content"]);
+      const mode = noteMode(op, operationId);
+      if (mode === "append") assertAppendContent(note, operationId);
+      normalized.push({
+        kind: "update_task_note",
+        operationId,
+        taskId: itemId,
+        baseRev: existing.rev,
+        note,
+        mode,
+        title,
+      });
+      continue;
+    }
+
+    if (kind === "uncomplete_task") {
+      normalized.push({
+        kind: "uncomplete_task",
+        operationId,
+        taskId: itemId,
+        baseRev: existing.rev,
+        title,
+      });
       continue;
     }
 

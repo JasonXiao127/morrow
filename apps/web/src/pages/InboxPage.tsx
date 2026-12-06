@@ -35,16 +35,6 @@ export function InboxPage() {
               )} waiting for a date.`
             : "Everything without a home lands here."
         }
-        actions={
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => openCapture()}
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            Add
-          </button>
-        }
       />
 
       <div className="mt-5">
@@ -88,6 +78,7 @@ export function InboxPage() {
             tasks={unscheduled}
             lists={lists}
             showList
+            triage
           />
           <LoadMoreButton
             hasNextPage={view.hasNextPage}

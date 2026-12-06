@@ -10,7 +10,6 @@ import { CaptureSheet } from "@/components/CaptureSheet";
 import { CommandPalette } from "@/components/CommandPalette";
 import { ConflictDialog } from "@/components/ConflictDialog";
 import { ContextualPanelHost } from "@/components/ContextualPanelHost";
-import { HermesPocketBar } from "@/components/HermesPocketBar";
 import { MobileTabs, CaptureFab } from "@/components/MobileTabs";
 import { OfflineBanner } from "@/components/OfflineBanner";
 import { Sidebar } from "@/components/Sidebar";
@@ -19,7 +18,9 @@ import { TopBar } from "@/components/TopBar";
 import {
   ShellActionsProvider,
   focusQuickAdd,
+  focusScratchpad,
   type PanelKind,
+  type RailTab,
   type ShellActions,
 } from "@/components/shell-context";
 import { announce } from "@/lib/announce";
@@ -134,22 +135,25 @@ function routeTaskIdFrom(pathname: string): string | null {
   return raw ? decodeURIComponent(raw) : null;
 }
 
-const PANEL_TITLES: Record<Exclude<PanelKind, "default">, string> = {
-  task: "Task details",
+const PANEL_TITLES: Record<PanelKind, string> = {
+  calendar: "Calendar",
+  task: "Inspector",
   proposal: "Proposal review",
   hermes: "Hermes",
 };
 
-/** Pure priority resolver for the contextual rail. */
+/**
+ * Pure resolver for the right sidebar. Proposal review is a temporary
+ * override; otherwise the selected tab is the panel (the Inspector renders an
+ * empty prompt when no reminder is selected).
+ */
 export function resolvePanelKind(
   proposalId: string | null,
-  hermesOpen: boolean,
-  selectedTaskId: string | null,
+  railTab: RailTab,
+  _selectedTaskId: string | null,
 ): PanelKind {
   if (proposalId) return "proposal";
-  if (hermesOpen) return "hermes";
-  if (selectedTaskId) return "task";
-  return "default";
+  return railTab;
 }
 
 export function App() {
@@ -163,6 +167,9 @@ export function App() {
   const { complete, reopen, snooze } = useTaskActions();
 
   const desktop = useMediaQuery("(min-width: 1180px)");
+  // Below 1100px the right sidebar slides over the centre column instead of
+  // compressing it. The left sidebar keeps its own 1180px breakpoint.
+  const railDesktop = useMediaQuery("(min-width: 1100px)");
   const mobile = useMediaQuery("(max-width: 767px)");
   const [collapsed, setCollapsed] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -170,20 +177,19 @@ export function App() {
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureListId, setCaptureListId] = useState<string | null>(null);
   const [captureSeed, setCaptureSeed] = useState<{ date?: string; title?: string }>({});
-  // The rail is a priority state machine, not "last click wins": a pending
-  // proposal review outranks the Hermes pocket, which outranks the inspector.
-  const [railOpen, setRailOpen] = useState(false);
+  // One full-height right panel with Calendar | Hermes | Inspector tabs. A
+  // proposal review is a temporary override, not another stacked panel.
+  const [railTab, setRailTab] = useState<RailTab>("calendar");
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [overlayOpen, setOverlayOpen] = useState(false);
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [hermesOpen, setHermesOpen] = useState(false);
   const [conflict, setConflict] = useState<ConflictReport | null>(null);
   const canUseProposals = canUseMcpProposals(data, data?.user);
   const hermesSettings = useHermesSettings(canUseProposals);
-  const activePanel = resolvePanelKind(
-    proposalId,
-    hermesOpen,
-    selectedTaskId,
-  );
+  const activePanel = resolvePanelKind(proposalId, railTab, selectedTaskId);
+  const railVisible = railDesktop ? !railCollapsed : overlayOpen;
+  const previousRailTab = useRef<RailTab>("calendar");
   const previousPath = useRef(pathname);
   const previousSearch = useRef(searchStr);
 
@@ -221,7 +227,8 @@ export function App() {
     const review = params.get("review");
     if (review) {
       setProposalId(review);
-      setRailOpen(true);
+      setRailCollapsed(false);
+      setOverlayOpen(true);
       previousSearch.current = searchStr;
       return;
     }
@@ -235,9 +242,9 @@ export function App() {
       previousSearch.current = searchStr;
       setProposalId(null);
       setSelectedTaskId(null);
-      setHermesOpen(false);
+      setRailTab("calendar");
       setSidebarOpen(false);
-      setRailOpen(false);
+      setOverlayOpen(false);
     }
   }, [pathname, searchStr]);
 
@@ -384,11 +391,16 @@ export function App() {
     return () => window.removeEventListener("morrow:session-expired", onExpired);
   }, [navigate]);
 
+  const openRail = () => {
+    setRailCollapsed(false);
+    setOverlayOpen(true);
+  };
+
   const closePanel = () => {
     setProposalId(null);
     setSelectedTaskId(null);
-    setHermesOpen(false);
-    setRailOpen(false);
+    setRailTab("calendar");
+    setOverlayOpen(false);
     // A stale `?review=` would reopen an applied or dismissed proposal on the
     // next refresh; closing the panel also clears the deep link through the
     // router so its search state stays in sync.
@@ -404,12 +416,51 @@ export function App() {
     }
   };
 
+  const closeInspector = () => {
+    setSelectedTaskId(null);
+    setRailTab(
+      previousRailTab.current === "task" ? "calendar" : previousRailTab.current,
+    );
+  };
+
+  const openCalendar = () => {
+    setProposalId(null);
+    setRailTab("calendar");
+    openRail();
+  };
+
   const openHermes = () => {
-    setHermesOpen(true);
-    setRailOpen(true);
+    setProposalId(null);
+    setRailTab("hermes");
+    openRail();
     window.requestAnimationFrame(() => {
       window.dispatchEvent(new CustomEvent("morrow:focus-hermes"));
     });
+  };
+
+  const openHermesWithPrompt = (prompt: string) => {
+    setProposalId(null);
+    setRailTab("hermes");
+    openRail();
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(
+        new CustomEvent("morrow:hermes-prompt", { detail: { prompt } }),
+      );
+    });
+  };
+
+  const selectTask = (taskId: string) => {
+    if (railTab !== "task") previousRailTab.current = railTab;
+    setProposalId(null);
+    setSelectedTaskId(taskId);
+    setRailTab("task");
+    openRail();
+  };
+
+  const openInspector = () => {
+    setProposalId(null);
+    setRailTab("task");
+    openRail();
   };
 
   // Keyboard path: N quick add, Cmd+K palette, Cmd+J Hermes, Cmd+\ sidebar,
@@ -454,8 +505,17 @@ export function App() {
       if (paletteOpen || captureOpen) return;
 
       if (key === "escape") {
-        if (activePanel !== "default" || railOpen) {
+        if (proposalId) {
           closePanel();
+          return;
+        }
+        if (railTab === "task" && selectedTaskId) {
+          closeInspector();
+          return;
+        }
+        if (railVisible) {
+          if (railDesktop) setRailCollapsed(true);
+          else setOverlayOpen(false);
           return;
         }
         setSidebarOpen(false);
@@ -467,6 +527,15 @@ export function App() {
       if (key === "n") {
         event.preventDefault();
         focusQuickAdd();
+        return;
+      }
+
+      if (
+        key === "s" &&
+        document.querySelector("[data-daily-scratchpad]")
+      ) {
+        event.preventDefault();
+        focusScratchpad();
         return;
       }
 
@@ -506,9 +575,10 @@ export function App() {
             : Math.max(0, Math.min(openTasks.length - 1, currentIndex + delta));
         const next = openTasks[nextIndex];
         if (next) {
+          if (railTab !== "task") previousRailTab.current = railTab;
           setSelectedTaskId(next.id);
-          setHermesOpen(false);
-          setRailOpen(true);
+          setRailTab("task");
+          openRail();
         }
         return;
       }
@@ -555,7 +625,6 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    activePanel,
     canUseProposals,
     captureOpen,
     complete,
@@ -566,7 +635,10 @@ export function App() {
     navigate,
     openTasks,
     paletteOpen,
-    railOpen,
+    proposalId,
+    railDesktop,
+    railTab,
+    railVisible,
     reopen,
     selectedTaskId,
     snooze,
@@ -579,27 +651,30 @@ export function App() {
       setCaptureOpen(true);
     },
     openPalette: () => setPaletteOpen(true),
-    selectTask: (taskId) => {
-      setSelectedTaskId(taskId);
-      setHermesOpen(false);
-      setRailOpen(true);
-    },
-    closeInspector: closePanel,
+    selectTask,
+    closeInspector,
     selectedTaskId,
     activePanel,
+    railTab,
+    railVisible,
     proposalId,
     openProposal: (id) => {
       setProposalId(id);
-      setRailOpen(true);
+      openRail();
     },
     openHermes,
-    openRail: () => {
-      setProposalId(null);
-      setSelectedTaskId(null);
-      setHermesOpen(false);
-      setRailOpen(true);
+    openHermesWithPrompt,
+    openCalendar,
+    openInspector,
+    closeRail: () => {
+      if (railDesktop) setRailCollapsed(true);
+      else setOverlayOpen(false);
     },
     closePanel,
+    toggleRail: () => {
+      if (railDesktop) setRailCollapsed((value) => !value);
+      else setOverlayOpen((value) => !value);
+    },
     sidebarCollapsed: collapsed,
     toggleSidebar: () => setCollapsed((value) => !value),
     openSidebar: () => setSidebarOpen(true),
@@ -617,10 +692,8 @@ export function App() {
     );
   }
 
-  const panelOpen = activePanel !== "default";
-  const panelTitle = panelOpen
-    ? PANEL_TITLES[activePanel as Exclude<PanelKind, "default">]
-    : undefined;
+  const panelOpen = Boolean(proposalId) || railVisible;
+  const panelTitle = panelOpen ? PANEL_TITLES[activePanel] : undefined;
 
   const railContent = (
     <ContextualPanelHost tasks={tasks} lists={lists} variant="rail" />
@@ -655,15 +728,12 @@ export function App() {
               <Outlet />
             </main>
 
-            {desktop ? (
+            {railDesktop && !railCollapsed ? (
               <aside
-                className="flex w-[360px] shrink-0 flex-col border-l border-hairline bg-surface"
+                className="flex w-[360px] shrink-0 flex-col overflow-hidden border-l border-hairline bg-surface"
                 aria-label="Contextual panel"
               >
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                  {railContent}
-                </div>
-                {activePanel !== "hermes" ? <HermesPocketBar /> : null}
+                {railContent}
               </aside>
             ) : null}
           </div>
@@ -687,19 +757,16 @@ export function App() {
         </SlideOver>
       ) : null}
 
-      {!desktop && !mobile ? (
+      {!railDesktop && !mobile ? (
         <SlideOver
-          open={panelOpen || railOpen}
+          open={panelOpen}
           onOpenChange={(open) => {
             if (!open) closePanel();
           }}
           title={panelTitle ?? "Overview"}
           side="right"
         >
-          <div className="flex h-full min-h-0 flex-col">
-            <div className="min-h-0 flex-1 overflow-y-auto">{railContent}</div>
-            {activePanel !== "hermes" ? <HermesPocketBar /> : null}
-          </div>
+          {railContent}
         </SlideOver>
       ) : null}
 

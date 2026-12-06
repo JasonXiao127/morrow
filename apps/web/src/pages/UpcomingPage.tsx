@@ -1,4 +1,5 @@
-import { CalendarDays, List, Plus } from "lucide-react";
+import { useState } from "react";
+import { CalendarDays, FileText, List, Plus } from "lucide-react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { EmptyState } from "@/components/EmptyState";
 import { InlineQuickAdd } from "@/components/InlineQuickAdd";
@@ -19,8 +20,75 @@ import { useAppData, useTaskListData } from "@/lib/queries";
 import { MonthView } from "./CalendarPage";
 import { cn } from "@/lib/utils";
 
+function UpcomingDayGroup({
+  date,
+  label,
+  tasks,
+  lists,
+  hasNote,
+}: {
+  date: string;
+  label: string;
+  tasks: Parameters<typeof TaskGroup>[0]["tasks"];
+  lists: Parameters<typeof TaskGroup>[0]["lists"];
+  hasNote: boolean;
+}) {
+  const navigate = useNavigate();
+  const [adding, setAdding] = useState(false);
+  return (
+    <div className="group/day">
+      <TaskGroup
+        title={label}
+        tasks={tasks}
+        lists={lists}
+        showList
+        variant="day"
+        headerExtra={
+          <>
+            <button
+              type="button"
+              className="icon-btn h-8 w-8 text-faint opacity-0 transition-opacity focus-visible:opacity-100 group-hover/day:opacity-100"
+              aria-label={`Add a reminder for ${label}`}
+              title="Add a reminder"
+              onClick={() => setAdding(true)}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            {hasNote ? (
+              <button
+                type="button"
+                className="icon-btn h-8 w-8 text-faint hover:text-ink-soft"
+                aria-label={`Open the daily note for ${date}`}
+                title="Open daily note"
+                onClick={() =>
+                  void navigate({ to: "/day/$date", params: { date } })
+                }
+              >
+                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ) : null}
+          </>
+        }
+        beforeRows={
+          adding ? (
+            <div className="pb-2">
+              <InlineQuickAdd
+                defaultDate={date}
+                autoFocusOnMount
+                onDismiss={() => setAdding(false)}
+                placeholder={`Add a reminder for ${label}…`}
+                className="border-hairline bg-surface/60"
+              />
+            </div>
+          ) : null
+        }
+      />
+    </div>
+  );
+}
+
 export function UpcomingPage() {
-  const { lists, user, tasks } = useAppData();
+  const { lists, user, tasks, dailyNotes } = useAppData();
   const view = useTaskListData({ view: "upcoming" });
   const { openCapture } = useShell();
   const navigate = useNavigate();
@@ -90,14 +158,6 @@ export function UpcomingPage() {
                 Month
               </button>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => openCapture()}
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              Add
-            </button>
           </div>
         }
       />
@@ -161,13 +221,16 @@ export function UpcomingPage() {
           ) : (
             <div className="mt-7">
               {groups.map((group) => (
-                <TaskGroup
+                <UpcomingDayGroup
                   key={group.key}
-                  title={formatGroupDate(group.key, now, zone)}
+                  date={group.key}
+                  label={formatGroupDate(group.key, now, zone)}
                   tasks={group.tasks}
                   lists={lists}
-                  showList
-                  variant="day"
+                  hasNote={dailyNotes.some(
+                    (note) =>
+                      note.date === group.key && note.content.trim() !== "",
+                  )}
                 />
               ))}
               <LoadMoreButton

@@ -66,7 +66,13 @@ export interface HermesAskInput {
   context: {
     activeView: string;
     activeListId?: string | null;
+    activeDate?: string | null;
     selectedItemId?: string | null;
+    selectedItemNotes?: string | null;
+    /** Live scratchpad text for the active date (unsaved edits included). */
+    dailyNote?: string | null;
+    /** Active list's header note, if the current view is a list. */
+    listHeaderNote?: string | null;
   };
   turns?: HermesTurn[];
 }

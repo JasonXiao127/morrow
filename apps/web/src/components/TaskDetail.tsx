@@ -16,8 +16,10 @@ import {
   Pencil,
   Repeat2,
   SkipForward,
+  Sparkles,
   Trash2,
   Undo2,
+  Wand2,
   X,
 } from "lucide-react";
 import type { Task, TaskList, UpdateTaskInput } from "@/api";
@@ -67,6 +69,7 @@ import { cn } from "@/lib/utils";
 import { DeliveryLedger } from "./DeliveryLedger";
 import { DialogFrame } from "./DialogFrame";
 import { Markdown } from "./Markdown";
+import { useShell } from "./shell-context";
 import {
   AttachmentSection,
   SubtaskSection,
@@ -99,6 +102,7 @@ export function TaskDetail({
   const deleteTask = useDeleteTask();
   const undo = useUndoState();
   const { user } = useAppData();
+  const shell = useShell();
   const accountTimezone =
     user?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
   const done =
@@ -159,6 +163,12 @@ export function TaskDetail({
   const [noteEditing, setNoteEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState(task.notes ?? "");
   const [noteError, setNoteError] = useState<string | null>(null);
+  const [noteStatus, setNoteStatus] = useState<"idle" | "saving" | "saved">(
+    "idle",
+  );
+  const [noteFocused, setNoteFocused] = useState(false);
+  const noteTimer = useRef<number | null>(null);
+  const noteSavedRef = useRef(task.notes ?? "");
 
   const titleRef = useRef<HTMLInputElement>(null);
   const dateRef = useRef<HTMLInputElement>(null);
@@ -169,6 +179,7 @@ export function TaskDetail({
   // full edit form all update the same cached task).
   useEffect(() => {
     if (noteEditing) return;
+    noteSavedRef.current = task.notes ?? "";
     setNoteDraft(task.notes ?? "");
     setNoteError(null);
   }, [noteEditing, task.notes]);
@@ -181,9 +192,17 @@ export function TaskDetail({
     input.setSelectionRange(input.value.length, input.value.length);
   }, [noteEditing]);
 
+  useEffect(
+    () => () => {
+      if (noteTimer.current !== null) window.clearTimeout(noteTimer.current);
+    },
+    [],
+  );
+
   useEffect(() => {
     setNoteEditing(false);
     setNoteError(null);
+    setNoteStatus("idle");
   }, [task.id]);
 
   // Reset the editor when the selected task identity or revision changes and
@@ -262,36 +281,70 @@ export function TaskDetail({
   };
 
   const beginNoteEdit = () => {
+    noteSavedRef.current = task.notes ?? "";
     setNoteDraft(task.notes ?? "");
     setNoteError(null);
+    setNoteStatus("idle");
     setNoteEditing(true);
   };
 
   const cancelNoteEdit = () => {
+    if (noteTimer.current !== null) window.clearTimeout(noteTimer.current);
+    noteTimer.current = null;
     setNoteEditing(false);
     setNoteDraft(task.notes ?? "");
     setNoteError(null);
+    setNoteStatus("idle");
   };
 
-  const saveNote = async () => {
-    const next = noteDraft.trim() ? noteDraft : null;
-    if (next === (task.notes ?? null)) {
-      setNoteEditing(false);
+  const persistNote = async (next: string) => {
+    const trimmed = next.trim() ? next : null;
+    if (trimmed === (noteSavedRef.current || null)) {
+      setNoteStatus("saved");
       return;
     }
     setNoteError(null);
+    setNoteStatus("saving");
     try {
       await updateTask.mutateAsync({
         task,
-        patch: { notes: next },
-        label: next ? "Note saved." : "Note cleared.",
+        patch: { notes: trimmed },
+        silent: true,
       });
-      setNoteEditing(false);
+      noteSavedRef.current = trimmed ?? "";
+      setNoteStatus("saved");
     } catch (err) {
+      setNoteStatus("idle");
       setNoteError(
         err instanceof Error ? err.message : "Could not save the note.",
       );
     }
+  };
+
+  const saveNote = async () => {
+    if (noteTimer.current !== null) window.clearTimeout(noteTimer.current);
+    noteTimer.current = null;
+    await persistNote(noteDraft);
+    setNoteEditing(false);
+  };
+
+  const openHermesForNote = async (prompt: string) => {
+    if (noteTimer.current !== null) {
+      window.clearTimeout(noteTimer.current);
+      noteTimer.current = null;
+      await persistNote(noteDraft);
+    }
+    shell.openHermesWithPrompt(prompt);
+  };
+
+  const scheduleNoteSave = (next: string) => {
+    setNoteDraft(next);
+    if (noteTimer.current !== null) window.clearTimeout(noteTimer.current);
+    setNoteStatus("saving");
+    noteTimer.current = window.setTimeout(() => {
+      noteTimer.current = null;
+      void persistNote(next);
+    }, 500);
   };
 
   const save = async () => {
@@ -985,41 +1038,115 @@ export function TaskDetail({
             <h3 id="task-notes-heading" className="label-caps">
               Notes
             </h3>
-            {!noteEditing && !editing ? (
-              <button
-                type="button"
-                className="btn btn-ghost min-h-9 px-2 text-12"
-                onClick={beginNoteEdit}
-              >
-                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                {task.notes ? "Edit note" : "Add note"}
-              </button>
-            ) : null}
+            <span className="flex items-center gap-2">
+              {noteStatus !== "idle" ? (
+                <span
+                  className="text-11 text-faint"
+                  role="status"
+                  aria-live="polite"
+                >
+                  {noteStatus === "saving" ? "Saving…" : "Saved"}
+                </span>
+              ) : null}
+              {noteDraft.trim() ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-ghost min-h-9 px-2 text-12"
+                    onClick={() =>
+                      void openHermesForNote(
+                        `Extract tasks from the note on “${task.title}”. Preserve the note text exactly; propose create_item operations only.`,
+                      )
+                    }
+                    title="Ask Hermes to propose reminders from this note"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Extract tasks
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost min-h-9 px-2 text-12"
+                    onClick={() =>
+                      void openHermesForNote(
+                        `Summarize the note on “${task.title}” and what it means for today.`,
+                      )
+                    }
+                    title="Ask Hermes about this note"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    Ask Hermes
+                  </button>
+                </>
+              ) : null}
+              {!noteEditing && !editing && variant === "page" ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost min-h-9 px-2 text-12"
+                  onClick={beginNoteEdit}
+                >
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  {task.notes ? "Edit note" : "Add note"}
+                </button>
+              ) : null}
+            </span>
           </div>
-          {noteEditing ? (
+          {variant === "inspector" && !noteFocused && noteDraft.trim() ? (
+            <div
+              className="cursor-text rounded-md border border-transparent bg-canvas/60 p-3 transition-colors hover:border-hairline"
+              onClick={(event) => {
+                if ((event.target as HTMLElement).closest("a")) return;
+                setNoteFocused(true);
+                window.requestAnimationFrame(() => noteRef.current?.focus());
+              }}
+            >
+              <Markdown>{noteDraft}</Markdown>
+              <p className="mt-2 text-11 text-faint">
+                Click to edit · links open normally
+              </p>
+            </div>
+          ) : noteEditing || variant === "inspector" ? (
             <div
               className="rounded-md border border-hairline bg-canvas p-3"
               onClick={(event) => event.stopPropagation()}
             >
               <textarea
                 ref={noteRef}
-                className="textarea min-h-24 w-full text-13"
+                className={cn(
+                  "w-full resize-y border-0 bg-transparent text-13 leading-relaxed outline-none placeholder:text-faint",
+                  variant === "inspector" ? "min-h-40" : "min-h-24",
+                )}
                 aria-label={`Note for ${task.title}`}
                 value={noteDraft}
                 maxLength={100_000}
-                autoFocus
+                autoFocus={noteEditing}
                 placeholder="A thought, place, or detail…"
-                onChange={(event) => setNoteDraft(event.target.value)}
+                onFocus={() => setNoteFocused(true)}
+                onBlur={() => setNoteFocused(false)}
+                onChange={(event) => scheduleNoteSave(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Escape") {
                     event.preventDefault();
-                    cancelNoteEdit();
+                    if (noteTimer.current !== null) {
+                      window.clearTimeout(noteTimer.current);
+                      noteTimer.current = null;
+                    }
+                    if (variant === "inspector" && onClose) {
+                      void persistNote(noteDraft).finally(() => onClose());
+                    } else if (noteEditing) {
+                      cancelNoteEdit();
+                    } else {
+                      noteRef.current?.blur();
+                    }
                   } else if (
                     event.key === "Enter" &&
                     (event.metaKey || event.ctrlKey)
                   ) {
                     event.preventDefault();
-                    void saveNote();
+                    if (noteTimer.current !== null) {
+                      window.clearTimeout(noteTimer.current);
+                      noteTimer.current = null;
+                    }
+                    void persistNote(noteDraft);
                   }
                 }}
               />
@@ -1028,25 +1155,27 @@ export function TaskDetail({
                   {noteError}
                 </p>
               ) : null}
-              <div className="mt-2 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  className="btn btn-ghost min-h-9 px-2 text-12"
-                  onClick={cancelNoteEdit}
-                  disabled={updateTask.isPending}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary min-h-9 px-3 text-12"
-                  onClick={() => void saveNote()}
-                  disabled={updateTask.isPending}
-                  aria-busy={updateTask.isPending}
-                >
-                  {updateTask.isPending ? "Saving…" : "Save note"}
-                </button>
-              </div>
+              {noteEditing && variant === "page" ? (
+                <div className="mt-2 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-ghost min-h-9 px-2 text-12"
+                    onClick={cancelNoteEdit}
+                    disabled={updateTask.isPending}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary min-h-9 px-3 text-12"
+                    onClick={() => void saveNote()}
+                    disabled={updateTask.isPending}
+                    aria-busy={updateTask.isPending}
+                  >
+                    {updateTask.isPending ? "Saving…" : "Save note"}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : task.notes ? (
             <div

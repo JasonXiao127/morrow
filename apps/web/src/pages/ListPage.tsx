@@ -20,6 +20,7 @@ import { apiErrorMessage, authApi, listApi, type Task } from "@/api";
 import { DialogFrame } from "@/components/DialogFrame";
 import { EmptyState } from "@/components/EmptyState";
 import { InlineQuickAdd } from "@/components/InlineQuickAdd";
+import { ListHeaderNote } from "@/components/ListHeaderNote";
 import { PageHeader } from "@/components/PageHeader";
 import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
@@ -46,7 +47,7 @@ export function ListPage() {
   const navigate = useNavigate();
   const { lists, tasks: bootstrapTasks, query: bootstrapQuery } = useAppData();
   const view = useTaskListData({ listId, includeDone: true });
-  const { openCapture } = useShell();
+  const { openCapture, selectTask } = useShell();
   const updateList = useUpdateList();
   const deleteList = useDeleteList();
   const clearChecked = useClearCheckedList();
@@ -213,14 +214,6 @@ export function ListPage() {
         description={`${open.length} open ${plural(open.length, "task")}.`}
         actions={
           <>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => openCapture(list.id)}
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              Add
-            </button>
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <button
@@ -307,7 +300,9 @@ export function ListPage() {
         }
       />
 
-      <div className="mt-5">
+      <ListHeaderNote list={list} openCount={open.length} />
+
+      <div className="mt-4">
         <InlineQuickAdd
           listId={list.id}
           defaultDate={null}
@@ -340,13 +335,13 @@ export function ListPage() {
                 >
                   <Check className="h-4 w-4" aria-hidden="true" />
                 </button>
-                <Link
-                  to="/tasks/$taskId"
-                  params={{ taskId: task.id }}
-                  className="min-w-0 flex-1 truncate py-2 text-13 text-ink-soft hover:text-ink"
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 truncate py-2 text-left text-13 text-ink-soft hover:text-ink"
+                  onClick={() => selectTask(task.id)}
                 >
                   {task.title}
-                </Link>
+                </button>
               </li>
             ))}
           </ul>

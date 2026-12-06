@@ -17,12 +17,14 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ServerResponse } from "node:http";
 import { z } from "zod";
 import { getDb } from "@morrow/db";
+import { addWallDays, isWallDate } from "@morrow/shared";
 import {
   getProposalWithPreview,
   normalizeItemOperations,
   proposeOperations,
   SnapshotService,
   TaskStore,
+  type WorkspaceSnapshot,
 } from "@morrow/agent";
 import { authenticateRequest, isOwner } from "./auth.js";
 import {
@@ -49,13 +51,23 @@ const askSchema = z
       .object({
         activeView: z.string().min(1).max(32),
         activeListId: z.string().min(1).max(64).nullable().optional(),
+        activeDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .nullable()
+          .optional(),
         selectedItemId: z.string().min(1).max(64).nullable().optional(),
+        selectedItemNotes: z.string().max(20_000).nullable().optional(),
+        dailyNote: z.string().max(100_000).nullable().optional(),
+        listHeaderNote: z.string().max(100_000).nullable().optional(),
       })
       .passthrough()
       .optional(),
     turns: z.array(turnSchema).max(3).optional(),
   })
   .strict();
+
+export type HermesAskContext = z.infer<typeof askSchema>["context"];
 
 const llmResultSchema = z
   .object({
@@ -258,27 +270,178 @@ function parseStructured(text: string): unknown {
   }
 }
 
-function buildSystemPrompt(
-  snapshot: ReturnType<SnapshotService["getWorkspace"]>,
-  context: z.infer<typeof askSchema>["context"],
-): string {
+const PROMPT_NOTE_MAX = 4_000;
+const WEEK_ITEM_LIMIT = 30;
+const UPCOMING_ITEM_LIMIT = 10;
+
+export interface HermesPromptContext {
+  activeView: string;
+  activeListId: string | null;
+  activeListName: string | null;
+  activeDate: string;
+  selectedItemId: string | null;
+  selectedItemTitle: string | null;
+  selectedItemNotes: string | null;
+  todayNote: string | null;
+  activeDateNote: string | null;
+  listHeaderNote: string | null;
+  clientDailyNote: string | null;
+}
+
+function clipPromptNote(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  return trimmed.length > PROMPT_NOTE_MAX
+    ? `${trimmed.slice(0, PROMPT_NOTE_MAX - 1)}…`
+    : trimmed;
+}
+
+/**
+ * Resolve the request context against server-side note truth. Exported for
+ * unit tests; this is read-only and never writes a note.
+ */
+export function buildHermesContext(
+  store: TaskStore,
+  snapshot: WorkspaceSnapshot,
+  context: HermesAskContext,
+): HermesPromptContext {
+  const today = snapshot.localDate;
+  const requestedDate = context?.activeDate;
+  const activeDate =
+    typeof requestedDate === "string" && isWallDate(requestedDate)
+      ? requestedDate
+      : today;
+  const activeListId = context?.activeListId ?? null;
+  const activeList = activeListId
+    ? (snapshot.lists.find((list) => list.id === activeListId) ?? null)
+    : null;
+  const listRow = activeListId ? store.getList(activeListId) : null;
+  const listHeaderNote =
+    clipPromptNote(listRow?.["header_note"]) ??
+    clipPromptNote(context?.listHeaderNote);
+
+  const todayNote = clipPromptNote(store.getDailyNote(today)?.content);
+  const activeDateNote =
+    activeDate === today
+      ? todayNote
+      : clipPromptNote(store.getDailyNote(activeDate)?.content);
+
+  const selectedItemId = context?.selectedItemId ?? null;
+  const selectedItem = selectedItemId
+    ? (snapshot.items.find((item) => item.id === selectedItemId) ?? null)
+    : null;
+  const clientNote = clipPromptNote(context?.dailyNote);
+  // Only repeat the client's scratchpad when it differs from the stored note;
+  // it may be an unsaved edit that is newer than the last autosave.
+  const clientDailyNote =
+    clientNote && clientNote !== todayNote ? clientNote : null;
+
+  return {
+    activeView: context?.activeView ?? "today",
+    activeListId,
+    activeListName: activeList?.name ?? null,
+    activeDate,
+    selectedItemId,
+    selectedItemTitle: selectedItem?.title ?? null,
+    selectedItemNotes:
+      clipPromptNote(context?.selectedItemNotes) ??
+      clipPromptNote(selectedItem?.notes),
+    todayNote,
+    activeDateNote,
+    listHeaderNote,
+    clientDailyNote,
+  };
+}
+
+function promptItemLine(item: {
+  dueDate: string | null;
+  title: string;
+  id: string;
+  listName: string | null;
+}): string {
   return [
+    item.dueDate ?? "",
+    `“${item.title}”`,
+    `id ${item.id}`,
+    item.listName ? `list “${item.listName}”` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** Pure prompt assembly, capped so one long note cannot crowd out the rest. */
+export function buildSystemPrompt(
+  snapshot: WorkspaceSnapshot,
+  context: HermesPromptContext,
+): string {
+  const weekEnd = addWallDays(snapshot.localDate, 7);
+  const datedOpen = snapshot.items.filter(
+    (item) => !item.completed && item.dueDate,
+  );
+  const weekItems = datedOpen
+    .filter(
+      (item) =>
+        (item.dueDate as string) >= snapshot.localDate &&
+        (item.dueDate as string) <= weekEnd,
+    )
+    .slice(0, WEEK_ITEM_LIMIT);
+  const upcoming = datedOpen
+    .filter((item) => (item.dueDate as string) > weekEnd)
+    .slice(0, UPCOMING_ITEM_LIMIT);
+
+  const listLine = context.activeListName
+    ? `Active list: ${context.activeListName}${context.activeListId ? ` (id ${context.activeListId})` : ""}`
+    : context.activeListId
+      ? `Active list id: ${context.activeListId}`
+      : "Active list: none";
+
+  const lines = [
     "You are Hermes, the optional assistant inside Morrow, a reminders app.",
     "Answer briefly and concretely. Never claim you changed anything: you can only propose changes for the user to approve.",
     "Return ONLY one JSON object with this shape:",
-    '{"reply":"short answer","proposalSummary":"one line","operations":[{"kind":"create_item|update_item|complete_item|delete_item|create_list", ...}]}',
+    '{"reply":"short answer","proposalSummary":"one line","operations":[{"kind":"create_item|update_item|complete_item|delete_item|create_list|update_task_note|uncomplete_task|update_daily_note|update_list_note", ...}]}',
     "Use local dueDate (YYYY-MM-DD) and remindTime (HH:mm), never UTC timestamps. repeat is none|daily|weekly|monthly or an RRULE.",
+    'Note operations: update_task_note takes taskId/itemId, note and mode; update_daily_note takes date, content and mode; update_list_note takes listId or listName, content and mode. mode is "append" to add text without losing existing content or "replace" to rewrite it.',
+    "Never delete or rewrite user notes unless asked; for Extract tasks use create_item only and do not modify the source note.",
+    "When asked to summarize or plan my day, synthesize the daily scratchpads, list header notes, inbox, overdue tasks, and upcoming deadlines.",
     "Only include operations when the user asked for a change. Omit the field otherwise.",
+    "Current context:",
+    `Active view: ${context.activeView}`,
+    listLine,
+    `Active date: ${context.activeDate}`,
+    `Inbox open items: ${snapshot.counts.inbox} · Overdue open items: ${snapshot.counts.overdue}`,
+    context.selectedItemTitle
+      ? `Selected reminder: “${context.selectedItemTitle}”${context.selectedItemId ? ` (id ${context.selectedItemId})` : ""}`
+      : "Selected reminder: none",
+    context.selectedItemNotes
+      ? `Selected reminder notes: ${context.selectedItemNotes}`
+      : "",
+    context.todayNote
+      ? `Today's scratchpad (${snapshot.localDate}): ${context.todayNote}`
+      : `Today's scratchpad (${snapshot.localDate}): (empty)`,
+    context.activeDate !== snapshot.localDate
+      ? context.activeDateNote
+        ? `Scratchpad for ${context.activeDate}: ${context.activeDateNote}`
+        : `Scratchpad for ${context.activeDate}: (empty)`
+      : "",
+    context.listHeaderNote
+      ? `Active list header note: ${context.listHeaderNote}`
+      : "",
+    context.clientDailyNote
+      ? `Live scratchpad text from the client (may be newer than the saved note): ${context.clientDailyNote}`
+      : "",
+    `This week's open reminders (${snapshot.localDate}..${weekEnd}, ${weekItems.length} shown):`,
+    ...(weekItems.length > 0
+      ? weekItems.map((item) => `- ${promptItemLine(item)}`)
+      : ["- none"]),
+    `Upcoming deadlines after ${weekEnd} (${upcoming.length} shown):`,
+    ...(upcoming.length > 0
+      ? upcoming.map((item) => `- ${promptItemLine(item)}`)
+      : ["- none"]),
     "Workspace snapshot:",
     JSON.stringify(snapshot),
-    `Active view: ${context?.activeView ?? "today"}`,
-    context?.activeListId ? `Active list id: ${context.activeListId}` : "",
-    context?.selectedItemId
-      ? `Selected item id: ${context.selectedItemId}`
-      : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ];
+  return lines.filter(Boolean).join("\n");
 }
 
 async function callDirectLlm(
@@ -297,8 +460,9 @@ async function callDirectLlm(
   }
   report("preparing", "Reading workspace context…");
   const snapshot = new SnapshotService(store).getWorkspace();
+  const promptContext = buildHermesContext(store, snapshot, input.context);
   const messages = [
-    { role: "system", content: buildSystemPrompt(snapshot, input.context) },
+    { role: "system", content: buildSystemPrompt(snapshot, promptContext) },
     ...(input.turns ?? []).map((turn) => ({
       role: turn.role,
       content: turn.text,

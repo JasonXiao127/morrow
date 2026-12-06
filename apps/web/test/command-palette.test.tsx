@@ -45,8 +45,13 @@ vi.mock("@tanstack/react-router", () => ({
 
 vi.mock("@/lib/queries", () => ({
   useAppData: () => ({
-    lists: [],
+    lists: [
+      { id: "list-work", name: "Work", headerNote: "Quarterly plan" },
+    ],
     tasks: [state.task],
+    dailyNotes: [
+      { date: "2026-12-01", content: "Call the dentist about the crown" },
+    ],
     user: { role: state.role, timezone: "UTC" },
     bootstrap: {
       user: { role: state.role },
@@ -82,6 +87,7 @@ vi.mock("@/components/shell-context", () => ({
   useShell: () => ({
     selectedTaskId: null,
     openCapture: vi.fn(),
+    openCalendar: vi.fn(),
     openAssistant: vi.fn(),
   }),
 }));
@@ -108,6 +114,31 @@ describe("command palette proposal tenancy", () => {
 
     expect(screen.getByText("Proposal inbox")).toBeTruthy();
     expect(screen.getByText("Plan my day")).toBeTruthy();
+  });
+
+  it("searches lists and daily scratchpads in their own groups", async () => {
+    render(<CommandPalette open onOpenChange={vi.fn()} />);
+    fireEvent.change(
+      screen.getByLabelText("Search tasks or commands"),
+      { target: { value: "dentist" } },
+    );
+    expect(await screen.findByText("Call the dentist about the crown")).toBeTruthy();
+    expect(screen.getByText("Daily Scratchpads")).toBeTruthy();
+
+    fireEvent.change(
+      screen.getByLabelText("Search tasks or commands"),
+      { target: { value: "quarterly" } },
+    );
+    expect(await screen.findByText("Work")).toBeTruthy();
+    expect(screen.getByText("Quarterly plan")).toBeTruthy();
+    expect(screen.getByText("Lists")).toBeTruthy();
+  });
+
+  it("offers the three quick actions", () => {
+    render(<CommandPalette open onOpenChange={vi.fn()} />);
+    expect(screen.getByText("New reminder")).toBeTruthy();
+    expect(screen.getByText("Jump to date")).toBeTruthy();
+    expect(screen.getByText("Open Today’s Scratchpad")).toBeTruthy();
   });
 
   it("hides proposal commands from a member in owner tenancy", () => {

@@ -1,6 +1,11 @@
 import { createContext, useContext } from "react";
 
-export type PanelKind = "default" | "task" | "proposal" | "hermes";
+/**
+ * The right sidebar is a single full-height panel with three tabs. Proposal
+ * review temporarily outranks the active tab; it is not a fourth tab.
+ */
+export type RailTab = "calendar" | "hermes" | "task";
+export type PanelKind = RailTab | "proposal";
 
 export interface ShellActions {
   openCapture: (
@@ -13,12 +18,19 @@ export interface ShellActions {
   selectedTaskId: string | null;
   /** v1.1 contextual right-rail / bottom-sheet state. */
   activePanel: PanelKind;
+  railTab: RailTab;
+  railVisible: boolean;
   proposalId: string | null;
   openProposal: (proposalId: string) => void;
   openHermes: () => void;
-  /** Tablet-only slide-over for the default rail. */
-  openRail: () => void;
+  /** Open Hermes and immediately send a prompt (Extract tasks, etc.). */
+  openHermesWithPrompt: (prompt: string) => void;
+  openCalendar: () => void;
+  openInspector: () => void;
+  /** Collapse the right sidebar (desktop) / close the slide-over. */
+  closeRail: () => void;
   closePanel: () => void;
+  toggleRail: () => void;
   sidebarCollapsed: boolean;
   toggleSidebar: () => void;
   openSidebar: () => void;
@@ -38,4 +50,10 @@ export function useShell(): ShellActions {
 export function focusQuickAdd(): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent("morrow:focus-quick-add"));
+}
+
+/** Focus the daily scratchpad without prop-drilling through pages. */
+export function focusScratchpad(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("morrow:focus-scratchpad"));
 }

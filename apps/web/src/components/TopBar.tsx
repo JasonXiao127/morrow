@@ -1,6 +1,10 @@
+import type { ReactNode } from "react";
 import {
+  CalendarDays,
   ClipboardCheck,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRight,
   Search,
   Settings,
@@ -63,9 +67,47 @@ function SyncStatus() {
   );
 }
 
+function RailTrigger({
+  active,
+  label,
+  title,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  label: string;
+  title: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className={cn("icon-btn", active && "text-accent")}
+      aria-label={label}
+      aria-pressed={active}
+      title={title}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
 export function TopBar() {
-  const { openPalette, openSidebar, openProposal, openHermes, openRail } =
-    useShell();
+  const {
+    openPalette,
+    openSidebar,
+    openProposal,
+    openCalendar,
+    openHermes,
+    openInspector,
+    railTab,
+    railVisible,
+    sidebarCollapsed,
+    toggleSidebar,
+    selectedTaskId,
+  } = useShell();
   const { data: bootstrap } = useBootstrapQuery();
   const canUseProposals = canUseMcpProposals(bootstrap);
   const { data: hermesSettings } = useHermesSettings(canUseProposals);
@@ -78,6 +120,7 @@ export function TopBar() {
     push.supported &&
     push.secureContext &&
     !(push.permission === "granted" && push.subscribed);
+  const hermesAvailable = canUseProposals && hermesSettings?.available;
 
   return (
     <header className="safe-top flex min-h-14 shrink-0 items-center gap-1 border-b border-hairline bg-canvas px-2 md:gap-3 md:px-5">
@@ -90,15 +133,34 @@ export function TopBar() {
         <Menu className="h-[18px] w-[18px]" aria-hidden="true" />
       </button>
 
-      <div className="flex min-h-11 items-center gap-2 pl-1 md:hidden">
+      <button
+        type="button"
+        className="icon-btn hidden min-[1180px]:inline-flex"
+        aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+        aria-pressed={!sidebarCollapsed}
+        title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+        onClick={toggleSidebar}
+      >
+        {sidebarCollapsed ? (
+          <PanelLeftOpen className="h-[18px] w-[18px]" aria-hidden="true" />
+        ) : (
+          <PanelLeftClose className="h-[18px] w-[18px]" aria-hidden="true" />
+        )}
+      </button>
+
+      <Link
+        to="/today"
+        className="flex min-h-11 items-center gap-2 rounded-md pl-1 md:hidden"
+        aria-label="Morrow — Today"
+      >
         <BrandMark className="h-7 w-7" />
         <span className="serif text-17 leading-none">Morrow</span>
-      </div>
+      </Link>
 
       <button
         type="button"
         onClick={openPalette}
-        className="hidden h-11 w-full max-w-sm items-center gap-2 rounded-md border border-hairline bg-surface px-3 text-left text-13 text-muted transition-colors hover:border-hairline-strong md:flex"
+        className="ml-1 hidden h-11 w-full max-w-sm items-center gap-2 rounded-md border border-hairline bg-surface px-3 text-left text-13 text-muted transition-colors hover:border-hairline-strong md:flex lg:ml-3"
         aria-label="Search or jump to. Open command palette."
       >
         <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -140,26 +202,38 @@ export function TopBar() {
             ) : null}
           </button>
         ) : null}
-        {canUseProposals && hermesSettings?.available ? (
-          <button
-            type="button"
-            className="icon-btn min-[1180px]:hidden"
-            aria-label="Ask Hermes"
-            title="Ask Hermes"
+
+        <RailTrigger
+          active={railVisible && railTab === "calendar"}
+          label="Calendar panel"
+          title="Calendar"
+          onClick={openCalendar}
+        >
+          <CalendarDays className="h-[18px] w-[18px]" aria-hidden="true" />
+        </RailTrigger>
+        {hermesAvailable ? (
+          <RailTrigger
+            active={railVisible && railTab === "hermes"}
+            label="Ask Hermes"
+            title="Ask Hermes (⌘J)"
             onClick={openHermes}
           >
             <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />
-          </button>
+          </RailTrigger>
         ) : null}
-        <button
-          type="button"
-          className="icon-btn hidden min-[768px]:inline-flex min-[1180px]:hidden"
-          aria-label="Open overview panel"
-          title="Overview"
-          onClick={openRail}
+        <RailTrigger
+          active={railVisible && railTab === "task" && Boolean(selectedTaskId)}
+          label={
+            selectedTaskId ? "Open inspector" : "Inspector: select a reminder"
+          }
+          title={
+            selectedTaskId ? "Inspector" : "Select a reminder to inspect it"
+          }
+          onClick={openInspector}
         >
           <PanelRight className="h-[18px] w-[18px]" aria-hidden="true" />
-        </button>
+        </RailTrigger>
+
         <ActivityPopover />
         <Link
           to="/settings"

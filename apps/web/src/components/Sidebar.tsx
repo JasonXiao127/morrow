@@ -6,8 +6,12 @@ import {
   ChevronDown,
   Inbox,
   LogOut,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
+  Pin,
+  PinOff,
   Plus,
   Settings,
   Smartphone,
@@ -16,6 +20,7 @@ import {
 } from "lucide-react";
 import { usePushStatus } from "@/lib/push";
 import { toast } from "sonner";
+import { apiErrorMessage, type TaskList } from "@/api";
 import {
   isOpenTask,
   listColorSlug,
@@ -24,12 +29,35 @@ import {
   todayKeyInZone,
   userDisplayName,
 } from "@/lib/format";
-import { useAppData } from "@/lib/queries";
+import {
+  useAppData,
+  useDeleteList,
+  useUpdateList,
+} from "@/lib/queries";
 import { endSession } from "@/lib/session";
 import { cn, initials } from "@/lib/utils";
+import { DialogFrame } from "./DialogFrame";
 import { BrandMark } from "./BrandMark";
 import { Hint } from "./Hint";
 import { NewListDialog } from "./NewListDialog";
+
+/**
+ * Pinned lists live at the top of LISTS, ordered by their manual position
+ * (then name). Unpinned lists keep the server's sortKey order.
+ */
+export function sortSidebarLists(lists: TaskList[]): TaskList[] {
+  return [...lists].sort((left, right) => {
+    if (left.pinned !== right.pinned) return left.pinned ? -1 : 1;
+    if (left.pinned && right.pinned) {
+      const leftOrder = left.pinnedOrder ?? Number.MAX_SAFE_INTEGER;
+      const rightOrder = right.pinnedOrder ?? Number.MAX_SAFE_INTEGER;
+      if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+    }
+    const leftKey = String(left.sortKey ?? left.name ?? "");
+    const rightKey = String(right.sortKey ?? right.name ?? "");
+    return leftKey.localeCompare(rightKey);
+  });
+}
 
 type NavPath =
   | "/today"
@@ -117,6 +145,8 @@ export function Sidebar({
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const navigate = useNavigate();
   const { tasks, lists, tags, user } = useAppData();
+  const updateList = useUpdateList();
+  const deleteList = useDeleteList();
   const push = usePushStatus();
   const notificationsNeedAttention =
     !push.loading &&
@@ -125,6 +155,10 @@ export function Sidebar({
     !(push.permission === "granted" && push.subscribed);
   const [newListOpen, setNewListOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [renameList, setRenameList] = useState<TaskList | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskList | null>(null);
 
   const openTasks = tasks.filter(isOpenTask);
   // Count in the account timezone, matching the server's view=today/upcoming.
@@ -145,6 +179,7 @@ export function Sidebar({
   for (const task of openTasks) {
     if (task.listId) listCounts.set(task.listId, (listCounts.get(task.listId) ?? 0) + 1);
   }
+  const sortedLists = sortSidebarLists(lists);
 
   const signOut = async () => {
     if (signingOut) return;
@@ -155,6 +190,38 @@ export function Sidebar({
       void navigate({ to: "/login", replace: true });
     } finally {
       setSigningOut(false);
+    }
+  };
+
+  const saveRename = async () => {
+    if (!renameList) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed) {
+      setRenameError("A list needs a name.");
+      return;
+    }
+    setRenameError(null);
+    try {
+      await updateList.mutateAsync({
+        list: renameList,
+        patch: { name: trimmed },
+      });
+      setRenameList(null);
+    } catch (error) {
+      setRenameError(apiErrorMessage(error));
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    try {
+      await deleteList.mutateAsync(deleteTarget);
+      if (pathname === `/lists/${deleteTarget.id}`) {
+        void navigate({ to: "/today" });
+      }
+      setDeleteTarget(null);
+    } catch {
+      // useDeleteList surfaces the failure; keep the dialog open to retry.
     }
   };
 
@@ -264,41 +331,131 @@ export function Sidebar({
           )}
 
           <div className="space-y-0.5">
-            {lists.map((list) => {
+            {sortedLists.map((list) => {
               const active = pathname === `/lists/${list.id}`;
-              const label = (
-                <Link
+              const name = listDisplayName(list);
+              if (collapsed) {
+                return (
+                  <Hint key={list.id} label={name} side="right">
+                    <Link
+                      to="/lists/$listId"
+                      params={{ listId: list.id }}
+                      data-list-color={listColorSlug(list.color)}
+                      className="nav-item justify-center px-0"
+                      aria-current={active ? "page" : undefined}
+                      aria-label={name}
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                        <span className="list-dot" aria-hidden="true" />
+                      </span>
+                      <span className="sr-only">{name}</span>
+                    </Link>
+                  </Hint>
+                );
+              }
+              return (
+                <div
                   key={list.id}
-                  to="/lists/$listId"
-                  params={{ listId: list.id }}
-                  data-list-color={listColorSlug(list.color)}
-                  className={cn("nav-item", collapsed && "justify-center px-0")}
-                  aria-current={active ? "page" : undefined}
-                  aria-label={collapsed ? listDisplayName(list) : undefined}
+                  className="group/list flex items-center gap-0.5 rounded-md focus-within:bg-selection/40"
                 >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    <span className="list-dot" aria-hidden="true" />
-                  </span>
-                  {collapsed ? (
-                    <span className="sr-only">{listDisplayName(list)}</span>
-                  ) : (
-                    <>
-                      <span className="truncate">{listDisplayName(list)}</span>
-                      {listCounts.get(list.id) ? (
-                        <span className="ml-auto text-12 tabular-nums text-faint">
-                          {listCounts.get(list.id)}
-                        </span>
-                      ) : null}
-                    </>
-                  )}
-                </Link>
-              );
-              return collapsed ? (
-                <Hint key={list.id} label={listDisplayName(list)} side="right">
-                  {label}
-                </Hint>
-              ) : (
-                label
+                  <Link
+                    to="/lists/$listId"
+                    params={{ listId: list.id }}
+                    data-list-color={listColorSlug(list.color)}
+                    className="nav-item min-w-0 flex-1"
+                    aria-current={active ? "page" : undefined}
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <span className="list-dot" aria-hidden="true" />
+                    </span>
+                    <span className="truncate">{name}</span>
+                    {list.pinned ? (
+                      <Pin
+                        className="ml-auto h-3 w-3 shrink-0 text-faint"
+                        aria-label="Pinned"
+                      />
+                    ) : null}
+                    {listCounts.get(list.id) ? (
+                      <span
+                        className={cn(
+                          "text-12 tabular-nums text-faint",
+                          !list.pinned && "ml-auto",
+                        )}
+                      >
+                        {listCounts.get(list.id)}
+                      </span>
+                    ) : null}
+                  </Link>
+                  <DropdownMenu.Root>
+                    <DropdownMenu.Trigger asChild>
+                      <button
+                        type="button"
+                        className="icon-btn h-8 w-8 shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 group-hover/list:opacity-100"
+                        aria-label={`Actions for ${name}`}
+                      >
+                        <MoreHorizontal
+                          className="h-4 w-4"
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content
+                        align="start"
+                        sideOffset={4}
+                        className="z-[60] min-w-48 rounded-md border border-hairline bg-canvas p-1 text-13 shadow-lg"
+                      >
+                        <DropdownMenu.Item
+                          className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                          onSelect={() =>
+                            updateList.mutate({
+                              list,
+                              patch: { pinned: !list.pinned },
+                            })
+                          }
+                        >
+                          {list.pinned ? (
+                            <PinOff
+                              className="h-4 w-4 text-muted"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Pin
+                              className="h-4 w-4 text-muted"
+                              aria-hidden="true"
+                            />
+                          )}
+                          {list.pinned ? "Unpin list" : "Pin list"}
+                        </DropdownMenu.Item>
+                        <DropdownMenu.Item
+                          className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                          onSelect={() => {
+                            setRenameList(list);
+                            setRenameValue(name);
+                            setRenameError(null);
+                          }}
+                        >
+                          <Pencil
+                            className="h-4 w-4 text-muted"
+                            aria-hidden="true"
+                          />
+                          Rename
+                        </DropdownMenu.Item>
+                        <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
+                        <DropdownMenu.Item
+                          className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
+                          onSelect={() => setDeleteTarget(list)}
+                        >
+                          <Trash2
+                            className="h-4 w-4"
+                            aria-hidden="true"
+                          />
+                          Delete
+                        </DropdownMenu.Item>
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
+                </div>
               );
             })}
             {!collapsed && lists.length === 0 ? (
@@ -448,6 +605,94 @@ export function Sidebar({
       </aside>
 
       <NewListDialog open={newListOpen} onOpenChange={setNewListOpen} />
+
+      <DialogFrame
+        open={renameList !== null}
+        onOpenChange={(open) => {
+          if (!open) setRenameList(null);
+        }}
+        title={`Rename ${renameList ? listDisplayName(renameList) : "list"}`}
+        description="Only the name changes; tasks stay where they are."
+      >
+        <form
+          className="p-5 md:p-6"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveRename();
+          }}
+        >
+          <h2 className="serif text-22">Rename list</h2>
+          <label htmlFor="sidebar-list-rename" className="field-label mt-4 block">
+            Name
+          </label>
+          <input
+            id="sidebar-list-rename"
+            className="input mt-1.5"
+            value={renameValue}
+            onChange={(event) => setRenameValue(event.target.value)}
+            maxLength={200}
+            autoFocus
+          />
+          {renameError ? (
+            <p role="alert" className="mt-2 text-13 text-danger">
+              {renameError}
+            </p>
+          ) : null}
+          <div className="mt-5 flex justify-end gap-2">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setRenameList(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={updateList.isPending || !renameValue.trim()}
+              aria-busy={updateList.isPending}
+            >
+              {updateList.isPending ? "Saving…" : "Save name"}
+            </button>
+          </div>
+        </form>
+      </DialogFrame>
+
+      <DialogFrame
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title={`Delete ${deleteTarget ? listDisplayName(deleteTarget) : "list"}`}
+        description="The list is soft-deleted; its tasks stay."
+      >
+        <div className="p-5 md:p-6">
+          <h2 className="serif text-22">Delete this list?</h2>
+          <p className="mt-2 text-13 leading-relaxed text-muted">
+            “{deleteTarget ? listDisplayName(deleteTarget) : "This list"}” is
+            removed, but its tasks are kept. Restore it from Recently deleted
+            within 30 days.
+          </p>
+          <div className="mt-5 flex justify-end gap-2">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setDeleteTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={deleteList.isPending}
+              aria-busy={deleteList.isPending}
+              onClick={() => void confirmDelete()}
+            >
+              {deleteList.isPending ? "Deleting…" : "Delete list"}
+            </button>
+          </div>
+        </div>
+      </DialogFrame>
     </>
   );
 }

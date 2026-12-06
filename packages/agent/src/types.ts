@@ -153,6 +153,42 @@ export type ProposalOperation =
       title?: string;
     }
   | {
+      /** Append to or replace a task's free-form note. */
+      kind: "update_task_note";
+      operationId: string;
+      taskId: string;
+      baseRev?: number;
+      note: string;
+      mode: "append" | "replace";
+      title?: string;
+    }
+  | {
+      /** Reopen a completed task; the live completion row is part of undo. */
+      kind: "uncomplete_task";
+      operationId: string;
+      taskId: string;
+      baseRev?: number;
+      title?: string;
+    }
+  | {
+      /** Append to or replace the scratchpad for one wall date. */
+      kind: "update_daily_note";
+      operationId: string;
+      date: string;
+      content: string;
+      mode: "append" | "replace";
+      title?: string;
+    }
+  | {
+      /** Append to or replace a list header note. */
+      kind: "update_list_note";
+      operationId: string;
+      listId: string;
+      content: string;
+      mode: "append" | "replace";
+      title?: string;
+    }
+  | {
       /** v1.1 alias emitted by models; normalized to delete_task on apply. */
       kind: "delete_item";
       operationId: string;

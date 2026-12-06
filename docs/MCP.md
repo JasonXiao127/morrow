@@ -53,7 +53,7 @@ Exactly four coarse `morrow_*` tools; Hermes exposes them as
 | --- | --- | --- |
 | `morrow_get_workspace` | `read` | One timezone-aware snapshot: local date/day, timezone, lists (mode, pinned, openCount), counts (overdue/today/upcoming/inbox), and up to 300 items with local due date, remind time, repeat summary, list, notes, completion and rev. Optional `includeCompletedDays` (0–14, default 2) and `limit` (default 150). |
 | `morrow_search_items` | `read` | Search titles and notes. Optional `limit` (max 100) and `includeCompleted`. |
-| `morrow_propose_changes` | `propose` | One batch of `create_item`, `update_item`, `complete_item`, `delete_item`, or `create_list`. Returns `proposalId`, `status`, `appliedImmediately`, `operationCount`, and `reviewUrl`. |
+| `morrow_propose_changes` | `propose` | One batch of `create_item`, `update_item`, `complete_item`, `delete_item`, `create_list`, `update_task_note`, `uncomplete_task`, `update_daily_note`, or `update_list_note`. Returns `proposalId`, `status`, `appliedImmediately`, `operationCount`, and `reviewUrl`. |
 | `morrow_get_proposals` | `read` | Review queue, default `pending`, with human-readable previews. |
 
 Every response includes a `clock` (`serverNowUtc`, `timezone`, `localDate`,
@@ -70,6 +70,15 @@ an absolute `reviewUrl` (`${APP_URL}/?review=<id>`).
 - `complete_item`: `itemId`, `completed` (boolean).
 - `delete_item`: `itemId`.
 - `create_list`: `name`; optional `mode` (`tasks|checklist`) and `color`.
+- `update_task_note`: `itemId`/`taskId`, `note`, optional `mode`
+  (`append|replace`, default `replace`). Appends without deleting existing text.
+- `uncomplete_task`: `itemId`/`taskId`. Reopens a completed item and restores
+  its live completion state on Undo.
+- `update_daily_note`: `date` (`YYYY-MM-DD`), `content`, optional `mode`.
+- `update_list_note`: `listId` or `listName`, `content`, optional `mode`.
+
+Note and reopen operations are proposal-only: they never bypass review and
+participate in the same atomic apply and `Undo all` batch as task changes.
 
 `listName` resolves case-insensitively against accessible lists, including a
 list created earlier in the same batch. Unknown names return `invalid_list_name`

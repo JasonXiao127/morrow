@@ -12,6 +12,9 @@ export function TaskGroup({
   tone = "default",
   variant = "section",
   count,
+  headerExtra,
+  beforeRows,
+  triage = false,
 }: {
   title: ReactNode;
   tasks: Task[];
@@ -20,6 +23,12 @@ export function TaskGroup({
   tone?: "default" | "overdue" | "muted";
   variant?: "section" | "day";
   count?: number;
+  /** Hover actions or indicators shown beside the day heading. */
+  headerExtra?: ReactNode;
+  /** Optional inline composer rendered between the heading and the rows. */
+  beforeRows?: ReactNode;
+  /** Reveal Inbox triage actions (schedule, move, send to scratchpad). */
+  triage?: boolean;
 }) {
   const headingId = useId();
   if (tasks.length === 0) return null;
@@ -45,7 +54,11 @@ export function TaskGroup({
         >
           {count ?? tasks.length}
         </span>
+        {headerExtra ? (
+          <span className="ml-1 inline-flex items-center gap-1">{headerExtra}</span>
+        ) : null}
       </div>
+      {beforeRows}
       <div className="border-t border-hairline">
         {tasks.map((task) => (
           <TaskRow
@@ -53,6 +66,7 @@ export function TaskGroup({
             task={task}
             lists={lists}
             showList={showList}
+            triage={triage}
           />
         ))}
       </div>

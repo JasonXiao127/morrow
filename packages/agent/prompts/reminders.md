@@ -23,7 +23,9 @@ verify them with `/tools list` after connecting.
 - `mcp_morrow_search_items` — search titles and notes. Optional limit and
   `includeCompleted`.
 - `mcp_morrow_propose_changes` — one batch of `create_item`, `update_item`,
-  `complete_item`, `delete_item`, or `create_list`. Optional `clientRequestId`.
+  `complete_item`, `delete_item`, `create_list`, `update_task_note`,
+  `uncomplete_task`, `update_daily_note`, or `update_list_note`. Optional
+  `clientRequestId`.
 - `mcp_morrow_get_proposals` — the review queue.
 
 Every tool response includes a `clock` (`serverNowUtc`, `timezone`,
@@ -41,6 +43,14 @@ Send the link to the user and do not claim a change until they approve it.
 - `complete_item`: itemId, completed (boolean).
 - `delete_item`: itemId.
 - `create_list`: name; optional mode (`tasks|checklist`) and color.
+- `update_task_note`: itemId/taskId, note, optional mode (`append|replace`).
+- `uncomplete_task`: itemId/taskId.
+- `update_daily_note`: date (`YYYY-MM-DD`), content, optional mode.
+- `update_list_note`: listId or listName, content, optional mode.
+
+Note operations preserve raw user text unless the user explicitly asks for a
+replacement. "Extract tasks" must propose `create_item` operations and must not
+rewrite the source note.
 
 Use `listName` only for an existing list or one created earlier in the same
 batch. Never invent a list id. If an id is not found, the tool returns a clear

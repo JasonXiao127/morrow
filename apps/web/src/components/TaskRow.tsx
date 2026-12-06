@@ -2,12 +2,14 @@ import { useEffect, useRef, useState, type TouchEvent as ReactTouchEvent } from 
 import { useNavigate } from "@tanstack/react-router";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
+  CalendarDays,
   Check,
   ChevronRight,
   Clock3,
   Cloud,
   FileText,
   Flag,
+  ListPlus,
   MoreHorizontal,
   SkipForward,
   Trash2,
@@ -15,6 +17,8 @@ import {
 } from "lucide-react";
 import type { Task, TaskList } from "@/api";
 import {
+  addDays,
+  dateKey,
   isCompletedOccurrenceToday,
   isDoneTask,
   isHighPriority,
@@ -23,18 +27,26 @@ import {
   isTaskSnoozed,
   listColorSlug,
   listDisplayName,
+  parseDateKey,
   recurrenceLabel,
   snoozeUntilLabel,
   taskList,
   taskTimeLabel,
+  todayKeyInZone,
 } from "@/lib/format";
 import {
   useDeleteTask,
+  useSendTaskToScratchpad,
   useTaskActions,
   useUpdateTask,
   useAppData,
 } from "@/lib/queries";
-import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
+import {
+  inMinutes,
+  scheduleFields,
+  snoozeLabel,
+  tomorrowAtNine,
+} from "@/lib/schedule";
 import { cn } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
 import { useShell } from "./shell-context";
@@ -46,12 +58,15 @@ export function TaskRow({
   lists,
   showList = false,
   completedOccurrence = false,
+  triage = false,
 }: {
   task: Task;
   lists: TaskList[];
   showList?: boolean;
   /** Show a recurring task's completed-today occurrence as checked. */
   completedOccurrence?: boolean;
+  /** Inbox quick actions: schedule, move to list, send to scratchpad. */
+  triage?: boolean;
 }) {
   const navigate = useNavigate();
   const {
@@ -65,8 +80,15 @@ export function TaskRow({
   } = useTaskActions();
   const deleteTask = useDeleteTask();
   const updateTask = useUpdateTask();
-  const { user } = useAppData();
+  const sendToScratchpad = useSendTaskToScratchpad();
+  const { user, dailyNotes } = useAppData();
   const { selectedTaskId, selectTask } = useShell();
+  const timezone =
+    user?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const today = todayKeyInZone(timezone);
+  const todayNote = dailyNotes.find((note) => note.date === today);
+  const baseDate = parseDateKey(today) ?? new Date();
+  const [scheduleOpen, setScheduleOpen] = useState(false);
   const done =
     isDoneTask(task) ||
     (completedOccurrence &&
@@ -263,6 +285,31 @@ export function TaskRow({
   const toggleDone = () => {
     if (done) reopen(task);
     else complete(task);
+  };
+
+  const scheduleOn = (date: string) => {
+    setScheduleOpen(false);
+    updateTask.mutate({
+      task,
+      patch: scheduleFields({ dateLocal: date, allDay: true, timezone }),
+      label: "Scheduled.",
+    });
+  };
+
+  const moveToList = (listId: string | null) => {
+    updateTask.mutate({
+      task,
+      patch: { listId },
+      label: "Moved.",
+    });
+  };
+
+  const sendToToday = () => {
+    sendToScratchpad.mutate({
+      task,
+      date: today,
+      existing: todayNote?.content ?? "",
+    });
   };
 
   return (
@@ -540,6 +587,119 @@ export function TaskRow({
               </div>
             ) : null}
           </div>
+
+          {triage && !done ? (
+            <div className="flex shrink-0 items-center opacity-100 transition-opacity focus-within:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
+              <DropdownMenu.Root
+                open={scheduleOpen}
+                onOpenChange={setScheduleOpen}
+              >
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    className="icon-btn h-10 w-10"
+                    aria-label={`Schedule ${task.title}`}
+                    title="Schedule"
+                  >
+                    <CalendarDays className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="end"
+                    sideOffset={4}
+                    className="z-[60] min-w-44 rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
+                  >
+                    <DropdownMenu.Item
+                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                      onSelect={() => scheduleOn(today)}
+                    >
+                      Today
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                      onSelect={() => scheduleOn(dateKey(addDays(baseDate, 1)))}
+                    >
+                      Tomorrow
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                      onSelect={() => scheduleOn(dateKey(addDays(baseDate, 7)))}
+                    >
+                      Next Week
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
+                    <div className="px-2.5 py-1.5">
+                      <label className="field-label" htmlFor={`pick-${task.id}`}>
+                        Pick date
+                      </label>
+                      <input
+                        id={`pick-${task.id}`}
+                        type="date"
+                        className="input mt-1 min-h-9 text-12"
+                        onChange={(event) => {
+                          if (event.target.value) scheduleOn(event.target.value);
+                        }}
+                      />
+                    </div>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    className="icon-btn h-10 w-10"
+                    aria-label={`Move ${task.title} to a list`}
+                    title="Move to list"
+                  >
+                    <ListPlus className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="end"
+                    sideOffset={4}
+                    className="z-[60] min-w-48 rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
+                  >
+                    <DropdownMenu.Item
+                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                      onSelect={() => moveToList(null)}
+                    >
+                      Inbox (no list)
+                    </DropdownMenu.Item>
+                    {lists
+                      .filter((candidate) => !candidate.isInbox)
+                      .map((candidate) => (
+                        <DropdownMenu.Item
+                          key={candidate.id}
+                          className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                          onSelect={() => moveToList(candidate.id)}
+                        >
+                          {listDisplayName(candidate)}
+                        </DropdownMenu.Item>
+                      ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+
+              <button
+                type="button"
+                className="icon-btn h-10 w-10"
+                aria-label={`Send ${task.title} to today’s scratchpad`}
+                title="Send to today’s scratchpad"
+                disabled={sendToScratchpad.isPending}
+                aria-busy={sendToScratchpad.isPending}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  sendToToday();
+                }}
+              >
+                <FileText className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
 
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>

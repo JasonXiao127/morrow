@@ -7,6 +7,7 @@ import {
   Check,
   ClipboardCheck,
   Clock3,
+  FileText,
   Inbox,
   List,
   Moon,
@@ -22,6 +23,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import {
+  formatDateKey,
   formatTaskDate,
   isCompletedOccurrenceToday,
   isDoneTask,
@@ -29,6 +31,7 @@ import {
   listColorSlug,
   listDisplayName,
   taskList,
+  todayKeyInZone,
 } from "@/lib/format";
 import {
   useAppData,
@@ -91,12 +94,12 @@ export function CommandPalette({
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
-  const { lists, tasks, user, bootstrap } = useAppData();
+  const { lists, tasks, dailyNotes, user, bootstrap } = useAppData();
   const canUseProposals = canUseMcpProposals(bootstrap, user);
   const { toggle } = useTheme();
   const { complete, reopen, snooze, skip } = useTaskActions();
   const undo = useUndoState();
-  const { selectedTaskId, openCapture } = useShell();
+  const { selectedTaskId, openCapture, openCalendar } = useShell();
   const selectedQuery = useTaskDetail(selectedTaskId);
   const selectedTask =
     selectedQuery.data ??
@@ -152,6 +155,33 @@ export function CommandPalette({
     [tasks],
   );
 
+  const listMatches = useMemo(() => {
+    const needle = debounced.toLowerCase();
+    if (!needle) return [];
+    return lists
+      .filter(
+        (list) =>
+          !list.isInbox &&
+          (listDisplayName(list).toLowerCase().includes(needle) ||
+            (list.headerNote ?? "").toLowerCase().includes(needle)),
+      )
+      .slice(0, 8);
+  }, [debounced, lists]);
+
+  const noteMatches = useMemo(() => {
+    const needle = debounced.toLowerCase();
+    if (!needle) return [];
+    return dailyNotes
+      .filter(
+        (note) =>
+          note.content.trim() !== "" &&
+          note.content.toLowerCase().includes(needle),
+      )
+      .slice(0, 8);
+  }, [dailyNotes, debounced]);
+
+  const today = todayKeyInZone(user?.timezone ?? undefined);
+
   const go = (action: () => void) => {
     onOpenChange(false);
     action();
@@ -162,7 +192,7 @@ export function CommandPalette({
       open={open}
       onOpenChange={onOpenChange}
       title="Command palette"
-      description="Search tasks or run a command."
+      description="Search reminders, lists, scratchpads, or run a command."
       className="overflow-hidden p-0"
     >
       <Command
@@ -175,7 +205,7 @@ export function CommandPalette({
             autoFocus
             value={search}
             onValueChange={setSearch}
-            placeholder="Search tasks or type a command…"
+            placeholder="Search reminders, lists, scratchpads…"
             className="h-12 w-full bg-transparent text-15 text-ink outline-none placeholder:text-faint"
             aria-label="Search tasks or commands"
           />
@@ -380,13 +410,47 @@ export function CommandPalette({
             </PaletteItem>
           </Command.Group>
 
+          <Command.Group heading="Quick Actions">
+            <PaletteItem
+              icon={<Plus className="h-4 w-4" />}
+              value="quick action new reminder"
+              onSelect={() => go(() => window.setTimeout(() => openCapture(), 50))}
+            >
+              New reminder
+            </PaletteItem>
+            <PaletteItem
+              icon={<CalendarDays className="h-4 w-4" />}
+              value="quick action jump to date calendar"
+              onSelect={() => go(openCalendar)}
+            >
+              Jump to date
+            </PaletteItem>
+            <PaletteItem
+              icon={<FileText className="h-4 w-4" />}
+              value="quick action open today scratchpad daily note"
+              onSelect={() =>
+                go(() =>
+                  void navigate({
+                    to: "/day/$date",
+                    params: { date: today },
+                  }),
+                )
+              }
+            >
+              Open Today’s Scratchpad
+            </PaletteItem>
+          </Command.Group>
+
           {debounced.length >= 2 ? (
-            <Command.Group heading="Search results">
+            <>
+            <Command.Group heading="Reminders">
               {searchQuery.isFetching && resultTasks.length === 0 ? (
                 <p className="px-2.5 py-3 text-13 text-faint">Searching…</p>
               ) : null}
               {!searchQuery.isFetching &&
               resultTasks.length === 0 &&
+              listMatches.length === 0 &&
+              noteMatches.length === 0 &&
               !searchQuery.isError ? (
                 <p className="px-2.5 py-3 text-13 text-faint">
                   No matches. Try a different word, or add it as something new.
@@ -436,8 +500,78 @@ export function CommandPalette({
                 );
               })}
             </Command.Group>
+
+            {listMatches.length > 0 ? (
+              <Command.Group heading="Lists">
+                {listMatches.map((list) => (
+                  <PaletteItem
+                    key={list.id}
+                    icon={<List className="h-4 w-4" />}
+                    value={`list ${list.id} ${listDisplayName(list)}`}
+                    keywords={`${listDisplayName(list)} ${list.headerNote ?? ""}`}
+                    onSelect={() =>
+                      go(() =>
+                        void navigate({
+                          to: "/lists/$listId",
+                          params: { listId: list.id },
+                        }),
+                      )
+                    }
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5">
+                        <span
+                          className="list-dot"
+                          data-list-color={listColorSlug(list.color)}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">
+                          {listDisplayName(list)}
+                        </span>
+                      </span>
+                      {list.headerNote?.trim() ? (
+                        <span className="mt-0.5 block truncate text-12 text-faint">
+                          {list.headerNote.trim()}
+                        </span>
+                      ) : null}
+                    </span>
+                  </PaletteItem>
+                ))}
+              </Command.Group>
+            ) : null}
+
+            {noteMatches.length > 0 ? (
+              <Command.Group heading="Daily Scratchpads">
+                {noteMatches.map((note) => (
+                  <PaletteItem
+                    key={note.date}
+                    icon={<FileText className="h-4 w-4" />}
+                    value={`scratchpad ${note.date}`}
+                    keywords={note.content}
+                    onSelect={() =>
+                      go(() =>
+                        void navigate({
+                          to: "/day/$date",
+                          params: { date: note.date },
+                        }),
+                      )
+                    }
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-12 font-medium text-ink">
+                        {formatDateKey(note.date)}
+                      </span>
+                      <span className="mt-0.5 line-clamp-2 block text-12 leading-relaxed text-faint">
+                        {note.content.trim()}
+                      </span>
+                    </span>
+                  </PaletteItem>
+                ))}
+              </Command.Group>
+            ) : null}
+            </>
           ) : recentTasks.length > 0 ? (
-            <Command.Group heading="Open tasks">
+            <Command.Group heading="Reminders">
               {recentTasks.map((task) => {
                 const list = taskList(task, lists);
                 return (

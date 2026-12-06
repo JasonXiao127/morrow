@@ -49,6 +49,7 @@ vi.mock("@/lib/queries", () => ({
   useAppData: () => ({
     lists: [],
     tasks: [],
+    dailyNotes: [],
     user: { id: "user-1", role: "owner", timezone: "UTC" },
     bootstrap: { user: { role: "owner" }, mcpTenancy: "owner" },
   }),
@@ -84,7 +85,10 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/components/shell-context", () => ({
-  useShell: () => ({ selectedTaskId: null }),
+  useShell: () => ({
+    selectedTaskId: null,
+    openProposal: vi.fn(),
+  }),
 }));
 
 let controller: ReadableStreamDefaultController<Uint8Array>;
