@@ -47,6 +47,19 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   turns?: max 3 }`; returns `{ reply, proposal, mode, persisted: false }`.
   `409 hermes_off` when `hermesMode` is off, `503 hermes_config_missing` when
   direct LLM credentials or a gateway URL are absent.
+- `POST /api/hermes/ask/stream` — the same body and pre-flight checks as
+  `/ask`, then a live `text/event-stream` (`Cache-Control: no-cache,
+  no-transform`, `X-Accel-Buffering: no`). Auth, schema, `hermes_off`,
+  `mcp_disabled`, and `hermes_config_missing` failures are still ordinary
+  `application/problem+json` responses before the stream starts. Frames:
+  `event: progress` with `{ stage: "preparing"|"connecting"|"waiting"|
+  "proposal", label, elapsedMs }` (a heartbeat repeats the waiting frame every
+  1.5s), `event: done` with `{ reply, proposal, mode, persisted: false,
+  elapsedMs }`, or `event: error` with `{ status, code, detail }` when the
+  upstream fails after the stream starts. The stream is not replayable and
+  carries no server-side conversation; closing the connection aborts the
+  upstream call. The browser UI shows the sent prompt, stage trail, elapsed
+  clock, and a Stop button from these frames.
 - `GET /api/hermes/settings` — non-secret mode/policy/gateway metadata and
   `llmConfigured`; credentials are never returned.
 - `POST /api/assistant/undo` — undo one MCP-created batch. The activity

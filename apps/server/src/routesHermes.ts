@@ -1,13 +1,20 @@
 /**
- * In-app Hermes Pocket: `POST /api/hermes/ask` (v1.1).
+ * In-app Hermes Pocket: `POST /api/hermes/ask` and its SSE twin
+ * `POST /api/hermes/ask/stream` (v1.1).
  *
  * Stateless by design. A request carries at most three ephemeral turns from
  * client memory; nothing is written to a conversation table. The endpoint
  * either talks to an OpenAI-compatible model (`direct_llm`) or forwards to an
  * owner-configured gateway (`hermes_gateway`), then normalizes any proposed
  * operations through the same proposal engine the MCP tools use.
+ *
+ * The stream route keeps the exact same JSON contract for pre-flight errors,
+ * then reports progress frames while the upstream call is in flight. There is
+ * no reconnection/replay: the POST body is the entire request and the client
+ * aborts the fetch by closing the connection.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { ServerResponse } from "node:http";
 import { z } from "zod";
 import { getDb } from "@morrow/db";
 import {
@@ -58,6 +65,30 @@ const llmResultSchema = z
   })
   .passthrough();
 
+const UPSTREAM_TIMEOUT_MS = 20_000;
+const PROGRESS_HEARTBEAT_MS = 1_500;
+const DIRECT_LLM_MISSING_KEY =
+  "Hermes direct_llm needs HERMES_LLM_API_KEY (or OPENAI_API_KEY) in the server environment or SECRETS_DIR/hermes_llm_api_key.";
+
+export type HermesProgressStage =
+  | "preparing"
+  | "connecting"
+  | "waiting"
+  | "proposal";
+
+export interface HermesProgressUpdate {
+  stage: HermesProgressStage;
+  label: string;
+}
+
+type ProgressListener = (event: HermesProgressUpdate) => void;
+
+interface UpstreamCallOptions {
+  onProgress?: ProgressListener;
+  /** Aborted when the client disconnects; combined with the 20s timeout. */
+  signal?: AbortSignal;
+}
+
 interface HermesReply {
   reply: string;
   proposal: unknown | null;
@@ -86,6 +117,123 @@ function requireHermesUser(
 
 function userStore(userId: string): TaskStore {
   return new TaskStore(getDb(), userId);
+}
+
+interface HermesPreflight {
+  auth: NonNullable<ReturnType<typeof authenticateRequest>>;
+  input: z.infer<typeof askSchema>;
+  settings: ReturnType<typeof readHermesSettings>;
+}
+
+/**
+ * Auth, schema, mode, and configuration checks shared by the JSON and stream
+ * routes. Every failure is written as a normal problem+json response, so the
+ * stream route can answer errors before it hijacks the socket.
+ */
+function hermesPreflight(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): HermesPreflight | null {
+  const auth = requireHermesUser(req, reply);
+  if (!auth) return null;
+  const parsed = askSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    badRequest(
+      req,
+      reply,
+      "Check the Hermes request: prompt, at most 3 turns, and a small context object.",
+      "invalid_request",
+    );
+    return null;
+  }
+  const settings = readHermesSettings(getDb());
+  if (settings.mode === "off") {
+    sendProblem(req, reply, 409, "Conflict", {
+      detail: "Hermes is off. Turn it on in Settings → Hermes & MCP.",
+      code: "hermes_off",
+    });
+    return null;
+  }
+  if (settings.mode === "hermes_gateway") {
+    if (!mcpGloballyEnabled(getDb())) {
+      sendProblem(req, reply, 409, "Conflict", {
+        detail:
+          "MCP_ENABLED=false disables the gateway path. Enable MCP or switch Hermes to direct_llm.",
+        code: "mcp_disabled",
+      });
+      return null;
+    }
+    if (!settings.gatewayUrl) {
+      sendProblem(req, reply, 503, "Service Unavailable", {
+        detail:
+          "hermes_gateway needs a gateway URL in Settings → Hermes & MCP (or HERMES_GATEWAY_URL).",
+        code: "hermes_config_missing",
+      });
+      return null;
+    }
+  }
+  if (settings.mode === "direct_llm" && !readLlmConfig().apiKey) {
+    sendProblem(req, reply, 503, "Service Unavailable", {
+      detail: DIRECT_LLM_MISSING_KEY,
+      code: "hermes_config_missing",
+    });
+    return null;
+  }
+  return { auth, input: parsed.data, settings };
+}
+
+/**
+ * One 20s upstream budget per call, plus the stream's disconnect signal. A
+ * client close aborts the fetch immediately so the server does not keep a
+ * paid model request alive for a tab that is gone.
+ */
+function upstreamSignal(external?: AbortSignal): {
+  signal: AbortSignal;
+  clear: () => void;
+} {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), UPSTREAM_TIMEOUT_MS);
+  return {
+    signal: external
+      ? AbortSignal.any([external, timeout.signal])
+      : timeout.signal,
+    clear: () => clearTimeout(timer),
+  };
+}
+
+function upstreamError(error: unknown): {
+  status: number;
+  code: string;
+  detail: string;
+} {
+  return {
+    status:
+      typeof (error as { status?: unknown }).status === "number"
+        ? (error as { status: number }).status
+        : 502,
+    code:
+      typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "hermes_upstream_error",
+    detail:
+      error instanceof Error ? error.message.slice(0, 500) : "Hermes failed.",
+  };
+}
+
+function problemTitleFor(status: number): string {
+  return status === 503
+    ? "Service Unavailable"
+    : status === 400
+      ? "Bad Request"
+      : "Bad Gateway";
+}
+
+function writeSseFrame(
+  res: ServerResponse,
+  event: string,
+  data: unknown,
+): void {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 function parseStructured(text: string): unknown {
@@ -136,16 +284,18 @@ function buildSystemPrompt(
 async function callDirectLlm(
   store: TaskStore,
   input: z.infer<typeof askSchema>,
+  options: UpstreamCallOptions = {},
 ): Promise<HermesReply> {
+  const report = (stage: HermesProgressStage, label: string) =>
+    options.onProgress?.({ stage, label });
   const config = readLlmConfig();
   if (!config.apiKey) {
-    throw Object.assign(
-      new Error(
-        "Hermes direct_llm needs HERMES_LLM_API_KEY (or OPENAI_API_KEY) in the server environment or SECRETS_DIR/hermes_llm_api_key.",
-      ),
-      { status: 503, code: "hermes_config_missing" },
-    );
+    throw Object.assign(new Error(DIRECT_LLM_MISSING_KEY), {
+      status: 503,
+      code: "hermes_config_missing",
+    });
   }
+  report("preparing", "Reading workspace context…");
   const snapshot = new SnapshotService(store).getWorkspace();
   const messages = [
     { role: "system", content: buildSystemPrompt(snapshot, input.context) },
@@ -155,10 +305,11 @@ async function callDirectLlm(
     })),
     { role: "user", content: input.prompt },
   ];
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20_000);
+  report("connecting", `Contacting ${config.model}…`);
+  const { signal, clear } = upstreamSignal(options.signal);
   let response: Response;
   try {
+    report("waiting", "Waiting for Hermes…");
     response = await fetch(`${config.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -171,7 +322,7 @@ async function callDirectLlm(
         temperature: 0.2,
         response_format: { type: "json_object" },
       }),
-      signal: controller.signal,
+      signal,
       redirect: "error",
     });
   } catch {
@@ -180,7 +331,7 @@ async function callDirectLlm(
       { status: 502, code: "hermes_upstream_error" },
     );
   } finally {
-    clearTimeout(timeout);
+    clear();
   }
   if (!response.ok) {
     throw Object.assign(
@@ -206,6 +357,9 @@ async function callDirectLlm(
       new Error("The model response was not the required JSON shape."),
       { status: 502, code: "hermes_bad_response" },
     );
+  }
+  if (parsed.data.operations && parsed.data.operations.length > 0) {
+    report("proposal", "Preparing proposal…");
   }
   return {
     reply: parsed.data.reply,
@@ -275,16 +429,22 @@ async function callGateway(
   store: TaskStore,
   input: z.infer<typeof askSchema>,
   gatewayUrl: string,
+  options: UpstreamCallOptions = {},
 ): Promise<HermesReply> {
+  const report = (stage: HermesProgressStage, label: string) =>
+    options.onProgress?.({ stage, label });
+  report("preparing", "Reading workspace context…");
+  const snapshot = new SnapshotService(store).getWorkspace();
+  report("connecting", "Checking Hermes gateway…");
   let url: URL;
   try {
-    const options = gatewayGuardOptions();
-    url = guardUrl(gatewayUrl, options);
+    const guardOptions = gatewayGuardOptions();
+    url = guardUrl(gatewayUrl, guardOptions);
     // A public-looking hostname can still resolve to loopback, a private
     // range, or a cloud metadata endpoint. Re-check every DNS answer at send
     // time, with redirects disabled, so a rebinding name cannot reach the
     // host's internal network.
-    await guardResolvedUrl(url, options);
+    await guardResolvedUrl(url, guardOptions);
   } catch (error) {
     if (error instanceof UrlGuardError) {
       throw Object.assign(
@@ -294,11 +454,10 @@ async function callGateway(
     }
     throw error;
   }
-  const snapshot = new SnapshotService(store).getWorkspace();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20_000);
+  const { signal, clear } = upstreamSignal(options.signal);
   let response: Response;
   try {
+    report("waiting", "Waiting for Hermes…");
     response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -308,7 +467,7 @@ async function callGateway(
         context: input.context ?? { activeView: "today" },
         workspaceSnapshot: snapshot,
       }),
-      signal: controller.signal,
+      signal,
       redirect: "error",
     });
   } catch {
@@ -317,7 +476,7 @@ async function callGateway(
       { status: 502, code: "hermes_upstream_error" },
     );
   } finally {
-    clearTimeout(timeout);
+    clear();
   }
   if (!response.ok) {
     throw Object.assign(
@@ -343,6 +502,7 @@ async function callGateway(
     // `.passthrough()` means a gateway's `{ reply, proposal }` also passes the
     // simple result schema; adopt that proposal before falling through.
     if (record?.["proposal"] !== undefined) {
+      report("proposal", "Preparing proposal…");
       return {
         reply: parsed.data.reply,
         proposal: await adoptGatewayProposal(
@@ -351,6 +511,9 @@ async function callGateway(
           record["proposal"],
         ),
       };
+    }
+    if (parsed.data.operations && parsed.data.operations.length > 0) {
+      report("proposal", "Preparing proposal…");
     }
     return {
       reply: parsed.data.reply,
@@ -366,12 +529,14 @@ async function callGateway(
   }
   // A gateway may return an already-created local proposal by id.
   if (record?.["proposal"] !== undefined) {
+    report("proposal", "Preparing proposal…");
     return {
       reply,
       proposal: await adoptGatewayProposal(store, reply, record["proposal"]),
     };
   }
   if (Array.isArray(record?.["operations"])) {
+    report("proposal", "Preparing proposal…");
     const proposed = await proposalFromResult(store, {
       reply,
       proposalSummary:
@@ -399,53 +564,17 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
   });
 
   app.post("/api/hermes/ask", async (req, reply) => {
-    const auth = requireHermesUser(req, reply);
-    if (!auth) return;
-    const parsed = askSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      return badRequest(
-        req,
-        reply,
-        "Check the Hermes request: prompt, at most 3 turns, and a small context object.",
-        "invalid_request",
-      );
-    }
-    const settings = readHermesSettings(getDb());
-    if (settings.mode === "off") {
-      return sendProblem(req, reply, 409, "Conflict", {
-        detail: "Hermes is off. Turn it on in Settings → Hermes & MCP.",
-        code: "hermes_off",
-      });
-    }
-    if (settings.mode === "hermes_gateway") {
-      if (!mcpGloballyEnabled(getDb())) {
-        return sendProblem(req, reply, 409, "Conflict", {
-          detail:
-            "MCP_ENABLED=false disables the gateway path. Enable MCP or switch Hermes to direct_llm.",
-          code: "mcp_disabled",
-        });
-      }
-      if (!settings.gatewayUrl) {
-        return sendProblem(req, reply, 503, "Service Unavailable", {
-          detail:
-            "hermes_gateway needs a gateway URL in Settings → Hermes & MCP (or HERMES_GATEWAY_URL).",
-          code: "hermes_config_missing",
-        });
-      }
-    }
-
+    const preflight = hermesPreflight(req, reply);
+    if (!preflight) return;
+    const { auth, input, settings } = preflight;
     const store = userStore(auth.user.id);
     try {
       const answer =
         settings.mode === "direct_llm"
-          ? await callDirectLlm(store, parsed.data)
-          : await callGateway(
-              store,
-              parsed.data,
-              settings.gatewayUrl as string,
-            );
+          ? await callDirectLlm(store, input)
+          : await callGateway(store, input, settings.gatewayUrl as string);
       if (answer.proposal) {
-        const proposal = answer.proposal as { proposalId?: string; status?: string };
+        const proposal = answer.proposal as { proposalId?: string };
         if (proposal.proposalId) {
           publishLatestActivity("proposal", proposal.proposalId);
         }
@@ -458,29 +587,170 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
         persisted: false,
       });
     } catch (error) {
-      const status =
-        typeof (error as { status?: unknown }).status === "number"
-          ? (error as { status: number }).status
-          : 502;
-      const code =
-        typeof (error as { code?: unknown }).code === "string"
-          ? (error as { code: string }).code
-          : "hermes_upstream_error";
+      const problem = upstreamError(error);
       return sendProblem(
         req,
         reply,
-        status,
-        status === 503
-          ? "Service Unavailable"
-          : status === 400
-            ? "Bad Request"
-            : "Bad Gateway",
-        {
-          detail:
-            error instanceof Error ? error.message.slice(0, 500) : "Hermes failed.",
-          code,
-        },
+        problem.status,
+        problemTitleFor(problem.status),
+        { detail: problem.detail, code: problem.code },
       );
+    }
+  });
+
+  /**
+   * Live-progress twin of `/ask`. Pre-flight failures stay ordinary
+   * problem+json; only after every check passes do we hijack the response.
+   * Frames are `progress`, `done`, or `error`, and the stream is not
+   * replayable: a dropped connection simply aborts the upstream call.
+   */
+  app.post("/api/hermes/ask/stream", async (req, reply) => {
+    const preflight = hermesPreflight(req, reply);
+    if (!preflight) return;
+    const { auth, input, settings } = preflight;
+    const store = userStore(auth.user.id);
+    const startedAt = Date.now();
+
+    reply.hijack();
+    const res = reply.raw;
+    let ended = false;
+    let disconnected = false;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let waitingLabel = "Waiting for Hermes…";
+    const controller = new AbortController();
+
+    const stopHeartbeat = (): void => {
+      if (!heartbeat) return;
+      clearInterval(heartbeat);
+      heartbeat = null;
+    };
+
+    const cleanup = (): void => {
+      req.raw.off("close", onRequestClose);
+      req.raw.off("aborted", onRequestClose);
+      res.off("close", onResponseClose);
+      res.off("error", onResponseClose);
+    };
+
+    const finish = (): void => {
+      if (ended) return;
+      ended = true;
+      stopHeartbeat();
+      cleanup();
+      try {
+        res.end();
+      } catch {
+        // already closed
+      }
+    };
+
+    const disconnect = (): void => {
+      if (ended) return;
+      disconnected = true;
+      // Abort the in-flight upstream fetch immediately. The helper turns that
+      // into an error, but `disconnected` suppresses any write to a dead
+      // socket and `finish` tears the stream down.
+      controller.abort();
+      finish();
+    };
+
+    const onRequestClose = (): void => {
+      if (!res.writableEnded) disconnect();
+    };
+    const onResponseClose = (): void => {
+      if (!ended) disconnect();
+    };
+
+    const writeEvent = (event: string, data: unknown): void => {
+      if (ended || disconnected) return;
+      try {
+        writeSseFrame(res, event, data);
+      } catch {
+        disconnect();
+      }
+    };
+
+    const report = (update: HermesProgressUpdate): void => {
+      if (ended || disconnected) return;
+      if (update.stage === "waiting") {
+        waitingLabel = update.label;
+        if (!heartbeat) {
+          heartbeat = setInterval(() => {
+            writeEvent("progress", {
+              stage: "waiting",
+              label: waitingLabel,
+              elapsedMs: Date.now() - startedAt,
+            });
+          }, PROGRESS_HEARTBEAT_MS);
+          // Never keep a test process or a draining server alive for a timer.
+          heartbeat.unref?.();
+        }
+      } else if (update.stage === "proposal") {
+        stopHeartbeat();
+      }
+      writeEvent("progress", {
+        stage: update.stage,
+        label: update.label,
+        elapsedMs: Date.now() - startedAt,
+      });
+    };
+
+    try {
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+        // Compression must not buffer a live progress stream.
+        "content-encoding": "identity",
+      });
+      res.flushHeaders?.();
+    } catch {
+      try {
+        res.end();
+      } catch {
+        // already closed
+      }
+      return;
+    }
+
+    req.raw.on("close", onRequestClose);
+    req.raw.on("aborted", onRequestClose);
+    res.on("close", onResponseClose);
+    res.on("error", onResponseClose);
+
+    try {
+      const answer =
+        settings.mode === "direct_llm"
+          ? await callDirectLlm(store, input, {
+              onProgress: report,
+              signal: controller.signal,
+            })
+          : await callGateway(store, input, settings.gatewayUrl as string, {
+              onProgress: report,
+              signal: controller.signal,
+            });
+      if (answer.proposal) {
+        const proposal = answer.proposal as { proposalId?: string };
+        if (proposal.proposalId) {
+          publishLatestActivity("proposal", proposal.proposalId);
+        }
+      }
+      writeEvent("done", {
+        reply: answer.reply,
+        proposal: answer.proposal,
+        mode: settings.mode,
+        // Ephemeral by contract: the client may keep at most 3 turns locally.
+        persisted: false,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } catch (error) {
+      if (!disconnected) {
+        const problem = upstreamError(error);
+        writeEvent("error", problem);
+      }
+    } finally {
+      finish();
     }
   });
 }

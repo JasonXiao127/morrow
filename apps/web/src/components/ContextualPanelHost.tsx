@@ -56,8 +56,10 @@ export function ContextualPanelHost({
           <h2 className="serif text-22 text-ink">Hermes</h2>
         </div>
         <p className="text-13 leading-relaxed text-muted">
-          Ask for a plan or a summary. Turns are ephemeral and never stored on
-          the server; changes always arrive as a proposal you can review.
+          Ask for a plan or a summary. Answers stream live with the current
+          step and elapsed time, and you can stop a slow request. Turns are
+          ephemeral and never stored on the server; changes always arrive as a
+          proposal you can review.
         </p>
         <div className="rounded-md border border-dashed border-hairline-strong bg-surface/60 p-3 text-12 leading-relaxed text-muted">
           Use the bar below, or press <kbd className="kbd">⌘J</kbd>. Try

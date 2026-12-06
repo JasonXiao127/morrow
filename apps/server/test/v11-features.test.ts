@@ -64,6 +64,29 @@ async function createTask(title: string, listId: string | null = null) {
   return res.json() as { id: string; rev: number };
 }
 
+function sseFrames(body: string): Array<{
+  event: string;
+  data: Record<string, unknown>;
+}> {
+  return body
+    .split(/\r?\n\r?\n/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => {
+      const lines = block.split(/\r?\n/);
+      const event =
+        lines
+          .find((line) => line.startsWith("event:"))
+          ?.slice(6)
+          .trim() ?? "message";
+      const raw = lines
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim())
+        .join("\n");
+      return { event, data: JSON.parse(raw) as Record<string, unknown> };
+    });
+}
+
 beforeAll(async () => {
   for (const key of [
     "DATABASE_PATH",
@@ -309,6 +332,31 @@ describe("v1.1 settings and Hermes", () => {
     expect((res.json() as { code?: string }).code).toBe("hermes_off");
   });
 
+  it("returns a problem+json 409 before hijacking the progress stream", async () => {
+    await api("PATCH", "/api/settings", { hermesMode: "off" });
+    const res = await api("POST", "/api/hermes/ask/stream", {
+      prompt: "Plan my day",
+      context: { activeView: "today" },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(String(res.headers["content-type"])).toContain(
+      "application/problem+json",
+    );
+    expect((res.json() as { code?: string }).code).toBe("hermes_off");
+  });
+
+  it("rejects an invalid stream body before opening the stream", async () => {
+    const res = await api("POST", "/api/hermes/ask/stream", {
+      prompt: "",
+      context: { activeView: "today" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(String(res.headers["content-type"])).toContain(
+      "application/problem+json",
+    );
+    expect((res.json() as { code?: string }).code).toBe("invalid_request");
+  });
+
   it("fails cleanly when direct_llm has no key", async () => {
     await api("PATCH", "/api/settings", { hermesMode: "direct_llm" });
     const res = await api("POST", "/api/hermes/ask", {
@@ -363,6 +411,142 @@ describe("v1.1 settings and Hermes", () => {
     } finally {
       vi.unstubAllGlobals();
       delete process.env["HERMES_LLM_API_KEY"];
+    }
+  });
+
+  it("streams progress stages and the final answer for direct_llm", async () => {
+    process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    await api("PATCH", "/api/settings", {
+      hermesMode: "direct_llm",
+      hermesApprovalPolicy: "always_review",
+    });
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  reply: "I can add that.",
+                  proposalSummary: "Add milk",
+                  operations: [{ kind: "create_item", title: "Milk" }],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const res = await api("POST", "/api/hermes/ask/stream", {
+        prompt: "Add milk",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(String(res.headers["content-type"])).toContain(
+        "text/event-stream",
+      );
+      expect(String(res.headers["cache-control"])).toContain("no-cache");
+      expect(res.headers["x-accel-buffering"]).toBe("no");
+      const frames = sseFrames(res.body);
+      const progress = frames.filter((frame) => frame.event === "progress");
+      const stages = progress.map((frame) => frame.data["stage"]);
+      expect(stages.slice(0, 3)).toEqual([
+        "preparing",
+        "connecting",
+        "waiting",
+      ]);
+      expect(stages).toContain("proposal");
+      for (const frame of progress) {
+        expect(typeof frame.data["label"]).toBe("string");
+        expect(typeof frame.data["elapsedMs"]).toBe("number");
+      }
+      const done = frames.find((frame) => frame.event === "done");
+      expect(done?.data).toMatchObject({
+        reply: "I can add that.",
+        mode: "direct_llm",
+        persisted: false,
+      });
+      expect(typeof done?.data["elapsedMs"]).toBe("number");
+      expect(
+        (done?.data["proposal"] as { status?: string } | undefined)?.status,
+      ).toBe("pending");
+      expect(frames.some((frame) => frame.event === "error")).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env["HERMES_LLM_API_KEY"];
+    }
+  });
+
+  it("streams hermes_gateway progress and reports upstream failures as SSE errors", async () => {
+    const saved = await api("PATCH", "/api/settings", {
+      hermesMode: "hermes_gateway",
+      hermesGatewayUrl: "https://gateway.example/ask",
+      hermesApprovalPolicy: "always_review",
+    });
+    expect(saved.statusCode).toBe(200);
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          reply: "Gateway here.",
+          proposalSummary: "One gateway item",
+          operations: [{ kind: "create_item", title: "From gateway" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const res = await api("POST", "/api/hermes/ask/stream", {
+        prompt: "Add one",
+        context: { activeView: "upcoming" },
+      });
+      expect(res.statusCode).toBe(200);
+      const frames = sseFrames(res.body);
+      const progress = frames.filter((frame) => frame.event === "progress");
+      expect(progress.map((frame) => frame.data["label"])).toContain(
+        "Checking Hermes gateway…",
+      );
+      const stages = progress.map((frame) => frame.data["stage"]);
+      expect(stages.slice(0, 3)).toEqual([
+        "preparing",
+        "connecting",
+        "waiting",
+      ]);
+      expect(stages).toContain("proposal");
+      const done = frames.find((frame) => frame.event === "done");
+      expect(done?.data).toMatchObject({
+        reply: "Gateway here.",
+        mode: "hermes_gateway",
+        persisted: false,
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("upstream down", { status: 500 })),
+      );
+      const failed = await api("POST", "/api/hermes/ask/stream", {
+        prompt: "Add two",
+        context: { activeView: "today" },
+      });
+      expect(failed.statusCode).toBe(200);
+      const failedFrames = sseFrames(failed.body);
+      expect(failedFrames.some((frame) => frame.event === "done")).toBe(false);
+      const error = failedFrames.find((frame) => frame.event === "error");
+      expect(error?.data).toMatchObject({
+        status: 502,
+        code: "hermes_upstream_error",
+      });
+      expect(typeof error?.data["detail"]).toBe("string");
+    } finally {
+      vi.unstubAllGlobals();
+      await api("PATCH", "/api/settings", {
+        hermesMode: "off",
+        hermesGatewayUrl: "",
+      });
     }
   });
 

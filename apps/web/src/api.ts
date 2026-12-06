@@ -233,7 +233,7 @@ interface ApiFetchOptions extends Omit<RequestInit, "body" | "headers"> {
 
 let sessionExpiredDispatched = false;
 
-function dispatchSessionExpired(): void {
+export function dispatchSessionExpired(): void {
   if (sessionExpiredDispatched) return;
   sessionExpiredDispatched = true;
   window.dispatchEvent(new Event("morrow:session-expired"));
@@ -243,7 +243,9 @@ function dispatchSessionExpired(): void {
   }, 5_000);
 }
 
-async function readProblem(response: Response): Promise<ProblemDetails | null> {
+export async function readProblem(
+  response: Response,
+): Promise<ProblemDetails | null> {
   try {
     const contentType = response.headers.get("content-type") ?? "";
     if (contentType.includes("json")) {
