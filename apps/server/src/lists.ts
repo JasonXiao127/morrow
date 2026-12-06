@@ -61,6 +61,9 @@ interface ListRow {
   is_inbox: number | boolean;
   mode: "tasks" | "checklist";
   pinned: number | boolean;
+  pinned_order: number | null;
+  header_note: string | null;
+  header_note_collapsed: number | boolean;
   caldav_slug: string | null;
   created_by: string | null;
   updated_by: string | null;
@@ -221,6 +224,46 @@ function getList(userId: string, id: string): ListRow | null {
   return row ?? null;
 }
 
+/** List header notes are contextual prose, not attachments. */
+const MAX_HEADER_NOTE_CHARS = 100_000;
+
+type ParsedField<T> = { ok: true; value: T } | { ok: false; detail: string };
+
+function parseHeaderNote(value: unknown): ParsedField<string | null> {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== "string") {
+    return { ok: false, detail: "headerNote must be a string or null." };
+  }
+  if (value.length > MAX_HEADER_NOTE_CHARS) {
+    return {
+      ok: false,
+      detail: `headerNote must be at most ${MAX_HEADER_NOTE_CHARS} characters.`,
+    };
+  }
+  return { ok: true, value: value.trim() === "" ? null : value };
+}
+
+function parseHeaderNoteCollapsed(
+  value: unknown,
+): ParsedField<boolean> {
+  if (value === undefined) return { ok: true, value: false };
+  if (typeof value !== "boolean") {
+    return { ok: false, detail: "headerNoteCollapsed must be a boolean." };
+  }
+  return { ok: true, value };
+}
+
+function parsePinnedOrder(value: unknown): ParsedField<number | null> {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    return {
+      ok: false,
+      detail: "pinnedOrder must be an integer or null.",
+    };
+  }
+  return { ok: true, value };
+}
+
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
@@ -373,6 +416,16 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "pinned must be a boolean.");
     }
     const pinned = rawPinned === true ? 1 : 0;
+    const headerNote = parseHeaderNote(body["headerNote"]);
+    if (!headerNote.ok) return badRequest(req, reply, headerNote.detail);
+    const headerNoteCollapsed = parseHeaderNoteCollapsed(
+      body["headerNoteCollapsed"],
+    );
+    if (!headerNoteCollapsed.ok) {
+      return badRequest(req, reply, headerNoteCollapsed.detail);
+    }
+    const pinnedOrder = parsePinnedOrder(body["pinnedOrder"]);
+    if (!pinnedOrder.ok) return badRequest(req, reply, pinnedOrder.detail);
 
     // Client-UUID replay: same id, live row → identical result (not a copy).
     if (rawId !== undefined) {
@@ -402,7 +455,16 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const key = checkedKey.key;
     const opId = key ? `list:create:${auth.user.id}:${key}` : null;
     const payloadHash = key
-      ? payloadHashFor({ name, color, icon, mode, pinned })
+      ? payloadHashFor({
+          name,
+          color,
+          icon,
+          mode,
+          pinned,
+          pinnedOrder: pinnedOrder.value,
+          headerNote: headerNote.value,
+          headerNoteCollapsed: headerNoteCollapsed.value,
+        })
       : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash);
     if (replay) return replay;
@@ -426,6 +488,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       is_inbox: 0,
       mode,
       pinned,
+      pinned_order: pinnedOrder.value,
+      header_note: headerNote.value,
+      header_note_collapsed: headerNoteCollapsed.value ? 1 : 0,
       caldav_slug: null,
       created_by: "user",
       updated_by: "user",
@@ -439,8 +504,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
         .prepare(
           `INSERT INTO lists
              (id, user_id, name, color, icon, sort_key, is_inbox, mode, pinned,
+              pinned_order, header_note, header_note_collapsed,
               created_by, updated_by, rev, created_at, updated_at, deleted_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         )
         .run(
           row.id,
@@ -452,6 +518,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           row.is_inbox,
           row.mode,
           row.pinned,
+          row.pinned_order,
+          row.header_note,
+          row.header_note_collapsed,
           row.created_by,
           row.updated_by,
           row.rev,
@@ -519,7 +588,18 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     if (!body) return badRequest(req, reply, "Invalid list patch.");
 
     const patch: Partial<
-      Pick<ListRow, "name" | "color" | "icon" | "sort_key" | "mode" | "pinned">
+      Pick<
+        ListRow,
+        | "name"
+        | "color"
+        | "icon"
+        | "sort_key"
+        | "mode"
+        | "pinned"
+        | "pinned_order"
+        | "header_note"
+        | "header_note_collapsed"
+      >
     > = {};
     if (body["name"] !== undefined) {
       const name = typeof body["name"] === "string" ? body["name"].trim() : "";
@@ -558,6 +638,22 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       }
       patch.pinned = body["pinned"] ? 1 : 0;
     }
+    if (body["pinnedOrder"] !== undefined) {
+      const pinnedOrder = parsePinnedOrder(body["pinnedOrder"]);
+      if (!pinnedOrder.ok) return badRequest(req, reply, pinnedOrder.detail);
+      patch.pinned_order = pinnedOrder.value;
+    }
+    if (body["headerNote"] !== undefined) {
+      const headerNote = parseHeaderNote(body["headerNote"]);
+      if (!headerNote.ok) return badRequest(req, reply, headerNote.detail);
+      patch.header_note = headerNote.value;
+    }
+    if (body["headerNoteCollapsed"] !== undefined) {
+      if (typeof body["headerNoteCollapsed"] !== "boolean") {
+        return badRequest(req, reply, "headerNoteCollapsed must be a boolean.");
+      }
+      patch.header_note_collapsed = body["headerNoteCollapsed"] ? 1 : 0;
+    }
     if (Object.keys(patch).length === 0) {
       return badRequest(req, reply, "Empty list patch.");
     }
@@ -581,7 +677,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
         .prepare(
           `UPDATE lists
               SET name = ?, color = ?, icon = ?, sort_key = ?, mode = ?,
-                  pinned = ?, updated_by = 'user', rev = rev + 1, updated_at = ?
+                  pinned = ?, pinned_order = ?, header_note = ?,
+                  header_note_collapsed = ?, updated_by = 'user',
+                  rev = rev + 1, updated_at = ?
             WHERE id = ?`,
         )
         .run(
@@ -591,6 +689,15 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           patch.sort_key ?? existing.sort_key,
           patch.mode ?? existing.mode,
           patch.pinned !== undefined ? patch.pinned : existing.pinned,
+          patch.pinned_order !== undefined
+            ? patch.pinned_order
+            : existing.pinned_order,
+          patch.header_note !== undefined
+            ? patch.header_note
+            : existing.header_note,
+          patch.header_note_collapsed !== undefined
+            ? patch.header_note_collapsed
+            : existing.header_note_collapsed,
           now,
           id,
         );

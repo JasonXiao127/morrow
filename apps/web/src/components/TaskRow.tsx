@@ -9,7 +9,6 @@ import {
   FileText,
   Flag,
   MoreHorizontal,
-  Repeat2,
   SkipForward,
   Trash2,
   Undo2,
@@ -81,12 +80,18 @@ export function TaskRow({
   const highPriority = isHighPriority(task.priority);
   const pendingSync = isPendingSyncTask(task);
   const notePreview = task.notes?.trim() ? task.notes.trim() : null;
+  const noteTooltip = notePreview ? notePreview.slice(0, 120) : null;
+  const timeBadge = time && time !== "All day" ? time : null;
   const [swipeX, setSwipeX] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [noteEditing, setNoteEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState(task.notes ?? "");
   const [noteError, setNoteError] = useState<string | null>(null);
+  const [titleEditing, setTitleEditing] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(task.title);
+  const [titleError, setTitleError] = useState<string | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
   const touch = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const suppressClick = useRef(false);
 
@@ -96,12 +101,89 @@ export function TaskRow({
   }, [noteEditing, task.notes]);
 
   useEffect(() => {
+    if (titleEditing) return;
+    setTitleDraft(task.title);
+  }, [task.title, titleEditing]);
+
+  useEffect(() => {
     if (!noteEditing) return;
     const input = noteInputRef.current;
     if (!input) return;
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
   }, [noteEditing]);
+
+  useEffect(() => {
+    if (!titleEditing) return;
+    const input = titleInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [titleEditing]);
+
+  const beginTitleEdit = () => {
+    setTitleDraft(task.title);
+    setTitleError(null);
+    setTitleEditing(true);
+  };
+
+  const cancelTitleEdit = () => {
+    setTitleEditing(false);
+    setTitleDraft(task.title);
+    setTitleError(null);
+  };
+
+  const saveTitle = async () => {
+    const next = titleDraft.trim();
+    if (!next) {
+      setTitleError("A reminder needs a title.");
+      return;
+    }
+    if (next === task.title) {
+      setTitleEditing(false);
+      return;
+    }
+    setTitleError(null);
+    try {
+      await updateTask.mutateAsync({
+        task,
+        patch: { title: next },
+        label: "Renamed.",
+      });
+      setTitleEditing(false);
+    } catch (err) {
+      setTitleError(err instanceof Error ? err.message : "Could not rename it.");
+    }
+  };
+
+  // `E` opens the same quick rename on the selected row. Typing inside an
+  // editor or another field must never be swallowed.
+  useEffect(() => {
+    if (!selected || titleEditing || noteEditing) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.key.toLowerCase() !== "e"
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest?.(
+          "input, textarea, select, [contenteditable='true']",
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      beginTitleEdit();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [selected, titleEditing, noteEditing, task.title]);
 
   const beginNoteEdit = () => {
     setNoteDraft(task.notes ?? "");
@@ -211,7 +293,7 @@ export function TaskRow({
           data-task-id={task.id}
           data-selected={selected || undefined}
           className={cn(
-            "group flex touch-pan-y items-stretch gap-0.5 bg-canvas px-1 transition-colors",
+            "task-row group flex min-h-12 touch-pan-y items-center gap-0.5 bg-canvas px-1 transition-colors",
             selected ? "bg-accent-soft/50" : "hover:bg-selection/60",
           )}
           style={
@@ -235,6 +317,13 @@ export function TaskRow({
             event.stopPropagation();
             suppressClick.current = false;
           }}
+          onClick={(event) => {
+            const target = event.target as HTMLElement;
+            if (target.closest("button, a, input, textarea, [role='menu']")) {
+              return;
+            }
+            selectTask(task.id);
+          }}
         >
           <button
             type="button"
@@ -252,65 +341,148 @@ export function TaskRow({
               toggleDone();
             }}
           >
-            <span className={done ? "border-accent bg-accent text-accent-ink" : undefined}>
+            <span
+              className={
+                done ? "border-accent bg-accent text-accent-ink" : undefined
+              }
+            >
               {done ? (
                 <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden="true" />
               ) : null}
             </span>
           </button>
 
-          <div className="flex min-h-11 min-w-0 flex-1 flex-col justify-center py-2 pr-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <button
-                type="button"
-                className="min-w-0 flex-1 text-left"
-                onClick={() => selectTask(task.id)}
-                aria-current={selected ? "true" : undefined}
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {highPriority ? (
-                    <Flag
-                      className="h-3 w-3 shrink-0 fill-accent text-accent"
-                      aria-label="High priority"
-                    />
-                  ) : null}
+          <div className="min-w-0 flex-1 py-1.5 pr-1">
+            <div className="flex min-w-0 items-center gap-2">
+              {highPriority ? (
+                <Flag
+                  className="h-3 w-3 shrink-0 fill-accent text-accent"
+                  aria-label="High priority"
+                />
+              ) : null}
+
+              {titleEditing ? (
+                <input
+                  ref={titleInputRef}
+                  className="input h-8 min-w-0 flex-1 text-15"
+                  aria-label={`Rename ${task.title}`}
+                  value={titleDraft}
+                  maxLength={500}
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onClick={(event) => event.stopPropagation()}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  onKeyDown={(event) => {
+                    event.stopPropagation();
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      cancelTitleEdit();
+                    } else if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      void saveTitle();
+                    }
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 truncate text-left"
+                  onClick={() => selectTask(task.id)}
+                  onDoubleClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    beginTitleEdit();
+                  }}
+                  aria-current={selected ? "true" : undefined}
+                  title="Double-click to rename"
+                >
                   <span
                     className={cn(
-                      "truncate text-15",
+                      "block truncate text-15",
                       done ? "text-faint line-through" : "text-ink",
                     )}
                   >
                     {task.title}
                   </span>
-                  {pendingSync ? (
-                    <Cloud
-                      className="h-3 w-3 shrink-0 text-warning"
-                      aria-label="Saved on this device, not synced yet"
-                    />
-                  ) : null}
-                </span>
-              </button>
-              {!noteEditing ? (
-                <button
-                  type="button"
-                  className={cn(
-                    "icon-btn h-11 w-11 shrink-0 text-muted opacity-70 transition-opacity hover:opacity-100 focus-visible:opacity-100 md:h-8 md:w-8",
-                    "md:opacity-0 md:group-hover:opacity-70 md:group-focus-within:opacity-100",
-                  )}
-                  aria-label={
-                    task.notes
-                      ? `Edit note: ${task.title}`
-                      : `Add note: ${task.title}`
-                  }
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    beginNoteEdit();
-                  }}
-                >
-                  <FileText className="h-4 w-4" aria-hidden="true" />
                 </button>
-              ) : null}
+              )}
+
+              <div className="ml-auto flex shrink-0 items-center gap-2 overflow-hidden text-12 text-muted">
+                {notePreview ? (
+                  <button
+                    type="button"
+                    className="icon-btn h-8 w-8 shrink-0 text-muted hover:text-ink-soft focus-visible:opacity-100"
+                    aria-label={`Edit note: ${task.title}`}
+                    title={noteTooltip ?? undefined}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      beginNoteEdit();
+                    }}
+                  >
+                    <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
+
+                {timeBadge || recurrence ? (
+                  <span
+                    className={cn(
+                      "whitespace-nowrap",
+                      overdue && !done && "text-danger",
+                    )}
+                  >
+                    {timeBadge ? (
+                      <span className="mono">{timeBadge}</span>
+                    ) : null}
+                    {timeBadge && recurrence ? <span> · </span> : null}
+                    {recurrence ? <span>↻ {recurrence}</span> : null}
+                  </span>
+                ) : null}
+
+                {snoozed ? (
+                  <span
+                    className="inline-flex items-center gap-1 whitespace-nowrap text-warning"
+                    title={`Snoozed until ${snoozeUntilLabel(
+                      task,
+                      user?.timezone ?? undefined,
+                    )}`}
+                  >
+                    <Clock3 className="h-3 w-3" aria-hidden="true" />
+                    <span>Snoozed</span>
+                  </span>
+                ) : null}
+
+                {overdue && !done ? (
+                  <span className="whitespace-nowrap font-medium text-danger">
+                    Overdue
+                  </span>
+                ) : null}
+
+                {pendingSync ? (
+                  <Cloud
+                    className="h-3.5 w-3.5 shrink-0 text-warning"
+                    aria-label="Saved on this device, not synced yet"
+                  />
+                ) : null}
+
+                {showList && list ? (
+                  <span
+                    className="inline-flex min-w-0 items-center gap-1"
+                    data-list-color={listColorSlug(list.color)}
+                  >
+                    <span className="list-dot" aria-hidden="true" />
+                    <span className="hidden max-w-24 truncate md:inline">
+                      {listDisplayName(list)}
+                    </span>
+                  </span>
+                ) : null}
+              </div>
             </div>
+
+            {titleError ? (
+              <p role="alert" className="mt-1 text-12 text-danger">
+                {titleError}
+              </p>
+            ) : null}
+
             {noteEditing ? (
               <div
                 className="mt-2 rounded-md border border-hairline bg-canvas p-2"
@@ -366,57 +538,6 @@ export function TaskRow({
                   </button>
                 </div>
               </div>
-            ) : notePreview ? (
-              <button
-                type="button"
-                className="mt-0.5 block w-full whitespace-pre-wrap break-words text-left text-12 leading-snug text-muted line-clamp-2 hover:text-ink-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  beginNoteEdit();
-                }}
-                aria-label={`Edit note preview: ${task.title}`}
-                title={notePreview}
-              >
-                {notePreview}
-              </button>
-            ) : null}
-            {time || (showList && list) || recurrence || snoozed ? (
-              <button
-                type="button"
-                className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-left text-12 text-muted"
-                onClick={() => selectTask(task.id)}
-              >
-                {time ? (
-                  <span className={cn("mono text-12", overdue && !done && "text-danger")}>
-                    {time}
-                  </span>
-                ) : null}
-                {snoozed ? (
-                  <span className="inline-flex items-center gap-1 text-12 text-warning">
-                    <Clock3 className="h-3 w-3" aria-hidden="true" />
-                    Snoozed{" "}
-                    {snoozeUntilLabel(task, user?.timezone ?? undefined)}
-                  </span>
-                ) : null}
-                {overdue && !done ? (
-                  <span className="text-12 font-medium text-danger">Overdue</span>
-                ) : null}
-                {recurrence ? (
-                  <span className="inline-flex items-center gap-1 text-12 text-muted">
-                    <Repeat2 className="h-3 w-3" aria-hidden="true" />
-                    {recurrence}
-                  </span>
-                ) : null}
-                {showList && list ? (
-                  <span
-                    className="inline-flex min-w-0 items-center gap-1.5 text-12 text-muted"
-                    data-list-color={listColorSlug(list.color)}
-                  >
-                    <span className="list-dot" aria-hidden="true" />
-                    <span className="truncate">{listDisplayName(list)}</span>
-                  </span>
-                ) : null}
-              </button>
             ) : null}
           </div>
 
@@ -424,7 +545,7 @@ export function TaskRow({
             <DropdownMenu.Trigger asChild>
               <button
                 type="button"
-                className="icon-btn my-auto mr-16 h-11 w-11 opacity-60 group-hover:opacity-100 data-[state=open]:opacity-100 md:mr-0"
+                className="icon-btn h-11 w-11 shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100"
                 aria-label={`Actions for ${task.title}`}
               >
                 <MoreHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />

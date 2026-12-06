@@ -127,6 +127,8 @@ function rowKey(table: BackupTableKey, row: Record<string, unknown>): string {
       return `${String(row["list_id"] ?? "")}:${String(row["user_id"] ?? "")}`;
     case "taskTags":
       return `${String(row["task_id"] ?? "")}:${String(row["tag_id"] ?? "")}`;
+    case "dailyNotes":
+      return `${String(row["user_id"] ?? "")}:${String(row["date"] ?? "")}`;
     case "taskRecurrenceExceptions":
       return `${String(row["task_id"] ?? "")}:${String(row["recurrence_id"] ?? "")}`;
     default: {
@@ -167,6 +169,7 @@ export function computeRestoreDiff(
     "lists",
     "listMembers",
     "tags",
+    "dailyNotes",
     "tasks",
     "taskTags",
     "subtasks",

@@ -590,6 +590,86 @@ describe("M3 export ledger + retention", () => {
     }
   });
 
+  it("exports and restores list header notes plus daily notes", async () => {
+    const source = openDatabase({ path: ":memory:" });
+    const target = openDatabase({ path: ":memory:" });
+    try {
+      const db = source.sqlite as unknown as BackupDb;
+      seedSecretsDb(db);
+      db.prepare(
+        `UPDATE lists
+            SET pinned_order = 4, header_note = 'Ferry at 8', header_note_collapsed = 1
+          WHERE id = '01900000-0000-7000-8000-000000000002'`,
+      ).run();
+      db.prepare(
+        `INSERT INTO daily_notes (user_id, date, content, rev, created_at, updated_at)
+         VALUES (?, '2026-12-06', 'Morning pages', 2, ?, ?)`,
+      ).run(SEED_USER_ID, SEED_NOW, SEED_NOW);
+
+      const data = readBackupDataFromDb(db);
+      expect(data.dailyNotes).toEqual([
+        expect.objectContaining({
+          user_id: SEED_USER_ID,
+          date: "2026-12-06",
+          content: "Morning pages",
+          rev: 2,
+        }),
+      ]);
+      expect(data.lists[0]).toMatchObject({
+        pinned_order: 4,
+        header_note: "Ferry at 8",
+        header_note_collapsed: 1,
+      });
+
+      const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+      const restored = await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      expect(restored.counts.dailyNotes).toBe(1);
+      expect(
+        target.sqlite
+          .prepare(
+            "SELECT content, rev FROM daily_notes WHERE user_id = ? AND date = ?",
+          )
+          .get(SEED_USER_ID, "2026-12-06"),
+      ).toEqual({ content: "Morning pages", rev: 2 });
+      expect(
+        target.sqlite
+          .prepare(
+            "SELECT pinned_order, header_note, header_note_collapsed FROM lists WHERE id = ?",
+          )
+          .get("01900000-0000-7000-8000-000000000002"),
+      ).toEqual({
+        pinned_order: 4,
+        header_note: "Ferry at 8",
+        header_note_collapsed: 1,
+      });
+    } finally {
+      source.close();
+      target.close();
+    }
+  });
+
+  it("imports an older backup that has no dailyNotes key", async () => {
+    const target = openDatabase({ path: ":memory:" });
+    try {
+      const data = sampleData();
+      expect(data.dailyNotes).toBeUndefined();
+      const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+      const restored = await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      expect(restored.counts.dailyNotes).toBe(0);
+      expect(
+        target.sqlite.prepare("SELECT COUNT(*) AS n FROM daily_notes").get(),
+      ).toEqual({ n: 0 });
+    } finally {
+      target.close();
+    }
+  });
+
   it("selectBackupsToRetain keeps 14d/8w/6m and prunes the rest", () => {
     const now = Date.parse("2026-11-02T12:00:00.000Z");
     const entries = [

@@ -90,7 +90,24 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - `GET /api/tasks?...&tagId=…` filters task views. `view=inbox` is open work
   that is both unfiled (`list_id IS NULL`) and undated; list-assigned undated
   tasks stay in their list. `GET /api/bootstrap` exposes list `mode`
-  (`tasks|checklist`) and `pinned`.
+  (`tasks|checklist`), `pinned`, `pinned_order`, `header_note`, and
+  `header_note_collapsed`.
+
+### Daily notes and list headers
+
+- `GET /api/daily-notes` → `{ notes: [{ date, content, rev, updatedAt }] }`
+  for the authenticated account, with empty notes excluded. Optional `date`
+  (`YYYY-MM-DD`) or inclusive `from`/`to` range filters.
+- `GET /api/daily-notes/:date` returns the note or an empty
+  `{ date, content: "", rev: 0, updatedAt: null }`; malformed or impossible
+  dates return `400`.
+- `PUT /api/daily-notes/:date` `{ content }` upserts and increments `rev`;
+  whitespace-only content deletes the row so empty scratchpads never appear in
+  calendars, search, or backups. Content is capped at 100,000 characters.
+- `GET /api/bootstrap` includes the account's non-empty `dailyNotes`.
+- `POST /api/lists` and `PATCH /api/lists/:id` accept `pinnedOrder` (integer
+  or null), `headerNote` (string or null, ≤100,000), and `headerNoteCollapsed`
+  (boolean). Responses and bootstrap carry the snake_case columns.
 
 ### Subtasks and attachments
 
@@ -239,7 +256,10 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
   sessions and invalidates capture/CalDAV/MCP credentials, proposals,
   `operations`, pending deliveries/leases, and live SSE cursors; clients must
   re-bootstrap. The response includes `maintenance.restarted`
-  (`scheduler`, `mcp` where those consumers were running). Exports omit the
+  (`scheduler`, `mcp` where those consumers were running). Exports include
+  `dailyNotes` plus `lists.pinned_order`, `header_note`, and
+  `header_note_collapsed`; older backups that omit them still validate and
+  import. Exports omit the
   legacy `conversations` key; imports still accept it for older backups. An
   apply also reports `attachmentsRemoved` (unreferenced attachment files,
   including stale `.upload-*` temp files, deleted from `ATTACHMENTS_DIR`) and

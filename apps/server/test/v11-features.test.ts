@@ -165,6 +165,77 @@ describe("v1.1 lists", () => {
     });
   });
 
+  it("stores list header notes, collapse state, and manual rail order", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/lists", {
+      id,
+      name: "Trip",
+      pinned: true,
+      pinnedOrder: 3,
+      headerNote: "Passport, tickets, charger",
+      headerNoteCollapsed: true,
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).toMatchObject({
+      pinned_order: 3,
+      header_note: "Passport, tickets, charger",
+      header_note_collapsed: 1,
+    });
+
+    const lists = (await api("GET", "/api/lists")).json() as {
+      lists: Array<Record<string, unknown>>;
+    };
+    expect(lists.lists.find((list) => list["id"] === id)).toMatchObject({
+      pinned_order: 3,
+      header_note: "Passport, tickets, charger",
+      header_note_collapsed: 1,
+    });
+    const bootstrap = (await api("GET", "/api/bootstrap")).json() as {
+      lists: Array<Record<string, unknown>>;
+    };
+    expect(bootstrap.lists.find((list) => list["id"] === id)).toMatchObject({
+      pinned_order: 3,
+      header_note_collapsed: 1,
+    });
+
+    const rev = (created.json() as { rev: number }).rev;
+    const cleared = await api(
+      "PATCH",
+      `/api/lists/${id}`,
+      { pinnedOrder: null, headerNote: null, headerNoteCollapsed: false },
+      { "if-match": `"rev-${rev}"` },
+    );
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json()).toMatchObject({
+      pinned_order: null,
+      header_note: null,
+      header_note_collapsed: 0,
+    });
+
+    const tooLong = await api(
+      "PATCH",
+      `/api/lists/${id}`,
+      { headerNote: "x".repeat(100_001) },
+      { "if-match": `"rev-${(cleared.json() as { rev: number }).rev}"` },
+    );
+    expect(tooLong.statusCode).toBe(400);
+    expect((tooLong.json() as { code?: string }).code).toBe("bad_request");
+
+    const badCollapsed = await api(
+      "PATCH",
+      `/api/lists/${id}`,
+      { headerNoteCollapsed: "yes" },
+      { "if-match": `"rev-${(cleared.json() as { rev: number }).rev}"` },
+    );
+    expect(badCollapsed.statusCode).toBe(400);
+
+    const badOrder = await api("POST", "/api/lists", {
+      name: "Bad order",
+      pinnedOrder: 1.5,
+    });
+    expect(badOrder.statusCode).toBe(400);
+  });
+
   it("clears checked items atomically and keeps undo activity", async () => {
     const listRes = await api("POST", "/api/lists", {
       name: "Chores",
@@ -261,6 +332,120 @@ describe("v1.1 lists", () => {
     }>;
     expect(rows.map((row) => row.deleted_at)).toEqual([null, null]);
     expect(rows.map((row) => row.status)).toEqual(["done", "done"]);
+  });
+});
+
+describe("v1.1 daily notes", () => {
+  it("upserts, clears, filters, and bootstraps non-empty notes", async () => {
+    const empty = await api("GET", "/api/daily-notes/2026-12-04");
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({
+      date: "2026-12-04",
+      content: "",
+      rev: 0,
+      updatedAt: null,
+    });
+
+    const saved = await api("PUT", "/api/daily-notes/2026-12-04", {
+      content: "Call the dentist\nPick up parcel",
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({
+      date: "2026-12-04",
+      content: "Call the dentist\nPick up parcel",
+      rev: 1,
+    });
+    expect(typeof (saved.json() as { updatedAt?: unknown }).updatedAt).toBe(
+      "string",
+    );
+
+    const updated = await api("PUT", "/api/daily-notes/2026-12-04", {
+      content: "Call the dentist",
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json()).toMatchObject({
+      date: "2026-12-04",
+      content: "Call the dentist",
+      rev: 2,
+    });
+
+    await api("PUT", "/api/daily-notes/2026-12-05", {
+      content: "Weekend plan",
+    });
+    const list = await api("GET", "/api/daily-notes");
+    expect(list.statusCode).toBe(200);
+    expect(
+      (list.json() as { notes: Array<{ date: string }> }).notes.map(
+        (note) => note.date,
+      ),
+    ).toEqual(["2026-12-04", "2026-12-05"]);
+
+    const dateFiltered = await api(
+      "GET",
+      "/api/daily-notes?date=2026-12-05",
+    );
+    expect(
+      (dateFiltered.json() as { notes: Array<{ content: string }> }).notes,
+    ).toEqual([
+      expect.objectContaining({ date: "2026-12-05", content: "Weekend plan" }),
+    ]);
+    const range = await api(
+      "GET",
+      "/api/daily-notes?from=2026-12-05&to=2026-12-05",
+    );
+    expect(
+      (range.json() as { notes: Array<{ date: string }> }).notes.map(
+        (note) => note.date,
+      ),
+    ).toEqual(["2026-12-05"]);
+
+    const bootstrap = (await api("GET", "/api/bootstrap")).json() as {
+      dailyNotes: Array<{ date: string; content: string }>;
+    };
+    expect(bootstrap.dailyNotes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          date: "2026-12-04",
+          content: "Call the dentist",
+        }),
+      ]),
+    );
+
+    const cleared = await api("PUT", "/api/daily-notes/2026-12-04", {
+      content: "  \n\t ",
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json()).toEqual({
+      date: "2026-12-04",
+      content: "",
+      rev: 0,
+      updatedAt: null,
+    });
+    const afterClear = await api("GET", "/api/daily-notes");
+    expect(
+      (afterClear.json() as { notes: Array<{ date: string }> }).notes.map(
+        (note) => note.date,
+      ),
+    ).toEqual(["2026-12-05"]);
+  });
+
+  it("rejects malformed dates, ranges, and bodies", async () => {
+    for (const url of [
+      "/api/daily-notes/2026-02-30",
+      "/api/daily-notes/not-a-date",
+      "/api/daily-notes?from=2026-12-05&to=2026-12-01",
+      "/api/daily-notes?date=nope",
+    ]) {
+      const res = await api("GET", url);
+      expect(res.statusCode).toBe(400);
+      expect((res.json() as { code?: string }).code).toBe("bad_request");
+    }
+    const missing = await api("PUT", "/api/daily-notes/2026-12-04", {});
+    expect(missing.statusCode).toBe(400);
+    const oversized = await api("PUT", "/api/daily-notes/2026-12-04", {
+      content: "x".repeat(100_001),
+    });
+    expect(oversized.statusCode).toBe(400);
   });
 });
 

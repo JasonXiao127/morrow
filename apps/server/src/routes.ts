@@ -979,6 +979,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     let lists: Array<Record<string, unknown>> = [];
     let tasks: Array<Record<string, unknown>> = [];
+    let dailyNotes: unknown[] = [];
     let tags: Array<Record<string, unknown>> = [];
     let taskTags: Array<Record<string, unknown>> = [];
     const readLists = (): Array<Record<string, unknown>> =>
@@ -1055,6 +1056,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       taskTags = [];
     }
+    try {
+      const { listDailyNotes } = await import("./dailyNotes.js");
+      dailyNotes = listDailyNotes(auth.user.id);
+    } catch {
+      dailyNotes = [];
+    }
     // Seed the Inbox before revision computation so the ETag/cursor reflect
     // it. ensureInboxList is the same helper user creation uses; the partial
     // unique index makes concurrent bootstrap calls converge instead of
@@ -1084,6 +1091,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       settings: visibleSettings(isOwner(auth.user)),
       lists,
       tasks,
+      dailyNotes,
       tags,
       taskTags,
       serverTime: nowIso(),
@@ -1942,10 +1950,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { registerTaskRoutes } = await import("./tasks.js");
     const { registerSearchRoutes } = await import("./search.js");
     const { registerCaptureRoutes } = await import("./captureParse.js");
+    const { registerDailyNoteRoutes } = await import("./dailyNotes.js");
     await registerListRoutes(app);
     await registerTaskRoutes(app);
     await registerSearchRoutes(app);
     await registerCaptureRoutes(app);
+    await registerDailyNoteRoutes(app);
   }
   // M1-TASKS-END
 

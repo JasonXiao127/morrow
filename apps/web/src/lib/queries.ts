@@ -61,6 +61,7 @@ export function useAppData() {
     bootstrap: query.data,
     lists: query.data?.lists ?? [],
     tasks: query.data?.tasks ?? [],
+    dailyNotes: query.data?.dailyNotes ?? [],
     tags: query.data?.tags ?? [],
     taskTags: query.data?.taskTags ?? [],
     settings: query.data?.settings ?? {},
@@ -688,7 +689,7 @@ export function useCompleteTask() {
       announce(`Completed ${completed.title}.`);
       toast.success("Done.", {
         description: completed.title,
-        duration: 20_000,
+        duration: 4_000,
         action: {
           label: "Undo",
           onClick: () => {
@@ -801,7 +802,7 @@ export function useReopenTask() {
       announce(`Reopened ${reopened.title}.`);
       toast.success("Reopened.", {
         description: reopened.title,
-        duration: 20_000,
+        duration: 4_000,
         action: {
           label: "Undo",
           onClick: () => {

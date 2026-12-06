@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   snooze: vi.fn(),
   skip: vi.fn(),
   navigate: vi.fn(),
+  selectTask: vi.fn(),
+  state: { selectedTaskId: null as string | null },
   update: {
     mutateAsync: vi.fn(),
     isPending: false,
@@ -41,8 +43,8 @@ vi.mock("@/lib/queries", () => ({
 
 vi.mock("@/components/shell-context", () => ({
   useShell: () => ({
-    selectedTaskId: null,
-    selectTask: vi.fn(),
+    selectedTaskId: mocks.state.selectedTaskId,
+    selectTask: mocks.selectTask,
   }),
 }));
 
@@ -91,6 +93,8 @@ afterEach(() => {
   mocks.complete.mockClear();
   mocks.reopen.mockClear();
   mocks.navigate.mockClear();
+  mocks.selectTask.mockClear();
+  mocks.state.selectedTaskId = null;
   mocks.update.mutateAsync.mockReset();
 });
 
@@ -171,30 +175,93 @@ describe("completed reminder reopen", () => {
   });
 });
 
-describe("inline notes on reminders", () => {
-  it("renders a note preview and opens an inline editor when clicked", () => {
+describe("single-line reminder rows", () => {
+  it("selects the reminder when the row body is clicked", () => {
+    render(<TaskRow task={makeTask({ title: "Water plants" })} lists={[]} />);
+
+    fireEvent.click(screen.getByText("Water plants"));
+
+    expect(mocks.selectTask).toHaveBeenCalledWith("task-1");
+  });
+
+  it("omits an implied All day badge and keeps recurrence inline", () => {
     render(
       <TaskRow
         task={makeTask({
-          title: "Packed bag",
-          notes: "Passport and charger\nSecond line is visible",
+          title: "Meditate",
+          allDay: true,
+          dueDate: "2026-12-06",
+          rrule: "RRULE:FREQ=DAILY",
         })}
         lists={[]}
       />,
     );
 
-    const preview = screen.getByRole("button", {
-      name: "Edit note preview: Packed bag",
-    });
-    expect(preview.textContent).toContain("Passport and charger");
-    expect(preview.textContent).toContain("Second line is visible");
+    expect(screen.queryByText("All day")).toBeNull();
+    expect(screen.getByText(/Every day/)).toBeTruthy();
+  });
 
-    fireEvent.click(preview);
+  it("shows the list dot and short name only when showList is set", () => {
+    const lists = [
+      { id: "list-1", name: "A very long project name", color: "moss" },
+    ];
+    const { rerender } = render(
+      <TaskRow
+        task={makeTask({ title: "With list", listId: "list-1" })}
+        lists={lists}
+        showList
+      />,
+    );
+    expect(screen.getByText("A very long project name")).toBeTruthy();
+
+    rerender(
+      <TaskRow
+        task={makeTask({ title: "With list", listId: "list-1" })}
+        lists={lists}
+      />,
+    );
+    expect(screen.queryByText("A very long project name")).toBeNull();
+  });
+});
+
+describe("note indicator on reminders", () => {
+  it("shows no note icon when the note is empty", () => {
+    render(
+      <TaskRow task={makeTask({ title: "No note", notes: "   " })} lists={[]} />,
+    );
+    expect(screen.queryByRole("button", { name: "Edit note: No note" })).toBeNull();
+  });
+
+  it("shows a note icon whose tooltip is the first 120 characters", () => {
+    const notes = `${"a".repeat(120)}REST-OF-THE-NOTE`;
+    render(<TaskRow task={makeTask({ title: "Packed bag", notes })} lists={[]} />);
+
+    const indicator = screen.getByRole("button", {
+      name: "Edit note: Packed bag",
+    });
+    expect(indicator.getAttribute("title")).toBe("a".repeat(120));
+    expect(screen.queryByText("REST-OF-THE-NOTE")).toBeNull();
+  });
+
+  it("opens an inline editor from the note icon", () => {
+    render(
+      <TaskRow
+        task={makeTask({
+          title: "Packed bag",
+          notes: "Passport and charger\nSecond line",
+        })}
+        lists={[]}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit note: Packed bag" }),
+    );
 
     const editor = screen.getByRole("textbox", {
       name: "Note for Packed bag",
     }) as HTMLTextAreaElement;
-    expect(editor.value).toBe("Passport and charger\nSecond line is visible");
+    expect(editor.value).toBe("Passport and charger\nSecond line");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -208,7 +275,7 @@ describe("inline notes on reminders", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Edit note preview: Call Sam" }),
+      screen.getByRole("button", { name: "Edit note: Call Sam" }),
     );
     const editor = screen.getByRole("textbox", { name: "Note for Call Sam" });
     fireEvent.change(editor, { target: { value: "Ask about Saturday" } });
@@ -231,9 +298,10 @@ describe("inline notes on reminders", () => {
   it("cancels on Escape without saving", () => {
     render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Add note: Call Sam" }),
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Actions for Call Sam" }),
     );
+    fireEvent.click(screen.getByText("Add note"));
     const editor = screen.getByRole("textbox", { name: "Note for Call Sam" });
     fireEvent.change(editor, { target: { value: "Draft only" } });
     fireEvent.keyDown(editor, { key: "Escape" });
@@ -241,7 +309,6 @@ describe("inline notes on reminders", () => {
     expect(
       screen.queryByRole("textbox", { name: "Note for Call Sam" }),
     ).toBeNull();
-    expect(screen.getByRole("button", { name: "Add note: Call Sam" })).toBeTruthy();
     expect(mocks.update.mutateAsync).not.toHaveBeenCalled();
   });
 
@@ -255,7 +322,7 @@ describe("inline notes on reminders", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Edit note preview: Call Sam" }),
+      screen.getByRole("button", { name: "Edit note: Call Sam" }),
     );
     const editor = screen.getByRole("textbox", { name: "Note for Call Sam" });
     fireEvent.change(editor, { target: { value: "   " } });
@@ -288,5 +355,71 @@ describe("inline notes on reminders", () => {
     })) as HTMLTextAreaElement;
     expect(editor.value).toBe("Old note");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("inline quick rename", () => {
+  it("renames from a double-click on the title with Enter", async () => {
+    mocks.update.mutateAsync.mockResolvedValue({});
+    render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
+
+    fireEvent.doubleClick(screen.getByText("Call Sam"));
+    const editor = screen.getByRole("textbox", {
+      name: "Rename Call Sam",
+    }) as HTMLInputElement;
+    expect(editor.value).toBe("Call Sam");
+
+    fireEvent.change(editor, { target: { value: "Call Samir" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(mocks.update.mutateAsync).toHaveBeenCalledWith({
+        task: expect.objectContaining({ id: "task-1" }),
+        patch: { title: "Call Samir" },
+        label: "Renamed.",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("textbox", { name: "Rename Call Sam" })).toBeNull(),
+    );
+  });
+
+  it("opens quick rename with E on the selected row", () => {
+    mocks.state.selectedTaskId = "task-1";
+    render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
+
+    fireEvent.keyDown(document, { key: "e" });
+
+    expect(
+      screen.getByRole("textbox", { name: "Rename Call Sam" }),
+    ).toBeTruthy();
+  });
+
+  it("cancels quick rename on Escape without saving", () => {
+    render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
+
+    fireEvent.doubleClick(screen.getByText("Call Sam"));
+    const editor = screen.getByRole("textbox", { name: "Rename Call Sam" });
+    fireEvent.change(editor, { target: { value: "Draft title" } });
+    fireEvent.keyDown(editor, { key: "Escape" });
+
+    expect(
+      screen.queryByRole("textbox", { name: "Rename Call Sam" }),
+    ).toBeNull();
+    expect(mocks.update.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("keeps the editor and error for an empty title", async () => {
+    render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
+
+    fireEvent.doubleClick(screen.getByText("Call Sam"));
+    const editor = screen.getByRole("textbox", { name: "Rename Call Sam" });
+    fireEvent.change(editor, { target: { value: "   " } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    expect(screen.getByRole("alert").textContent).toContain(
+      "A reminder needs a title.",
+    );
+    expect(mocks.update.mutateAsync).not.toHaveBeenCalled();
   });
 });

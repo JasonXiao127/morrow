@@ -89,6 +89,7 @@ describe("backup schema parity", () => {
     tasks: schema.tasks,
     taskTags: schema.taskTags,
     subtasks: schema.subtasks,
+    dailyNotes: schema.dailyNotes,
     taskCompletions: schema.taskCompletions,
     taskRecurrenceExceptions: schema.taskRecurrenceExceptions,
     conversations: schema.agentConversations,

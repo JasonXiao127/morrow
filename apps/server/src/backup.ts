@@ -151,6 +151,7 @@ export type BackupTableKey =
   | "lists"
   | "listMembers"
   | "tags"
+  | "dailyNotes"
   | "tasks"
   | "taskTags"
   | "subtasks"
@@ -170,6 +171,9 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "is_inbox",
     "mode",
     "pinned",
+    "pinned_order",
+    "header_note",
+    "header_note_collapsed",
     "caldav_slug",
     "created_by",
     "updated_by",
@@ -188,6 +192,14 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "created_at",
     "updated_at",
     "deleted_at",
+  ],
+  dailyNotes: [
+    "user_id",
+    "date",
+    "content",
+    "rev",
+    "created_at",
+    "updated_at",
   ],
   tasks: [
     "id",
@@ -407,6 +419,8 @@ export interface BackupData {
   listMembers?: BackupRow[];
   /** v0.2 labels. Optional so v1 backups still verify/import. */
   tags?: BackupRow[];
+  /** v1.1 per-user daily scratchpads. Optional in older backups. */
+  dailyNotes?: BackupRow[];
   tasks: BackupRow[];
   /** v0.2 task↔tag membership. */
   taskTags?: BackupRow[];
@@ -588,6 +602,7 @@ function validateBackupData(data: unknown, errors: string[]): void {
     "lists",
     "listMembers",
     "tags",
+    "dailyNotes",
     "tasks",
     "taskTags",
     "subtasks",
@@ -610,6 +625,7 @@ function validateBackupData(data: unknown, errors: string[]): void {
   for (const table of [
     "listMembers",
     "tags",
+    "dailyNotes",
     "taskTags",
     "subtasks",
     "taskRecurrenceExceptions",
@@ -686,6 +702,7 @@ export function sanitizeBackupData(
     lists: pick("lists"),
     listMembers: pick("listMembers"),
     tags: pick("tags"),
+    dailyNotes: pick("dailyNotes"),
     tasks: pick("tasks"),
     taskTags: pick("taskTags"),
     subtasks: pick("subtasks"),
@@ -974,6 +991,7 @@ const BACKUP_PHYSICAL_TABLE: Record<BackupTableKey, string> = {
   lists: "lists",
   listMembers: "list_members",
   tags: "tags",
+  dailyNotes: "daily_notes",
   tasks: "tasks",
   taskTags: "task_tags",
   subtasks: "subtasks",
@@ -987,6 +1005,7 @@ const BACKUP_ROW_ORDER: Record<BackupTableKey, string> = {
   lists: "id",
   listMembers: "list_id, user_id",
   tags: "id",
+  dailyNotes: "user_id, date",
   tasks: "id",
   taskTags: "task_id, tag_id",
   subtasks: "task_id, sort_key, id",
@@ -1193,6 +1212,7 @@ export function readBackupDataFromDb(db: BackupDb): BackupData {
     lists: pick("lists"),
     listMembers: pick("listMembers"),
     tags: pick("tags"),
+    dailyNotes: pick("dailyNotes"),
     tasks: pick("tasks"),
     taskTags: pick("taskTags"),
     subtasks: pick("subtasks"),
@@ -1873,6 +1893,7 @@ export async function importBackup(
     lists: document.data.lists.length,
     listMembers: (document.data.listMembers ?? []).length,
     tags: (document.data.tags ?? []).length,
+    dailyNotes: (document.data.dailyNotes ?? []).length,
     tasks: document.data.tasks.length,
     taskTags: (document.data.taskTags ?? []).length,
     subtasks: (document.data.subtasks ?? []).length,
@@ -1902,6 +1923,7 @@ export async function importBackup(
         "lists",
         "listMembers",
         "tags",
+        "dailyNotes",
         "tasks",
         "taskTags",
         "subtasks",
@@ -1934,6 +1956,7 @@ function backupReferencedUserIds(data: BackupData): Set<string> {
     data.lists,
     data.listMembers ?? [],
     data.tags ?? [],
+    data.dailyNotes ?? [],
     data.tasks,
     data.subtasks ?? [],
     data.taskRecurrenceExceptions ?? [],
@@ -1999,6 +2022,7 @@ export function remapBackupPrimaryOwner(
       ) ?? {},
     ) ??
     earliest(data.lists) ??
+    earliest(data.dailyNotes ?? []) ??
     earliest(data.conversations ?? []);
   if (!sourceOwnerId || !referenced.has(sourceOwnerId)) return data;
 
@@ -2014,6 +2038,7 @@ export function remapBackupPrimaryOwner(
     lists: data.lists.map(remapRow),
     listMembers: (data.listMembers ?? []).map(remapRow),
     tags: (data.tags ?? []).map(remapRow),
+    dailyNotes: (data.dailyNotes ?? []).map(remapRow),
     tasks: data.tasks.map(remapRow),
     subtasks: (data.subtasks ?? []).map(remapRow),
     taskRecurrenceExceptions: (data.taskRecurrenceExceptions ?? []).map(
@@ -2052,6 +2077,9 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
   for (const row of data.tags ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.dailyNotes ?? []) {
     if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
   }
   for (const row of data.subtasks ?? []) {
@@ -2239,6 +2267,7 @@ export function applyBackupDocument(
       "task_recurrence_exceptions",
       "tasks",
       "tags",
+      "daily_notes",
       "list_members",
       "lists",
       "agent_conversations",
@@ -2264,6 +2293,7 @@ export function applyBackupDocument(
     insertRows("lists", data.lists);
     insertRows("listMembers", data.listMembers ?? []);
     insertRows("tags", data.tags ?? []);
+    insertRows("dailyNotes", data.dailyNotes ?? []);
     insertRows("tasks", data.tasks);
     insertRows("taskTags", data.taskTags ?? []);
     insertRows("subtasks", data.subtasks ?? []);

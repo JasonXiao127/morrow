@@ -43,6 +43,9 @@ export interface TaskList {
   isInbox?: boolean;
   mode?: "tasks" | "checklist";
   pinned?: boolean;
+  pinnedOrder?: number | null;
+  headerNote?: string | null;
+  headerNoteCollapsed?: boolean;
   shared?: boolean;
   ownerUsername?: string | null;
   rev?: number;
@@ -65,6 +68,18 @@ export interface Tag {
 export interface TaskTag {
   taskId: string;
   tagId: string;
+}
+
+/**
+ * One per-account wall-date scratchpad. `rev` 0 with an empty content string
+ * means no row exists yet; the server returns that shape for a clean read.
+ */
+export interface DailyNote {
+  date: string;
+  content: string;
+  rev: number;
+  updatedAt?: string | null;
+  [key: string]: unknown;
 }
 
 export interface Subtask {
@@ -172,6 +187,7 @@ export interface BootstrapData {
   settings?: AppSettings;
   lists: TaskList[];
   tasks: Task[];
+  dailyNotes?: DailyNote[];
   tags?: Tag[];
   taskTags?: TaskTag[];
   serverTime?: string;
@@ -423,9 +439,26 @@ export function normalizeList(raw: unknown): TaskList {
     mode:
       pick<unknown>(row, "mode") === "checklist" ? "checklist" : "tasks",
     pinned: boolean(pick<unknown>(row, "pinned")),
+    pinnedOrder:
+      numeric(pick<unknown>(row, "pinnedOrder", "pinned_order")) ?? null,
+    headerNote: pick<string>(row, "headerNote", "header_note") ?? null,
+    headerNoteCollapsed: boolean(
+      pick<unknown>(row, "headerNoteCollapsed", "header_note_collapsed"),
+    ),
     shared: boolean(pick<unknown>(row, "shared")),
     ownerUsername:
       pick<string>(row, "ownerUsername", "owner_username") ?? null,
+  };
+}
+
+export function normalizeDailyNote(raw: unknown): DailyNote {
+  const row = unwrapRecord(raw);
+  return {
+    ...row,
+    date: pick<string>(row, "date") ?? "",
+    content: pick<string>(row, "content") ?? "",
+    rev: numeric(pick<unknown>(row, "rev")) ?? 0,
+    updatedAt: pick<string>(row, "updatedAt", "updated_at") ?? null,
   };
 }
 
@@ -680,6 +713,12 @@ export const api = {
           ? { ...task, listId: null }
           : task,
       ),
+      dailyNotes: (Array.isArray(payload["dailyNotes"])
+        ? payload["dailyNotes"]
+        : Array.isArray(payload["daily_notes"])
+          ? payload["daily_notes"]
+          : []
+      ).map(normalizeDailyNote),
       tags: (Array.isArray(payload["tags"]) ? payload["tags"] : []).map(
         normalizeTag,
       ),
@@ -735,6 +774,9 @@ export interface CreateListInput {
   color?: string;
   mode?: "tasks" | "checklist";
   pinned?: boolean;
+  pinnedOrder?: number | null;
+  headerNote?: string | null;
+  headerNoteCollapsed?: boolean;
 }
 
 export interface UpdateListInput {
@@ -742,6 +784,9 @@ export interface UpdateListInput {
   color?: string | null;
   mode?: "tasks" | "checklist";
   pinned?: boolean;
+  pinnedOrder?: number | null;
+  headerNote?: string | null;
+  headerNoteCollapsed?: boolean;
 }
 
 export const listApi = {
@@ -822,6 +867,68 @@ export const listApi = {
       `/lists/${encodeURIComponent(listId)}/share/${encodeURIComponent(userId)}`,
       { method: "DELETE" },
     );
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Daily notes                                                                */
+/* -------------------------------------------------------------------------- */
+
+export interface DailyNoteQuery {
+  date?: string;
+  from?: string;
+  to?: string;
+  signal?: AbortSignal;
+}
+
+export const dailyNotesApi = {
+  async list(query: DailyNoteQuery = {}): Promise<DailyNote[]> {
+    const params = new URLSearchParams();
+    if (query.date) params.set("date", query.date);
+    if (query.from) params.set("from", query.from);
+    if (query.to) params.set("to", query.to);
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    const raw = await apiFetch<unknown>(`/daily-notes${suffix}`, {
+      signal: query.signal,
+    });
+    const payload = unwrapRecord(raw);
+    const rows = Array.isArray(raw)
+      ? raw
+      : Array.isArray(payload["notes"])
+        ? payload["notes"]
+        : Array.isArray(payload["dailyNotes"])
+          ? payload["dailyNotes"]
+          : [];
+    // Defensive: older servers may ignore the query string.
+    return rows
+      .map(normalizeDailyNote)
+      .filter((note) => !query.date || note.date === query.date)
+      .filter((note) => !query.from || note.date >= query.from)
+      .filter((note) => !query.to || note.date <= query.to);
+  },
+
+  async get(date: string, signal?: AbortSignal): Promise<DailyNote> {
+    const raw = await apiFetch<unknown>(
+      `/daily-notes/${encodeURIComponent(date)}`,
+      { signal },
+    );
+    return normalizeDailyNote(raw);
+  },
+
+  async save(
+    date: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<DailyNote> {
+    const raw = await apiFetch<unknown>(
+      `/daily-notes/${encodeURIComponent(date)}`,
+      {
+        method: "PUT",
+        body: { content },
+        signal,
+      },
+    );
+    return normalizeDailyNote(raw);
   },
 };
 

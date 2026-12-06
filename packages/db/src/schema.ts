@@ -99,6 +99,15 @@ export const lists = sqliteTable(
       .default("tasks"),
     /** Pinned lists appear in the desktop utility rail. */
     pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
+    /** Nullable manual position among pinned lists; null sorts by name. */
+    pinnedOrder: integer("pinned_order"),
+    /** Optional list-level scratchpad shown above the task rows. */
+    headerNote: text("header_note"),
+    headerNoteCollapsed: integer("header_note_collapsed", {
+      mode: "boolean",
+    })
+      .notNull()
+      .default(false),
     caldavSlug: text("caldav_slug"),
     createdBy: text("created_by"),
     updatedBy: text("updated_by"),
@@ -143,6 +152,29 @@ export const listMembers = sqliteTable(
     primaryKey({ columns: [t.listId, t.userId] }),
     index("list_members_user_idx").on(t.userId),
     index("list_members_list_idx").on(t.listId),
+  ],
+);
+
+/**
+ * One free-form note per account per wall date (`YYYY-MM-DD`). Empty notes are
+ * deleted by the API, so a row always carries visible content. The composite
+ * primary key makes the scratchpad autosave a single upsert.
+ */
+export const dailyNotes = sqliteTable(
+  "daily_notes",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    date: text("date").notNull(),
+    content: text("content").notNull().default(""),
+    rev: integer("rev").notNull().default(1),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.date] }),
+    check("daily_notes_rev_check", sql`${t.rev} >= 1`),
   ],
 );
 
