@@ -71,8 +71,6 @@ import {
 import { publishActivity, type ActivityEventRow } from "./sse.js";
 import { runRetention } from "./retention.js";
 import { maybeSendDigests } from "./digests.js";
-import { readNtfyConfig } from "./ntfy.js";
-import { TASK_ACCESS_SQL } from "./access.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
 import { updateTaskRow } from "@morrow/domain";
 import { isMaintenanceActive } from "./maintenance.js";
@@ -135,7 +133,11 @@ export interface ClaimedDelivery {
   task_id: string;
   occurrence_key: string;
   kind: "reminder" | "digest" | "test";
-  channel: "webpush" | "ntfy";
+  /**
+   * Historical rows may carry a channel this build no longer sends. Senders
+   * reject anything other than `webpush` as unsupported rather than retrying.
+   */
+  channel: string;
   subscription_id: string;
   status: string;
   attempts: number;
@@ -651,38 +653,6 @@ function resolveStoredAllDayLocal(task: TaskRow): string | null {
 // Delivery enqueue
 // ---------------------------------------------------------------------------
 
-/**
- * ntfy is one workspace topic configured by the owner, not a per-member
- * destination. Publish only tasks the owner can read so member-private
- * reminder titles never leave their account; members use Web Push.
- */
-function ntfyOwnerCanReadTask(db: BetterDb, taskId: string): boolean {
-  try {
-    const owner = db
-      .prepare(
-        "SELECT id FROM users WHERE deleted_at IS NULL AND role = 'owner' ORDER BY created_at ASC, id ASC LIMIT 1",
-      )
-      .get() as { id: string } | undefined;
-    // Fail closed: without a confirmed owner there is no safe workspace
-    // recipient for the shared topic.
-    if (!owner) return false;
-    const row = db
-      .prepare(
-        `SELECT 1 AS ok FROM tasks t
-          WHERE t.id = ? AND (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL`,
-      )
-      .get(taskId, owner.id, owner.id, owner.id) as { ok: number } | undefined;
-    return Boolean(row);
-  } catch {
-    // If access cannot be established, do not publish to the shared topic.
-    return false;
-  }
-}
-
-function ntfyRecipientCanReadTask(db: BetterDb, task: TaskRow): boolean {
-  return ntfyOwnerCanReadTask(db, task.id);
-}
-
 function createDeliveries(
   db: BetterDb,
   task: TaskRow,
@@ -690,7 +660,6 @@ function createDeliveries(
   kind: "reminder" | "digest",
   ctx: ProcessContext,
   subscriptions: SubscriptionRow[] = ctx.subscriptions,
-  allowNtfy = true,
 ): DeliveryInsertResult {
   const insert = db.prepare(
     `INSERT OR IGNORE INTO deliveries
@@ -710,12 +679,8 @@ function createDeliveries(
 
   const ids: string[] = [];
   let inserted = 0;
-  const ntfy =
-    allowNtfy && ntfyRecipientCanReadTask(db, task)
-      ? readNtfyConfig(db, task.user_id)
-      : null;
 
-  if (subscriptions.length === 0 && !ntfy) {
+  if (subscriptions.length === 0) {
     // Honest ledger state: the reminder was due but no channel could receive
     // it. A skipped row never enters the send queue and records why.
     const id = newId();
@@ -728,7 +693,7 @@ function createDeliveries(
       "",
       "skipped",
       null,
-      "no push subscriptions or ntfy channel",
+      "no push subscriptions",
       nowIso,
       nowIso,
     );
@@ -751,41 +716,6 @@ function createDeliveries(
       kind,
       "webpush",
       subscription.id,
-      "pending",
-      nextAttemptAt,
-      null,
-      nowIso,
-      nowIso,
-    );
-    if (info.changes > 0) {
-      inserted += 1;
-      ids.push(id);
-    }
-  }
-  if (ntfy) {
-    // ntfy is one workspace topic owned by the workspace owner, so its quiet
-    // check uses the owner's zone rather than the task creator's zone.
-    const workspaceOwner = db
-      .prepare(
-        "SELECT timezone FROM users WHERE deleted_at IS NULL AND role = 'owner' ORDER BY created_at ASC, id ASC LIMIT 1",
-      )
-      .get() as { timezone: string } | undefined;
-    const nextAttemptAt = nextAttemptFor(
-      task,
-      ctx.now,
-      ctx.nowIso,
-      ctx.quiet,
-      workspaceOwner?.timezone ?? task.user_timezone,
-    );
-    firstAttempt ??= nextAttemptAt;
-    const id = newId();
-    const info = insert.run(
-      id,
-      task.id,
-      occurrenceKey,
-      kind,
-      "ntfy",
-      "ntfy",
       "pending",
       nextAttemptAt,
       null,
@@ -1296,7 +1226,6 @@ function processOneOffTask(
   // another zone gets their own 09:00, not the owner's. An explicit task
   // timezone still pins the wall clock for everyone.
   let scopedSubscriptions = ctx.subscriptions;
-  let allowNtfy = true;
   if (task.all_day === 1 && task.due_date) {
     const explicitTimezone =
       task.timezone && isValidTimeZone(task.timezone) ? task.timezone : null;
@@ -1321,7 +1250,6 @@ function processOneOffTask(
         const instant = instantFor(subscription.timezone);
         return instant !== null && instant <= ctx.nowIso;
       });
-      allowNtfy = ownerDue;
       if (scopedSubscriptions.length === 0 && !ownerDue) return result;
       const key = task.due_date.slice(0, 10);
       if (!dueKeys.some((entry) => entry.key === key)) {
@@ -1342,7 +1270,6 @@ function processOneOffTask(
       "reminder",
       ctx,
       scopedSubscriptions,
-      allowNtfy,
     );
     result.deliveries += created.inserted;
     if (created.inserted > 0) {
@@ -1955,13 +1882,25 @@ function filterClaimedForSend(
   const out: ClaimedDelivery[] = [];
 
   for (const delivery of claimed) {
+    // Historical rows may use a channel this build no longer sends. Skip them
+    // without a network call or retry loop.
+    if (delivery.channel !== "webpush") {
+      db.prepare(
+        `UPDATE deliveries
+         SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
+             lease_until = NULL, last_error = 'unsupported delivery channel',
+             updated_at = ?, rev = rev + 1
+         WHERE id = ? AND claim_token = ? AND status = 'sending'`,
+      ).run(nowIso, delivery.id, delivery.claim_token);
+      continue;
+    }
+
     let row:
       | {
           priority: number;
           timezone: string | null;
           user_timezone: string | null;
           recipient_timezone: string | null;
-          owner_timezone: string | null;
           status: string;
           snoozed_until: string | null;
           deleted_at: string | null;
@@ -1972,9 +1911,6 @@ function filterClaimedForSend(
         .prepare(
           `SELECT t.priority, t.timezone, u.timezone AS user_timezone,
                   ru.timezone AS recipient_timezone,
-                  (SELECT ou.timezone FROM users ou
-                    WHERE ou.deleted_at IS NULL AND ou.role = 'owner'
-                    ORDER BY ou.created_at ASC, ou.id ASC LIMIT 1) AS owner_timezone,
                   t.status, t.snoozed_until, t.deleted_at
              FROM tasks t
              JOIN users u ON u.id = t.user_id
@@ -2043,10 +1979,7 @@ function filterClaimedForSend(
       }
     }
 
-    if (
-      delivery.channel === "webpush" &&
-      deliveryRecipientLostAccess(db, delivery)
-    ) {
+    if (deliveryRecipientLostAccess(db, delivery)) {
       db.prepare(
         `UPDATE deliveries
          SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
@@ -2058,38 +1991,15 @@ function filterClaimedForSend(
       continue;
     }
 
-    // ntfy publishes to the workspace owner's shared topic. Recheck owner
-    // access at send time, not only at enqueue: a task can move to a member's
-    // private list after the delivery row exists.
-    if (
-      delivery.channel === "ntfy" &&
-      !ntfyOwnerCanReadTask(db, delivery.task_id)
-    ) {
-      db.prepare(
-        `UPDATE deliveries
-         SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
-             lease_until = NULL,
-             last_error = 'recipient no longer has task access',
-             updated_at = ?, rev = rev + 1
-         WHERE id = ? AND claim_token = ? AND status = 'sending'`,
-      ).run(nowIso, delivery.id, delivery.claim_token);
-      continue;
-    }
-
-    // Quiet hours are evaluated for the delivery's recipient. `ntfy` has no
-    // subscription row and falls back to the workspace owner's zone.
+    // Quiet hours are evaluated for the delivery's recipient.
     const timezone =
-      delivery.channel === "ntfy" &&
-      row.owner_timezone &&
-      isValidTimeZone(row.owner_timezone)
-        ? row.owner_timezone
-        : row.recipient_timezone && isValidTimeZone(row.recipient_timezone)
-          ? row.recipient_timezone
-          : row.timezone && isValidTimeZone(row.timezone)
-            ? row.timezone
-            : row.user_timezone && isValidTimeZone(row.user_timezone)
-              ? row.user_timezone
-              : "UTC";
+      row.recipient_timezone && isValidTimeZone(row.recipient_timezone)
+        ? row.recipient_timezone
+        : row.timezone && isValidTimeZone(row.timezone)
+          ? row.timezone
+          : row.user_timezone && isValidTimeZone(row.user_timezone)
+            ? row.user_timezone
+            : "UTC";
 
     if (
       quiet &&
@@ -2633,15 +2543,13 @@ export interface DeliveryLedger {
  * The caller formats `nextAt`/`lastSentAt` in the user's zone; this helper is
  * deliberately locale-free so the same line can be produced server-side.
  *
- * `workspaceOwner` mirrors the route: ntfy is a workspace-wide channel, so a
- * member must not see its status; Web Push rows are visible only to the owner
- * of the subscription that received them.
+ * Web Push rows are visible only to the owner of the subscription that
+ * received them.
  */
 export function deliveryLedger(
   db: BetterDb,
   taskId: string,
   userId: string,
-  workspaceOwner = false,
 ): DeliveryLedger {
   let nextAt: string | null = null;
   let deviceCount = 0;
@@ -2675,11 +2583,10 @@ export function deliveryLedger(
                  WHERE ps.id = d.subscription_id AND ps.user_id = ?
               ))
               OR (d.channel = 'webpush' AND d.subscription_id = '')
-              OR (d.channel = 'ntfy' AND ? = 1)
             )
           ORDER BY d.sent_at DESC LIMIT 1`,
       )
-      .get(taskId, userId, workspaceOwner ? 1 : 0) as
+      .get(taskId, userId) as
       | { sent_at: string }
       | undefined;
     lastSentAt = sent?.sent_at ?? null;
@@ -2694,10 +2601,9 @@ export function deliveryLedger(
                  WHERE ps.id = d.subscription_id AND ps.user_id = ?
               ))
               OR (d.channel = 'webpush' AND d.subscription_id = '')
-              OR (d.channel = 'ntfy' AND ? = 1)
             )`,
       )
-      .get(taskId, userId, workspaceOwner ? 1 : 0) as { n: number };
+      .get(taskId, userId) as { n: number };
     const state: DeliveryLedger["state"] =
       (failed?.n ?? 0) > 0
         ? "degraded"

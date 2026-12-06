@@ -174,7 +174,7 @@ database:
 - Settings allowlist: `timezone`, `locale`, `week_start`, `weekStart`,
   `time_format`, `timeFormat`, `quiet_hours`, `quietHours`,
   `reminder_defaults`, `reminderDefaults`, `notification_defaults`,
-  `notificationDefaults`, `backup`, `agent`, `ntfy`, `digest`, `theme`,
+  `notificationDefaults`, `backup`, `agent`, `digest`, `theme`,
   `vapid_public_key`, `vapidPublicKey`.
 - Excluded: `users` (password hashes), `sessions` (token hashes),
   `push_subscriptions` (endpoint/p256dh/auth), `capture_tokens`,
@@ -184,8 +184,10 @@ database:
   `__drizzle_migrations`, VAPID private key, HMAC key, and setup/MCP
   credentials.
   Secret-like settings keys are rejected by the validator even if someone adds
-  them to the allowlist. Attachment bytes live outside JSON backups; back up
-  `ATTACHMENTS_DIR` at the volume level.
+  them to the allowlist. Older backups may carry removed non-secret settings
+  keys; verification accepts them and the importer drops them instead of
+  making a pre-upgrade backup unrestorable. Attachment bytes live outside JSON
+  backups; back up `ATTACHMENTS_DIR` at the volume level.
 - Schema compatibility: older backup `schemaVersion` values are accepted;
   missing v0.2/v0.3 tables (`list_members`, `tags`, `task_tags`, `subtasks`,
   `task_recurrence_exceptions`) are treated as empty. A backup newer than the
@@ -338,7 +340,7 @@ but browsers only honour it on a potentially trustworthy origin (HTTPS, or
 The server has one reader (`apps/server/src/config.ts:readSecret`). Generic
 secrets are **file-first**: `SECRETS_DIR/<name>` (0600) wins over the env value,
 then the env fallback. This covers `SETUP_TOKEN`, `VAPID_*`, `READYZ_TOKEN`,
-`BACKUP_HMAC_KEY`, `BACKUP_AGE_IDENTITY`, `NTFY_TOKEN`, and
+`BACKUP_HMAC_KEY`, `BACKUP_AGE_IDENTITY`, and
 `REMINDERS_MCP_TOKEN`. A file inside `BACKUP_DIR` is refused.
 
 Web Push custom-relay send-time DNS checks (`resolveGuardedUrl`) pin the
@@ -390,10 +392,10 @@ deliberately omit secrets, so never add them back to “make restore easier.”
   but global/admin surfaces are owner-only. Members receive `403
   owner_only` from: all `/api/backup/*` routes; `GET /api/diagnostics`;
   `PATCH /api/settings`; `GET/POST /api/users`; all `/api/mcp*`;
-  `/api/assistant/plan-my-day`; `/api/assistant/undo`; all
-  `/api/proposals*`; and `POST /api/ntfy/test`. This
+  `/api/assistant/plan-my-day`; `/api/assistant/undo`; and all
+  `/api/proposals*`. This
   is server-enforced, not just hidden in the UI. Members also do not receive
-  workspace-global `ntfy`/`digest` or backup/MCP settings in bootstrap or
+  workspace-global `digest` or backup/MCP settings in bootstrap or
   `GET /api/settings`; per-user preferences remain readable. With
   `MCP_TENANCY=per_user` (ADR-06), members may instead mint their own MCP
   bearer and use `/api/mcp/status`, `/api/mcp/tokens/*`,
@@ -456,14 +458,6 @@ deliberately omit secrets, so never add them back to “make restore easier.”
   list/Inbox, caps the file at 1 MiB, never fetches `ATTACH` URLs, reports
   per-object failures, and rejects components carrying `RECURRENCE-ID` or
   `EXDATE` rather than silently dropping their exceptions.
-- **ntfy:** URL/topic are non-secret settings; bearer token comes from
-  `NTFY_TOKEN`/`SECRETS_DIR/ntfy_token` and is never exported. ntfy is one
-  workspace-global channel configured by the owner, not a per-member
-  destination. Only tasks the owner can read are published to it, so
-  member-private reminders never leave their account through the shared topic;
-  members use Web Push for their own notifications. Anyone who knows the topic
-  URL can read the owner's notifications, so do not use a public/shared topic
-  for sensitive content. Per-user ntfy topics are not implemented in v0.3.
 - **age backups:** ciphertext is written when `BACKUP_AGE_RECIPIENT` is set;
   the identity stays in `SECRETS_DIR/backup_age_identity` (0600) or the
   environment. Plaintext never touches the backup directory in that mode.

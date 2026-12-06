@@ -400,122 +400,129 @@ describe("scheduler enqueue", () => {
     expect(delivery["lease_until"]).toBeNull();
   });
 
-  it("keeps member-private reminders off the workspace ntfy topic", () => {
+  it("records one skipped webpush row when a task has no subscriptions", () => {
     const database = setup();
-    database.sqlite
-      .prepare("UPDATE users SET role = 'owner' WHERE id = ?")
-      .run(USER_ID);
-    const memberId = "01900000-0000-7000-8000-000000000002";
-    database.sqlite
-      .prepare(
-        `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
-         VALUES (?, 'member', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
-      )
-      .run(
-        memberId,
-        "2026-01-01T00:00:00.000Z",
-        "2026-01-01T00:00:00.000Z",
-      );
     const now = new Date("2026-11-02T12:00:00.000Z");
-    database.sqlite
-      .prepare(
-        `INSERT INTO settings (key, value, rev, updated_at) VALUES ('ntfy', ?, 1, ?)`,
-      )
-      .run(
-        JSON.stringify({
-          enabled: true,
-          url: "https://ntfy.example",
-          topic: "workspace-topic",
-        }),
-        now.toISOString(),
-      );
-    const ownerTask = insertTask(database, {
-      title: "Owner reminder",
-      remindAt: "2026-11-02T11:59:00.000Z",
-    });
-    const memberTask = insertTask(database, {
-      userId: memberId,
-      title: "Member private reminder",
+    const taskId = insertTask(database, {
+      title: "Reminder without devices",
       remindAt: "2026-11-02T11:59:00.000Z",
     });
 
     enqueueDueWork(database.sqlite, { now });
 
     const rows = database.sqlite
-      .prepare("SELECT task_id FROM deliveries WHERE channel = 'ntfy'")
-      .all() as Array<{ task_id: string }>;
-    const taskIds = rows.map((row) => row.task_id);
-    expect(taskIds).toContain(ownerTask);
-    expect(taskIds).not.toContain(memberTask);
+      .prepare(
+        `SELECT channel, subscription_id, status, last_error, next_attempt_at
+           FROM deliveries WHERE task_id = ?`,
+      )
+      .all(taskId) as Array<{
+      channel: string;
+      subscription_id: string;
+      status: string;
+      last_error: string | null;
+      next_attempt_at: string | null;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      channel: "webpush",
+      subscription_id: "",
+      status: "skipped",
+      last_error: "no push subscriptions",
+      next_attempt_at: null,
+    });
   });
 
-  it("rechecks owner ntfy access at send time after a task moves private", async () => {
+  it("rechecks member access at send time after a task moves private", async () => {
     const database = setup();
     database.sqlite
       .prepare("UPDATE users SET role = 'owner' WHERE id = ?")
       .run(USER_ID);
     const memberId = "01900000-0000-7000-8000-000000000003";
+    const memberSubId = "01900000-0000-7000-8000-0000000000bb";
+    const sharedListId = "01900000-0000-7000-8000-0000000000cc";
+    const privateListId = "01900000-0000-7000-8000-0000000000cd";
+    const now = new Date("2026-11-02T12:00:00.000Z");
     database.sqlite
       .prepare(
         `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
-         VALUES (?, 'member2', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
+         VALUES (?, 'member3', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
       )
-      .run(memberId, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
-    const now = new Date("2026-11-02T12:00:00.000Z");
-    const ownerListId = newId();
-    const memberListId = newId();
+      .run(memberId, now.toISOString(), now.toISOString());
+    const insertList = database.sqlite.prepare(
+      `INSERT INTO lists
+         (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, 1, ?, ?)`,
+    );
+    insertList.run(
+      sharedListId,
+      USER_ID,
+      "Shared list",
+      "V00000000000000",
+      now.toISOString(),
+      now.toISOString(),
+    );
+    insertList.run(
+      privateListId,
+      USER_ID,
+      "Owner private list",
+      "V00000000000001",
+      now.toISOString(),
+      now.toISOString(),
+    );
     database.sqlite
       .prepare(
-        `INSERT INTO lists
-           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
-         VALUES (?, ?, 'Owner list', 'V00000000000000', 0, 1, ?, ?)`,
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
       )
-      .run(ownerListId, USER_ID, now.toISOString(), now.toISOString());
-    database.sqlite
-      .prepare(
-        `INSERT INTO lists
-           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
-         VALUES (?, ?, 'Member list', 'V00000000000001', 0, 1, ?, ?)`,
-      )
-      .run(memberListId, memberId, now.toISOString(), now.toISOString());
-    database.sqlite
-      .prepare(
-        `INSERT INTO settings (key, value, rev, updated_at) VALUES ('ntfy', ?, 1, ?)`,
-      )
-      .run(
-        JSON.stringify({
-          enabled: true,
-          url: "https://ntfy.example",
-          topic: "workspace-topic",
-        }),
-        now.toISOString(),
-      );
+      .run(sharedListId, memberId, now.toISOString());
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-private-endpoint",
+    });
     const taskId = insertTask(database, {
       title: "Moves to a private list",
-      listId: ownerListId,
+      listId: sharedListId,
       remindAt: "2026-11-02T11:59:00.000Z",
     });
 
     enqueueDueWork(database.sqlite, { now });
     const delivery = database.sqlite
       .prepare(
-        "SELECT id FROM deliveries WHERE task_id = ? AND channel = 'ntfy'",
+        "SELECT id, status FROM deliveries WHERE task_id = ? AND subscription_id = ?",
       )
-      .get(taskId) as { id: string } | undefined;
+      .get(taskId, memberSubId) as
+      | { id: string; status: string }
+      | undefined;
     expect(delivery).toBeDefined();
+    expect(delivery!.status).toBe("pending");
 
     database.sqlite
       .prepare("UPDATE tasks SET list_id = ? WHERE id = ?")
-      .run(memberListId, taskId);
-    await runSchedulerTick(database.sqlite, {
+      .run(privateListId, taskId);
+    let sends = 0;
+    const tick = await runSchedulerTick(database.sqlite, {
       now: new Date("2026-11-02T12:00:01.000Z"),
       skipLease: true,
       send: true,
+      digests: false,
+      pushOptions: {
+        config: PUSH_CONFIG,
+        transport: {
+          async send() {
+            sends += 1;
+            return { statusCode: 201 };
+          },
+        },
+      },
     });
 
+    expect(sends).toBe(0);
+    expect(tick.sent).toBe(0);
     const row = getDelivery(database, delivery!.id);
     expect(row["status"]).toBe("skipped");
     expect(row["last_error"]).toBe("recipient no longer has task access");
+    expect(row["next_attempt_at"]).toBeNull();
   });
 
   it("folds 10 missed days into one digest, 10 missed rows, and advances", () => {

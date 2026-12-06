@@ -44,7 +44,7 @@ with a proposal inbox and command palette, never a chat home.
   three ephemeral turns.
 - **Product modules (v0.2+):** `tags`, `subtasks`, `attachments`, `captureTokens`
   (Shortcuts/email webhook), `caldav` (VEVENT feed + VTODO CalDAV collection),
-  `ntfy`, and `digests` (morning/weekly briefs). `access.ts` is the single
+  and `digests` (morning/weekly briefs). `access.ts` is the single
   source of truth for
   owner-or-shared-list task access; `list_members` is duplicated into backup
   schema v2.

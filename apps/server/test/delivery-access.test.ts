@@ -117,7 +117,7 @@ function deliveryRows(taskId: string): Array<{
 
 function insertDeliveryRow(opts: {
   taskId: string;
-  channel: "webpush" | "ntfy";
+  channel: "webpush";
   subscriptionId: string;
   status: string;
   lastStatus: string | null;
@@ -538,18 +538,18 @@ describe("delivery ledger isolation", () => {
       last_status: "sent",
     });
 
-    // Insert the owner's ntfy row, then make the member's Web Push row the
-    // newest row overall: an unscoped latest-row query would hand it to the
-    // owner. The owner must still see only their ntfy row.
-    const ntfySentAt = new Date(NOW.getTime() + 60_000).toISOString();
+    // Insert a newer owner Web Push row, then make the member's Web Push row
+    // the newest row overall: an unscoped latest-row query would hand it to
+    // the owner. The owner must still see only their own delivery row.
+    const ownerSentAt = new Date(NOW.getTime() + 60_000).toISOString();
     insertDeliveryRow({
       taskId,
-      channel: "ntfy",
-      subscriptionId: "ntfy",
+      channel: "webpush",
+      subscriptionId: "01900000-0000-7000-8000-0000000000a1",
       status: "sent",
       lastStatus: "sent",
-      sentAt: ntfySentAt,
-      createdAt: ntfySentAt,
+      sentAt: ownerSentAt,
+      createdAt: ownerSentAt,
     });
     getDb()
       .prepare("UPDATE deliveries SET created_at = ? WHERE id = ?")
@@ -561,7 +561,7 @@ describe("delivery ledger isolation", () => {
     const ownerLedger = await api("GET", `/api/tasks/${taskId}/ledger`);
     expect(ownerLedger.statusCode).toBe(200);
     expect(ownerLedger.json()).toMatchObject({
-      last_sent: ntfySentAt,
+      last_sent: ownerSentAt,
       last_status: "sent",
     });
 

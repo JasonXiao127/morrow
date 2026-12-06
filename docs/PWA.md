@@ -84,7 +84,7 @@ separate push subscription. Serving Morrow at more than one HTTPS origin is
 supported for access, but:
 
 - `APP_URL` remains the single canonical origin used for absolute links
-  (digests, ntfy, external integrations). Pick the origin that is always
+  (digests, external integrations). Pick the origin that is always
   reachable.
 - Installing the PWA at two HTTPS origins produces two push subscriptions and
   therefore duplicate notifications. Install once, on the canonical origin.

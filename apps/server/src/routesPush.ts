@@ -15,9 +15,7 @@ import { z } from "zod";
 import { getDb } from "@morrow/db";
 import { newId, nowIso } from "@morrow/shared";
 import { authenticateRequest, sha256Hex } from "./auth.js";
-import { requireOwner } from "./authz.js";
 import { badRequest, conflict, notFound, sendProblem, unauthorized } from "./errors.js";
-import { readNtfyConfig, sendNtfy } from "./ntfy.js";
 import {
   PushNotConfiguredError,
   isPushConfigured,
@@ -343,35 +341,6 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
         failed: result.failed,
         disabled: result.disabled,
         ...(result.errors.length > 0 ? { errors: result.errors.slice(0, 5) } : {}),
-      });
-    },
-  );
-
-  // ---- POST /api/ntfy/test -------------------------------------------------
-  app.post(
-    "/api/ntfy/test",
-    { config: { rateLimit: { max: 6, timeWindow: "1 minute" } } },
-    async (req, reply) => {
-      // ntfy is a workspace-global channel (single URL/topic in settings).
-      const auth = requireOwner(req, reply);
-      if (!auth) return reply;
-      const config = readNtfyConfig(getDb());
-      if (!config) {
-        return sendProblem(req, reply, 503, "ntfy Not Configured", {
-          detail: "Enable ntfy and set a URL and topic first.",
-          code: "ntfy_not_configured",
-        });
-      }
-      const result = await sendNtfy(config, {
-        title: "Morrow test",
-        body: "ntfy delivery is working.",
-        tags: ["white_check_mark"],
-        priority: 3,
-      });
-      return reply.send({
-        ok: result.ok,
-        statusCode: result.statusCode ?? null,
-        error: result.error ?? null,
       });
     },
   );

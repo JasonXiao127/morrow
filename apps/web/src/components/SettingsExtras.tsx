@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Bell,
   Check,
   Copy,
   KeyRound,
@@ -15,7 +14,7 @@ import {
   Upload,
 } from "lucide-react";
 import { toast } from "sonner";
-import { authApi, ntfyApi, userApi, type Tag } from "@/api";
+import { authApi, userApi, type Tag } from "@/api";
 import { apiErrorMessage } from "@/api";
 import { copyToClipboard } from "@/lib/mcp";
 import { useAppData, useUpdateSettings } from "@/lib/queries";
@@ -523,127 +522,6 @@ export function DigestPanel() {
             disabled={updateSettings.isPending}
           >
             Save briefs
-          </button>
-        </div>
-      </div>
-    </Panel>
-  );
-}
-
-export function NtfyPanel() {
-  const { settings } = useAppData();
-  const updateSettings = useUpdateSettings();
-  const ntfy = (settings.ntfy ?? {}) as {
-    enabled?: boolean;
-    url?: string;
-    topic?: string;
-    priority?: number;
-  };
-  const [enabled, setEnabled] = useState(Boolean(ntfy.enabled));
-  const [url, setUrl] = useState(ntfy.url ?? "https://ntfy.sh");
-  const [topic, setTopic] = useState(ntfy.topic ?? "");
-  const [priority, setPriority] = useState(String(ntfy.priority ?? 3));
-  const [testing, setTesting] = useState(false);
-
-  useEffect(() => {
-    setEnabled(Boolean(ntfy.enabled));
-    setUrl(ntfy.url ?? "https://ntfy.sh");
-    setTopic(ntfy.topic ?? "");
-    setPriority(String(ntfy.priority ?? 3));
-  }, [ntfy.enabled, ntfy.url, ntfy.topic, ntfy.priority]);
-
-  const save = () => {
-    updateSettings.mutate({
-      ntfy: {
-        enabled,
-        url: url.trim(),
-        topic: topic.trim(),
-        priority: Number.parseInt(priority, 10),
-      },
-    });
-  };
-
-  const test = async () => {
-    setTesting(true);
-    try {
-      const result = await ntfyApi.test();
-      if (result.ok) toast.success("ntfy test sent.");
-      else toast.error(result.error ?? "ntfy test failed.");
-    } catch (error) {
-      toast.error(apiErrorMessage(error));
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  return (
-    <Panel
-      title="ntfy"
-      description="Send reminders and briefs to a self-hosted or hosted ntfy topic. The optional bearer token comes from NTFY_TOKEN or SECRETS_DIR/ntfy_token."
-    >
-      <div className="space-y-3">
-        <label className="flex min-h-11 cursor-pointer items-center gap-2 text-13 text-ink-soft">
-          <input
-            type="checkbox"
-            className="h-4 w-4 accent-[var(--accent)]"
-            checked={enabled}
-            onChange={(event) => setEnabled(event.target.checked)}
-          />
-          Enable ntfy channel
-        </label>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="grid gap-1.5">
-            <span className="field-label">Server URL</span>
-            <input
-              className="input mono"
-              value={url}
-              disabled={!enabled}
-              onChange={(event) => setUrl(event.target.value)}
-              placeholder="https://ntfy.sh"
-            />
-          </label>
-          <label className="grid gap-1.5">
-            <span className="field-label">Topic</span>
-            <input
-              className="input mono"
-              value={topic}
-              disabled={!enabled}
-              onChange={(event) => setTopic(event.target.value)}
-              placeholder="morrow-private-topic"
-            />
-          </label>
-          <label className="grid gap-1.5">
-            <span className="field-label">Priority</span>
-            <select
-              className="select"
-              value={priority}
-              disabled={!enabled}
-              onChange={(event) => setPriority(event.target.value)}
-            >
-              <option value="2">Low</option>
-              <option value="3">Default</option>
-              <option value="4">High</option>
-              <option value="5">Urgent</option>
-            </select>
-          </label>
-        </div>
-        <div className="flex flex-wrap justify-end gap-2">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => void test()}
-            disabled={!enabled || !topic.trim() || testing}
-          >
-            <Bell className="h-4 w-4" aria-hidden="true" />
-            {testing ? "Sending…" : "Send test"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={save}
-            disabled={updateSettings.isPending}
-          >
-            Save ntfy
           </button>
         </div>
       </div>

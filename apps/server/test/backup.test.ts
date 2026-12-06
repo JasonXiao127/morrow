@@ -274,7 +274,47 @@ describe("backup format", () => {
     }
   });
 
-  it("rejects unknown columns and non-allowlisted settings on import", () => {
+  it("accepts non-secret settings keys from older backups and drops them on import", async () => {
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    try {
+      seedSecretsDb(db);
+      const data = sampleData();
+      delete (data.settings as Record<string, unknown>)["vapidPrivateKey"];
+      (data.settings as Record<string, unknown>)["retired_preference"] = {
+        enabled: true,
+      };
+      const payload: BackupPayload = {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        exportedAt: NOW,
+        appVersion: BACKUP_APP_VERSION,
+        schemaVersion: BACKUP_SCHEMA_VERSION,
+        data,
+      };
+      const payloadBytes = serializeBackupPayload(payload);
+      const bytes = serializeBackupDocument({
+        ...payload,
+        sha256: sha256Hex(payloadBytes),
+      });
+
+      expect(verifyBackupBytes(bytes).ok).toBe(true);
+      await importBackup(bytes, { db, dryRun: false });
+
+      expect(
+        sqlite
+          .prepare("SELECT 1 AS found FROM settings WHERE key = ?")
+          .get("retired_preference"),
+      ).toBeUndefined();
+      expect(
+        sqlite.prepare("SELECT 1 AS found FROM settings WHERE key = 'timezone'").get(),
+      ).toEqual({ found: 1 });
+    } finally {
+      close();
+    }
+  });
+
+  it("rejects unknown columns on import", () => {
     const data = sampleData() as unknown as BackupData;
     const tasks = data.tasks as Array<Record<string, unknown>>;
     tasks[0]!["password_hash"] = "must-never-import";

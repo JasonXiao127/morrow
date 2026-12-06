@@ -1,10 +1,11 @@
 /**
  * Host classification and URL guards for server-side outbound requests.
  *
- * One implementation shared by provider base URLs and the ntfy endpoint. Both
- * transmit a secret (`Authorization` headers) to an owner-configured host, so a
- * DNS name pointing at loopback, a cloud metadata endpoint, or a Docker service
- * name must be refused before the request is made.
+ * One implementation shared by provider base URLs and other owner-configured
+ * outbound endpoints. These transmit a secret (`Authorization` headers) to a
+ * host the operator chooses, so a DNS name pointing at loopback, a cloud
+ * metadata endpoint, or a Docker service name must be refused before the
+ * request is made.
  *
  * Two layers:
  * - `guardUrl` is synchronous and inspects only the literal URL (creation-time

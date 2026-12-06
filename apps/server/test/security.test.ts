@@ -1060,7 +1060,6 @@ describe("step-up gates", () => {
           morning: { enabled: true, time: "08:00" },
           weekly: { enabled: true, day: 1, time: "08:00" },
         },
-        ntfy: { enabled: false, url: "", topic: "", priority: 3 },
       },
     });
     expect(good.statusCode).toBe(200);
@@ -1081,13 +1080,13 @@ describe("step-up gates", () => {
     });
     expect(badQuiet.statusCode).toBe(400);
 
-    const badNtfy = await app.inject({
+    const badWeekStart = await app.inject({
       method: "PATCH",
       url: "/api/settings",
       headers: { cookie },
-      payload: { ntfy: { enabled: true, url: "http://ntfy.example.com", topic: "t" } },
+      payload: { weekStartsOn: 3 },
     });
-    expect(badNtfy.statusCode).toBe(400);
+    expect(badWeekStart.statusCode).toBe(400);
   });
 
   it("requires step-up for CalDAV token creation (persistent credential)", async () => {

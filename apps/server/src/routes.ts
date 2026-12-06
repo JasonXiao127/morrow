@@ -277,12 +277,11 @@ function readSettings(): Record<string, unknown> {
 
 /**
  * Workspace-global settings are owner-only reads too (Round 3). Members still
- * get the small non-sensitive UI preferences below; ntfy/digest/backup/MCP,
+ * get the small non-sensitive UI preferences below; digest/backup/MCP,
  * Hermes, quiet-hours, and timezone configuration stay visible only to the
  * owner. Writes are owner-gated in PATCH /api/settings.
  */
 const OWNER_ONLY_SETTING_KEYS = new Set([
-  "ntfy",
   "digest",
   "backup",
   "agent",
@@ -1660,11 +1659,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
               -- A skipped "no devices" row has no recipient; it is a
               -- task-level event, not another user's push metadata.
               OR (d.channel = 'webpush' AND d.subscription_id = '')
-              OR (d.channel = 'ntfy' AND ? = 1)
             )
           ORDER BY d.created_at DESC LIMIT 1`,
       )
-      .get(id, auth.user.id, isOwner(auth.user) ? 1 : 0) as
+      .get(id, auth.user.id) as
       | {
           status: string;
           last_status: string | null;

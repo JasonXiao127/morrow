@@ -126,4 +126,25 @@ describe("InlineQuickAdd", () => {
     expect(input.value).toBe("");
     expect(document.activeElement).not.toBe(input); // no blur is forced
   });
+
+  it("attaches a small note without leaving quick add", async () => {
+    mocks.parse.mockResolvedValue({ title: "Book the room" });
+    render(<InlineQuickAdd listId={null} showListChip={false} />);
+    fireEvent.change(screen.getByLabelText("Quick add title"), {
+      target: { value: "Book the room" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Add note/ }));
+    fireEvent.change(screen.getByLabelText("Quick note"), {
+      target: { value: "Ask for the quiet side" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() => expect(mocks.create.mutateAsync).toHaveBeenCalled());
+    const input = mocks.create.mutateAsync.mock.calls[0]![0] as Record<
+      string,
+      unknown
+    >;
+    expect(input["notes"]).toBe("Ask for the quiet side");
+    expect(screen.getByRole("button", { name: /Add note/ })).toBeTruthy();
+  });
 });

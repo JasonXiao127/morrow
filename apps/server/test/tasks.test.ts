@@ -15,6 +15,7 @@ import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
+import { enqueueDueWork } from "../src/scheduler.js";
 
 const PASSWORD = "correct-horse-battery-staple-99";
 const SETUP_TOKEN = "test-setup-token-tasks-01";
@@ -403,6 +404,89 @@ describe("complete / snooze / skip", () => {
       .toISOString()
       .slice(0, 10);
     expect(body["next_occurrence_at"]).toBe(`${tomorrow}T09:00:00.000Z`);
+  });
+
+  it("reopens a completed task, clears completed_at, re-arms future work, and is undoable", async () => {
+    const id = newId();
+    const dueAt = isoIn(2 * 60 * 60 * 1000);
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Reopen me", dueAt },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    const doneBody = done.json() as Record<string, unknown>;
+    expect(doneBody["status"]).toBe("done");
+    expect(typeof doneBody["completed_at"]).toBe("string");
+
+    const reopened = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": revOf(done)! },
+    });
+    expect(reopened.statusCode).toBe(200);
+    const openBody = reopened.json() as Record<string, unknown>;
+    expect(openBody["status"]).toBe("open");
+    expect(openBody["completed_at"]).toBeNull();
+    expect(Number(openBody["rev"])).toBe(Number(doneBody["rev"]) + 1);
+
+    const activity = getDb()
+      .prepare(
+        `SELECT seq FROM activity
+          WHERE entity_id = ? AND action = 'task.update'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(id) as { seq: number } | undefined;
+    expect(activity).toBeDefined();
+    const undone = await api("POST", `/api/activity/${activity!.seq}/undo`);
+    expect(undone.statusCode).toBe(200);
+
+    const restored = await api("GET", `/api/tasks/${id}`);
+    expect(restored.statusCode).toBe(200);
+    const restoredBody = restored.json() as Record<string, unknown>;
+    expect(restoredBody["status"]).toBe("done");
+    expect(typeof restoredBody["completed_at"]).toBe("string");
+
+    // Reopen again and drive the scheduler past the due instant. The
+    // scheduler re-arms the still-future due field even though completion
+    // cleared remind_at. With no devices the ledger records the honest
+    // skipped row instead of dropping the reminder silently.
+    const reopenedAgain = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": revOf(restored)! },
+    });
+    expect(reopenedAgain.statusCode).toBe(200);
+    const enqueued = enqueueDueWork(getDb(), {
+      now: new Date(Date.now() + 2.5 * 60 * 60 * 1000),
+    });
+    expect(enqueued.deliveriesInserted).toBeGreaterThanOrEqual(1);
+    const delivery = getDb()
+      .prepare(
+        `SELECT channel, status, last_error FROM deliveries
+          WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(id) as
+      | { channel: string; status: string; last_error: string | null }
+      | undefined;
+    expect(delivery?.channel).toBe("webpush");
+    expect(delivery?.status).toBe("skipped");
+    expect(delivery?.last_error).toBe("no push subscriptions");
+
+    // Reopening retired the old one-off completion row, so the user can mark
+    // the reminder done again instead of hitting the idempotent replay branch.
+    const latest = await api("GET", `/api/tasks/${id}`);
+    expect(latest.statusCode).toBe(200);
+    const completedAgain = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": revOf(latest)! },
+    });
+    expect(completedAgain.statusCode).toBe(200);
+    const completedAgainBody = completedAgain.json() as Record<string, unknown>;
+    expect(completedAgainBody["status"]).toBe("done");
+    expect(typeof completedAgainBody["completed_at"]).toBe("string");
   });
 
   it("does not resurrect a future occurrence on a finished series", async () => {

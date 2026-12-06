@@ -214,14 +214,13 @@ describe("owner/member roles", () => {
     );
   });
 
-  it("hides workspace-global ntfy/digest/MCP settings from members", async () => {
+  it("hides workspace-global digest/MCP settings from members", async () => {
     const db = getDb();
     const now = new Date().toISOString();
     const put = db.prepare(
       `INSERT INTO settings (key, value, rev, updated_at) VALUES (?, ?, 1, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, rev = rev + 1`,
     );
-    put.run("ntfy", JSON.stringify({ enabled: true, url: "https://ntfy.example", topic: "owner-topic" }), now);
     put.run("digest", JSON.stringify({ morning: { enabled: true, time: "08:00" } }), now);
     put.run("mcp.enabled", JSON.stringify(true), now);
     put.run("theme", JSON.stringify("dark"), now);
@@ -229,7 +228,6 @@ describe("owner/member roles", () => {
     const ownerSettings = await api("GET", "/api/settings");
     expect(ownerSettings.statusCode).toBe(200);
     const ownerBody = ownerSettings.json() as { settings: Record<string, unknown> };
-    expect(ownerBody.settings["ntfy"]).toBeDefined();
     expect(ownerBody.settings["digest"]).toBeDefined();
     expect(ownerBody.settings["mcp.enabled"]).toBe(true);
 
@@ -238,7 +236,6 @@ describe("owner/member roles", () => {
     });
     expect(memberSettings.statusCode).toBe(200);
     const memberBody = memberSettings.json() as { settings: Record<string, unknown> };
-    expect(memberBody.settings["ntfy"]).toBeUndefined();
     expect(memberBody.settings["digest"]).toBeUndefined();
     expect(memberBody.settings["mcp.enabled"]).toBeUndefined();
     expect(memberBody.settings["theme"]).toBe("dark");
@@ -249,7 +246,6 @@ describe("owner/member roles", () => {
     const bootstrapSettings = (memberBootstrap.json() as {
       settings: Record<string, unknown>;
     }).settings;
-    expect(bootstrapSettings["ntfy"]).toBeUndefined();
     expect(bootstrapSettings["digest"]).toBeUndefined();
     expect(bootstrapSettings["mcp.enabled"]).toBeUndefined();
   });
@@ -473,7 +469,6 @@ describe("global/admin route gates", () => {
     ["POST", "/api/proposals/x/apply", {}],
     ["POST", "/api/proposals/x/dismiss"],
     ["POST", "/api/proposals/x/undo"],
-    ["POST", "/api/ntfy/test"],
   ];
 
   it("rejects every member call with 403 owner_only and no payload data", async () => {
@@ -655,10 +650,6 @@ describe("global/admin route gates", () => {
       `/api/proposals/${undoProposal!.id}/undo`,
     );
     expect(undoneProposal.statusCode).toBe(200);
-
-    const ntfy = await api("POST", "/api/ntfy/test");
-    expect(ntfy.statusCode).not.toBe(403);
-    expect([200, 503]).toContain(ntfy.statusCode);
   });
 });
 

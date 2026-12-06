@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CalendarDays, Bell, List as ListIcon, Plus, X } from "lucide-react";
+import { CalendarDays, Bell, FileText, List as ListIcon, Plus, X } from "lucide-react";
 import { captureApi, type ParsedCapture } from "@/api";
 import { useAppData, useCreateTask } from "@/lib/queries";
 import { scheduleFields } from "@/lib/schedule";
@@ -46,12 +46,13 @@ export function InlineQuickAdd({
   const [date, setDate] = useState<string>("");
   const [dateCleared, setDateCleared] = useState(false);
   const [time, setTime] = useState("");
+  const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [selectedList, setSelectedList] = useState<string | null>(listId);
-  const [chipsOpen, setChipsOpen] = useState<"date" | "remind" | "list" | null>(
-    null,
-  );
+  const [chipsOpen, setChipsOpen] = useState<
+    "date" | "remind" | "note" | "list" | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -69,6 +70,7 @@ export function InlineQuickAdd({
     setDate("");
     setDateCleared(false);
     setTime("");
+    setNote("");
     setChipsOpen(null);
     setError(null);
     // Keep the chosen list: continuous capture usually targets one list.
@@ -77,6 +79,7 @@ export function InlineQuickAdd({
   const submit = async () => {
     const raw = title.trim();
     if (!raw || submittingRef.current) return;
+    const noteValue = note.trim();
     // Claim the submission and clear the input before awaiting so a double
     // Enter cannot create two tasks and the next item can be typed while the
     // first request is still in flight.
@@ -129,6 +132,7 @@ export function InlineQuickAdd({
         id: uuidv7(),
         title: parsed?.title?.trim() || raw,
         listId: selectedList ?? null,
+        notes: noteValue ? noteValue : null,
         ...schedule,
       });
       resetSchedule();
@@ -206,6 +210,15 @@ export function InlineQuickAdd({
           <Bell className="h-3.5 w-3.5" aria-hidden="true" />
           {time || "Remind"}
         </button>
+        <button
+          type="button"
+          className={cn("chip", note.trim() && "chip-active")}
+          aria-expanded={chipsOpen === "note"}
+          onClick={() => setChipsOpen(chipsOpen === "note" ? null : "note")}
+        >
+          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+          {note.trim() ? "Note" : "Add note"}
+        </button>
         {showListChip ? (
           <button
             type="button"
@@ -224,7 +237,7 @@ export function InlineQuickAdd({
               : "List"}
           </button>
         ) : null}
-        {date || time || selectedList ? (
+        {date || time || note || selectedList ? (
           <button
             type="button"
             className="chip text-faint"
@@ -232,6 +245,7 @@ export function InlineQuickAdd({
               setDate("");
               setDateCleared(false);
               setTime("");
+              setNote("");
               setSelectedList(listId);
             }}
           >
@@ -298,6 +312,19 @@ export function InlineQuickAdd({
           >
             Clear
           </button>
+        </div>
+      ) : null}
+
+      {chipsOpen === "note" ? (
+        <div className="border-t border-hairline px-2 py-2">
+          <input
+            className="input min-h-10 text-13"
+            value={note}
+            maxLength={100_000}
+            onChange={(event) => setNote(event.target.value)}
+            aria-label="Quick note"
+            placeholder="A short note for this reminder…"
+          />
         </div>
       ) : null}
 

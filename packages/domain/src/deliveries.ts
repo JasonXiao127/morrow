@@ -12,8 +12,8 @@
  * - a delivery already claimed as `sending` is re-checked in
  *   `filterClaimedForSend` and `processDelivery` before the push request.
  *
- * ntfy is a workspace-global channel (not a per-member destination), so it is
- * deliberately not part of the per-subscription cancellation query.
+ * Only per-subscription web-push rows are reconciled: the channel has a
+ * concrete recipient whose access can be re-evaluated.
  */
 import type { BetterDb } from "@morrow/db";
 import { toUtcIso } from "@morrow/shared";

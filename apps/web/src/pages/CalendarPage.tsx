@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { CalendarDays, ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { CalendarDays, Check, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { PageHeader } from "@/components/PageHeader";
 import { useShell } from "@/components/shell-context";
 import type { Task, TaskList } from "@/api";
@@ -12,7 +12,7 @@ import {
   taskList,
   todayKeyInZone,
 } from "@/lib/format";
-import { useAppData } from "@/lib/queries";
+import { useAppData, useTaskActions } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -53,31 +53,59 @@ function CalendarTask({
 }) {
   const list = taskList(task, lists);
   const done = isDoneTask(task);
+  const { complete, reopen } = useTaskActions();
   return (
-    <button
-      type="button"
-      onClick={(event) => {
-        event.stopPropagation();
-        onOpen();
-      }}
-      onKeyDown={(event) => {
-        // The day cell is also an interactive capture target; keep Enter/Space
-        // on a task from bubbling into it and opening both surfaces.
-        event.stopPropagation();
-      }}
+    <div
       className={cn(
-        "flex max-w-full items-center gap-1 rounded-sm px-1 py-0.5 text-left text-[11px] leading-tight transition-colors hover:bg-selection",
-        done ? "text-faint line-through" : "text-ink-soft",
+        "group flex max-w-full items-center gap-1 rounded-sm px-1 py-0.5 text-left text-[11px] leading-tight",
+        done ? "text-faint" : "text-ink-soft",
       )}
-      title={task.title}
     >
+      <button
+        type="button"
+        className={cn(
+          "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border",
+          done
+            ? "border-accent bg-accent text-accent-ink"
+            : "border-hairline-strong text-transparent hover:border-success hover:bg-success-soft hover:text-success",
+        )}
+        aria-label={
+          done ? `Mark incomplete: ${task.title}` : `Complete: ${task.title}`
+        }
+        aria-pressed={done}
+        onClick={(event) => {
+          event.stopPropagation();
+          if (done) reopen(task);
+          else complete(task);
+        }}
+      >
+        <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
+      </button>
       <span
         className="h-1.5 w-1.5 shrink-0 rounded-full bg-current opacity-70"
         data-list-color={listColorSlug(list?.color)}
         aria-hidden="true"
       />
-      <span className="truncate">{task.title}</span>
-    </button>
+      <button
+        type="button"
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpen();
+        }}
+        onKeyDown={(event) => {
+          // The day cell is also an interactive capture target; keep Enter/Space
+          // on a task from bubbling into it and opening both surfaces.
+          event.stopPropagation();
+        }}
+        className={cn(
+          "min-w-0 truncate text-left transition-colors hover:bg-selection",
+          done && "line-through",
+        )}
+        title={task.title}
+      >
+        {task.title}
+      </button>
+    </div>
   );
 }
 

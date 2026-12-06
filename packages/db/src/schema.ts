@@ -628,6 +628,8 @@ export const deliveries = sqliteTable(
     ),
     check(
       "deliveries_channel_check",
+      // 'ntfy' is historical compatibility only: old databases may still hold
+      // rows from the removed channel. No current writer creates it.
       sql`${t.channel} in ('webpush','ntfy')`,
     ),
     check(

@@ -31,7 +31,6 @@ import {
   CalendarIntegrationPanel,
   CaptureTokensPanel,
   DigestPanel,
-  NtfyPanel,
   PasswordPanel,
   PeoplePanel,
   QuietHoursPanel,
@@ -885,13 +884,11 @@ export function SettingsPage() {
                   <QuietHoursPanel />
 
                   <DigestPanel />
-
-                  <NtfyPanel />
                 </>
               ) : (
                 <Panel
                   title="Workspace delivery settings"
-                  description="Quiet hours, briefs, and ntfy are shared by everyone on this server."
+                  description="Quiet hours and briefs are shared by everyone on this server."
                 >
                   <p className="text-13 leading-relaxed text-muted">
                     The workspace owner manages these global delivery channels.

@@ -3,7 +3,7 @@
 Self-hosted reminders that keep up, with an optional Hermes MCP integration that proposes
 and never surprises. List-first and useful with AI off: lists/tasks, due dates,
 recurrence, Today/Upcoming (List or Month), Inbox, Lists, tags, subtasks, attachments,
-capture, reminders with Web Push + ntfy, morning/weekly briefs, offline
+capture, reminders with Web Push, morning/weekly briefs, offline
 create/edit/complete/snooze/skip/delete, encrypted JSON backup/restore,
 multi-account support with shared lists, CalDAV + an iCalendar feed,
 email/Shortcuts capture, and a proposal inbox (owner-only by default, with an
@@ -124,7 +124,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   `backup-cron.sh` (secondary snapshot).
 - `integrations/hermes/` — strict MCP-only Hermes config and `SOUL.md`;
   `compose.hermes.yaml` is the opt-in loopback overlay.
-- `apps/server` — Fastify + SQLite + scheduler + push/ntfy + backup + MCP
+- `apps/server` — Fastify + SQLite + scheduler + push + backup + MCP
   :3001 + CalDAV/ICS + account/list sharing + capture/CalDAV tokens.
 - `apps/web` — React PWA (Today/Upcoming with Month, Inbox, Lists, tags, subtasks,
   attachments, capture, TaskDetail with reminder offset/recurrence-end
@@ -148,7 +148,7 @@ full matrix, multi-site Caddy notes, and multi-origin behaviour.
   (e.g. `http://localhost:3100`); same-origin requests work either way, but
   absolute links use `APP_URL`.
 - `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (1016 tests: server 636, web 178, shared 88, db 69, agent 42, domain 3).
+- `pnpm test` — Vitest unit/integration (1025 tests: server 638, web 185, shared 88, db 69, agent 42, domain 3).
 - `pnpm e2e` / `./e2e.sh` — fresh DB + Node API + real Playwright browser
   gate (desktop + mobile 390px, reminder firing via ledger, AI-off honesty,
   keyboard path, tags/subtasks/attachments/Upcoming month/settings, proposal
@@ -201,7 +201,7 @@ Shipped in v0.3:
   (date/count), list colours, month calendar, search, command palette, trash.
 - **Attachments:** up to 20 files per task, 10 MiB each, stored under
   `ATTACHMENTS_DIR` (default next to the database).
-- **Delivery:** Web Push and ntfy, quiet hours, morning brief, weekly review,
+- **Delivery:** Web Push, quiet hours, morning brief, weekly review,
   delivery ledger. Push still requires HTTPS (except localhost), VAPID keys,
   and a user gesture; iOS needs an installed Home Screen app on 16.4+.
 - **Calendar:** read-only VEVENT feed (`/api/calendar.ics`), a separate VTODO

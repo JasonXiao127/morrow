@@ -17,7 +17,7 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 
 - `apps/server` — Node 22 + Fastify + better-sqlite3 app on `:3000`. Owns REST +
   SSE + static PWA, auth/CSRF/step-up, tasks/lists/tags/subtasks/attachments,
-  scheduler and delivery ledger, Web Push + ntfy, JSON backup/restore, CalDAV +
+  scheduler and delivery ledger, Web Push, JSON backup/restore, CalDAV +
   ICS, capture/email, and the internal MCP server on `:3001`.
 - `apps/web` — React 19 + Vite PWA. Today/Upcoming/Inbox/Calendar, lists,
   TaskDetail, proposal inbox, Settings → Hermes / MCP, offline IndexedDB outbox, service
@@ -71,7 +71,7 @@ side effect of code changes. The local AI harness is documented in
   `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
   resolve each other through `dist/*` declarations on a clean runner. Keep all
   four green.
-- The current suite is 1016 tests: server 636, web 178, shared 88, db 69, agent
+- The current suite is 1025 tests: server 638, web 185, shared 88, db 69, agent
   42, domain 3. Counts may grow; do not weaken or delete tests to pass.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo

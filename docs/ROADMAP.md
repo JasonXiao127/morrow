@@ -16,7 +16,7 @@ Status vocabulary:
 | Area | Status | Notes |
 |---|---|---|
 | Core reminders, lists, recurrence, Today/Upcoming/Inbox/Calendar | Shipped | Works with AI off; timezone/DST handling in `packages/shared`. |
-| Web Push + ntfy, quiet hours, briefs, delivery ledger | Shipped | Real-device push remains a manual release gate. |
+| Web Push, quiet hours, briefs, delivery ledger | Shipped | Real-device push remains a manual release gate. |
 | Offline create/edit/complete/snooze/skip/delete outbox | Shipped | Stops on conflict; no CRDT merge. |
 | JSON backup/restore, retention, pre-restore snapshots | Shipped | Age-encrypted export and a repeatable local restore drill (`pnpm drill:restore`); off-host restore to new hardware remains a manual gate. |
 | Multi-account, owner/member roles, shared lists | Shipped | Hermes/MCP, proposals, global settings, and backups are owner-only. |

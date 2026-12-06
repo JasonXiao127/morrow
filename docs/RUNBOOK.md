@@ -29,7 +29,7 @@ secret that is already set. `SETUP_TOKEN` is used when `SETUP_MODE=token` (the
 
 Set the public address **before** first start if you have a domain. `APP_URL`
 is the canonical origin (`scheme://host[:port]`, no trailing slash) used for
-absolute links (digests/ntfy) and the default VAPID subject. The manifest,
+absolute links (digests) and the default VAPID subject. The manifest,
 CalDAV hrefs, and Web Push click URLs are relative, so alternate origins can
 still serve the app. Same-origin browser requests are accepted from a LAN IP
 or alternate hostname, but keep this value accurate:
@@ -608,7 +608,7 @@ nodes; Tailscale Serve does not do arbitrary SNI routing.
 `__Host-` cookie, service worker, and push subscription. Access works, but
 there is no shared login, and installing at two HTTPS origins produces
 duplicate notifications. `APP_URL` remains the single canonical origin for
-absolute links (digests, ntfy, external integrations); Web Push click URLs and
+absolute links (digests, external integrations); Web Push click URLs and
 CalDAV hrefs are relative. All origins must be HTTPS in production because
 `APP_URL=https` makes session cookies `Secure`. See `docs/PWA.md` ("Multiple
 origins").

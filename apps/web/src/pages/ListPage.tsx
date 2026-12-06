@@ -13,6 +13,7 @@ import {
   Plus,
   Share2,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage, authApi, listApi, type Task } from "@/api";
@@ -49,7 +50,7 @@ export function ListPage() {
   const updateList = useUpdateList();
   const deleteList = useDeleteList();
   const clearChecked = useClearCheckedList();
-  const { complete } = useTaskActions();
+  const { complete, reopen } = useTaskActions();
 
   const list = lists.find((candidate) => candidate.id === listId);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -358,10 +359,21 @@ export function ListPage() {
               <ul className="divide-y divide-hairline border-t border-hairline">
                 {completed.map((task: Task) => (
                   <li key={task.id} className="flex items-center gap-2 px-3 py-2">
-                    <Check className="h-3.5 w-3.5 shrink-0 text-success" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate text-12 text-faint line-through">
+                    <button
+                      type="button"
+                      className="icon-btn h-11 w-11 shrink-0 text-faint hover:text-success"
+                      aria-label={`Mark incomplete: ${task.title}`}
+                      onClick={() => reopen(task)}
+                    >
+                      <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <Link
+                      to="/tasks/$taskId"
+                      params={{ taskId: task.id }}
+                      className="min-w-0 flex-1 truncate text-12 text-faint line-through hover:text-ink"
+                    >
                       {task.title}
-                    </span>
+                    </Link>
                   </li>
                 ))}
               </ul>

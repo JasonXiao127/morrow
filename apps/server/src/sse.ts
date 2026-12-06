@@ -94,7 +94,7 @@ export function activityVisibleTo(row: ActivityEventRow, userId: string): boolea
     if (row.entity_type === "delivery" && row.entity_id) {
       // Task access is not enough for delivery rows: a shared-list member must
       // not see another recipient's push status or error text. Match the push
-      // subscription owner, and allow ntfy only for the task owner.
+      // subscription owner, then require task access.
       const delivery = db
         .prepare(
           `SELECT 1 AS ok FROM deliveries d
@@ -104,15 +104,9 @@ export function activityVisibleTo(row: ActivityEventRow, userId: string): boolea
                 SELECT 1 FROM push_subscriptions ps
                  WHERE ps.id = d.subscription_id AND ps.user_id = ?
               )
-              OR (
-                d.channel = 'ntfy' AND EXISTS (
-                  SELECT 1 FROM users u
-                   WHERE u.id = ? AND u.role = 'owner' AND u.deleted_at IS NULL
-                )
-              )
             ) AND (${TASK_ACCESS_SQL})`,
         )
-        .get(row.entity_id, userId, userId, userId, userId, userId) as
+        .get(row.entity_id, userId, userId, userId, userId) as
         | { ok: number }
         | undefined;
       return Boolean(delivery);

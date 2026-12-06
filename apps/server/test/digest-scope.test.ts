@@ -67,16 +67,35 @@ describe("digest account scoping", () => {
         morning: { enabled: true, time: "00:00" },
         weekly: { enabled: false, day: 1, time: "08:00" },
       });
-      // A configured ntfy channel makes canSend() true without requiring a
-      // real push subscription. The private-host check fails fast in sendNtfy,
-      // so this test never touches the network.
-      addSetting(database, "ntfy", {
-        enabled: true,
-        url: "https://127.0.0.1",
-        topic: "digest-scope-test",
-      });
+      // An enabled push subscription makes canSend() true without a paid
+      // provider. sendDirectPush skips cleanly when VAPID is unconfigured, so
+      // this test never touches the network.
+      database.sqlite
+        .prepare(
+          `INSERT INTO push_subscriptions
+             (id, user_id, endpoint, endpoint_hash, p256dh, auth, enabled,
+              fail_count, created_at, updated_at)
+           VALUES ('digest-scope-sub', ?, ?, 'hash-digest-scope',
+                   'p256dh-test', 'auth-test', 1, 0, ?, ?)`,
+        )
+        .run(
+          OWNER_ID,
+          "https://fcm.googleapis.com/fcm/send/digest-scope",
+          NOW,
+          NOW,
+        );
 
-      const result = await maybeSendDigests(database.sqlite, new Date(NOW));
+      const result = await maybeSendDigests(database.sqlite, new Date(NOW), {
+        now: new Date(NOW),
+        // Force the unconfigured path so this test never touches the network,
+        // regardless of a developer's shell VAPID environment.
+        config: {
+          enabled: false,
+          publicKey: null,
+          privateKey: null,
+          subject: "mailto:test@example.com",
+        },
+      });
       expect(result.morning).toBe(true);
 
       const row = database.sqlite

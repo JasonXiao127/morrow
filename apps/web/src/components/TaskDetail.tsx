@@ -83,8 +83,16 @@ export function TaskDetail({
   variant?: "inspector" | "page";
 }) {
   const navigate = useNavigate();
-  const { complete, snooze, skip, completing, snoozing, skipping } =
-    useTaskActions();
+  const {
+    complete,
+    reopen,
+    snooze,
+    skip,
+    completing,
+    snoozing,
+    skipping,
+    reopening,
+  } = useTaskActions();
   const updateTask = useUpdateTask();
   const deleteTask = useDeleteTask();
   const undo = useUndoState();
@@ -479,11 +487,15 @@ export function TaskDetail({
           <button
             type="button"
             className="task-check -ml-2 mt-0.5"
-            aria-label={done ? `Completed: ${task.title}` : `Complete: ${task.title}`}
+            aria-label={
+              done
+                ? `Mark incomplete: ${task.title}`
+                : `Complete: ${task.title}`
+            }
             aria-pressed={done}
-            disabled={done || completing}
-            aria-busy={completing}
-            onClick={() => complete(task)}
+            disabled={completing || (done && reopening)}
+            aria-busy={done ? reopening : completing}
+            onClick={() => (done ? reopen(task) : complete(task))}
           >
             <span
               className={cn(
@@ -969,12 +981,22 @@ export function TaskDetail({
         <button
           type="button"
           className="btn btn-primary flex-1"
-          onClick={() => complete(task)}
-          disabled={done || completing}
-          aria-busy={completing}
+          onClick={() => (done ? reopen(task) : complete(task))}
+          disabled={completing || (done && reopening)}
+          aria-busy={done ? reopening : completing}
         >
-          <Check className="h-4 w-4" aria-hidden="true" />
-          {done ? "Completed" : completing ? "Completing…" : "Mark done"}
+          {done ? (
+            <Undo2 className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Check className="h-4 w-4" aria-hidden="true" />
+          )}
+          {done
+            ? reopening
+              ? "Reopening…"
+              : "Mark incomplete"
+            : completing
+              ? "Completing…"
+              : "Mark done"}
         </button>
 
         <DropdownMenu.Root>
@@ -1067,6 +1089,16 @@ export function TaskDetail({
                 Change repeat
                 <kbd className="kbd ml-auto">R</kbd>
               </DropdownMenu.Item>
+              {done ? (
+                <DropdownMenu.Item
+                  onSelect={() => reopen(task)}
+                  disabled={reopening}
+                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+                >
+                  <Undo2 className="h-4 w-4 text-muted" aria-hidden="true" />
+                  Mark incomplete
+                </DropdownMenu.Item>
+              ) : null}
               <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
               <DropdownMenu.Item
                 onSelect={() => setConfirmDelete(true)}

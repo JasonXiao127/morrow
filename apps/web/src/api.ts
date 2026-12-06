@@ -1257,12 +1257,6 @@ export const activityApi = {
   },
 };
 
-export const ntfyApi = {
-  test(): Promise<{ ok?: boolean; statusCode?: number | null; error?: string | null }> {
-    return apiFetch("/ntfy/test", { method: "POST" });
-  },
-};
-
 export const pushApi = {
   vapidPublicKey(): Promise<{ publicKey?: string; key?: string }> {
     return apiFetch("/push/vapid-public-key");

@@ -106,15 +106,15 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - List/task access is owner-or-member; shared-list reminders fan out to every
   member's push devices, resolved in each recipient's own timezone.
 - Global/admin routes are owner-only (`403 owner_only`): `/api/backup/*`,
-  `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, `PATCH /api/mcp`,
-  and `/api/ntfy/test`. With the default `MCP_TENANCY=owner`,
+  `/api/diagnostics`, `PATCH /api/settings`, `/api/users`, and `PATCH /api/mcp`.
+  With the default `MCP_TENANCY=owner`,
   `/api/mcp/status`, `/api/mcp/tokens/*`, `/api/assistant/plan-my-day`,
   `/api/assistant/undo`, and `/api/proposals*` are owner-only too; in
   `per_user` they are scoped to the authenticated account (ADR-06). That
   includes immediate MCP batch undo: a member can undo their own batch but a
   foreign batch is a `404`, never another account's task change.
 - `GET /api/settings` and `GET /api/bootstrap` hide workspace-global
-  notification settings (`ntfy`, `digest`), backup and MCP control state, and
+  notification settings (`digest`), backup and MCP control state, and
   secret-like keys from members. `GET /api/bootstrap` still returns the
   non-secret `mcpTenancy` mode so the client can show the right surfaces.
   Per-user preferences (`theme`, `quietHours`, `timezone`, …) remain readable;
@@ -123,7 +123,7 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 - `PATCH /api/settings` writes non-secret preferences only. MCP configuration,
   internal sync state, and reset advisories are rejected with
   `403 protected_setting` and a named endpoint: use `/api/mcp`. `timezone`,
-  `quietHours`, `digest`, `ntfy`, `hermesMode` (`off|direct_llm|hermes_gateway`),
+  `quietHours`, `digest`, `hermesMode` (`off|direct_llm|hermes_gateway`),
   `hermesApprovalPolicy` (`always_review|auto_apply_simple_adds`),
   `hermesGatewayUrl` (SSRF-guarded), `weekStartsOn` (`0|1`), and
   `defaultRemindTime` (`HH:mm`) are validated on write. In `per_user` tenancy a
@@ -213,8 +213,6 @@ Base `/api` on same-origin session cookie with `ETag: "rev-N"` + `If-Match` conc
 
 ### Delivery, briefs, and backups
 
-- `POST /api/ntfy/test`; ntfy lives in `settings.ntfy`
-  `{ enabled, url, topic, priority }`; token from `NTFY_TOKEN`.
 - Morning/weekly briefs live in `settings.digest`.
 - `GET /api/backup/export` is a pure read: it returns canonical `.json` (or
   `.json.age` when `BACKUP_AGE_RECIPIENT` is set) with `Cache-Control: no-store`

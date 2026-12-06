@@ -360,7 +360,6 @@ export const BACKUP_SETTINGS_ALLOWLIST = [
   "hermesGatewayUrl",
   "backup",
   "agent",
-  "ntfy",
   "digest",
   "theme",
   "vapid_public_key",
@@ -625,11 +624,10 @@ function validateBackupData(data: unknown, errors: string[]): void {
   if (!isRecord(settings)) {
     errors.push("data.settings must be an object");
   } else {
-    const allowed = new Set<string>(BACKUP_SETTINGS_ALLOWLIST);
     for (const key of Object.keys(settings)) {
-      if (!allowed.has(key)) {
-        errors.push(`data.settings has non-allowlisted key "${key}"`);
-      }
+      // Unknown non-secret settings keys from older releases are accepted and
+      // dropped by sanitizeBackupData() before import. Rejecting them would
+      // make a pre-upgrade backup unrestorable after a setting is removed.
       if (SECRET_KEY_PATTERN.test(key)) {
         errors.push(`data.settings contains secret-like key "${key}"`);
       }

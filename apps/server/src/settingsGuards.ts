@@ -3,11 +3,10 @@
  *
  * The route is a generic key/value writer, so it accepted anything the operator
  * could type: it could flip `ai.enabled`, point `ai.model` at a model no
- * provider serves, overwrite internal sync bookkeeping (`workspace.epoch`,
- * `caldav.syncEpoch`), or save an ntfy URL the send path would reject.
- * Assistant and MCP configuration has dedicated, step-up-protected routes with
- * their own validation; this module keeps the generic writer to the preference
- * keys the UI actually edits.
+ * provider serves, or overwrite internal sync bookkeeping (`workspace.epoch`,
+ * `caldav.syncEpoch`). Assistant and MCP configuration has dedicated,
+ * step-up-protected routes with their own validation; this module keeps the
+ * generic writer to the preference keys the UI actually edits.
  */
 import { z } from "zod";
 import { timezoneSchema } from "@morrow/shared";
@@ -115,13 +114,6 @@ const digestSchema = z.object({
   }),
 });
 
-const ntfySchema = z.object({
-  enabled: z.boolean(),
-  url: z.string().max(2000),
-  topic: z.string().max(200),
-  priority: z.number().int().min(1).max(5).optional(),
-});
-
 function firstIssue(error: z.ZodError): string {
   const issue = error.issues[0];
   if (!issue) return "invalid value";
@@ -201,28 +193,6 @@ export function validateSettingValue(
       return parsed.success
         ? null
         : `digest is invalid (${firstIssue(parsed.error)}).`;
-    }
-    case "ntfy": {
-      const parsed = ntfySchema.safeParse(value);
-      if (!parsed.success) {
-        return `ntfy is invalid (${firstIssue(parsed.error)}).`;
-      }
-      const { enabled, url } = parsed.data;
-      // A disabled channel may be saved with no URL yet.
-      if (!enabled && url.trim() === "") return null;
-      if (url.trim() === "") return "ntfy.url is required when ntfy is enabled.";
-      try {
-        guardUrl(url, {
-          allowHttp: env["NTFY_ALLOW_HTTP"] === "1",
-          allowPrivate: env["NTFY_ALLOW_PRIVATE"] === "1",
-        });
-      } catch (err) {
-        if (err instanceof UrlGuardError) {
-          return `ntfy.url is not allowed: ${err.message}`;
-        }
-        return "ntfy.url is invalid.";
-      }
-      return null;
     }
     default:
       return null;

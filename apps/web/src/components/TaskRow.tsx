@@ -1,4 +1,4 @@
-import { useRef, useState, type TouchEvent as ReactTouchEvent } from "react";
+import { useEffect, useRef, useState, type TouchEvent as ReactTouchEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
@@ -12,6 +12,7 @@ import {
   Repeat2,
   SkipForward,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import type { Task, TaskList } from "@/api";
 import {
@@ -28,13 +29,28 @@ import {
   taskList,
   taskTimeLabel,
 } from "@/lib/format";
-import { useDeleteTask, useTaskActions, useAppData } from "@/lib/queries";
+import {
+  useDeleteTask,
+  useTaskActions,
+  useUpdateTask,
+  useAppData,
+} from "@/lib/queries";
 import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
 import { cn } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
 import { useShell } from "./shell-context";
 
 const SWIPE_THRESHOLD = 64;
+
+/** One compact line for the row; the full markdown lives in TaskDetail. */
+function notePreviewText(notes: string | null | undefined): string | null {
+  if (!notes) return null;
+  const line = notes
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find(Boolean);
+  return line ? line.slice(0, 160) : null;
+}
 
 export function TaskRow({
   task,
@@ -46,7 +62,15 @@ export function TaskRow({
   showList?: boolean;
 }) {
   const navigate = useNavigate();
-  const { complete, snooze, skip, completing, snoozing } = useTaskActions();
+  const {
+    complete,
+    reopen,
+    snooze,
+    skip,
+    completing,
+    snoozing,
+    reopening,
+  } = useTaskActions();
   const deleteTask = useDeleteTask();
   const { user } = useAppData();
   const { selectedTaskId, selectTask } = useShell();
@@ -59,8 +83,10 @@ export function TaskRow({
   const recurrence = recurrenceLabel(task.rrule);
   const highPriority = isHighPriority(task.priority);
   const pendingSync = isPendingSyncTask(task);
+  const notePreview = notePreviewText(task.notes);
   const [swipeX, setSwipeX] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [noteOpen, setNoteOpen] = useState(false);
   const touch = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const suppressClick = useRef(false);
 
@@ -106,6 +132,11 @@ export function TaskRow({
       if (dx > 0) complete(task);
       else snooze(task, inMinutes(60));
     }
+  };
+
+  const toggleDone = () => {
+    if (done) reopen(task);
+    else complete(task);
   };
 
   return (
@@ -164,13 +195,17 @@ export function TaskRow({
           <button
             type="button"
             className="task-check"
-            aria-label={done ? `Completed: ${task.title}` : `Complete: ${task.title}`}
+            aria-label={
+              done
+                ? `Mark incomplete: ${task.title}`
+                : `Complete: ${task.title}`
+            }
             aria-pressed={done}
-            disabled={done || completing}
-            aria-busy={completing}
+            disabled={completing || (done && reopening)}
+            aria-busy={done ? reopening : completing}
             onClick={(event) => {
               event.stopPropagation();
-              complete(task);
+              toggleDone();
             }}
           >
             <span className={done ? "border-accent bg-accent text-accent-ink" : undefined}>
@@ -207,13 +242,12 @@ export function TaskRow({
                   aria-label="Saved on this device, not synced yet"
                 />
               ) : null}
-              {task.notes ? (
-                <FileText
-                  className="h-3 w-3 shrink-0 text-faint"
-                  aria-label="Has notes"
-                />
-              ) : null}
             </span>
+            {notePreview ? (
+              <span className="mt-0.5 block truncate text-12 text-muted">
+                {notePreview}
+              </span>
+            ) : null}
             {time || (showList && list) || recurrence || snoozed ? (
               <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-12 text-muted">
                 {time ? (
@@ -273,6 +307,13 @@ export function TaskRow({
                   <ChevronRight className="h-4 w-4 text-muted" aria-hidden="true" />
                   Open details
                 </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  onSelect={() => setNoteOpen(true)}
+                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                >
+                  <FileText className="h-4 w-4 text-muted" aria-hidden="true" />
+                  {task.notes ? "Edit note" : "Add note"}
+                </DropdownMenu.Item>
                 <DropdownMenu.Sub>
                   <DropdownMenu.SubTrigger className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[state=open]:bg-selection">
                     <Clock3 className="h-4 w-4 text-muted" aria-hidden="true" />
@@ -313,14 +354,25 @@ export function TaskRow({
                     Skip this occurrence
                   </DropdownMenu.Item>
                 ) : null}
-                <DropdownMenu.Item
-                  onSelect={() => complete(task)}
-                  disabled={done || completing}
-                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
-                >
-                  <Check className="h-4 w-4 text-muted" aria-hidden="true" />
-                  Mark done
-                </DropdownMenu.Item>
+                {done ? (
+                  <DropdownMenu.Item
+                    onSelect={() => reopen(task)}
+                    disabled={reopening}
+                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+                  >
+                    <Undo2 className="h-4 w-4 text-muted" aria-hidden="true" />
+                    Mark incomplete
+                  </DropdownMenu.Item>
+                ) : (
+                  <DropdownMenu.Item
+                    onSelect={() => complete(task)}
+                    disabled={completing}
+                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+                  >
+                    <Check className="h-4 w-4 text-muted" aria-hidden="true" />
+                    Mark done
+                  </DropdownMenu.Item>
+                )}
                 <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
                 <DropdownMenu.Item
                   onSelect={() => setConfirmDelete(true)}
@@ -371,6 +423,141 @@ export function TaskRow({
           </div>
         </div>
       </DialogFrame>
+
+      <QuickNoteDialog
+        task={task}
+        open={noteOpen}
+        onOpenChange={setNoteOpen}
+      />
     </>
+  );
+}
+
+/**
+ * Lightweight note editor for a row. The full markdown editor remains in
+ * TaskDetail; this dialog saves through the same update mutation so both
+ * surfaces stay in sync.
+ */
+export function QuickNoteDialog({
+  task,
+  open,
+  onOpenChange,
+}: {
+  task: Task;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const updateTask = useUpdateTask();
+  const [draft, setDraft] = useState(task.notes ?? "");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(task.notes ?? "");
+    setError(null);
+  }, [open, task.notes]);
+
+  const save = async () => {
+    const next = draft.trim() ? draft : null;
+    if (next === (task.notes ?? null)) {
+      onOpenChange(false);
+      return;
+    }
+    setError(null);
+    try {
+      await updateTask.mutateAsync({
+        task,
+        patch: { notes: next },
+        label: next ? "Note saved." : "Note cleared.",
+      });
+      onOpenChange(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save the note.");
+    }
+  };
+
+  return (
+    <DialogFrame
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Note for ${task.title}`}
+      description="Keep a short note on this reminder without opening the full task."
+    >
+      <form
+        className="p-5 md:p-6"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void save();
+        }}
+        aria-label="Task note"
+      >
+        <h2 className="serif text-22">Small note</h2>
+        <p className="mt-1 text-13 text-muted">
+          The first line appears under the reminder. Markdown still renders in
+          the full task view.
+        </p>
+        <label htmlFor={`task-note-${task.id}`} className="field-label mt-4">
+          Note
+        </label>
+        <textarea
+          id={`task-note-${task.id}`}
+          className="textarea min-h-28"
+          value={draft}
+          maxLength={100_000}
+          autoFocus
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder="A thought, place, or detail…"
+        />
+        {error ? (
+          <p role="alert" className="mt-2 text-13 text-danger">
+            {error}
+          </p>
+        ) : null}
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
+          {task.notes ? (
+            <button
+              type="button"
+              className="btn btn-ghost text-danger"
+              disabled={updateTask.isPending}
+              onClick={() => {
+                setDraft("");
+                void updateTask
+                  .mutateAsync({
+                    task,
+                    patch: { notes: null },
+                    label: "Note cleared.",
+                  })
+                  .then(() => onOpenChange(false))
+                  .catch((err: unknown) => {
+                    setError(
+                      err instanceof Error
+                        ? err.message
+                        : "Could not clear the note.",
+                    );
+                  });
+              }}
+            >
+              Clear note
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => onOpenChange(false)}
+            disabled={updateTask.isPending}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={updateTask.isPending}
+            aria-busy={updateTask.isPending}
+          >
+            {updateTask.isPending ? "Saving…" : "Save note"}
+          </button>
+        </div>
+      </form>
+    </DialogFrame>
   );
 }

@@ -36,7 +36,6 @@ import {
   wallDateInZone,
 } from "@morrow/shared";
 import * as webpush from "web-push";
-import { readNtfyConfig, sendNtfy } from "./ntfy.js";
 import { TASK_ACCESS_SQL } from "./access.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
 import { readSecret } from "./config.js";
@@ -939,6 +938,21 @@ export async function processDelivery(
   options: PushSendOptions = {},
 ): Promise<PushDeliveryResult> {
   const now = options.now ?? new Date();
+  // Historical rows may use a channel this build no longer sends. Skip them
+  // without loading push config or making a network call; they never retry.
+  if (claimed.channel !== "webpush") {
+    updateDeliveryState(db, claimed, {
+      status: "skipped",
+      nextAttemptAt: null,
+      error: "unsupported delivery channel",
+      now,
+    });
+    return {
+      id: claimed.id,
+      status: "skipped",
+      error: "unsupported delivery channel",
+    };
+  }
   const config = options.config ?? loadPushConfig();
   const transport = options.transport ?? defaultTransport;
 
@@ -957,10 +971,7 @@ export async function processDelivery(
   }
   // Access can change between enqueue/claim and send (unshare, list delete,
   // task move). Re-check immediately before any network call.
-  if (
-    claimed.channel === "webpush" &&
-    deliveryRecipientLostAccess(db, claimed)
-  ) {
+  if (deliveryRecipientLostAccess(db, claimed)) {
     updateDeliveryState(db, claimed, {
       status: "skipped",
       nextAttemptAt: null,
@@ -971,67 +982,6 @@ export async function processDelivery(
       id: claimed.id,
       status: "skipped",
       error: "recipient no longer has task access",
-    };
-  }
-  // ntfy deliveries do not use a browser subscription. The channel is
-  // configured in Settings; a missing config is terminal, not a retry loop.
-  if (claimed.channel === "ntfy") {
-    const config = readNtfyConfig(db);
-    if (!config) {
-      updateDeliveryState(db, claimed, {
-        status: "dead",
-        nextAttemptAt: null,
-        error: "ntfy is not configured",
-        now,
-      });
-      return { id: claimed.id, status: "dead", error: "ntfy is not configured" };
-    }
-    const payload = payloadForContext(context, now, 1);
-    const appUrl = (process.env["APP_URL"] ?? "").replace(/\/$/, "");
-    const click =
-      appUrl && payload.url.startsWith("/")
-        ? `${appUrl}${payload.url}`
-        : payload.url;
-    const result = await sendNtfy(config, {
-      title: payload.title,
-      body: payload.body,
-      tags: payload.kind === "test" ? ["white_check_mark"] : ["bell"],
-      priority: payload.kind === "digest" ? 3 : 4,
-      url: click,
-    });
-    if (result.ok) {
-      const sent = markSentForPush(db, claimed, now);
-      return {
-        id: claimed.id,
-        status: sent ? "sent" : "stale",
-        statusCode: result.statusCode,
-        ...(sent ? {} : { error: "claim token no longer current" }),
-      };
-    }
-    const attempts = Math.max(1, claimed.attempts);
-    if (attempts >= PUSH_MAX_ATTEMPTS) {
-      updateDeliveryState(db, claimed, {
-        status: "dead",
-        nextAttemptAt: null,
-        error: result.error ?? "ntfy failed",
-        now,
-      });
-      return { id: claimed.id, status: "dead", error: result.error ?? "ntfy failed" };
-    }
-    const retryAt = toUtcIso(
-      new Date(now.getTime() + backoffMs(attempts)),
-    );
-    updateDeliveryState(db, claimed, {
-      status: "retry",
-      nextAttemptAt: retryAt,
-      error: result.error ?? "ntfy failed",
-      now,
-    });
-    return {
-      id: claimed.id,
-      status: "retry",
-      retryAt,
-      error: result.error ?? "ntfy failed",
     };
   }
 

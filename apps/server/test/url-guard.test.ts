@@ -1,9 +1,9 @@
 /**
  * Outbound URL guard (B4).
  *
- * Shared by provider base URLs and the ntfy endpoint; both send an
- * `Authorization` header to an owner-configured host. The ntfy path used to
- * check only literal hostname prefixes, with no DNS resolution and no mapped
+ * Shared by provider base URLs and other owner-configured outbound endpoints;
+ * both send credentials to a host the operator chooses. The old checks only
+ * compared literal hostname prefixes, with no DNS resolution and no mapped
  * IPv6 handling, so a name resolving to loopback or a cloud metadata endpoint
  * was accepted.
  */
@@ -48,7 +48,7 @@ describe("classifyHost", () => {
     expect(classifyHost("[::ffff:a9fe:a9fe]")).toBe("metadata");
   });
 
-  it("covers IPv6 ranges the old ntfy prefix check missed", () => {
+  it("covers IPv6 ranges the old prefix check missed", () => {
     expect(classifyHost("::")).toBe("private");
     expect(classifyHost("fd00:ec2::254")).toBe("metadata");
     expect(classifyHost("fe90::1")).toBe("link_local");
@@ -82,7 +82,7 @@ describe("classifyHost", () => {
   });
 
   it("leaves a public FQDN public", () => {
-    expect(classifyHost("ntfy.sh")).toBe("public");
+    expect(classifyHost("example.com")).toBe("public");
     expect(classifyHost("api.example.com")).toBe("public");
   });
 });
@@ -113,16 +113,16 @@ describe("guardUrl", () => {
   });
 
   it("requires https unless http is allowed", () => {
-    expect(code(() => guardUrl("http://ntfy.example.com"))).toBe(
+    expect(code(() => guardUrl("http://example.com"))).toBe(
       "invalid_protocol",
     );
     expect(
-      code(() => guardUrl("http://ntfy.example.com", { allowHttp: true })),
+      code(() => guardUrl("http://example.com", { allowHttp: true })),
     ).toBeNull();
   });
 
   it("rejects credentials in the URL", () => {
-    expect(code(() => guardUrl("https://user:pass@ntfy.example.com"))).toBe(
+    expect(code(() => guardUrl("https://user:pass@example.com"))).toBe(
       "url_credentials",
     );
   });
@@ -168,7 +168,7 @@ describe("guardResolvedUrl", () => {
 
   it("accepts a fully public answer", async () => {
     await expect(
-      guardResolvedUrl("https://ntfy.sh", {
+      guardResolvedUrl("https://example.com", {
         resolveHost: async () => ["93.184.216.34"],
       }),
     ).resolves.toBeInstanceOf(URL);

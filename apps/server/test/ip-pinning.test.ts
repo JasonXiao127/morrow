@@ -3,31 +3,12 @@
  * A rebinding DNS answer cannot redirect a connection after the check.
  */
 import http from "node:http";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { sendNtfy } from "../src/ntfy.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyHost,
   pinnedLookupFor,
   resolveGuardedUrl,
 } from "../src/urlGuard.js";
-
-const savedEnv: Record<string, string | undefined> = {};
-
-beforeAll(() => {
-  for (const key of ["NTFY_ALLOW_HTTP", "NTFY_ALLOW_PRIVATE", "NTFY_TOKEN"]) {
-    savedEnv[key] = process.env[key];
-  }
-  process.env["NTFY_ALLOW_HTTP"] = "1";
-  process.env["NTFY_ALLOW_PRIVATE"] = "1";
-  delete process.env["NTFY_TOKEN"];
-});
-
-afterAll(() => {
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -68,7 +49,7 @@ describe("IP-pinned resolution", () => {
     expect(classifyHost("127.0.0.1")).toBe("loopback");
   });
 
-  it("sends ntfy to the pinned local answer with one DNS resolution", async () => {
+  it("connects to the pinned local answer with one DNS resolution", async () => {
     const requests: string[] = [];
     const server = http.createServer((req, res) => {
       let body = "";
@@ -86,21 +67,30 @@ describe("IP-pinned resolution", () => {
     if (!address || typeof address === "string") throw new Error("no port");
     const resolveHost = vi.fn(async () => ["127.0.0.1"]);
     try {
-      const result = await sendNtfy(
-        {
-          enabled: true,
-          url: `http://rebind.test:${address.port}`,
-          topic: "pinned-topic",
-          priority: 3,
-        },
-        { title: "Pinned", body: "one resolution only" },
-        { resolveHost, timeoutMs: 3_000 },
+      const target = await resolveGuardedUrl(
+        `http://rebind.test:${address.port}/hook`,
+        { allowHttp: true, allowPrivate: true, resolveHost },
       );
-      expect(result).toEqual({ ok: true, statusCode: 200 });
       expect(resolveHost).toHaveBeenCalledTimes(1);
+
+      await new Promise<void>((resolve, reject) => {
+        const request = http.get(
+          {
+            hostname: "rebind.test",
+            port: address.port,
+            path: "/hook",
+            lookup: pinnedLookupFor(target.address),
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve());
+          },
+        );
+        request.on("error", reject);
+      });
+
       expect(requests).toHaveLength(1);
-      expect(requests[0]).toContain("/pinned-topic");
-      expect(requests[0]).toContain("one resolution only");
+      expect(requests[0]).toContain("GET /hook");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

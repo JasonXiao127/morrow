@@ -23,6 +23,7 @@ import {
 import type { ReactNode } from "react";
 import {
   formatTaskDate,
+  isDoneTask,
   isOpenTask,
   listColorSlug,
   listDisplayName,
@@ -92,7 +93,7 @@ export function CommandPalette({
   const { lists, tasks, user, bootstrap } = useAppData();
   const canUseProposals = canUseMcpProposals(bootstrap, user);
   const { toggle } = useTheme();
-  const { complete, snooze, skip } = useTaskActions();
+  const { complete, reopen, snooze, skip } = useTaskActions();
   const undo = useUndoState();
   const { selectedTaskId, openCapture } = useShell();
   const selectedQuery = useTaskDetail(selectedTaskId);
@@ -286,6 +287,18 @@ export function CommandPalette({
             >
               Complete selected task
               <kbd className="kbd ml-auto">Space</kbd>
+            </PaletteItem>
+            <PaletteItem
+              icon={<Undo2 className="h-4 w-4" />}
+              value="mark incomplete reopen selected task"
+              disabled={!selectedTask || !isDoneTask(selectedTask)}
+              onSelect={() =>
+                go(() => {
+                  if (selectedTask) reopen(selectedTask);
+                })
+              }
+            >
+              Mark selected task incomplete
             </PaletteItem>
             <PaletteItem
               icon={<Clock3 className="h-4 w-4" />}

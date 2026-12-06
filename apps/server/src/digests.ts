@@ -4,7 +4,7 @@
  * These are user-level notifications, not task deliveries: they have no
  * occurrence key and must not create a synthetic task. The scheduler calls
  * this once per tick under its lease; a settings marker prevents duplicate
- * sends after a restart. Both Web Push and ntfy are attempted when enabled.
+ * sends after a restart. Delivery is attempted with Web Push when enabled.
  */
 import type { BetterDb } from "@morrow/db";
 import { recordActivity } from "@morrow/domain";
@@ -17,7 +17,6 @@ import {
   wallDateTimeInZone,
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL } from "./access.js";
-import { readNtfyConfig, sendNtfy } from "./ntfy.js";
 import { sendDirectPush, type PushSendOptions } from "./push.js";
 
 interface DigestSettings {
@@ -28,7 +27,7 @@ interface DigestSettings {
 export interface DigestSendResult {
   morning: boolean;
   weekly: boolean;
-  channels: { webpush: number; ntfy: boolean };
+  channels: { webpush: number };
 }
 
 function parseSetting(value: string): unknown {
@@ -263,7 +262,6 @@ function briefText(
 }
 
 function canSend(db: BetterDb, userId: string): boolean {
-  if (readNtfyConfig(db)) return true;
   try {
     const row = db
       .prepare(
@@ -282,7 +280,7 @@ async function deliver(
   userId: string,
   payload: { title: string; body: string },
   options: PushSendOptions,
-): Promise<{ webpush: number; ntfy: boolean }> {
+): Promise<{ webpush: number }> {
   const push = await sendDirectPush(
     db,
     userId,
@@ -296,19 +294,7 @@ async function deliver(
     },
     options,
   );
-  let ntfy = false;
-  const config = readNtfyConfig(db);
-  if (config) {
-    const sent = await sendNtfy(config, {
-      title: payload.title,
-      body: payload.body,
-      tags: ["calendar"],
-      priority: 3,
-      url: `${(process.env["APP_URL"] ?? "").replace(/\/$/, "")}/today`,
-    });
-    ntfy = sent.ok;
-  }
-  return { webpush: push.sent, ntfy };
+  return { webpush: push.sent };
 }
 
 /** Called from the scheduler tick (under its lease). */
@@ -320,7 +306,7 @@ export async function maybeSendDigests(
   const result: DigestSendResult = {
     morning: false,
     weekly: false,
-    channels: { webpush: 0, ntfy: false },
+    channels: { webpush: 0 },
   };
   const user = readUser(db);
   if (!user) return result;
@@ -350,7 +336,6 @@ export async function maybeSendDigests(
     setSetting(db, "digest.lastMorning", localDate);
     result.morning = true;
     result.channels.webpush += channels.webpush;
-    result.channels.ntfy = result.channels.ntfy || channels.ntfy;
     recordBriefActivity(db, user.id, "brief.morning", brief, channels);
   }
 
@@ -366,7 +351,6 @@ export async function maybeSendDigests(
     setSetting(db, "digest.lastWeekly", weekKey);
     result.weekly = true;
     result.channels.webpush += channels.webpush;
-    result.channels.ntfy = result.channels.ntfy || channels.ntfy;
     recordBriefActivity(db, user.id, "brief.weekly", brief, channels);
   }
   return result;
@@ -377,7 +361,7 @@ function recordBriefActivity(
   userId: string,
   action: string,
   brief: { title: string; body: string },
-  channels: { webpush: number; ntfy: boolean },
+  channels: { webpush: number },
 ): void {
   try {
     recordActivity(db, {
@@ -389,7 +373,7 @@ function recordBriefActivity(
       entityType: "brief",
       entityId: newId(),
       after: { channels, body: brief.body.slice(0, 1000) },
-      summary: `${brief.title} sent (${channels.webpush} push, ntfy ${channels.ntfy ? "yes" : "no"})`,
+      summary: `${brief.title} sent (${channels.webpush} push)`,
     });
   } catch {
     // Best-effort audit.

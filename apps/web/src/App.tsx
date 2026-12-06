@@ -26,7 +26,7 @@ import { announce } from "@/lib/announce";
 import { updateAppBadge } from "@/lib/badge";
 import { subscribeConflict, type ConflictReport } from "@/lib/conflict";
 import { connectActivityStream } from "@/lib/events";
-import { isOpenTask, sortTasks } from "@/lib/format";
+import { isDoneTask, isOpenTask, sortTasks } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useHermesSettings } from "@/lib/hermes";
 import { useMediaQuery } from "@/lib/hooks";
@@ -160,7 +160,7 @@ export function App() {
     select: (state) => state.location.searchStr,
   });
   const { data, isPending, isError, error, refetch, isFetching } = useBootstrapQuery();
-  const { complete, snooze } = useTaskActions();
+  const { complete, reopen, snooze } = useTaskActions();
 
   const desktop = useMediaQuery("(min-width: 1180px)");
   const mobile = useMediaQuery("(max-width: 767px)");
@@ -525,7 +525,8 @@ export function App() {
       if (key === " ") {
         if (isInteractiveTarget(event.target)) return;
         event.preventDefault();
-        complete(keyboardTask);
+        if (isDoneTask(keyboardTask)) reopen(keyboardTask);
+        else complete(keyboardTask);
         return;
       }
 
@@ -561,6 +562,7 @@ export function App() {
     openTasks,
     paletteOpen,
     railOpen,
+    reopen,
     selectedTaskId,
     snooze,
   ]);

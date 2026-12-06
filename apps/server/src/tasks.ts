@@ -60,6 +60,7 @@ import {
   type RecurrenceInput,
   type RecurrenceMode,
 } from "@morrow/shared";
+import { softDeleteTaskCompletion } from "@morrow/domain";
 import { TASK_ACCESS_SQL, canAccessList } from "./access.js";
 import { requireAuth } from "./authz.js";
 import {
@@ -200,6 +201,34 @@ function retireCompletionsFrom(
         WHERE task_id = ? AND deleted_at IS NULL AND occurrence_key >= ?`,
     )
     .run(now, taskId, occurrenceKey);
+}
+
+/**
+ * Reopening a finished task retires the completion row that would otherwise
+ * make the next Mark done a no-op. Prefer the exact occurrence the task will
+ * use again, then fall back to the newest live row. Soft-deleted, so history
+ * stays auditable.
+ */
+function retireCompletionForReopen(
+  taskId: string,
+  occurrenceKey: string,
+  now: string,
+): void {
+  const db = getDb();
+  const exact = getCompletion(taskId, occurrenceKey);
+  const row =
+    exact ??
+    (db
+      .prepare(
+        `SELECT * FROM task_completions
+          WHERE task_id = ? AND deleted_at IS NULL
+          ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC
+          LIMIT 1`,
+      )
+      .get(taskId) as CompletionRow | undefined);
+  if (row) {
+    softDeleteTaskCompletion(db, row.id, now, taskId);
+  }
 }
 
 function liveList(userId: string, listId: string): boolean {
@@ -1146,6 +1175,8 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const now = nowIso();
     const nextStatus = patch.status ?? existing.status;
     const statusChanged = nextStatus !== existing.status;
+    const reopened =
+      statusChanged && existing.status === "done" && nextStatus === "open";
     const listChanged =
       targetListId !== undefined &&
       (targetListId ?? null) !== existing.list_id;
@@ -1254,6 +1285,13 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           : null,
       opId: key,
       txWork: (persisted) => {
+        if (reopened) {
+          retireCompletionForReopen(
+            id,
+            defaultTaskOccurrenceKey(existing, userTz),
+            now,
+          );
+        }
         if (seriesReanchored && (finalNextAt || finalNextLocal)) {
           retireCompletionsFrom(
             id,

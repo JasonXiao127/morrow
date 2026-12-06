@@ -700,6 +700,111 @@ export function useCompleteTask() {
   });
 }
 
+/**
+ * Reopen / mark a completed reminder incomplete. This is the inverse of
+ * `useCompleteTask`: the server clears `completed_at`, bumps `rev`, records an
+ * undoable `task.update`, and the scheduler re-arms any future reminder from
+ * the task's due fields. Offline it queues the same PATCH in the outbox.
+ */
+export function useReopenTask() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (task: Task): Promise<Task> => {
+      const patch: UpdateTaskInput = { status: "open" };
+      const queue = async (): Promise<Task> => {
+        await enqueueOutbox({
+          kind: "update",
+          entityId: task.id,
+          payload: { patch, rev: task.rev, taskTitle: task.title },
+        });
+        return {
+          ...task,
+          status: "open",
+          completedAt: null,
+          updatedAt: new Date().toISOString(),
+          pendingSync: true,
+        } as Task;
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queue();
+      }
+      try {
+        return await taskApi.update(task, patch);
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        return queue();
+      }
+    },
+    onMutate: async (task) => {
+      await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
+      const snapshot = snapshotTaskCaches(queryClient);
+      mapTaskInCaches(queryClient, task.id, (current) => ({
+        ...current,
+        status: "open",
+        completedAt: null,
+        updatedAt: new Date().toISOString(),
+        ...(typeof navigator !== "undefined" && !navigator.onLine
+          ? { pendingSync: true }
+          : {}),
+      }));
+      return { snapshot };
+    },
+    onError: (error, task, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      if (isConcurrencyError(error)) {
+        reportWriteConflict(queryClient, error, {
+          task,
+          action: "reopen",
+          overwrite: async () => {
+            const latest = await freshTask(queryClient, task.id);
+            const reopened = await taskApi.update(latest, { status: "open" });
+            upsertTaskInCaches(queryClient, reopened);
+            await invalidateTaskQueries(queryClient);
+            announce(`Reopened ${reopened.title}.`);
+            toast.success("Reopened.");
+          },
+        });
+        return;
+      }
+      toast.error(apiErrorMessage(error));
+    },
+    onSuccess: async (reopened) => {
+      upsertTaskInCaches(queryClient, reopened);
+      if (isPendingSync(reopened)) {
+        announce(`Saved reopening of ${reopened.title} on this device.`);
+        toast("Saved on this device", {
+          description: "The task will reopen when Morrow reconnects.",
+        });
+        return;
+      }
+      await invalidateTaskQueries(queryClient);
+      const undoId = pushUndo({
+        label: `reopening of “${reopened.title}”`,
+        activityId: reopened.activityId,
+        entityId: reopened.id,
+        action: "task.update",
+        fallback: async () => {
+          const latest = await freshTask(queryClient, reopened.id);
+          const closed = await taskApi.update(latest, { status: "done" });
+          upsertTaskInCaches(queryClient, closed);
+        },
+      });
+      announce(`Reopened ${reopened.title}.`);
+      toast.success("Reopened.", {
+        description: reopened.title,
+        duration: 20_000,
+        action: {
+          label: "Undo",
+          onClick: () => {
+            void undoById(undoId);
+          },
+        },
+      });
+    },
+  });
+}
+
 export function useSnoozeTask() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -1091,6 +1196,7 @@ export function useUpdateSettings() {
  */
 export function useTaskActions() {
   const completeMutation = useCompleteTask();
+  const reopenMutation = useReopenTask();
   const snoozeMutation = useSnoozeTask();
   const skipMutation = useSkipTask();
 
@@ -1102,6 +1208,13 @@ export function useTaskActions() {
       });
     },
     [completeMutation],
+  );
+
+  const reopen = useCallback(
+    (task: Task) => {
+      reopenMutation.mutate(task);
+    },
+    [reopenMutation],
   );
 
   const snooze = useCallback(
@@ -1123,9 +1236,11 @@ export function useTaskActions() {
 
   return {
     complete,
+    reopen,
     snooze,
     skip,
     completing: completeMutation.isPending,
+    reopening: reopenMutation.isPending,
     snoozing: snoozeMutation.isPending,
     skipping: skipMutation.isPending,
   };
