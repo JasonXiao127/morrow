@@ -789,18 +789,10 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
       heartbeat = null;
     };
 
-    const cleanup = (): void => {
-      req.raw.off("close", onRequestClose);
-      req.raw.off("aborted", onRequestClose);
-      res.off("close", onResponseClose);
-      res.off("error", onResponseClose);
-    };
-
     const finish = (): void => {
       if (ended) return;
       ended = true;
       stopHeartbeat();
-      cleanup();
       try {
         res.end();
       } catch {
@@ -818,11 +810,12 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
       finish();
     };
 
-    const onRequestClose = (): void => {
-      if (!res.writableEnded) disconnect();
-    };
     const onResponseClose = (): void => {
-      if (!ended) disconnect();
+      // Node 22 IncomingMessage emits "close" as soon as the request body has
+      // been read, not when the client disconnects. Listening on req.raw would
+      // therefore abort every stream once the body is parsed; only the
+      // response's close/error reflects an actual socket teardown.
+      if (!ended && !res.writableEnded) disconnect();
     };
 
     const writeEvent = (event: string, data: unknown): void => {
@@ -878,8 +871,6 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
       return;
     }
 
-    req.raw.on("close", onRequestClose);
-    req.raw.on("aborted", onRequestClose);
     res.on("close", onResponseClose);
     res.on("error", onResponseClose);
 

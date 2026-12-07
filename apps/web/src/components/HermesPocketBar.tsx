@@ -433,10 +433,7 @@ export function HermesPocketBar({
           send(prompt);
         }}
       >
-        <div className="flex items-end gap-1 rounded-md border border-hairline bg-canvas/80 px-1.5 py-1 focus-within:border-hairline-strong">
-          <span className="pb-1.5 pl-0.5 text-accent" aria-hidden="true">
-            ✨
-          </span>
+        <div className="flex items-end gap-1 rounded-md border border-accent/50 bg-canvas/80 px-1.5 py-1 transition-colors focus-within:border-accent">
           <textarea
             ref={inputRef}
             value={prompt}
@@ -450,7 +447,7 @@ export function HermesPocketBar({
             placeholder="Ask Hermes…"
             aria-label="Ask Hermes"
             rows={1}
-            className="max-h-28 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 text-13 text-ink outline-none placeholder:text-faint"
+            className="max-h-28 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-13 text-ink outline-none placeholder:text-faint"
           />
           <kbd className="kbd mb-1.5 hidden lg:inline-flex">⌘J</kbd>
           <button

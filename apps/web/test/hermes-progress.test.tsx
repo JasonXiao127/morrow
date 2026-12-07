@@ -153,6 +153,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("HermesPocketBar composer", () => {
+  it("uses the accent border on the whole textbox and drops the sparkle", () => {
+    renderPocket();
+
+    const input = screen.getByLabelText("Ask Hermes");
+    const composer = input.parentElement;
+
+    expect(composer).not.toBeNull();
+    expect(composer?.className).toContain("border-accent/50");
+    expect(composer?.className).toContain("focus-within:border-accent");
+    expect(composer?.textContent).not.toContain("✨");
+  });
+});
+
 describe("HermesPocketBar live progress", () => {
   it("shows the sent prompt immediately and updates stages live", async () => {
     installStream();

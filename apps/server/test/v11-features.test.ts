@@ -3,6 +3,7 @@
  * proposal overrides, and create_list undo through the real app.
  */
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -32,6 +33,7 @@ const NOW = new Date().toISOString();
 
 let dir = "";
 let app: FastifyInstance;
+let baseUrl = "";
 let cookie = "";
 let userId = "";
 const savedEnv: Record<string, string | undefined> = {};
@@ -87,6 +89,67 @@ function sseFrames(body: string): Array<{
     });
 }
 
+/**
+ * Drive the SSE route over a real loopback socket. A stubbed upstream `fetch`
+ * would otherwise also replace the test's own client fetch, so use node:http.
+ */
+function postSseStream(payload: unknown) {
+  let buffer = "";
+  let responseRaw: http.IncomingMessage | null = null;
+  let resolveEnded = (): void => {};
+  const ended = new Promise<void>((resolve) => {
+    resolveEnded = resolve;
+  });
+  const request = http.request(`${baseUrl}/api/hermes/ask/stream`, {
+    method: "POST",
+    headers: {
+      cookie,
+      "content-type": "application/json",
+      accept: "text/event-stream",
+    },
+  });
+  const response = new Promise<http.IncomingMessage>((resolve, reject) => {
+    request.once("response", (res) => {
+      responseRaw = res;
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        buffer += chunk;
+      });
+      res.once("end", resolveEnded);
+      res.once("close", resolveEnded);
+      // Client teardown in the abort test is expected.
+      res.on("error", () => {});
+      resolve(res);
+    });
+    request.once("error", (error) => {
+      if (buffer.length === 0) reject(error);
+    });
+  });
+  request.end(JSON.stringify(payload));
+  const waitFor = async (needle: string, timeoutMs = 2_000): Promise<string> => {
+    const started = Date.now();
+    while (!buffer.includes(needle)) {
+      if (Date.now() - started > timeoutMs) {
+        throw new Error(
+          `stream did not receive ${needle}; got ${buffer.slice(0, 400)}`,
+        );
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    }
+    return buffer;
+  };
+  return {
+    response,
+    ended,
+    text: () => buffer,
+    waitFor,
+    destroy: () => {
+      responseRaw?.destroy();
+      request.destroy();
+    },
+  };
+}
+
 beforeAll(async () => {
   for (const key of [
     "DATABASE_PATH",
@@ -121,6 +184,7 @@ beforeAll(async () => {
   expect(setup.statusCode).toBe(201);
   cookie = cookieOf(setup);
   userId = (setup.json() as { user: { id: string } }).user.id;
+  baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
 });
 
 afterAll(async () => {
@@ -663,6 +727,127 @@ describe("v1.1 settings and Hermes", () => {
     } finally {
       vi.unstubAllGlobals();
       delete process.env["HERMES_LLM_API_KEY"];
+    }
+  });
+
+  it("streams progress and done over a real Node HTTP socket", async () => {
+    process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    await api("PATCH", "/api/settings", {
+      hermesMode: "direct_llm",
+      hermesApprovalPolicy: "always_review",
+    });
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  reply: "I can add that.",
+                  proposalSummary: "Add milk",
+                  operations: [{ kind: "create_item", title: "Milk" }],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const stream = postSseStream({
+      prompt: "Add milk",
+      context: { activeView: "today" },
+    });
+    try {
+      const res = await stream.response;
+      expect(res.statusCode).toBe(200);
+      expect(String(res.headers["content-type"])).toContain(
+        "text/event-stream",
+      );
+      await stream.waitFor("event: done", 5_000);
+      await stream.ended;
+      const frames = sseFrames(stream.text());
+      const stages = frames
+        .filter((frame) => frame.event === "progress")
+        .map((frame) => frame.data["stage"]);
+      expect(stages.slice(0, 3)).toEqual([
+        "preparing",
+        "connecting",
+        "waiting",
+      ]);
+      expect(stages).toContain("proposal");
+      const done = frames.find((frame) => frame.event === "done");
+      expect(done?.data).toMatchObject({
+        reply: "I can add that.",
+        mode: "direct_llm",
+        persisted: false,
+      });
+      expect(frames.some((frame) => frame.event === "error")).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      stream.destroy();
+      vi.unstubAllGlobals();
+      delete process.env["HERMES_LLM_API_KEY"];
+      await api("PATCH", "/api/settings", { hermesMode: "off" });
+    }
+  });
+
+  it("aborts the upstream call when the client disconnects mid-stream", async () => {
+    process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    await api("PATCH", "/api/settings", {
+      hermesMode: "direct_llm",
+      hermesApprovalPolicy: "always_review",
+    });
+    let upstreamSignal: AbortSignal | undefined;
+    let resolveAborted = (): void => {};
+    const aborted = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    const fetchMock = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          upstreamSignal = init?.signal ?? undefined;
+          upstreamSignal?.addEventListener(
+            "abort",
+            () => {
+              resolveAborted();
+              reject(new Error("upstream aborted"));
+            },
+            { once: true },
+          );
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const stream = postSseStream({
+      prompt: "Hold the stream open",
+      context: { activeView: "today" },
+    });
+    try {
+      const res = await stream.response;
+      expect(res.statusCode).toBe(200);
+      await stream.waitFor('"stage":"waiting"', 5_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(upstreamSignal).toBeDefined();
+      expect(upstreamSignal?.aborted).toBe(false);
+
+      stream.destroy();
+      await Promise.race([
+        aborted,
+        new Promise<never>((_resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("client disconnect did not abort upstream")),
+            2_000,
+          );
+          timer.unref?.();
+        }),
+      ]);
+      expect(upstreamSignal?.aborted).toBe(true);
+    } finally {
+      stream.destroy();
+      vi.unstubAllGlobals();
+      delete process.env["HERMES_LLM_API_KEY"];
+      await api("PATCH", "/api/settings", { hermesMode: "off" });
     }
   });
 
