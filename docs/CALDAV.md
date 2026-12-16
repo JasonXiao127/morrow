@@ -15,6 +15,9 @@ actually supports so client behaviour is predictable.
 - `CALDAV_TOKEN` remains a deprecated headless fallback for the workspace
   owner only.
 - Capture/email tokens are rejected on CalDAV routes.
+- `?token=` query auth exists only on the `.ics` subscription feeds
+  (`/api/calendar.ics`, `/api/tasks.ics`); DAV routes under `/caldav/*` are
+  Basic-only and the `401` challenge there does not suggest `?token=`.
 
 ## Data model
 
@@ -49,15 +52,21 @@ collections for unambiguous addresses.
   task omits it.
 - `STATUS`: `NEEDS-ACTION` (open), `COMPLETED` + `COMPLETED:<UTC>` (done),
   `CANCELLED`.
-- `PRIORITY` mapping (Morrow 0–4 → iCalendar 0–9):
-  `0→0`, `1→9`, `2→5`, `3→3`, `4→1`.
+- `PRIORITY` mapping, both directions (the reverse map is deliberately
+  lossy — several iCalendar values collapse into one Morrow bucket):
+  Morrow → iCalendar is `0→0`, `1→9`, `2→5`, `3→3`, `4→1`;
+  iCalendar → Morrow is `0→0`, `1–2→4` (highest), `3–4→3`, `5→2`, `6–9→1` (lowest).
 - `CATEGORIES` from the user's tags, sorted and escaped.
 - `SEQUENCE` is the client's change counter, stored separately in
   `tasks.ical_sequence` / `task_recurrence_exceptions.ical_sequence` (starting
-  at 0). It is independent of the server `rev` (the ETag revision). A higher
-  client value is honoured; an equal value with different content is a
-  conflict; a lower value is stale and never decreases the stored sequence or
-  bumps it.
+  at 0). It is independent of the server `rev` (the ETag revision) and acts as
+  a floor on CalDAV `PUT`: a lower incoming `SEQUENCE` than the stored one is
+  stale and rejected with `412` (no mutation); an equal value applies
+  regardless of content (many clients never increment); a higher value is
+  stored. The stored sequence is `max(stored, incoming)` and never decreases;
+  an omitted `SEQUENCE` leaves the stored floor unchanged. (The `.ics` file
+  import route keeps its own equal-SEQUENCE fingerprint/conflict reporting —
+  see "ICS file import" below.)
 - `RRULE` is emitted when present (the base rule, `COUNT`, or date `UNTIL`).
 - `VALARM` with `ACTION:DISPLAY` and a relative `TRIGGER` from
   `remind_offset_minutes`. If only an absolute reminder instant exists, an
@@ -75,6 +84,10 @@ collections for unambiguous addresses.
   `PRIORITY`, `CATEGORIES`, `SEQUENCE`, `RRULE`, and `VALARM`.
   `STATUS:IN-PROCESS` and other non-terminal values map to Morrow `open`.
 - Relative (`-PT30M`, `P1D`, …) and absolute (`VALUE=DATE-TIME`) alarm triggers.
+  When a VTODO carries several `VALARM`s, only the earliest trigger is kept
+  as the task reminder (absolute triggers compare by instant, relative ones
+  by due+offset) and the others are dropped, since Morrow stores one
+  reminder per task.
 - `DUE` + `DURATION` together is rejected (`400`); `DTSTART` + `DURATION`
   without `DUE` computes the deadline from the start.
 - An `RRULE` that the recurrence engine cannot parse is rejected (`400`).
@@ -87,8 +100,30 @@ collections for unambiguous addresses.
   task's `DTSTART`.
 - Folded lines, UTF-8 text, escaped commas/semicolons/newlines, and multiple
   `CATEGORIES` lines are handled.
-- `CATEGORIES` replace only the authenticated user's tag links for that task
-  (up to 20), preserving a co-owner's labels on a shared list.
+- `CATEGORIES` replace only the authenticated user's tag links for that task,
+  preserving a co-owner's labels on a shared list. More than 20 categories
+  are truncated to the first 20 (after trim + case-insensitive dedupe)
+  instead of rejecting the whole PUT.
+- Accepted `Content-Type`s are `text/calendar`, `application/calendar`,
+  `application/calendar+xml`, `text/xml`, and `application/xml`. A PUT with
+  no `Content-Type` is accepted when the body starts with `BEGIN:VCALENDAR`
+  (sniffed); any other media type is `415` with an empty body.
+- **PUT is a full replacement of the client-owned fields.** Omitting
+  `DESCRIPTION` clears the notes, omitting `CATEGORIES` clears the user's
+  tags, omitting `PRIORITY` resets it to `0` (none), and omitting `VALARM`
+  clears the stored reminder; `DUE`/`RRULE` are likewise cleared when
+  absent. An omitted `STATUS` maps to `NEEDS-ACTION`/open exactly as on
+  create, so a PUT that drops `STATUS` intentionally reopens a completed
+  task — clients that manage a completed item must keep sending
+  `STATUS:COMPLETED`. Server-managed state is preserved: `UID`, href, the
+  `DTSTART` anchor rules, the `SEQUENCE` floor (above), and the server
+  `DTSTAMP`/`CREATED` stamps. Recurrence-override (`RECURRENCE-ID`)
+  resources keep their existing semantics: their patch fields merge as
+  before, and `EXDATE` reconciliation is unchanged.
+- Interop migration note: `PUT` is a full replacement and `SEQUENCE` is a
+  never-decreasing floor, so partial-PUT or stale-`SEQUENCE` clients must
+  send complete representations (never a lower `SEQUENCE`) or omitted
+  fields are cleared and a stale `SEQUENCE` is rejected `412`.
 
 ### Hrefs and writes
 
@@ -119,17 +154,55 @@ collections for unambiguous addresses.
 
 ### Discovery and reports
 
-- `GET` and `PROPFIND` on `/.well-known/caldav` redirect (`301`) to
+- `GET`, `HEAD`, and `PROPFIND` on `/.well-known/caldav` redirect (`301`) to
   `/caldav/`, the RFC 6764 discovery path.
+- `HEAD` mirrors `GET`: on a resource it returns `200` with the representation's
+  `ETag`/`Content-Type`/`Content-Length` and an empty body (and `304` on a
+  matching `If-None-Match`); on a collection, principal, or calendar-home root
+  it returns the same `405` as `GET` there, with an `Allow` header and an
+  empty body. The `/caldav/` root emits exactly one `displayname`
+  (`Morrow CalDAV`).
+- Unsupported DAV methods on `/caldav/*` — `COPY`, `LOCK`, `UNLOCK`, `MKCOL`,
+  and `POST`/`PATCH` — return `501` with an empty body and the `DAV` header,
+  instead of a REST-shaped error. (`PUT` to a collection remains `405`.)
+- A `Depth` header that is absent is treated as `0` (the target alone). Any
+  non-zero value (`1` or `infinity`) adds the target's direct children:
+  collections list their resources, and the calendar home lists its
+  collections. `infinity` is not recursive beyond that one level.
 - `supported-calendar-component-set` advertises only `VTODO`.
 - `supported-report-set` advertises `calendar-query`, `calendar-multiget`, and
   `sync-collection`.
 - Resource PROPFIND returns `getetag`, `getcontenttype`, and `resourcetype`.
 - `calendar-multiget` returns exactly the requested hrefs and a
   `HTTP/1.1 404 Not Found` response for missing resources.
-- `calendar-query` supports the `VCALENDAR` → `VTODO` component filter.
-  `VEVENT` or other unsupported filters return `403` with
-  `<cal:supported-calendar-component/>` or `<cal:supported-filter/>`.
+- `calendar-query` supports the `VCALENDAR` → `VTODO` component filter and a
+  `<time-range>` filter on the VTODO component. Time-range matching uses the
+  resource's stored interval `[DTSTART, DUE)`: `DATE` values are midnight-UTC
+  boundaries (the `DUE` date is the exclusive end), a missing `DUE` collapses
+  to the point at `DTSTART`, and either query bound may be omitted (open).
+  The range is `[start, end)` — start inclusive, end exclusive — so an
+  interval ending exactly at `start` or starting exactly at `end` does not
+  match, while a straddling interval does. Recurring series **are** expanded
+  into occurrences for this filter (`generateOccurrences`): each occurrence
+  is tested as `[occurrence start, start + duration)`, where the duration is
+  the base `DUE − DTSTART` span (an all-day `DATE` occurrence with no distinct
+  `DUE` spans its day). `EXDATE`-sourced cancellations and instances replaced
+  by a `RECURRENCE-ID` override resource in the collection are excluded from
+  the base series' expansion. A base-inherited (not timing-patched)
+  `RECURRENCE-ID` exception matches on its `RECURRENCE-ID` slot
+  (`[RECURRENCE-ID, RECURRENCE-ID + duration)`), while a timing-patched
+  override matches on its own `DTSTART`/`DUE`. Expansion is bounded per task
+  per query (minimum 100, maximum 1000 generated occurrences — the floor
+  rises with the number of exclusions), so a match beyond that bound can be
+  missed. An unparseable `start`/`end` bound, or an inverted/empty range
+  (`end` not after `start`), is `400` with `valid-calendar-query`; absent
+  bounds stay open. `VEVENT` component filters return `403` with
+  `<cal:supported-calendar-component/>`. `prop-filter`, `param-filter`,
+  `text-match`, and `is-not-defined` are **not** supported and return `403`
+  with `<cal:supported-filter/>`.
+- A `REPORT` body that is not well-formed XML returns `400` with an empty
+  body; the `403` preconditions above (and `supported-report` for a
+  well-formed but unknown report) are reserved for well-formed requests.
 - `<cs:getctag>` is derived from the CalDAV change journal
   (`ctag-<epoch>-<seq>`), so every journaled task/tag change moves it. It is
   no longer the constant `"morrow"`.
@@ -176,9 +249,16 @@ They do not prove a physical client: use the manual, evidence-recording
   legacy `morrow` collection is not advertised; it remains as an all-tasks
   compatibility alias.
 - Collection management is supported: `MKCALENDAR` creates a list (the
-  requested path segment becomes the list id), `PROPPATCH` updates
+  requested path segment becomes the list slug), `PROPPATCH` updates
   `displayname`/`calendar-color`, and collection `DELETE` soft-deletes the list
   and moves its tasks to Inbox. Only the list owner may rename or delete it.
+  A non-empty `MKCALENDAR` body that is not well-formed XML is rejected with
+  `400` (no list is created) instead of falling back to the slug as the name.
+  Collection `DELETE` refuses with `409`
+  (`<d:no-uid-conflict/>`, no deletion) when moving a member task to the Inbox
+  would collide with a live UID/href already there, so the duplicate can be
+  resolved first. Colours are emitted in the Apple iCalendar namespace as
+  `<ical:calendar-color>` (namespace declared on the multistatus root).
 - `MOVE` moves a base series between list and Inbox collections, updates its
   href, and journals the old-list tombstone plus the new-list update for the
   base and each live recurrence exception. The legacy all-tasks `morrow` alias
@@ -224,9 +304,12 @@ or the Inbox. It imports VTODO objects and accepts VEVENT objects by mapping
 their start/end to a task due date; it never emits VEVENT for a task.
 
 - Foreign UIDs are adopted into `ical_uid`; a missing UID gets a native one.
-- `SEQUENCE` orders versions: a higher sequence updates, an equal sequence with
-  identical normalized content is idempotent, and an equal sequence with
-  different content is reported as a conflict instead of creating a duplicate.
+- `SEQUENCE` orders versions in file import (a separate rule from the CalDAV
+  PUT floor above): a higher sequence updates (as a full replacement of the
+  client-owned fields, like a PUT), an equal sequence with identical
+  normalized content is idempotent, an equal sequence with different content
+  is reported as a conflict instead of creating a duplicate, and a lower
+  sequence is reported stale and left unchanged.
 - Per-object failures are reported and the valid objects still import.
 - The file is capped at 1 MiB and 1000 components; lines and descriptions are
   bounded. `ATTACH` is ignored (no server-side fetch or SSRF) and HTML from

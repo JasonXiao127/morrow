@@ -1,12 +1,21 @@
 # Security
 
-v0.3 security model: atomic first-run claim (setup token in the shipped
-`.env.example`; open only by explicit opt-in), Argon2id logins with
-`__Host-` Strict cookies, Origin + `Sec-Fetch-Site` CSRF checks, step-up for
-destructive actions, hashed scoped MCP bearer tokens on an isolated listener,
-allowlisted exact-byte backups with a typed-confirm restore, strict CSP/HSTS,
-0600 file secrets, non-root app user, and redacted logs. `docs/RUNBOOK.md` has
-the operator procedures; this file states the controls and their exact limits.
+v0.3 security model, in short:
+
+- First setup: an atomic first-run claim. The shipped `.env.example` defaults
+  to setup-token mode; open mode is available only by explicit opt-in.
+- Passwords and cookies: Argon2id logins with `__Host-` Strict cookies.
+- CSRF: Origin and `Sec-Fetch-Site` checks (see the matrix below).
+- Step-up: fresh password confirmation for destructive actions.
+- MCP: hashed, scoped bearer tokens, shown once when minted, on an isolated
+  listener.
+- Backups: allowlisted, exact-byte backups with a typed restore
+  (`confirm: "RESTORE"`).
+- Files and transport: secret files are 0600, logs are redacted, CSP and
+  HSTS are strict, and the app runs as a non-root user.
+
+`docs/RUNBOOK.md` has the operator procedures; this file states the controls
+and their exact limits.
 
 ## First-run setup
 
@@ -76,17 +85,32 @@ are not checked. `SameSite=Strict` is defense in depth, not the only control.
 | absent | absent | allow (non-browser client such as curl) |
 | absent | `same-origin` | allow |
 | absent | anything else | `403 csrf` |
-| present, matches `APP_URL` origin | any | allow |
-| present, different from `APP_URL` | `same-origin` | allow (alternate origin) |
-| present, different from `APP_URL` | absent/anything else | `403 csrf` |
+| present, canonical, equals the `APP_URL` origin | any (ignored) | allow |
+| present, canonical, `Origin.host` equals `Host` | any (ignored) | allow |
+| present, anything else (incl. non-canonical) | any (ignored) | `403 csrf` |
 
-`APP_URL` is parsed as a URL; a browser `Origin` equal to its `.origin` is
-sufficient on its own. Browsers on an alternate origin (another hostname or
-port serving the same app) send `Sec-Fetch-Site: same-origin`, which is
-sufficient proof that the request came from that origin. There is no separate
-CSRF token or double-submit cookie. Set `APP_URL` to the canonical external
-origin; alternate origins work in modern browsers but are separate sessions
-(see RUNBOOK “Multiple sites and multiple origins”).
+Short rules:
+
+- **Origin decides alone.** When `Origin` is present, `Sec-Fetch-Site` is
+  ignored: it never rescues a mismatched `Origin`, and a valid `Origin`
+  passes even if `Sec-Fetch-Site` disagrees. `Origin` must be canonical
+  (serialized exactly as its own `.origin`, rejecting encoded, userinfo, and
+  trailing-slash spoofs).
+- **Pass:** `Origin` equals the `APP_URL` origin, or `Origin.host`
+  (hostname:port) exactly equals the request `Host` header. The `Host` path
+  does not compare the scheme, so an http LAN front door against an https
+  `APP_URL` works.
+- **Fail:** any other `Origin` gets `403 csrf`.
+- **No `Origin`:** the request passes with no `Sec-Fetch-Site`, or with
+  `Sec-Fetch-Site: same-origin`. Any other non-empty `Sec-Fetch-Site` value
+  fails with `403 csrf`.
+- **Fix:** set `APP_URL` to the public address browsers actually use, and
+  keep the `Host` header unchanged through your proxy.
+
+There is no separate CSRF token or double-submit cookie. Different addresses
+are separate sign-ins: alternate origins matching `Host` still work, but
+each one is its own session (see RUNBOOK "Multiple sites and multiple
+origins").
 
 ## Step-up surfaces
 
@@ -145,6 +169,10 @@ DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
 - The in-app pocket (`POST /api/hermes/ask`) reads model credentials only from
   `HERMES_LLM_API_KEY`/`OPENAI_API_KEY` and related environment or SECRETS_DIR
   files. They are never returned by bootstrap/settings or exported in backups.
+  The direct-LLM endpoint (`HERMES_LLM_BASE_URL`) is operator-environment-
+  configured only and intentionally not urlGuard-pinned (a LAN/loopback model
+  endpoint is allowed by design, since the operator who sets it also holds
+  the API key); a DB-writable gateway URL **is** urlGuard-checked and pinned.
 - Rotation (`POST /api/mcp/tokens/rotate`, step-up) returns the new plaintext
   once and revokes every previous live token, including the env bootstrap;
   update Hermes's bearer header.
@@ -167,17 +195,20 @@ DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
 JSON `morrow.backup` v1, schema version 3. Only allowlisted columns leave the
 database:
 
-- Tables: `lists`, `list_members`, `tags`, `tasks`, `task_tags`, `subtasks`,
+- Tables: `lists`, `list_members`, `tags`, `daily_notes` (`dailyNotes` in
+  JSON), `tasks`, `task_tags`, `subtasks`,
   `task_completions`, `task_recurrence_exceptions`, `activity`. Legacy
   `agent_conversations` (`conversations` in JSON) is import-only: new exports
   omit it, but restores still accept it from older backups.
 - Settings allowlist: `timezone`, `locale`, `week_start`, `weekStart`,
   `time_format`, `timeFormat`, `quiet_hours`, `quietHours`,
   `reminder_defaults`, `reminderDefaults`, `notification_defaults`,
-  `notificationDefaults`, `backup`, `agent`, `digest`, `theme`,
-  `vapid_public_key`, `vapidPublicKey`.
+  `notificationDefaults`, `weekStartsOn`, `defaultRemindTime`,
+  `hermesMode`, `hermesApprovalPolicy`, `hermesGatewayUrl`, `backup`,
+  `agent`, `digest`, `theme`, `vapid_public_key`, `vapidPublicKey`.
 - Excluded: `users` (password hashes), `sessions` (token hashes),
   `push_subscriptions` (endpoint/p256dh/auth), `capture_tokens`,
+  `mcp_tokens` (bearer token hashes),
   `attachments` (bytes and metadata), `caldav_changes`, `deliveries`,
   `agent_messages`, `proposals`, `backup_runs`, `scheduler_state`,
   legacy `provider_credentials`, `operations`, `sqlite_sequence`,
@@ -212,12 +243,18 @@ Integrity:
   no key, the result is `hmac: "unchecked"` and verification can still pass on
   SHA-256/canonical form. Configure the key on both export and import when you
   need tamper resistance; SHA-256 alone detects corruption, not a deliberate
-  re-sign.
+  re-sign. When a key **is** configured it is required: a backup with no
+  `hmac` is rejected rather than downgrading to SHA-only. When no key is
+  configured, boot warns that backups are integrity-checked by SHA-256
+  only and verification proceeds on SHA-256/canonical form.
 - Age encryption is implemented. Setting `BACKUP_AGE_RECIPIENT` writes an
   `age` envelope (`*.json.age`) and plaintext never touches the backup
   directory in that mode. Restore needs `BACKUP_AGE_IDENTITY` (file in
   `SECRETS_DIR/backup_age_identity` or the environment) for encrypted input;
-  keep the identity outside the backup directory and never export it.
+  keep the identity outside the backup directory and never export it. An
+  invalid configured recipient never fails boot (warn-only); export/run
+  then return `503 backup_encryption_unavailable`, and plaintext is never
+  written while a recipient is set.
 
 Restore is gated by fresh step-up plus `confirm: "RESTORE"`. The pipeline always
 writes a `pre-restore` backup (one read transaction, so concurrent writes cannot
@@ -250,10 +287,10 @@ protected for 7 days so the undo button survives a crowded day.
 
 | Limit | Value |
 |---|---|
-| Backup upload / verification | 25 MiB default; `BACKUP_MAX_MB` (1–128) |
+| Backup upload / verification | 128 MiB default; `BACKUP_MAX_MB` (1–512; invalid falls back to the default) |
 | Import multipart body limit | configured backup cap + 1 MiB |
 | Backup JSON depth | 64 |
-| Backup JSON nodes (objects/arrays/scalars) | 500,000 |
+| Backup JSON nodes (objects/arrays/scalars) | 2,500,000 default; `BACKUP_MAX_NODES` (1,000–50,000,000; invalid falls back to the default) |
 | Backup single string | 1,000,000 characters |
 | Multipart fields | 10 fields, 1 file, 1 KiB field size, 100-byte field name |
 | Push payload | 2,048 bytes (strictly < 2 KiB) |
@@ -261,9 +298,37 @@ protected for 7 days so the undo button survives a crowded day.
 | Settings value | 100,000 characters per value |
 | Static JSON body (default Fastify) | 1 MiB; only the import route raises it |
 
-An export larger than the configured cap (25 MiB default) will not be accepted
-by import. Raise `BACKUP_MAX_MB` deliberately, or split/archive the data; do
-not rely on a proxy limit alone.
+An export larger than either configured cap will not be accepted by import.
+Both caps must be raised together for a large workspace: raising
+`BACKUP_MAX_MB` alone is not sufficient once the JSON node count binds.
+Export still succeeds over a cap, but logs `backup_not_restorable` and sends
+`x-morrow-backup-restorable: false` on `GET /api/backup/export` (the same
+effective caps judge the export and the import). Raise the caps deliberately
+(owner-only + step-up authenticated, single-instance; the caps remain
+guardrails against accidents/runaway uploads, and a boot warning fires when
+`BACKUP_MAX_MB` exceeds 4% of container memory), or split/archive the data;
+do not rely on a proxy limit alone.
+
+Planning basis (measured on a mixed 50k-task workspace: 2,247,899 nodes /
+60.3 MB): roughly 40 JSON nodes per bare task (~1,038 bytes), up to ~90 nodes
+per task with subtasks/tags/completions, plus a fixed ~70,001 nodes (~2.3 MB)
+for the capped 5,000-row activity table — activity is export-capped, so this
+fixed cost does not grow with task count. Minimum settings per scale, at the
+upper-end (~90 nodes/task) planning basis:
+
+| Tasks | `BACKUP_MAX_MB` min | `BACKUP_MAX_NODES` min |
+|---|---|---|
+| 10,000 | 32 | 1,000,000 |
+| 25,000 | 64 | 2,500,000 |
+| 50,000 | 128 | 5,000,000 |
+| 100,000 | 256 | 10,000,000 |
+
+Stock defaults (128 MiB / 2,500,000 nodes) cover the measured mixed profile
+to ~50k tasks and the upper-end planning basis to ~25k tasks; richer mixes
+above that need `BACKUP_MAX_NODES` raised per the table (and
+`BACKUP_MAX_MB` for 100k-rich). Near a limit, export first and check the
+`x-morrow-backup-restorable` header / `backup_not_restorable` log reason,
+which names the binding cap.
 
 ## SSRF allowlist (Web Push)
 
@@ -284,7 +349,10 @@ CGNAT, documentation, multicast/reserved), and private IPv6 (loopback,
 link-local, unique-local, multicast, IPv4-mapped private). No redirects are
 followed and the send timeout is 5 seconds. `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT=1`
 is an explicit opt-in for a certified self-hosted relay; the private/loopback
-and protocol checks still apply. VAPID subject must be a real `mailto:` or
+and protocol checks still apply. Known-provider endpoints rely on provider
+DNS at send time (no send-time resolution/pinning on the built-in allowlist
+path); custom-relay endpoints are resolved, guarded, and DNS-pinned at send.
+VAPID subject must be a real `mailto:` or
 `https:` contact; Apple rejects localhost.
 
 ## Rate limits

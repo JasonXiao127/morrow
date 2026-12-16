@@ -10,7 +10,7 @@
 > [`docs/PHASE-5-REPORT.md`](PHASE-5-REPORT.md) and [`AGENTS.md`](../AGENTS.md)
 > for the current state and commands.
 
-**Repository:** `/home/jason/projects/opencode-web-reminders-app`  
+**Repository:** this repository (project root)  
 **Baseline commit:** `767b44b`  
 **Baseline suite:** 856 tests passing — server 536, web 152, shared 80, db 43, agent 45  
 **Status:** Historical — executed. Do not treat the baseline numbers as current.

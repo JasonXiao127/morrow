@@ -145,8 +145,9 @@ browser/OS site settings:
 
 Reminders remain visible in-app; no push is sent to a denied device. The
 server row may remain until a send returns 404/410/401/403 or the user removes
-the device; unsubscribe drops the local subscription first, then the server
-row. Denial is never bypassed by re-prompting.
+the device; unsubscribe removes the server row first, then drops the local
+subscription (a server row already pruned after a 410 is tolerated, and the
+local copy is still dropped). Denial is never bypassed by re-prompting.
 
 ## Service-worker update prompt
 
@@ -165,6 +166,10 @@ install and never reloads the page by itself.
   offline failures are expected and retried on the next visibility change.
 - There is no `controllerchange` reload unless the user chose Reload, so an
   update cannot interrupt an in-progress capture or outbox replay.
+- Stuck tab: if **Reload** seems to do nothing, close the other Morrow
+  tabs/windows first, then tap **Reload** again in the remaining tab. A loop
+  guard suppresses repeat forced reloads while other tabs still control
+  the page; a new tab is unaffected.
 
 ## Offline scope
 
@@ -183,12 +188,16 @@ tasks as pending sync instead of pretending they reached the server.
   `visibilitychange` (phone unlock), and on the explicit Sync now / retry
   events. `navigator.locks.request("morrow-outbox")` serializes tabs where Web
   Locks exists; older Safari falls back to one in-tab replay guard.
-- Workspace stamp: before the first replay, `GET /api/me` returns
-  `{ user, workspaceEpoch }`. The client stores both beside the outbox. If
-  either changed (account switch or backup restore), it clears the outbox and
-  persisted query cache and refetches bootstrap. A failed purge leaves the old
-  stamp so the next launch retries; this prevents pre-restore mutations from
-  landing on restored rows.
+- Account stamp: before the first replay, the client calls `GET /api/me` to
+  sync. It returns `{ user, workspaceEpoch }`: `user` is the signed-in
+  account, and `workspaceEpoch` changes when a backup restore replaces the
+  workspace. The client stores both beside the outbox. On the first sync, if
+  the account changed, or the stamp changed after a restore, the queued
+  offline changes are deleted on purpose, along with the persisted query
+  cache, and a fresh server copy is fetched. This stops changes made for the
+  old account or the pre-restore workspace from landing on the new one. If
+  the delete fails, the old stamp is kept, so the next launch retries the
+  purge.
 - Failure policy: 409/412/428 stop the queue at that record, mark it conflicted,
   and show the Outbox panel/conflict UI. Nothing is silently discarded or
   last-write-wins. The server snapshot may refresh while the queued item stays
@@ -205,8 +214,9 @@ tasks as pending sync instead of pretending they reached the server.
   as a read-only snapshot. `/api/*`, `/events`, `/healthz`, and `/readyz` are
   `NetworkOnly` in the service worker; authenticated API responses and 401s are
   never cached. Proposals and settings are online-only.
-- Sign-out clears local caches and the outbox (per the Settings security note),
-  so do not sign out with unsynced work unless you intend to discard it.
+- Sign-out warning: signing out clears the local caches and the outbox (per
+  the Settings security note). Do not sign out with unsynced work unless you
+  intend to discard it; queued offline changes are deleted, not kept.
 
 Push and outbox are intentionally at-least-once: a notification can be
 delivered twice (deduped by `deliveryId` where possible), and a queued mutation

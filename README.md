@@ -1,265 +1,225 @@
-# Morrow v1.1 — self-hosted reminders PWA
+# Morrow: self-hosted reminders
 
-Self-hosted reminders that keep up, with an optional Hermes MCP integration that proposes
-and never surprises. List-first and useful with AI off: lists/tasks, due dates,
-recurrence, Today/Upcoming (List or Month), Inbox, Lists, tags, subtasks, attachments,
-capture, reminders with Web Push, morning/weekly briefs, offline
-create/edit/complete/snooze/skip/delete, encrypted JSON backup/restore,
-multi-account support with shared lists, CalDAV + an iCalendar feed,
-email/Shortcuts capture, and a proposal inbox (owner-only by default, with an
-opt-in per-user mode). Hermes is optional and never required for the reminder
-core.
+Morrow is a reminders app you run on your own server. Your tasks, lists, and
+history live in a database on your machine. No company sits in the middle.
 
-## Release status (v1.1.0)
+## Privacy, in plain terms
 
-This repository is at **v1.1.0** (see `package.json`). Hermes is optional, beta,
-and owner-only by default; setting `MCP_TENANCY=per_user` gives each account
-its own bearer, proposal inbox, and own-batch undo. The v1.1 shell adds a
-three-pane desktop layout, Upcoming List/Month modes, first-class checklist
-lists, contextual proposal review, and an off-by-default stateless Hermes
-pocket. Reminders,
-proposals, undo, offline use, push, CalDAV, capture, and backup/restore all work
-with AI off. The automated suite, encrypted restore drill (`pnpm drill:restore`),
-browser E2E, and CalDAV pre-flight pass; real-device push and physical CalDAV
-client interop remain manual hardware checks. Licensed under the [MIT license](LICENSE). Start with
-[`AGENTS.md`](AGENTS.md) for the code map and invariants and
-[`docs/ROADMAP.md`](docs/ROADMAP.md) for non-binding candidate work.
+- You run the server. Morrow has no servers of its own.
+- Your data stays in your database file and your attachments folder, on
+  hardware you control.
+- The core app does not send your tasks to anyone else. There is no ads
+  tracking and no analytics in the core app.
+- Optional extras talk only to services you set up. Push notifications go
+  through the push service built into your browser or phone. Email capture
+  uses a webhook you run. Hermes talks to the model endpoint you choose.
+  All three are off until you turn them on.
+- One honest limit: the server can read your tasks. It has to. It checks due
+  times and sends your reminders. Backups can be encrypted with age, so
+  backup files are safe to store somewhere else. The app itself is not
+  end-to-end encrypted.
 
-## Repository hygiene
+## Why a web app (PWA)
 
-No `.env`, SQLite database, backup archive, or attachment is
-tracked in this repository. `.gitignore` excludes `.env`, `data/`, `backups/`,
-`*.db`/`*.db-wal`/`*.db-shm`, `secrets/`, and generated build output;
-`.env.example` is the only environment template. A fresh clone creates a new
-empty database on first start — there is no seed or demo database. Run
-`./deploy/init-env.sh` to generate local secrets into an ignored `.env`, and
-never commit that file.
+- It runs in the browser on iPhone, Android, tablet, and computer. One
+  program to run and update, not separate apps in each store.
+- You install it from your browser with "Add to Home Screen". There is no
+  app store listing and no review step.
+- On iOS this matters. You do not need a paid Apple developer license to use
+  Morrow. Apple does not sign or approve web apps added to a home screen.
+- It works offline after the first load. Changes made offline queue on the
+  device and sync when the connection returns.
+- Limits to know: iPhone push needs iOS 16.4 or newer, and the app added to
+  the Home Screen. Older Safari versions keep less offline storage.
 
-## Quickstart (first boot)
+## What it does
 
-1. `cp .env.example .env` — zero-config local pair is `SITE_ADDRESS=:80` +
-   `APP_URL=http://localhost` (plain HTTP). For local HTTPS use
-   `SITE_ADDRESS=localhost` + `APP_URL=https://localhost` (Caddy internal CA);
-   for a real domain use `SITE_ADDRESS=morrow.example.com` +
-   `APP_URL=https://morrow.example.com`.
-2. `./deploy/init-env.sh` — generates 0600 `SESSION_SECRET`, `SETUP_TOKEN`,
-   `READYZ_TOKEN`, `REMINDERS_MCP_TOKEN`, local P-256 VAPID keys, sane
-   `VAPID_SUBJECT`, and host data dirs (0700). Never commit `.env` or `data/`.
-3. `docker compose up -d --build` — Caddy (80/443) + app (3000, MCP 3001 on
-   the private `agent` network only). The default bundle never publishes
-   `:3001`; `compose.hermes.yaml` adds an opt-in loopback publish.
-   `docker compose config` stays valid.
-4. Open `$APP_URL`; with no users, `/` redirects to `/setup`. The shipped
-   `.env.example` uses `SETUP_MODE=token`, so setup requires the generated
-   `SETUP_TOKEN`. For a trusted LAN you may opt into `SETUP_MODE=open` before
-   first run. Setup is atomic; afterwards it returns `409 setup_complete`.
-5. Create a due-date task — the reminder arms automatically (`dueAt` or
-   `dueDate + reminder_time_local`, offset supported). The scheduler ticks
-   every 15s; the ledger shows “Next … · N devices · Last sent …”.
-6. Enable notifications (Settings → Devices, user gesture required) and send a
-   test ping. Push needs HTTPS (except localhost) and VAPID keys; iOS needs an
-   installed Home Screen app on 16.4+.
-7. Backups: the app scheduler runs nightly JSON exports automatically
-   (`/api/backup/runs`, 14 daily + 8 weekly + 6 monthly). Set
-   `BACKUP_AGE_RECIPIENT` for real age-encrypted `.json.age` exports and
-   `BACKUP_AGE_IDENTITY` (or `SECRETS_DIR/backup_age_identity`) to restore
-   them. `deploy/backup-cron.sh` is only a secondary SQLite snapshot
-   (stopgap). Run `pnpm drill:restore` for the repeatable age-encrypted
-   export → mutate → restore drill (20 checks on a fresh temp DB), or do the
-   plaintext curl drill in `docs/RUNBOOK.md` against a real host.
-   Live restore enters a process-wide maintenance gate: mutating API calls get
-   retryable `503` + `Retry-After`, `/readyz` reports `maintenance`, scheduler
-   ticks drain, and the DB file is fsynced then atomically renamed before the
-   scheduler/MCP are rebound. Sessions, capture/CalDAV/MCP tokens,
-   proposals, operations, and SSE cursors are invalidated.
-8. Integrations (Settings → Integrations): create a **capture** token for
-   Shortcuts/Siri/voice and point an email webhook at
-   `POST /api/inbound/email?token=…`. Email retries are deduped by
-   `Message-ID` (Mailgun/SendGrid) or an `Idempotency-Key` header; quick
-   capture also honors `Idempotency-Key`. Create a separate **CalDAV** token
-   and use that as the CalDAV password for Apple Calendar / Thunderbird /
-   DAVx5; the calendar feed is `GET /api/calendar.ics?token=…` with the same
-   CalDAV token. Capture and CalDAV credentials are not interchangeable.
-9. Hermes (optional): mint a token in Settings → Hermes / MCP and load the
-   strict profile in `integrations/hermes/`. The in-app assistant and provider
-   UI were removed (ADR-02); `/proposals` is the review inbox with Approve all,
-   inline Undo receipts, and keyboard/mobile polish. With no agent running the
-   reminders core is fully useful.
+- Tasks with due dates, times, lists, tags, subtasks, priorities, and
+  attachments.
+- Repeating tasks, with end dates or counts.
+- Today, Upcoming (list or month), Inbox, Calendar, and Lists views.
+- Reminders by push notification, quiet hours, a morning brief, and a
+  weekly review. Each reminder can be offset from the due time.
+- Works offline. Create, edit, complete, snooze, and skip queue on the
+  device and sync later.
+- Encrypted JSON backup and restore. Nightly backups run on their own.
+- Calendar access for Apple Calendar, Thunderbird, and Android calendar
+  apps, plus a simple calendar feed.
+- Capture from Shortcuts, Siri, voice, email, or the share menu. Type
+  things like "call Sam Friday 9am #p1 @Work" and Morrow fills in the rest.
+- Accounts for a household or small team. Lists can be shared. Each person
+  keeps their own timezone and quiet hours.
+- Optional Hermes AI help, written up below. The core app needs no AI and
+  no model account, and it works the same with AI turned off.
 
-## Deployment front doors
+<p>
+  <img src="apps/web/public/screenshots/today-desktop-1280.png" alt="Morrow Today on desktop - reminders with the navigation rail" width="640">
+  <img src="apps/web/public/screenshots/today-mobile-390.png" alt="Morrow Today on a phone - today's reminders and the day scratchpad" width="300">
+</p>
 
-Morrow is proxy-agnostic: any TLS terminator works if it forwards `Host` and
-`X-Forwarded-For/Proto` and supports SSE. `APP_URL` is the canonical HTTPS
-origin; `TRUST_PROXY` is the exact proxy CIDR (comma-separated for a chain).
+## Status
 
-| Front door | Command | Notes |
+Version 1.1.0, MIT license (see `LICENSE`). The automated test suite has
+2319 tests and passes. The encrypted backup drill passes
+(`pnpm drill:restore`, 20 checks). Two checks are still manual: push on a
+real phone, and Morrow inside real calendar apps. See
+`docs/CALDAV-INTEROP.md` for that list.
+
+Start with `AGENTS.md` for the code map. `docs/ROADMAP.md` lists ideas that
+are not promised.
+
+## Repository rules
+
+No `.env` file, database, backup, or attachment belongs in this repo.
+`.gitignore` keeps them out. `.env.example` is the only settings template.
+A fresh clone makes a new empty database on first start. There is no demo
+data in the repo. Run `./deploy/init-env.sh` to make your local secrets
+file, and never commit that file.
+
+## Quick start
+
+1. Copy the settings template: `cp .env.example .env`
+   - Simple local site: `SITE_ADDRESS=:80` and `APP_URL=http://localhost`.
+   - Local HTTPS: `SITE_ADDRESS=localhost` and
+     `APP_URL=https://localhost`. Caddy makes the local certificate.
+   - Real domain: `SITE_ADDRESS=morrow.example.com` and
+     `APP_URL=https://morrow.example.com`.
+2. Run `./deploy/init-env.sh`. It creates secret keys and push keys in
+   `.env`, with strict file permissions. Never commit `.env` or `data/`.
+3. Start it: `docker compose up -d --build`
+   This runs Caddy on ports 80 and 443 and the app on port 3000 inside
+   Docker. The AI port (3001) stays on the private Docker network. The
+   default setup never publishes port 3001 to your network.
+4. Open your `APP_URL`. With no accounts yet, it sends you to setup. The
+   shipped settings use `SETUP_MODE=token`, so setup asks for the
+   `SETUP_TOKEN` that step 2 made. On a trusted home network you can set
+   `SETUP_MODE=open` before first setup instead. Setup runs once. After
+   that it returns `409 setup_complete`.
+5. Make a task with a due date. The reminder arms on its own. The scheduler
+   checks every 15 seconds. Settings shows which devices got past
+   reminders and when.
+6. Turn on notifications in Settings, under Devices. Your browser asks for
+   permission. Send the test ping. Push needs HTTPS, except on localhost.
+   Push keys come from step 2.
+7. Backups: the app saves a JSON backup every night on its own. It keeps
+   14 daily, 8 weekly, and 6 monthly backups. Set `BACKUP_AGE_RECIPIENT`
+   to get real encrypted `.json.age` files. Set `BACKUP_AGE_IDENTITY` (or
+   put the key in `SECRETS_DIR/backup_age_identity`) to restore them.
+   `deploy/backup-cron.sh` is a second, simpler snapshot tool. It is a
+   backup plan B, not the main one. Run `pnpm drill:restore` to test the
+   full encrypted backup and restore path on a throwaway database.
+   A live restore pauses the app for safety. Writes get a retryable `503`
+   error, health checks say `maintenance`, and old sign-ins, tokens, and
+   cursors stop working. See `docs/RUNBOOK.md` before your first restore.
+8. Capture and calendar tokens: in Settings, under Integrations, make a
+   capture token for Shortcuts, Siri, or voice. For email, point your mail
+   provider webhook at `POST /api/inbound/email?token=...`. Make a second
+   token for calendars, and use it as the CalDAV password in Apple
+   Calendar, Thunderbird, or DAVx5. The plain calendar feed is
+   `GET /api/calendar.ics?token=...` with that same token. Capture and
+   calendar tokens do not work for each other's jobs.
+9. Optional Hermes help: in Settings, under Hermes / MCP, make a token and
+   load the profile in `integrations/hermes/`. Hermes can only propose
+   changes. You approve each one, or undo it after. There is no auto
+   delete. With no agent running, reminders still work in full.
+
+## Ways to run it
+
+Any HTTPS proxy in front works, as long as it passes the `Host` header and
+`X-Forwarded-For` / `X-Forwarded-Proto`, and lets server-sent events run.
+`APP_URL` is your public address. `TRUST_PROXY` must be the exact network
+of your proxy. Never set it to `true`, `*`, or a `/0` range.
+
+| Way | Command | Notes |
 | --- | --- | --- |
-| Bundled Caddy (default) | `docker compose up -d --build` | Caddy owns 80/443 and proxies `app:3000` |
-| Tailscale Serve | `docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app` | App on `127.0.0.1:3300`; `tailscale serve --bg --https=8443 http://127.0.0.1:3300`; set `APP_URL=https://<machine>.<tailnet>.ts.net:8443` and `TRUST_PROXY` to the `edge` subnet (inspect `morrow_edge`) |
-| External TLS proxy | `docker compose -f compose.yaml -f compose.external.yaml up -d --build app` | App on `127.0.0.1:${MORROW_LOOPBACK_PORT:-3300}`; point nginx/Traefik/host Caddy at it; set `TRUST_PROXY` to the `edge` subnet |
-| Caddy + private Tailscale | `docker compose -f compose.yaml -f compose.loopback.yaml up -d --build app caddy` | Caddy keeps 80/443 for other sites; Morrow is published on loopback for Tailscale/another proxy |
-| Dev | `pnpm dev` | App on `:3100`; keep Caddy in the loop; not a production origin |
+| Bundled Caddy (default) | `docker compose up -d --build` | Caddy takes ports 80 and 443 |
+| Tailscale Serve | `docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app` | App on `127.0.0.1:3300`. Then run `tailscale serve --bg --https=8443 http://127.0.0.1:3300` and set `APP_URL` to your tailnet name. Set `TRUST_PROXY` to the Docker `edge` network |
+| Your own HTTPS proxy | `docker compose -f compose.yaml -f compose.external.yaml up -d --build app` | App on `127.0.0.1:3300` by default |
+| Caddy plus Tailscale | `docker compose -f compose.yaml -f compose.loopback.yaml up -d --build app caddy` | Caddy keeps 80 and 443 for other sites. Morrow sits on loopback for Tailscale or your proxy |
+| Local development | `pnpm dev` | App on port 3100. Not for production |
 
-The Tailscale/external overlays disable bundled Caddy and clear
-`SITE_ADDRESS` for the app. Choose one owner of 443 per host: keep Caddy for
-public/LAN hostnames and put private Morrow on 8443, or let Tailscale Serve own
-443 when Morrow is the only site. See `docs/RUNBOOK.md` ("TLS options") for the
-full matrix, multi-site Caddy notes, and multi-origin behaviour.
+One program owns port 443 on a host. Pick one. See `docs/RUNBOOK.md` for
+the full setup matrix.
 
-## Layout
+## Code layout
 
-- `compose.yaml` — Caddy + app (internal `agent` network for MCP). No sidecar,
-  provider volumes, or egress network.
-- `compose.tailscale.yaml` / `compose.external.yaml` — production overlays
-  that disable Caddy and publish the app on loopback for Tailscale Serve or
-  another TLS proxy. `compose.loopback.yaml` keeps Caddy for other sites and
-  publishes the app for a host-level proxy. `compose.dev.yaml` — dev override
-  (`pnpm dev`, app on :3100 by default).
-- `Caddyfile` — proxy to `app:3000`, `flush_interval -1` + no `encode` on SSE;
-  add site blocks there for additional hostnames.
-- `Dockerfile.app` — multi-stage (`node:22-bookworm-slim`), frozen lockfile,
-  fatal builds, non-root, only runtime files, `/healthz` healthcheck. Pin base
-  + Caddy images by digest before calling it production.
-- `deploy/` — `init-env.sh` (secrets, VAPID, dirs), `healthcheck.sh`, and
-  `backup-cron.sh` (secondary snapshot).
-- `integrations/hermes/` — strict MCP-only Hermes config and `SOUL.md`;
-  `compose.hermes.yaml` is the opt-in loopback overlay.
-- `apps/server` — Fastify + SQLite + scheduler + push + backup + MCP
-  :3001 + CalDAV/ICS + account/list sharing + capture/CalDAV tokens.
-- `apps/web` — React PWA (Today/Upcoming with Month, Inbox, Lists, tags, subtasks,
-  attachments, capture, TaskDetail with reminder offset/recurrence-end
-  control, offline outbox, SSE, delivery ledger).
-- `packages/shared` — time/recurrence/reminder derivation (DST via Temporal
-  `compatible`, offset applied, timezone re-resolve) and the deterministic
-  capture parser.
-- `packages/domain` — the shared write path: task row persistence, access,
-  delivery cancellation, activity, undo, and snapshot restore. Every writer
-  (REST, CalDAV, capture, scheduler, agent store) goes through it.
-- `packages/agent` — task store, proposals, policy, quotas, plan-my-day, and
-  the four `morrow_*` MCP tools. The in-app Hermes pocket is a stateless
-  `POST /api/hermes/ask` route (off by default).
-- `docs/` — `ARCHITECTURE.md`, `API.md`, `MCP.md`, `AGENT.md`, `RUNBOOK.md`,
-  `PWA.md`, `SECURITY.md`, `ROADMAP.md`.
+- `compose.yaml` and the `compose.*.yaml` files: how to run it.
+- `Caddyfile`: the bundled web server setup.
+- `Dockerfile.app`: builds the app image. Non-root user, pinned base
+  images, health check included.
+- `deploy/`: setup scripts, health check, backup snapshot tool.
+- `integrations/hermes/`: ready-made settings for the optional Hermes
+  agent. No secrets in this folder.
+- `apps/server`: the server. Accounts, tasks, scheduler, push, backups,
+  calendar access, capture, and the agent port (3001, private by default).
+- `apps/web`: the web app you see in your browser.
+- `packages/shared`: date, repeat, and reminder math. One copy of the
+  rules, used everywhere.
+- `packages/db`: database tables and step-by-step upgrades. Upgrades only
+  ever move forward.
+- `packages/domain`: the one shared path for writing tasks. The web app,
+  calendar access, capture, scheduler, and agent all write through it.
+- `packages/agent`: proposals, limits, and the four agent tools.
+- `docs/`: full documents. Start with `docs/ARCHITECTURE.md`,
+  `docs/SECURITY.md`, and `docs/RUNBOOK.md`.
 
 ## Commands
 
-- `pnpm dev` — compose with dev override (app on :3100 by default;
-  override with `MORROW_DEV_PORT`). Point `APP_URL` at the URL you browse
-  (e.g. `http://localhost:3100`); same-origin requests work either way, but
-  absolute links use `APP_URL`.
-- `pnpm typecheck` — all workspaces.
-- `pnpm test` — Vitest unit/integration (1092 tests: server 653, web 224, shared 90, db 71, agent 51, domain 3).
-- `pnpm e2e` / `./e2e.sh` — fresh DB + Node API + real Playwright browser
-  gate (desktop + mobile 390px, reminder firing via ledger, AI-off honesty,
-  keyboard path, tags/subtasks/attachments/Upcoming month/settings, proposal
-  review/undo).
-  Artifacts in `/tmp/morrow-playwright`.
-- `QA_CHAOS=1 npx playwright test --config=playwright.config.ts
-  e2e-browser/chaos-state-machine.spec.ts --project=desktop` (from `apps/web`)
-  — 200 seeded 15-step state-machine sequences; uses a fresh temp DB.
-- `./scripts/qa-personas.sh` — five exploratory personas against isolated
-  server/DB/port pairs. This is a bug-finder, not a release oracle; artifacts
-  are written under `/tmp/morrow-qa/` only on failure.
-- `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs` — manual live Hermes
-  MCP gate (4 tools, clock, review URL).
-- `MORROW_URL=... MORROW_CALDAV_TOKEN=... node scripts/caldav-smoke.mjs` —
-  dependency-free CalDAV discovery/VTODO/ETag/sync pre-flight. It does not
-  replace the physical-client matrix in `docs/CALDAV-INTEROP.md`, which remains
-  a manual release gate.
-- `docker compose config` — validate the bundle.
-- `docker compose -f compose.yaml -f compose.tailscale.yaml config` (or
-  `compose.external.yaml`) — validate a non-Caddy front door.
-- `./deploy/healthcheck.sh` — probe `/healthz` + `/readyz`.
+Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
 
-## Hermes MCP gate (optional)
+- `pnpm dev`: local development. App on port 3100 by default (set
+  `MORROW_DEV_PORT` to change it).
+- `pnpm typecheck`: type-check every package.
+- `pnpm test`: all tests (2439 total: server 1082, web 785, shared 370,
+  db 86, agent 88, domain 28).
+- `./scripts/release-gate.sh`: full automated release gate on a clean
+  committed tree. Runs build, typecheck, tests, the restore drill,
+  dependency audit, image pin check, all Compose configs, and desktop plus
+  mobile browser e2e. Add `--chaos` to run the 200-sequence fuzzer.
+- `pnpm e2e` or `./e2e.sh`: full browser tests on desktop and phone
+  sizes, plus the API tests. Uses a fresh database.
+- `QA_CHAOS=1 npx playwright test e2e-browser/chaos-state-machine.spec.ts --project=desktop`
+  (from `apps/web`): 200 randomized task sequences. It looks for
+  inconsistencies. It is a bug finder, not a release gate on its own.
+- `./scripts/qa-personas.sh`: five scripted walks through the app as
+  different kinds of users. Bug finder only.
+- `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs`: manual check of
+  the optional Hermes link.
+- `MORROW_URL=... MORROW_CALDAV_TOKEN=... node scripts/caldav-smoke.mjs`:
+  quick calendar check. It does not replace the real calendar app list in
+  `docs/CALDAV-INTEROP.md`.
+- `docker compose config`: check the Docker setup files are valid.
+- `./deploy/healthcheck.sh`: check the app and its database are alive.
 
-The Hermes gate is manual: mint a token in Settings → Hermes / MCP, load
-`integrations/hermes/config.example.yaml`, and run
-`MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs`. It checks initialize,
-the exact four tools, and (with `HERMES_SMOKE_MUTATE=1`) a proposal.
-## Background: v0.3 scope and limits
+## Limits, stated plainly
 
-Shipped in v0.3:
+- No end-to-end encryption. The server reads tasks to do its job.
+  Encrypted backups are the at-rest protection.
+- No native phone or desktop apps. The web app is the app, by design.
+- No IMAP email polling. Email comes in through a webhook you set up.
+- Attachments are not in the JSON backup. Back up the attachments folder
+  with your normal server backups.
+- Offline changes stop on conflicts. Morrow never silently overwrites a
+  newer change from another device. You pick which copy wins.
+- Made for one server and a modest number of people. The home snapshot
+  loads the first 5,000 open tasks and says when it does. A stock install
+  can back up and restore about 50,000 tasks; raise `BACKUP_MAX_MB` and
+  `BACKUP_MAX_NODES` for more. See `docs/SECURITY.md`.
+- Calendar writes cover tasks only. You cannot upload files over CalDAV,
+  and "this and future" edits to a repeating task are not supported yet.
+  The real calendar app list is still open. See `docs/CALDAV-INTEROP.md`.
+- The agent can suggest, never delete on its own. Bulk changes, deletes,
+  and repeat-rule changes always wait for your approval.
 
-- **Security foundation:** owner/member roles, scoped capture and CalDAV
-  tokens, authorization checks on every shared/list/attachment route,
-  step-up-gated destructive actions, restore maintenance gating (including
-  WebDAV writes), log redaction, and an allowlisted backup/restore pipeline.
-- **Accounts + sharing:** the first account is the workspace owner; additional
-  private accounts (username login) are members with per-list membership.
-  Members can see/edit tasks in shared lists. Quiet hours use each recipient's
-  timezone, and one-off all-day reminders fire at each member's own local
-  wall-clock time; recurring series keep the owner's series anchor in v0.3.
-  Each account can change its own timezone in Account settings. Global settings,
-  backups, users, MCP, and proposals are owner-only by default; set
-  `MCP_TENANCY=per_user` to let each member hold their own MCP token and
-  proposal inbox. Members never see another account's activity feed.
-  Immediate MCP batch undo is account-scoped: each account can undo its own
-  `undo.batchId`, and a foreign or unscoped batch is `404` without mutation;
-  owner mode keeps `403 owner_only` for members.
-- **Organisation:** tags, subtasks, priority editing, recurrence end
-  (date/count), list colours, month calendar, search, command palette, trash.
-- **Attachments:** up to 20 files per task, 10 MiB each, stored under
-  `ATTACHMENTS_DIR` (default next to the database).
-- **Delivery:** Web Push, quiet hours, morning brief, weekly review,
-  delivery ledger. Push still requires HTTPS (except localhost), VAPID keys,
-  and a user gesture; iOS needs an installed Home Screen app on 16.4+.
-- **Calendar:** read-only VEVENT feed (`/api/calendar.ics`), a separate VTODO
-  feed (`/api/tasks.ics`), and CalDAV VTODO collections with
-  principal/calendar discovery, PROPFIND, calendar-query/multiget,
-  sync-collection, collection management, MOVE, shared-list access, timezone
-  output, recurrence exceptions, read-only attachments, and ICS file import.
-  The legacy all-tasks `morrow` alias stays readable but rejects writes. See
-  [`docs/CALDAV.md`](docs/CALDAV.md) for the support matrix.
-- **Capture:** Shortcuts/Siri/voice via a personal capture token, email
-  webhook ingestion, and a PWA share target. The deterministic parser handles
-  dates, times, `#p1`–`#p4`, `@list`, and simple recurrence. Retries are
-  idempotent via provider `Message-ID` or `Idempotency-Key`.
-- **Backups:** schema 3 JSON includes lists/members, tags, task-tag links,
-  subtasks, completions, and recurrence exceptions. Set
-  `BACKUP_AGE_RECIPIENT` to write real age-encrypted `.json.age` exports.
-  Restore requires `BACKUP_AGE_IDENTITY` for encrypted files, forces a password
-  reset, and push re-subscribe. Attachment bytes and the CalDAV journal are
-  deliberately outside the JSON backup.
+## Release checks
 
-Still intentionally not included:
+Run `./scripts/release-gate.sh` on a clean committed tree with Node 22. CI runs
+the same automated gates, including desktop and mobile browser e2e, with the
+dependency audit and a nightly chaos run.
 
-- **Full E2EE.** Server-side reminders, push, CalDAV, email ingestion, search,
-  and proposal review need readable task data. Encrypted backups are the
-  supported at-rest protection; whole-app E2EE would require moving scheduling
-  and notifications to clients.
-- **Native mobile apps / Electron.** The installable PWA is the client.
-- **IMAP polling.** Email ingestion uses a webhook (Mailgun/SendGrid/Cloudflare
-  Email Workers).
-- **Attachments in JSON backups.** Binary files are excluded; include
-  `ATTACHMENTS_DIR` in your volume backup.
-- **CRDT/conflict-free offline merges, month-grid drag rescheduling, and full
-  conflict-free sharing.** The offline outbox now covers create, ordinary edits,
-  complete, snooze, skip, and delete; it stops on a conflict instead of
-  last-write-wins.
-- **Advanced CalDAV sync.** VTODO task round-trips, per-list collections,
-  collection create/rename/delete, task MOVE, shared-list access,
-  per-collection UID/href identities, IANA TZID/`VTIMEZONE` output,
-  `sync-collection` tokens, ICS file import, recurrence overrides, and
-  read-only `ATTACH` downloads are supported. Remaining: `RANGE`-style
-  this-and-future changes, uploads over CalDAV, and the live-client matrix
-  (see `docs/CALDAV.md`; the honest manual checklist is
-  `docs/CALDAV-INTEROP.md`, currently NOT RUN against physical clients).
-- **Agent autonomy.** The agent is optional/beta: single-item writes have undo,
-  bulk/delete/recurrence edits require proposal approval, and there is no
-  autonomous delete.
-
-## Release gate (v1.1.0)
-
-Core must be true before tagging: due-date/all-day/offset/timezone reminders
-arm and fire (scheduler tests + `reminder-arming.test.ts`); fresh clone boots
-via Docker without baked secrets; one real device receives a push ≤30s late
-(manual, locked phone); `pnpm drill:restore` passes (age-encrypted export,
-tamper/no-identity rejection, mutate → restore, pre-restore snapshot);
-CalDAV discovery + VTODO task round-trip works in a real client (the VEVENT
-feed remains read-only); offline capture syncs; JSON round-trip + nightly run
-in `/api/backup/runs`; `pnpm typecheck`,
-`pnpm test`, Playwright green; docs match the app; a11y (keyboard-only, focus
-trap/return, 44px targets, 200% zoom) and device matrix recorded. Tag only when
-the manual device push and CalDAV client drills are proven; the encrypted
-restore drill is automated.
+Two checks need real hardware and humans: a push arriving on a real phone, and
+Morrow working inside real calendar apps. Tag a release only after the
+automated gate and those two manual checks pass. Deploy with
+`./deploy/upgrade.sh`, which requires a clean tree, labels the image with its
+Git revision, smoke-tests the candidate image on a throwaway volume, and
+verifies the running revision after cutover.

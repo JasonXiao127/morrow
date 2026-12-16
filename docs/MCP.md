@@ -60,6 +60,10 @@ Every response includes a `clock` (`serverNowUtc`, `timezone`, `localDate`,
 `localTime`) inside the model-facing text. `morrow_propose_changes` also returns
 an absolute `reviewUrl` (`${APP_URL}/?review=<id>`).
 
+In `morrow_get_workspace` and `morrow_search_items`, each item's `notes` are
+clipped at 2,000 characters with no marker — a longer note is silently
+truncated in these read projections (the stored note is unchanged).
+
 ### Operations
 
 - `create_item`: `title` required; optional `listId` or `listName`, `dueDate`
@@ -86,6 +90,15 @@ and unknown item ids return `not_found` before a proposal is stored. Dates and
 times are converted to UTC instants with the account timezone; a `remindTime`
 without a date defaults to the local today.
 
+Operation dialects: the MCP tools accept only the item kinds listed above (a
+strict schema). The legacy/raw kinds `create_task`, `update_task`,
+`snooze_task`, and `complete_task` are accepted only via the in-app pocket /
+gateway normalizer, which translates the upstream model's operations before
+they reach the proposal engine — they are not valid `morrow_propose_changes`
+input. Intra-batch task references are unsupported: a later operation cannot
+reference a task created earlier in the same batch (unknown ids fail at
+proposal time), while intra-batch `create_list` references do work, as above.
+
 ### Approval policy
 
 `hermesApprovalPolicy` is `always_review` (default) or
@@ -108,9 +121,14 @@ Idempotent replays do not consume quota.
 ## In-app Hermes pocket
 
 `POST /api/hermes/ask` is a stateless single-turn endpoint for the right-rail
-pocket. It accepts `{ prompt, context: { activeView, activeListId?,
-selectedItemId? }, turns?: up to 3 }`, never stores a thread, and returns
-`{ reply, proposal, persisted: false }`.
+pocket. It accepts `{ prompt, context?: { activeView, activeListId?,
+activeDate?, selectedItemId?, selectedItemNotes?, dailyNote?,
+listHeaderNote? }, turns?: up to 3 }` (strict top-level schema; `context`
+is optional as a whole, `activeView` is required inside it, and extra
+context keys pass through), never stores a thread, and returns
+`{ reply, proposal, mode, persisted: false }`. The `prompt` and each
+turn's `text` are capped at 4,000 characters (longer input is rejected,
+not clipped — as is a fourth turn).
 
 - `hermesMode = "off"` returns `409 hermes_off`; the UI hides the ask input but
   keeps deterministic Plan my day.

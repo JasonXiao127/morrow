@@ -4,6 +4,12 @@ Morrow's security model, controls, and exact limits are documented in
 [docs/SECURITY.md](docs/SECURITY.md). Read that first for deployment hardening
 and the threat model.
 
+## Supported versions
+
+Only the latest release minor (currently 1.1.x) and the `main` branch are
+supported. Older minors do not receive security fixes; self-hosted operators
+should upgrade to a supported version to receive fixes.
+
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities privately through GitHub **Security

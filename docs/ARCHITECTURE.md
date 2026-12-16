@@ -133,9 +133,10 @@ in-app chat runtime, model catalog, or provider credential in the browser.
   deliveries 90 days, idempotency operations 7 days, legacy agent messages
   90 days, terminal proposals 30 days, and expired/revoked sessions 30 days.
   Core reminder data is never pruned.
-- The backup upload/restore cap is `BACKUP_MAX_MB` (default 25, range 1–128);
-  raise it for a long-lived workspace whose core JSON export legitimately
-  exceeds the default.
+- The backup upload/restore caps are `BACKUP_MAX_MB` (default 128, range
+  1–512) and `BACKUP_MAX_NODES` (default 2,500,000, range
+  1,000–50,000,000); raise them together for a long-lived workspace whose
+  core JSON export legitimately exceeds the defaults.
 - JSON backups carry `schemaVersion`; older versions are accepted with optional
   fields, newer versions are rejected. Restore applies migrations to a temp DB,
   runs `integrity_check` + `foreign_key_check`, then swaps the file atomically.

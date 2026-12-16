@@ -10,7 +10,7 @@ owner-only MCP client. Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with no agent running.
 
 Phase 0 evidence and locked contracts live in `docs/PHASE-0-BASELINE.md`,
-`docs/adr/` (ADR-01–05), and `docs/PHASE-2-DELETION-MANIFEST.md`. Phase 1A and
+`docs/adr/` (ADR-01–06), and `docs/PHASE-2-DELETION-MANIFEST.md`. Phase 1A and
 the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 
 ## Architecture map
@@ -44,7 +44,8 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 
 ## Commands
 
-Run from the repository root. Node 22 and pnpm 9.12.3 match CI.
+Run from the repository root. Node 22 (pinned in `.nvmrc`) and pnpm 9.12.3
+match CI.
 
 ```sh
 pnpm install
@@ -52,7 +53,8 @@ pnpm typecheck      # all workspaces
 pnpm test           # Vitest unit/integration, no network or paid models
 pnpm build          # all workspaces (server, web PWA, shared, db, domain, agent)
 pnpm drill:restore  # age-encrypted export/tamper/restore gate (needs build)
-pnpm e2e            # Docker + Node API + Playwright; not part of CI
+./scripts/release-gate.sh  # full automated release gate on a clean tree
+pnpm e2e            # Node API + Playwright desktop/mobile browser e2e
 ./e2e.sh
 ./scripts/qa-personas.sh   # five isolated exploratory personas (bug-finder)
 docker compose config
@@ -67,12 +69,18 @@ side effect of code changes. The local AI harness is documented in
 
 ## Test expectations
 
-- CI runs `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, and
-  `pnpm test` on Node 22 with pnpm 9.12.3. Build first: workspace packages
-  resolve each other through `dist/*` declarations on a clean runner. Keep all
-  four green.
-- The current suite is 1092 tests: server 653, web 224, shared 90, db 71, agent
-  51, domain 3. Counts may grow; do not weaken or delete tests to pass.
+- CI runs `pnpm install --frozen-lockfile`, production audit, `pnpm build`,
+  `pnpm typecheck`, `pnpm test`, the restore drill, API plus desktop/mobile
+  browser e2e, digest-pin checks, and Docker build/boot on Node 22 with pnpm
+  9.12.3. A nightly workflow runs the chaos fuzzer. Build first: workspace
+  packages resolve each other through `dist/*` declarations on a clean runner.
+  Keep every gate green.
+- The current suite is 2439 tests: server 1082, web 785, shared 370, db 86, agent
+  88, domain 28. Counts may grow; do not weaken or delete tests to pass.
+- Releases use `./scripts/release-gate.sh` on a clean committed tree with Node
+  22. Live upgrades use `deploy/upgrade.sh`, which refuses dirty trees, labels
+  images with the Git revision, smoke-tests the candidate image on a throwaway
+  volume, and verifies the deployed revision.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
@@ -82,8 +90,8 @@ side effect of code changes. The local AI harness is documented in
   publishing a snapshot. The proposals/MCP browser pack runs with AI off.
   `QA_CHAOS=1 npx playwright test e2e-browser/chaos-state-machine.spec.ts
   --project=desktop` (from `apps/web`) runs the 200-sequence fuzzer.
-- `pnpm e2e` and the live Hermes smoke script are manual and need extra
-  services. Never call a paid model provider in automated tests.
+- The live Hermes smoke script is manual and needs extra services. Never call
+  a paid model provider in automated tests.
 - Do not commit generated `dist/`, `data/`, `.env`, backups, or test artifacts.
 
 ## Key invariants
@@ -116,7 +124,8 @@ side effect of code changes. The local AI harness is documented in
 - **`APP_URL` is the canonical origin** used for absolute links and default
   VAPID subject. Keep the browser origin, `APP_URL`, and `SITE_ADDRESS` (Caddy)
   consistent. Same-origin relative PWA/CalDAV/push URLs must keep working.
-- **`TRUST_PROXY` must be an exact proxy CIDR, never `true`/`*`.** When the app
+- **`TRUST_PROXY` must be an exact proxy CIDR, never `true`/`*` or a `/0`
+  prefix.** When the app
   runs in Docker, that is the `edge` network subnet even for a host-level
   Tailscale Serve or external proxy. Main deployment front doors: bundled
   Caddy, Tailscale Serve, an external TLS proxy, and Caddy + loopback.
@@ -163,8 +172,9 @@ side effect of code changes. The local AI harness is documented in
   immediate undo. There is still no per-user provider/model configuration or
   per-user Hermes conversation store.
 - Manual release gates are not all proven on this snapshot: real-device Web
-  Push at scale, an age-encrypted restore drill, and physical-client CalDAV
-  interop (`docs/CALDAV-INTEROP.md` is not run against real clients).
+  Push at scale and physical-client CalDAV
+  interop (`docs/CALDAV-INTEROP.md` is not run against real clients). The
+  age-encrypted restore drill is automated (`pnpm drill:restore`, 20 checks).
 - No full E2EE, native mobile/Electron app, IMAP polling, attachments in JSON
   backups, CRDT offline merge, or CalDAV uploads.
 - Offline outbox stops on conflicts rather than last-write-wins.

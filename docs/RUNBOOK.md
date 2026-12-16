@@ -74,7 +74,8 @@ sg docker -c 'docker network inspect morrow_edge --format "{{range .IPAM.Config}
 
 The compose bundle pins the `edge` subnet with `MORROW_EDGE_SUBNET`
 (default `172.22.0.0/16`). If you change it, change `TRUST_PROXY` to match.
-Use exact CIDRs only; the app refuses `true`, `*`, and `0.0.0.0/0`. Leave it
+Use exact CIDRs only; the app refuses `true`, `*`, and any `/0` prefix
+(`config.ts` rejects every `/0`, not just `0.0.0.0/0`). Leave it
 unset when no proxy is in front and you do not need forwarded client IPs.
 
 ## First-run setup
@@ -163,6 +164,9 @@ hours, or when any expected run has `fileExists: false`.
 The `sqlite3` CLI is not in the base Node image, so the in-container path uses
 the bundled `better-sqlite3` module. For a host-run snapshot, point
 `DATABASE_PATH` at the volume mount and install `sqlite3` or `better-sqlite3`.
+Host cron does not load `.env`, so export `DATABASE_PATH` and `BACKUP_DIR`
+explicitly in the crontab line for the host-run form (the in-container example
+above is unchanged).
 The app JSON run above remains the supported restore path. A host `sqlite3`
 must be **>= 3.42** to inspect or query the current schema: migration
 `0023_task_view_sort.sql` uses `unixepoch(..., 'subsec')` (SQLite 3.42+), which
@@ -248,18 +252,25 @@ curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
      "$BASE/api/backup/import" | jq
    ```
 
-   Record `preRestore.path`, `.sha256`, and `.bytes` from the response. During
-   the swap the server enters maintenance: other mutating `/api` calls get
-   `503 maintenance` + `Retry-After: 5` and `/readyz` returns
-   `503 {status:"maintenance"}`. The restore sets `login_reset_required` and
-   `push_resubscribe_required`, invalidates capture/CalDAV/MCP tokens,
-   proposals, `operations`, pending deliveries/leases, and SSE cursors, then
-   logs you out everywhere. Log in again with the existing password (password
-   hashes live in the current DB and are not part of the backup); if this was a
-   fresh-instance restore, run `reset-password` as above. Re-create capture and
-   CalDAV tokens and mint a new MCP token for Hermes. Re-enable push
-   on each device. Verify `/api/bootstrap`, the task list, and Settings → Backup
-   for the new `backup.restore` activity row.
+   Record the snapshot locations first, then work through what changed:
+
+   - **Save the snapshot:** record `preRestore.path`, `.sha256`, and
+     `.bytes` from the response.
+   - **During the swap:** the server enters maintenance. Other mutating
+     `/api` calls get `503 maintenance` + `Retry-After: 5`, and `/readyz`
+     returns `503 {status:"maintenance"}`.
+   - **Flags set:** the restore sets `login_reset_required` and
+     `push_resubscribe_required`.
+   - **Cleared:** capture/CalDAV/MCP tokens, proposals, `operations`,
+     pending deliveries/leases, and SSE cursors are invalidated.
+   - **Logged out everywhere:** log in again with the existing password
+     (password hashes live in the current DB and are not part of the
+     backup); if this was a fresh-instance restore, run `reset-password`
+     as above.
+   - **Recreate access:** re-create capture and CalDAV tokens, mint a new
+     MCP token for Hermes, and re-enable push on each device.
+   - **Check:** verify `/api/bootstrap`, the task list, and Settings →
+     Backup for the new `backup.restore` activity row.
 
    If the response includes `stubbedUsers`, those additional accounts
    (`restored-<hex>`) were created with unusable passwords and cannot log in.
@@ -270,9 +281,11 @@ curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
      sg docker -c 'docker compose exec -T app node apps/server/dist/reset-password.js --user restored-<hex> -'
    ```
 
-   `attachmentsRemoved` counts orphaned attachment files cleaned from
-   `ATTACHMENTS_DIR` after the restore (old crashed `.upload-*` temp files are
-   included). Attachment bytes are not in JSON backups, so keep the volume
+   `attachmentsRemoved` counts orphaned attachment files quarantined from
+   `ATTACHMENTS_DIR` after the restore (moved to
+   `ATTACHMENTS_DIR/.quarantine/<timestamp>/`, old crashed `.upload-*` temp
+   files included; `attachmentsQuarantined`/`attachmentsQuarantinePath` report
+   the same move). Attachment bytes are not in JSON backups, so keep the volume
    snapshot as well.
 
 5. **Reverse** the restore with the automatic pre-restore snapshot. Log in,
@@ -311,9 +324,74 @@ need a full restore.
 
 ## Upgrades
 
+> **Warning - bare-metal upgrades, read before the first start on the new
+> build:** data-path defaults moved to `/data` (see the table below). Either
+> pin the old paths (`DATABASE_PATH` and `SECRETS_DIR` to their old
+> locations) or move the data directory to `/data/...`. If you do neither,
+> the app can start against a fresh empty `/data/...` and look like a new
+> empty instance; the old data is untouched at its old location. Docker
+> installs skip this step: the image and compose files already pin all
+> paths under `/data`.
+
 Images are tagged in `compose.yaml` for the scaffold; production should pin
 digests. TODO comments in `compose.yaml` mark each service. Before changing
 anything:
+
+### Data-path defaults moved to `/data` (bare-metal upgrades)
+
+Server config and the `@morrow/db` database resolver now default
+`DATABASE_PATH` to `/data/morrow.db`, and server config defaults
+`SECRETS_DIR` to `/data/secrets`, when the env vars are unset (previously
+`./data/...`, relative to the working directory):
+
+| Env var | Old default (env unset) | New default |
+| --- | --- | --- |
+| `DATABASE_PATH` | `./data/morrow.db` | `/data/morrow.db` |
+| `SECRETS_DIR` | `./data/secrets` | `/data/secrets` |
+| `BACKUP_DIR` | `./data/backups` | derived next to the effective `DATABASE_PATH` (`/data/backups` when unset) |
+| `ATTACHMENTS_DIR` | `./data/attachments` | derived next to the effective `DATABASE_PATH` (`/data/attachments` when unset) |
+
+`BACKUP_DIR`/`ATTACHMENTS_DIR` now derive from the same `@morrow/db`
+database resolver as the effective DB path, so on bare metal pinning
+`DATABASE_PATH` + `SECRETS_DIR` is enough — backups and attachments land
+next to the database. Set `BACKUP_DIR`/`ATTACHMENTS_DIR` explicitly only to
+place them elsewhere (e.g. backups on another disk; still supported).
+A pre-existing bare-metal/non-Docker install upgraded
+without these env vars set can start against a fresh `/data/...` instead of
+its existing `./data/...` and look like a new empty instance (the old data
+is untouched). Before the first start on the new build, either pin the old
+locations:
+
+```dotenv
+DATABASE_PATH=/opt/morrow/data/morrow.db
+SECRETS_DIR=/opt/morrow/data/secrets
+# BACKUP_DIR / ATTACHMENTS_DIR derive next to DATABASE_PATH; set only to override.
+```
+
+or move the data directory to `/data/...`. Docker installs are unaffected:
+`Dockerfile.app` ENV and `compose.yaml` already pin all four under `/data`
+(the `app-data` volume).
+
+If `DATABASE_PATH` is unset and a non-empty legacy database exists at the old
+location while the resolved path differs, boot logs an ERROR line (with the
+actual paths substituted) and continues against the resolved path. This is
+not fatal; the old data is untouched:
+
+```text
+DATABASE_PATH is unset and the resolved database path (<resolved-database-path>) differs from the legacy database (<legacy-database-path>), which exists and is non-empty; opening the resolved path instead: see RUNBOOK data-path section; pin DATABASE_PATH/SECRETS_DIR to keep using the legacy location
+```
+
+Remedy: pin `DATABASE_PATH` and `SECRETS_DIR` to the old locations (above),
+or move the data directory to the resolved `/data/...` locations, then
+restart.
+
+- **CSRF Origin precedence hardened.** When an `Origin` header is present it
+  alone decides: `Sec-Fetch-Site: same-origin` no longer rescues a mismatched
+  `Origin`. The Host-match rule (`Origin.host` equals the request `Host`)
+  still covers LAN/alternate-hostname access, and an exact `APP_URL` origin
+  still passes. Setups behind a Host-rewriting proxy that present a public
+  `Origin` with a different internal `Host` may now get `403` on writes —
+  intentional hardening; forward `Host` unchanged or align `APP_URL`.
 
 1. Run or download a JSON backup, and keep a volume snapshot. Include
    `app-data` (database, secrets, backups, attachments). There is no sidecar
@@ -339,7 +417,8 @@ repair duplicate Inboxes and CalDAV identities before upgrading; do not edit
 `0020`.
 
 For a source checkout, `deploy/upgrade.sh` performs the pre-upgrade SQLite
-snapshot, rebuild, recreate and readiness poll in one step:
+snapshot, build, candidate smoke test, recreate, revision check, and readiness
+poll in one step:
 
 ```sh
 sg docker -c './deploy/upgrade.sh'
@@ -347,11 +426,33 @@ sg docker -c './deploy/upgrade.sh'
 sg docker -c 'COMPOSE_OVERLAY=compose.tailscale.yaml ./deploy/upgrade.sh'
 ```
 
+The script refuses an uncommitted working tree so the built image has a
+reproducible source revision. `ALLOW_DIRTY_DEPLOY=1` is a development-only
+override that labels the image revision with `-dirty`. It passes the current
+Git commit as `GIT_SHA`; `Dockerfile.app` records it in the
+`org.opencontainers.image.revision` label and the script verifies both the
+built image and the running container match it:
+
+```sh
+sg docker -c 'docker inspect morrow-app-1 --format "{{json .Config.Labels}}"'
+# The JSON includes: "org.opencontainers.image.revision":"<git commit>"
+```
+
+Before replacing the live container, the script starts the candidate image on a
+throwaway tmpfs `/data` volume with a read-only root filesystem and no network,
+then requires `/healthz` and `/api/setup/status` to answer. That smoke test uses
+a fresh database; it proves the image boots and resolves its workspace packages
+but does not exercise migrations against a copy of live data.
+
 The snapshot runs inside the running `app` container on a separate
 `better-sqlite3` handle with `busy_timeout=5000`, writes
 `/data/backups/pre-upgrade-<timestamp>.db` with `VACUUM INTO`, and rejects the
-upgrade if `integrity_check` is not clean. The script never passes `-v`, so
-named volumes are preserved.
+upgrade if `integrity_check` is not clean. The backup directory is kept
+owner-only (`0700`) and snapshot files are `0600`. Do not copy plaintext live
+database snapshots into `/tmp` or other shared scratch directories. The script
+never passes `-v`, so named volumes are preserved. If the `app` container is
+stopped, the pre-upgrade snapshot is skipped and the upgrade continues without
+one.
 
 Apply manually when images are already pinned:
 
@@ -407,8 +508,22 @@ defaults to 90; set it to 0 to disable activity pruning. The same daily pass
 prunes terminal deliveries (90 days), idempotency operations (7 days), legacy
 agent messages (90 days), terminal proposals (30 days), and expired/revoked
 sessions (30 days). Core reminder data is never pruned. JSON backups cap
-activity at the newest 5,000 rows, and the upload/restore cap is
-`BACKUP_MAX_MB` (default 25, range 1–128).
+activity at the newest 5,000 rows, and the upload/restore caps are
+`BACKUP_MAX_MB` (default 128, range 1–512) and `BACKUP_MAX_NODES` (default
+2,500,000, range 1,000–50,000,000) — both must be raised together for large
+workspaces. Per-scale minimums and the planning formula are in
+`docs/SECURITY.md` (Caps and size limits); an over-cap export still
+downloads but logs `backup_not_restorable` and carries
+`x-morrow-backup-restorable: false`.
+
+Retention deletes (activity and terminal deliveries) run in bounded batches
+of 1,000 rows, so a large backlog cannot lock the database in one statement.
+Deleted pages go to SQLite's freelist and are reused by later writes — the
+database file does not shrink on its own. To actually reclaim disk, take a
+backup/snapshot first, then run `VACUUM` against the DB file during a
+maintenance window (it briefly takes a write lock and needs roughly the file
+size again in free space); `VACUUM INTO` snapshots (pre-upgrade/pre-migration)
+never modify the live file.
 
 Verify `/healthz`, `/readyz`, login, `/api/bootstrap`, create/complete a task,
 SSE reconnect, and the contract suite in a source checkout
@@ -428,6 +543,147 @@ Rollback:
   is not supported. The app refuses to open a database newer than its bundled
   migrations, so a rollback cannot silently run old code against a new schema.
   Re-check `/readyz` and the task list after rollback.
+- JSON backup documents are version 2 from this build (new exports always
+  carry `activityTotalAtExport` + `activityOldestSeq`; import accepts v1 and
+  v2). Older apps reject v2 documents as an unsupported version, so a v2
+  backup cannot be restored after a downgrade. Before downgrading, either
+  keep/restore the pre-upgrade (v1) backup or export a fresh backup with the
+  older app; do not rely on a v2 export as the rollback copy.
+
+### Release checklist
+
+Use Node 22 (`nvm use`; pinned in `.nvmrc`) and pnpm 9.12.3 on a clean
+committed tree. Run the automated gate:
+
+```sh
+./scripts/release-gate.sh --chaos
+```
+
+It runs these automated gates in order and aborts on the first failure:
+
+1. `pnpm build`
+2. `pnpm typecheck`
+3. `pnpm test` (includes the version-agreement guard)
+4. `pnpm drill:restore` (needs the build; 20 checks on a throwaway database)
+5. `pnpm audit --prod --audit-level high`
+6. `./deploy/pin-images.sh --check` (exits non-zero while any image is
+   mutable; pin digests before a production tag)
+7. All six `docker compose config` combinations
+8. `./e2e.sh` (fresh-database API suite plus desktop and mobile Playwright)
+9. The 200-sequence chaos fuzzer (`--chaos`)
+
+Before tagging, complete the version sweep below so all twelve locations
+agree, then finish the manual gates.
+
+CI runs the build, typecheck, tests, restore drill, production audit, API and
+browser e2e, digest-pin check, and Docker build/boot on Node 22. A nightly
+workflow runs the chaos fuzzer. The local gate additionally checks the toolchain
+and requires a clean tree.
+
+Manual gates (not covered by the automated suite):
+
+- Push arriving on a real phone (real-device Web Push).
+- Morrow inside real CalDAV clients (see `docs/CALDAV-INTEROP.md`).
+
+Tag step: tag the release only after the automated gate and both manual gates
+pass. The 2026-12-16 session audit and its remediation record live in
+`docs/audits/2026-12-16-muse-ember-session-audit.md`.
+
+Version sweep - twelve locations, all must hold the same version. The first
+seven are `package.json` `version` fields:
+
+- `package.json`
+- `apps/server/package.json`
+- `apps/web/package.json`
+- `packages/shared/package.json`
+- `packages/db/package.json`
+- `packages/domain/package.json`
+- `packages/agent/package.json`
+
+The other five are literals in source (find each by its symbol below, not
+only by line number, in case lines move):
+
+- `apps/server/src/routes.ts` - `APP_VERSION`
+- `apps/server/src/index.ts` - OpenAPI `info.version` (`title: "Morrow API"`)
+- `apps/server/src/backup.ts` - `BACKUP_APP_VERSION`
+- `apps/web/src/pages/SettingsPage.tsx` - the `Version` row in the
+  "This build" panel
+- `packages/agent/src/tools.ts` - the `McpServer` version in
+  `createRemindersMcpServer` (`name: "morrow-reminders"`)
+
+`apps/server/test/version-agreement.test.ts` guards the seven
+`package.json` fields and the five source literals against the root
+`package.json` version, so `pnpm test` fails if any one drifts.
+
+### Repairing a migration-history integrity failure
+
+If boot refuses to start with `migration history integrity check failed:
+<N> applied migration(s) recorded in __drizzle_migrations but <M> bundled
+… with 0 pending by watermark. A migration journal row may have been
+deleted or added. …` (or the same-count variant ending `Applied migration
+timestamps […] do not match the bundled journal sequence […] A migration
+journal row may have been replaced. …`), the recorded journal no longer
+matches the bundled migrations (a middle row deleted, rows added, or a row
+swapped for a dummy timestamp). Both end `Restore __drizzle_migrations
+from a backup or restore the database before starting; refusing to start
+on an inconsistent migration history.` The watermark alone can still read
+"up to date", so check the full sequence, not just the latest value.
+
+1. Stop the app stack (`docker compose stop app`); do not start a newer
+   build against this database as a "fix". Take a file copy of the DB
+   first.
+2. Verify the file itself (host `sqlite3` must be ≥ 3.42 — see the volume
+   snapshot note above — or use the app container's `better-sqlite3`):
+
+   ```sh
+   sqlite3 "file:/data/morrow.db?mode=ro" "PRAGMA integrity_check; PRAGMA foreign_key_check;"
+   sqlite3 "file:/data/morrow.db?mode=ro" "SELECT id, hash, created_at FROM __drizzle_migrations ORDER BY created_at;"
+   sqlite3 "file:/data/morrow.db?mode=ro" "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
+   ```
+
+   `integrity_check` must return `ok` and `foreign_key_check` nothing.
+3. Compare the rows with `packages/db/migrations/meta/_journal.json` in
+   the running build: `created_at` values must be exactly the journal
+   `when` values (count and order), and the schema tables each migration
+   created must actually be present in `sqlite_master`. A missing
+   `created_at` with its tables present means a deleted journal row; an
+   extra `created_at` means an added/foreign row; the right count with
+   one wrong `created_at` means a row was replaced by a dummy timestamp.
+   If the tables are also missing, or `integrity_check` fails, do not
+   repair the journal — go to step 5.
+4. Repair only the journal, with the stack stopped:
+   - Missing row whose schema is present: re-insert it. `created_at` is
+     the journal entry's `when`, and `hash` is the SHA-256 hex of that
+     migration file's exact bytes (`sha256sum
+     packages/db/migrations/<tag>.sql`), as the Drizzle migrator records:
+
+     ```sql
+     INSERT INTO __drizzle_migrations (hash, created_at)
+     VALUES ('<sha256-of-<tag>.sql>', <when>);
+     ```
+
+   - Extra row not in the journal: delete just that row
+     (`DELETE FROM __drizzle_migrations WHERE created_at = <value>;`),
+     after confirming no schema in the database depends on a migration
+     this build does not bundle. A database actually migrated by a newer
+     build is a different fault ("Database schema is newer than this app
+     build") — upgrade the app instead of deleting its journal rows.
+   - Row replaced by a dummy timestamp (right count, wrong `created_at`):
+     delete that wrong row and re-insert the correct `(hash, created_at)`
+     pair from the journal entry above, after confirming that migration's
+     schema is present.
+5. If the deficit is not a clean journal-only mismatch, restore instead:
+   stop the stack, replace the DB file (and remove `morrow.db-wal` /
+   `morrow.db-shm`) with the newest
+   `<db>.pre-migration-<timestamp>-<id>.bak` snapshot next to the live DB
+   (the app keeps the newest 3), or restore a JSON backup through the
+   normal dry-run → `confirm=RESTORE` flow once an older, consistent DB
+   is running.
+6. Re-run the step-2 checks, confirm the `created_at` sequence now exactly
+   matches the journal `when` sequence (entries in `idx` order) and the
+   row count equals the journal entry count, then start the stack and
+   verify `/readyz` (`schema` shows `pending: 0`, `newer: false`), login,
+   and `/api/bootstrap`.
 
 ## TLS options
 
