@@ -7,6 +7,7 @@ import {
   pushUndo,
   undoById,
   undoLast,
+  waitForOutboxReplayToSettle,
 } from "../src/lib/undo.js";
 import { MemoryStorage, fakeWindow } from "./helpers.js";
 
@@ -251,6 +252,23 @@ describe("undo stack", () => {
       expect.objectContaining({ description: expect.any(String) }),
     );
     expect(peekUndo()?.label).toBe("Completed recurring task");
+  });
+
+  it("waitForOutboxReplayToSettle resolves true once replaying flips false", async () => {
+    let replaying = true;
+    setTimeout(() => {
+      replaying = false;
+    }, 20);
+
+    await expect(
+      waitForOutboxReplayToSettle(() => replaying, 3_000, 5),
+    ).resolves.toBe(true);
+  });
+
+  it("waitForOutboxReplayToSettle resolves false after the bounded poll", async () => {
+    await expect(
+      waitForOutboxReplayToSettle(() => true, 30, 5),
+    ).resolves.toBe(false);
   });
 
   it("surfaces a non-conflict fallback failure and keeps the entry", async () => {

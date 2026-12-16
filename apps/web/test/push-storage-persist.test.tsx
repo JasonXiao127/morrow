@@ -1,0 +1,109 @@
+// @vitest-environment jsdom
+/**
+ * Push subscribe success retries storage persistence (silent) so the
+ * IndexedDB outbox/bootstrap gain eviction protection at a moment of
+ * proven engagement. Failure of the retry must not fail subscribe.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  subscribe: vi.fn(),
+  vapidPublicKey: vi.fn(),
+  requestPersistentStorage: vi.fn(),
+}));
+
+vi.mock("@/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api")>();
+  return {
+    ...actual,
+    pushApi: {
+      vapidPublicKey: mocks.vapidPublicKey,
+      subscribe: mocks.subscribe,
+      unsubscribe: vi.fn(async () => undefined),
+      test: vi.fn(async () => ({ ok: true })),
+    },
+  };
+});
+
+vi.mock("@/lib/storage", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/storage")>();
+  return {
+    ...actual,
+    requestPersistentStorage: mocks.requestPersistentStorage,
+  };
+});
+
+import { subscribeToPush } from "@/lib/push";
+
+function makeSubscription() {
+  return {
+    endpoint: "https://push.example/sub-1",
+    toJSON: () => ({
+      endpoint: "https://push.example/sub-1",
+      keys: { p256dh: "p256dh-key", auth: "auth-key" },
+    }),
+    unsubscribe: vi.fn(async () => true),
+  };
+}
+
+beforeEach(() => {
+  const subscription = makeSubscription();
+  const registration = {
+    active: {},
+    pushManager: {
+      getSubscription: vi.fn(async () => subscription),
+      subscribe: vi.fn(async () => subscription),
+    },
+  };
+  const notification = Object.assign(vi.fn(), {
+    permission: "granted",
+    requestPermission: vi.fn(async () => "granted"),
+  });
+  vi.stubGlobal("Notification", notification);
+  Object.defineProperty(window, "Notification", {
+    configurable: true,
+    writable: true,
+    value: notification,
+  });
+  Object.defineProperty(window, "PushManager", {
+    configurable: true,
+    writable: true,
+    value: class PushManager {},
+  });
+  Object.defineProperty(window, "isSecureContext", {
+    configurable: true,
+    writable: true,
+    value: true,
+  });
+  Object.defineProperty(window.navigator, "serviceWorker", {
+    configurable: true,
+    writable: true,
+    value: {
+      getRegistration: vi.fn(async () => registration),
+      ready: Promise.resolve(registration),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    },
+  });
+  mocks.subscribe.mockResolvedValue(undefined);
+  mocks.requestPersistentStorage.mockResolvedValue(true);
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("subscribeToPush storage persistence retry", () => {
+  it("retries persistence after a successful server subscribe", async () => {
+    const subscription = await subscribeToPush();
+    expect(subscription).not.toBeNull();
+    expect(mocks.subscribe).toHaveBeenCalledTimes(1);
+    expect(mocks.requestPersistentStorage).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry persistence when the server subscribe fails", async () => {
+    mocks.subscribe.mockRejectedValueOnce(new Error("503"));
+    await expect(subscribeToPush()).rejects.toThrow("503");
+    expect(mocks.requestPersistentStorage).not.toHaveBeenCalled();
+  });
+});

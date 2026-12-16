@@ -86,6 +86,10 @@ describe("service worker push dedupe", () => {
 
     expect(normalizePushPayload({ url: "/api/secret" }).url).toBe("/today");
     expect(normalizePushPayload({ url: "/tasks/abc" }).url).toBe("/tasks/abc");
+    // Any backslash is rejected: "/\evil.example" must not survive as a
+    // navigation target (mirrors the pwa.ts MORROW_NAVIGATE guard).
+    expect(normalizePushPayload({ url: "/\\evil.example" }).url).toBe("/today");
+    expect(normalizePushPayload({ url: "/tasks\\abc" }).url).toBe("/today");
   });
 
   it("decodes the base64url VAPID key used by PushManager", () => {
@@ -159,6 +163,54 @@ describe("service worker push dedupe", () => {
       ...new TextEncoder().encode("Hello"),
     ]);
     expect([...urlBase64ToUint8Array("-_8")]).toEqual([251, 255]);
+  });
+
+  it("accepts proposal pushes and keeps explicit tags and safe review urls", () => {
+    const payload = normalizePushPayload({
+      title: "Hermes proposal ready",
+      body: "Review 2 changes",
+      url: "/today?review=proposal-1",
+      taskId: null,
+      deliveryId: "proposal:proposal-1",
+      tag: "server-topic",
+      kind: "proposal",
+    });
+    expect(payload.kind).toBe("proposal");
+    expect(payload.url).toBe("/today?review=proposal-1");
+    expect(payload.deliveryId).toBe("proposal:proposal-1");
+    // An explicit payload tag always wins over the kind default.
+    expect(payload.tag).toBe("server-topic");
+    // A null taskId (proposal payloads carry none) is dropped, not coerced.
+    expect(payload.taskId).toBeUndefined();
+    expect(payload.taskRev).toBeUndefined();
+  });
+
+  it("coalesces untagged proposals under one default tag, like digests", () => {
+    expect(normalizePushPayload({ kind: "proposal" }).tag).toBe(
+      "morrow-proposal",
+    );
+    expect(
+      normalizePushPayload({
+        kind: "proposal",
+        deliveryId: "proposal:proposal-1",
+        tag: " ",
+      }).tag,
+    ).toBe("morrow-proposal");
+  });
+
+  it("rejects unsafe proposal urls with the same guards as reminders", () => {
+    for (const url of [
+      "https://evil.example/steal",
+      "//evil.example/phish",
+      "/\\evil.example",
+      "/today\\review",
+      "/api/proposals",
+      "/events?lastEventId=1",
+    ]) {
+      expect(normalizePushPayload({ kind: "proposal", url }).url).toBe(
+        "/today",
+      );
+    }
   });
 
   it("coalesces untagged digests under one tag, singles under their delivery", () => {

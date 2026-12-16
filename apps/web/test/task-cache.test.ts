@@ -5,10 +5,12 @@ import { addDays, dateKey } from "../src/lib/format.js";
 import { queryKeys } from "../src/lib/query.js";
 import {
   activityIdOf,
+  applyQueuedOp,
   getCachedTask,
   mapTaskInCaches,
   removeTaskFromCaches,
   restoreTaskCaches,
+  rollbackQueuedOp,
   snapshotTaskCaches,
   taskMatchesListKey,
   upsertTaskInCaches,
@@ -279,6 +281,54 @@ describe("task cache lookups and list matching", () => {
     expect(taskMatchesListKey(inboxTask, {})).toBe(true);
   });
 
+  it("excludes a list-assigned undated task from the inbox view", () => {
+    // Inbox is unfiled AND undated: a task that belongs to a list is not
+    // inbox work even when it has no day, and a dated unfiled task is not
+    // inbox work either. Only the combination qualifies.
+    const listAssignedUndated = makeTask({
+      id: "listed-undated",
+      listId: "list-1",
+    });
+    expect(taskMatchesListKey(listAssignedUndated, { view: "inbox" })).toBe(
+      false,
+    );
+    expect(
+      taskMatchesListKey(listAssignedUndated, { listId: "list-1" }),
+    ).toBe(true);
+
+    const unfiledUndated = makeTask({ id: "unfiled-undated", listId: null });
+    expect(taskMatchesListKey(unfiledUndated, { view: "inbox" })).toBe(true);
+  });
+
+  it("does not upsert a list-assigned undated task into the inbox cache, but does into its list cache", () => {
+    const inboxList = queryKeys.taskList({ view: "inbox" });
+    const listKey = queryKeys.taskList({ listId: "list-1" });
+    client.setQueryData(inboxList, {
+      pages: [makePage([])],
+      pageParams: [null],
+    });
+    client.setQueryData(listKey, {
+      pages: [makePage([])],
+      pageParams: [null],
+    });
+    client.setQueryData(queryKeys.bootstrap, bootstrap([]));
+
+    const listed = makeTask({
+      id: "listed-undated-upsert",
+      title: "Filed but undated",
+      listId: "list-1",
+    });
+    upsertTaskInCaches(client, listed);
+
+    expect(pages(client, inboxList)[0]?.tasks).toEqual([]);
+    expect(pages(client, listKey)[0]?.tasks.map((task) => task.id)).toEqual([
+      "listed-undated-upsert",
+    ]);
+    expect(cachedBootstrap(client)?.tasks.map((task) => task.id)).toEqual([
+      "listed-undated-upsert",
+    ]);
+  });
+
   it("keeps done tasks out of a view that excludes them", () => {
     const today = dateKey(new Date());
     const doneToday = makeTask({
@@ -304,5 +354,225 @@ describe("task cache lookups and list matching", () => {
     expect(activityIdOf(makeTask({ activityId: null }))).toBeNull();
     expect(activityIdOf(makeTask({ activityId: Number.NaN }))).toBeNull();
     expect(activityIdOf(undefined)).toBeNull();
+  });
+});
+
+describe("outbox-v3 queued-op cache apply and rollback", () => {
+  const tagWork = { id: "tag-work", name: "Work", color: null, rev: 1 };
+  const tagHome = { id: "tag-home", name: "Home", color: "blue", rev: 2 };
+
+  function seedClient(client: QueryClient) {
+    client.setQueryData(["subtasks", "task-1"], [
+      { id: "sub-1", taskId: "task-1", title: "Step one", done: false },
+    ]);
+    client.setQueryData(["tags"], [tagWork, tagHome]);
+    client.setQueryData(["task-tags", "task-1"], [tagWork]);
+    client.setQueryData(queryKeys.bootstrap, {
+      user: { id: "u1", timezone: "UTC" },
+      settings: { theme: "light" },
+      lists: [
+        { id: "list-1", name: "Launch", headerNote: "old note", rev: 3 },
+      ],
+      tasks: [],
+      dailyNotes: [{ date: "2026-07-15", content: "old daily", rev: 1 }],
+      tags: [tagWork, tagHome],
+      taskTags: [{ taskId: "task-1", tagId: "tag-work" }],
+      cursor: 1,
+    } satisfies BootstrapData);
+  }
+
+  function bootstrapOf(client: QueryClient): BootstrapData {
+    return client.getQueryData<BootstrapData>(queryKeys.bootstrap)!;
+  }
+
+  it("snapshots subtask/tag caches so failed optimistic writes roll back", () => {
+    const client = new QueryClient();
+    seedClient(client);
+    const snapshot = snapshotTaskCaches(client);
+    expect(snapshot.entries.map(([key]) => key[0])).toContain("subtasks");
+    expect(snapshot.entries.map(([key]) => key[0])).toContain("tags");
+    expect(snapshot.entries.map(([key]) => key[0])).toContain("task-tags");
+
+    client.setQueryData(["subtasks", "task-1"], []);
+    client.setQueryData(["tags"], []);
+    restoreTaskCaches(client, snapshot);
+
+    expect(
+      client.getQueryData<Array<{ id: string }>>(["subtasks", "task-1"]),
+    ).toHaveLength(1);
+    expect(client.getQueryData<Array<{ id: string }>>(["tags"])).toHaveLength(2);
+  });
+
+  it("applies subtask/tag/list/daily/settings ops optimistically with pendingSync", () => {
+    const client = new QueryClient();
+    seedClient(client);
+
+    applyQueuedOp(client, {
+      kind: "subtask.create",
+      entityId: "sub-2",
+      payload: {
+        taskId: "task-1",
+        subtask: { id: "sub-2", taskId: "task-1", title: "Step two", done: false },
+      },
+    });
+    applyQueuedOp(client, {
+      kind: "tag.create",
+      entityId: "tag-new",
+      payload: { tag: { id: "tag-new", name: "New", color: null } },
+    });
+    applyQueuedOp(client, {
+      kind: "task-tags.set",
+      entityId: "task-1",
+      payload: { taskId: "task-1", tags: [tagHome] },
+    });
+    applyQueuedOp(client, {
+      kind: "list.create",
+      entityId: "list-2",
+      payload: { list: { id: "list-2", name: "Errands" } },
+    });
+    applyQueuedOp(client, {
+      kind: "daily-note.put",
+      entityId: "2026-07-15",
+      payload: { date: "2026-07-15", content: "fresh daily" },
+    });
+    applyQueuedOp(client, {
+      kind: "settings.patch",
+      entityId: "me",
+      payload: { target: "me", patch: { timezone: "Europe/Paris" } },
+    });
+
+    const subtasks = client.getQueryData<Array<Record<string, unknown>>>([
+      "subtasks",
+      "task-1",
+    ])!;
+    expect(subtasks[1]).toMatchObject({ id: "sub-2", pendingSync: true });
+    expect(client.getQueryData<Array<{ id: string }>>(["tags"])!.map((t) => t.id))
+      .toContain("tag-new");
+    expect(
+      client
+        .getQueryData<Array<{ id: string }>>(["task-tags", "task-1"])!
+        .map((t) => t.id),
+    ).toEqual(["tag-home"]);
+    expect(bootstrapOf(client).lists.map((list) => list.id)).toEqual([
+      "list-1",
+      "list-2",
+    ]);
+    expect(
+      bootstrapOf(client).dailyNotes?.find((n) => n.date === "2026-07-15")
+        ?.content,
+    ).toBe("fresh daily");
+    expect(bootstrapOf(client).user?.timezone).toBe("Europe/Paris");
+  });
+
+  it("rolls back each kind from its before snapshot on discard", () => {
+    const client = new QueryClient();
+    seedClient(client);
+
+    // subtask.create discard removes the optimistic row.
+    applyQueuedOp(client, {
+      kind: "subtask.create",
+      entityId: "sub-2",
+      payload: {
+        taskId: "task-1",
+        subtask: { id: "sub-2", taskId: "task-1", title: "Step two", done: false },
+      },
+    });
+    rollbackQueuedOp(client, {
+      kind: "subtask.create",
+      entityId: "sub-2",
+      payload: { taskId: "task-1" },
+    });
+    expect(
+      client.getQueryData<Array<{ id: string }>>(["subtasks", "task-1"]),
+    ).toEqual([{ id: "sub-1", taskId: "task-1", title: "Step one", done: false }]);
+
+    // subtask.delete discard re-inserts the before row.
+    client.setQueryData(["subtasks", "task-1"], []);
+    rollbackQueuedOp(client, {
+      kind: "subtask.delete",
+      entityId: "sub-1",
+      payload: {
+        taskId: "task-1",
+        before: { id: "sub-1", taskId: "task-1", title: "Step one", done: false },
+      },
+    });
+    expect(
+      client.getQueryData<Array<{ title: string }>>(["subtasks", "task-1"]),
+    ).toEqual([{ id: "sub-1", taskId: "task-1", title: "Step one", done: false }]);
+
+    // tag.update discard restores name/color.
+    applyQueuedOp(client, {
+      kind: "tag.update",
+      entityId: "tag-work",
+      payload: { patch: { name: "Renamed" } },
+    });
+    rollbackQueuedOp(client, {
+      kind: "tag.update",
+      entityId: "tag-work",
+      payload: { before: { name: "Work", color: null } },
+    });
+    expect(
+      client
+        .getQueryData<Array<{ id: string; name: string }>>(["tags"])!
+        .find((tag) => tag.id === "tag-work")?.name,
+    ).toBe("Work");
+
+    // task-tags.set discard restores the previous membership.
+    applyQueuedOp(client, {
+      kind: "task-tags.set",
+      entityId: "task-1",
+      payload: { taskId: "task-1", tags: [tagHome] },
+    });
+    rollbackQueuedOp(client, {
+      kind: "task-tags.set",
+      entityId: "task-1",
+      payload: { taskId: "task-1", beforeTags: [tagWork] },
+    });
+    expect(
+      client
+        .getQueryData<Array<{ id: string }>>(["task-tags", "task-1"])!
+        .map((tag) => tag.id),
+    ).toEqual(["tag-work"]);
+
+    // list.update discard restores the parked fields.
+    applyQueuedOp(client, {
+      kind: "list.update",
+      entityId: "list-1",
+      payload: { patch: { headerNote: "offline note" } },
+    });
+    rollbackQueuedOp(client, {
+      kind: "list.update",
+      entityId: "list-1",
+      payload: { before: { headerNote: "old note" } },
+    });
+    expect(bootstrapOf(client).lists[0]?.headerNote).toBe("old note");
+
+    // daily-note discard restores prior content; settings discard restores.
+    applyQueuedOp(client, {
+      kind: "daily-note.put",
+      entityId: "2026-07-15",
+      payload: { date: "2026-07-15", content: "changed" },
+    });
+    rollbackQueuedOp(client, {
+      kind: "daily-note.put",
+      entityId: "2026-07-15",
+      payload: { date: "2026-07-15", beforeContent: "old daily" },
+    });
+    expect(
+      bootstrapOf(client).dailyNotes?.find((n) => n.date === "2026-07-15")
+        ?.content,
+    ).toBe("old daily");
+
+    applyQueuedOp(client, {
+      kind: "settings.patch",
+      entityId: "settings",
+      payload: { target: "settings", patch: { theme: "dark" } },
+    });
+    rollbackQueuedOp(client, {
+      kind: "settings.patch",
+      entityId: "settings",
+      payload: { target: "settings", before: { theme: "light" } },
+    });
+    expect(bootstrapOf(client).settings?.theme).toBe("light");
   });
 });
