@@ -6,18 +6,31 @@
 # do not rely on it for restore drills (use JSON export → wipe → import).
 # Usage: BACKUP_DIR=/data/backups DATABASE_PATH=/data/morrow.db ./deploy/backup-cron.sh
 # Cron (optional secondary): 0 3 * * * /opt/morrow/deploy/backup-cron.sh >>/var/log/morrow-backup.log 2>&1
+# The script does not source .env: export DATABASE_PATH (and BACKUP_DIR to
+# override) explicitly in the crontab.
 set -euo pipefail
 
 DATABASE_PATH="${DATABASE_PATH:-/data/morrow.db}"
-BACKUP_DIR="${BACKUP_DIR:-/data/backups}"
+# Mirror upgrade.sh: backups default next to the effective database path
+# ($(dirname "$DATABASE_PATH")/backups) when BACKUP_DIR is unset/empty.
+BACKUP_DIR="${BACKUP_DIR:-$(dirname "$DATABASE_PATH")/backups}"
 KEEP_DAILY="${KEEP_DAILY:-14}"
 
-mkdir -p "$BACKUP_DIR"
+# Validate before writing or deleting anything: the prune step feeds this
+# into shell arithmetic (`$((KEEP_DAILY + 1))`), where 0/-1 would delete
+# every snapshot (including the one just written) and non-numeric or
+# arithmetic-shaped values (foo, 2.5, 1-1) would misbehave or crash late.
+if ! [[ "$KEEP_DAILY" =~ ^[1-9][0-9]*$ ]]; then
+  echo "backup-cron: KEEP_DAILY must be a positive integer (got '$KEEP_DAILY')" >&2
+  exit 1
+fi
 
 if [[ ! -f "$DATABASE_PATH" ]]; then
-  echo "backup-cron: no database at $DATABASE_PATH, nothing to do" >&2
-  exit 0
+  echo "backup-cron: no database at $DATABASE_PATH" >&2
+  exit 1
 fi
+
+mkdir -p "$BACKUP_DIR"
 
 # -wal/-shm safe copy: sqlite3 .backup when the CLI is new enough, else
 # better-sqlite3's online backup. Migration 0023 uses unixepoch(...,'subsec')
@@ -26,6 +39,11 @@ fi
 # pages and produce a silently incomplete snapshot.
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DEST="$BACKUP_DIR/morrow-$STAMP.db"
+# Atomic write: back up to a temp file in the same directory and rename
+# into place only on success, so a failed/interrupted backup never leaves
+# a partial $DEST behind to count against the retention slots.
+TMP_DEST="$BACKUP_DIR/.morrow-backup-$STAMP.tmp.$$"
+trap 'rm -f "$TMP_DEST"' EXIT
 SQLITE3_USABLE=0
 if command -v sqlite3 >/dev/null 2>&1; then
   SQLITE3_VERSION="$(sqlite3 --version 2>/dev/null | awk '{print $1}')"
@@ -38,9 +56,9 @@ if command -v sqlite3 >/dev/null 2>&1; then
   fi
 fi
 if [[ "$SQLITE3_USABLE" == 1 ]]; then
-  sqlite3 "$DATABASE_PATH" ".backup '$DEST'"
+  sqlite3 "$DATABASE_PATH" ".backup '$TMP_DEST'"
 elif command -v node >/dev/null 2>&1; then
-  DATABASE_PATH="$DATABASE_PATH" DEST="$DEST" node -e '
+  DATABASE_PATH="$DATABASE_PATH" DEST="$TMP_DEST" node -e '
     const { createRequire } = require("node:module");
     const path = require("node:path");
     const candidates = [
@@ -73,6 +91,7 @@ else
   echo "backup-cron: need sqlite3 or better-sqlite3 for a WAL-safe backup; refusing a plain cp" >&2
   exit 1
 fi
+mv "$TMP_DEST" "$DEST"
 chmod 600 "$DEST"
 sha256sum "$DEST" | awk '{print $1}' > "$DEST.sha256"
 

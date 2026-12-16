@@ -40,3 +40,18 @@ test-results/
 *.log
 *.pid
 .DS_Store
+
+# Local redesign/QA capture artifacts (not shipped)
+redesign/
+map.md
+MORROW-REDESIGN-*.md
+MORROW-REDESIGN-*.zip
+
+# Local repomix/audit dumps
+morrow-refactor-dump.md
+repomix-output.*
+dump-parts/
+morrow-refactor-dump.zip
+morrow-audit-dump.md
+morrow-audit-dump.zip
+audit-dump-parts/

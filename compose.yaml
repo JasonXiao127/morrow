@@ -18,20 +18,17 @@
 # The overlays publish the app on MORROW_PROXY_BIND:MORROW_LOOPBACK_PORT
 # (default 127.0.0.1:3300). See docs/RUNBOOK.md ("TLS options").
 #
-# TODO(prod): every image tag below must be pinned by digest before a
-# production deploy. Tags are mutable; a digest is not. After `docker compose
-# pull`, list the pulled digests with:
-#   sg docker -c 'docker images --digests'
-# and replace `repo:tag` with `repo@sha256:<digest>` for each service.
+# Caddy is pinned by digest below (tags are mutable; a digest is not).
+# Before publishing the built app image to a registry for production,
+# pin that image by digest the same way (after `docker compose pull`,
+# list digests with `sg docker -c 'docker images --digests'`).
 
 name: morrow
 
 services:
-  # TODO(prod): pin Caddy by digest, e.g.
-  #   image: caddy@sha256:<digest>
-  #   sg docker -c 'docker images --digests caddy'
+  # Pinned by digest (tag kept for readability; update deliberately).
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     environment:
       # The Caddyfile reads {$SITE_ADDRESS}; without this the variable never
@@ -54,11 +51,16 @@ services:
   # TODO(prod): publish the built app image and pin its digest, e.g.
   #   image: ghcr.io/<org>/morrow-app@sha256:<digest>
   #   sg docker -c 'docker images --digests morrow-app'
-  # Also pin the Dockerfile.app base image (node:22-bookworm-slim) by digest.
+  # (The Dockerfile.app base image, node:22-bookworm-slim, is already
+  # digest-pinned in both stages.)
   app:
     build:
       context: .
       dockerfile: Dockerfile.app
+      args:
+        # deploy/upgrade.sh and CI pass the source commit; direct compose
+        # builds report "unknown" rather than claiming a revision.
+        GIT_SHA: ${MORROW_GIT_SHA:-unknown}
     restart: unless-stopped
     # Allow the SIGTERM handler to stop the scheduler, close Fastify and
     # checkpoint the WAL before Docker kills the process.

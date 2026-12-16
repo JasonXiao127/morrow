@@ -12,4 +12,4 @@ services:
     ports:
       - "127.0.0.1:${MORROW_MCP_PORT:-3001}:3001"
     environment:
-      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-app,localhost,127.0.0.1,::1}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-app,localhost,127.0.0.1,::1,172.30.250.10}

@@ -8,6 +8,7 @@ build/
 .env
 .env.*
 !.env.example
+.envrc
 .opencode/
 
 # Runtime data, secrets, backups, and attachments (any workspace)
@@ -20,6 +21,7 @@ attachments/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.db.pre-migration-*
 *.sqlite*
 *.bak
@@ -33,6 +35,10 @@ auth.json
 # Tool output, logs, and OS cruft
 *.log
 *.pid
+*.swp
+*~
+.vscode/
+.idea/
 .DS_Store
 .pnpm-store/
 coverage/
@@ -41,6 +47,12 @@ test-results/
 .playwright-mcp/
 .caddy/
 .morrow-harness/
+
+# Local redesign/QA capture artifacts (not shipped)
+redesign/
+map.md
+MORROW-REDESIGN-*.md
+MORROW-REDESIGN-*.zip
 
 # Local repomix/audit dumps
 morrow-refactor-dump.md

@@ -53,6 +53,13 @@ set_val() {
   if grep -qE "^${key}=" "$ENV_FILE"; then
     sed -i -E "s|^${key}=.*|${key}=${esc}|" "$ENV_FILE"
   else
+    # Terminate an unterminated final line first, else the append glues
+    # the new key onto the previous line's value. `tail -c 1` through
+    # command substitution yields empty exactly when the file already
+    # ends with a newline (trailing newlines are stripped).
+    if [[ -s "$ENV_FILE" && -n "$(tail -c 1 "$ENV_FILE")" ]]; then
+      printf '\n' >> "$ENV_FILE"
+    fi
     printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
   fi
 }
@@ -86,7 +93,14 @@ ensure_dir() {
 
 BACKUP_DIR_VAL="$(get_val BACKUP_DIR)"
 SECRETS_DIR_VAL="$(get_val SECRETS_DIR)"
-[[ -n "$BACKUP_DIR_VAL" ]] || BACKUP_DIR_VAL=/data/backups
+DATABASE_PATH_VAL="$(get_val DATABASE_PATH)"
+[[ -n "$DATABASE_PATH_VAL" ]] || DATABASE_PATH_VAL=/data/morrow.db
+# Only a missing/empty BACKUP_DIR derives next to DATABASE_PATH (mirroring
+# backup-cron.sh / upgrade.sh); an explicit value from .env — including the
+# template's /data/backups — is kept, so the Docker flow is unchanged.
+if [[ -z "$BACKUP_DIR_VAL" ]]; then
+  BACKUP_DIR_VAL="$(dirname "$DATABASE_PATH_VAL")/backups"
+fi
 [[ -n "$SECRETS_DIR_VAL" ]] || SECRETS_DIR_VAL=/data/secrets
 
 BACKUP_HOST="$(host_path "$BACKUP_DIR_VAL")"

@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   validate:
-    name: Build, typecheck, test
+    name: Build, typecheck, test, audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -29,6 +29,9 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level high
 
       # Workspace packages resolve each other through their built dist/*
       # declarations. Build first on a clean runner, then typecheck and test.
@@ -46,14 +49,55 @@ jobs:
       - name: Age-encrypted restore drill
         run: pnpm drill:restore
 
+  browser:
+    name: API and browser e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 9.12.3
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Install Chromium for Playwright
+        run: pnpm --filter @morrow/web exec playwright install --with-deps chromium
+
+      # Fresh-database API suite plus the desktop/mobile Playwright specs. This
+      # is the gate that catches deployed-only regressions (responsive layout,
+      # keyboard, offline, and browser storage behavior) which unit tests miss.
+      - name: Run API and browser e2e
+        run: ./e2e.sh
+
   docker:
     name: Build image and validate Compose
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Check base and compose image digests are pinned
+        run: ./deploy/pin-images.sh --check
+
       - name: Build the app image
-        run: docker build -f Dockerfile.app -t morrow-ci:test .
+        run: |
+          set -euo pipefail
+          docker build --build-arg GIT_SHA="${GITHUB_SHA}" -f Dockerfile.app -t morrow-ci:test .
+          revision="$(docker image inspect morrow-ci:test --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
+          test "${revision}" = "${GITHUB_SHA}" || {
+            echo "image revision label mismatch: got ${revision}, expected ${GITHUB_SHA}" >&2
+            exit 1
+          }
 
       - name: Validate Compose overlays
         run: |
@@ -99,3 +143,33 @@ jobs:
           done
           curl -fsS http://127.0.0.1:3300/api/setup/status >/dev/null
           docker rm -f morrow-ci >/dev/null
+
+      # Same boot, but relying on the image's built-in /data defaults:
+      # deliberately WITHOUT DATABASE_PATH/SECRETS_DIR/BACKUP_DIR/
+      # ATTACHMENTS_DIR, which the step above pins explicitly. Guards the
+      # Dockerfile ENV contract against a default-path regression.
+      - name: Boot the image on built-in /data defaults
+        run: |
+          set -euo pipefail
+          docker run -d --name morrow-ci-defaults \
+            -p 127.0.0.1:3301:3000 \
+            --tmpfs /data:rw,uid=10001,gid=10001 \
+            -e APP_URL=http://127.0.0.1:3301 \
+            -e SETUP_MODE=token \
+            -e SETUP_TOKEN=ci-setup-token \
+            -e MCP_ENABLED=false \
+            morrow-ci:test
+          trap 'docker logs morrow-ci-defaults || true; docker rm -f morrow-ci-defaults || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3301/healthz >/dev/null; then
+              break
+            fi
+            sleep 1
+            if [ "$i" = 60 ]; then
+              echo "image did not become healthy on built-in defaults"
+              docker logs morrow-ci-defaults
+              exit 1
+            fi
+          done
+          curl -fsS http://127.0.0.1:3301/api/setup/status >/dev/null
+          docker rm -f morrow-ci-defaults >/dev/null

@@ -3,12 +3,16 @@
   "private": true,
   "version": "1.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22 <23"
+  },
   "packageManager": "pnpm@9.12.3",
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "drill:restore": "node scripts/restore-drill.mjs",
+    "release:gate": "./scripts/release-gate.sh",
     "dev": "docker compose -f compose.yaml -f compose.dev.yaml up --build",
     "e2e": "./e2e.sh"
   },
