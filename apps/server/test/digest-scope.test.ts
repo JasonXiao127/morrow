@@ -5,7 +5,11 @@
  */
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "@morrow/db";
-import { maybeSendDigests, taskSummary } from "../src/digests.js";
+import {
+  digestDueWindows,
+  maybeSendDigests,
+  taskSummary,
+} from "../src/digests.js";
 
 const OWNER_ID = "01900000-0000-7000-8000-000000000101";
 const MEMBER_ID = "01900000-0000-7000-8000-000000000102";
@@ -116,6 +120,132 @@ describe("digest account scoping", () => {
   });
 });
 
+
+describe("digest due windows (pure gate)", () => {
+  const settings = {
+    morning: { enabled: true, time: "08:00" },
+    weekly: { enabled: true, day: 1, time: "08:00" },
+  };
+  const base = {
+    settings,
+    localDate: "2026-11-08",
+    localTime: "09:00",
+    weekday: 0,
+    weekKey: "2026-W45",
+    lastMorning: null,
+    lastWeekly: null,
+  };
+
+  it("is not due before the configured time or on the wrong weekday", () => {
+    expect(digestDueWindows({ ...base, localTime: "07:59" })).toEqual({
+      morning: false,
+      weekly: false,
+    });
+    // 2026-11-08 is a Sunday (weekday 0); weekly is configured for Monday.
+    expect(digestDueWindows(base)).toEqual({ morning: true, weekly: false });
+    expect(digestDueWindows({ ...base, weekday: 1 })).toEqual({
+      morning: true,
+      weekly: true,
+    });
+  });
+
+  it("is not due when the persisted marker already covers this period", () => {
+    expect(
+      digestDueWindows({ ...base, lastMorning: "2026-11-08" }),
+    ).toEqual({ morning: false, weekly: false });
+    expect(
+      digestDueWindows({
+        ...base,
+        weekday: 1,
+        lastMorning: "2026-11-08",
+        lastWeekly: "2026-W45",
+      }),
+    ).toEqual({ morning: false, weekly: false });
+  });
+});
+
+describe("digest tick task-load gate", () => {
+  it("does not load open tasks outside the window, and does inside it", async () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      addUser(database, OWNER_ID, "owner", "owner");
+      addTask(database, "task-gate", OWNER_ID, "Gate task");
+      addSetting(database, "digest", {
+        morning: { enabled: true, time: "08:00" },
+        weekly: { enabled: false, day: 1, time: "08:00" },
+      });
+      database.sqlite
+        .prepare(
+          `INSERT INTO push_subscriptions
+             (id, user_id, endpoint, endpoint_hash, p256dh, auth, enabled,
+              fail_count, created_at, updated_at)
+           VALUES ('digest-gate-sub', ?, ?, 'hash-digest-gate',
+                   'p256dh-test', 'auth-test', 1, 0, ?, ?)`,
+        )
+        .run(
+          OWNER_ID,
+          "https://fcm.googleapis.com/fcm/send/digest-gate",
+          NOW,
+          NOW,
+        );
+
+      // Record every SQL string prepared through the tick; taskSummary is
+      // the only caller that selects from `tasks t`.
+      const sqls: string[] = [];
+      const real = database.sqlite;
+      const wrapped = {
+        prepare(sql: string) {
+          sqls.push(sql);
+          const stmt = real.prepare(sql);
+          const call =
+            (fn: (...args: unknown[]) => unknown) =>
+            (...args: unknown[]) =>
+              fn(...args);
+          return {
+            get: call(stmt.get.bind(stmt) as never),
+            all: call(stmt.all.bind(stmt) as never),
+            run: call(stmt.run.bind(stmt) as never),
+          };
+        },
+      } as unknown as typeof real;
+
+      const options = {
+        now: new Date(NOW),
+        config: {
+          enabled: false,
+          publicKey: null,
+          privateKey: null,
+          subject: "mailto:test@example.com",
+        },
+      } as const;
+
+      // 03:00 UTC is before the 08:00 morning window: no brief, no task load.
+      const early = await maybeSendDigests(
+        wrapped,
+        new Date("2026-11-08T03:00:00.000Z"),
+        options,
+      );
+      expect(early).toEqual({
+        morning: false,
+        weekly: false,
+        channels: { webpush: 0 },
+      });
+      expect(sqls.some((sql) => sql.includes("FROM tasks t"))).toBe(false);
+
+      // 09:00 UTC is inside the window: unchanged behavior (task load + send).
+      sqls.length = 0;
+      const due = await maybeSendDigests(
+        wrapped,
+        new Date("2026-11-08T09:00:00.000Z"),
+        options,
+      );
+      expect(due.morning).toBe(true);
+      expect(sqls.some((sql) => sql.includes("FROM tasks t"))).toBe(true);
+    } finally {
+      database.close();
+    }
+  });
+});
 
 describe("digest week boundary", () => {
   it("starts the week at local midnight in the owner's timezone", () => {

@@ -180,6 +180,58 @@ describe("operational retention", () => {
   });
 });
 
+describe("batched deliveries prune", () => {
+  it("prunes more than one batch of expired terminal rows, keeps fresh and non-terminal rows", () => {
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    try {
+      seedSecretsDb(sqlite as unknown as BackupDb);
+      const insertDelivery = sqlite.prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'reminder', 'webpush', ?, ?, ?)`,
+      );
+      const terminal = ["sent", "failed", "dead", "skipped", "sent", "failed", "dead"];
+      terminal.forEach((status, i) => {
+        insertDelivery.run(
+          `d-expired-${i}`,
+          SEED_TASK_ID,
+          `occ-expired-${i}`,
+          status,
+          OLD,
+          OLD,
+        );
+      });
+      // Non-terminal rows are never pruned, however old.
+      insertDelivery.run("d-old-pending", SEED_TASK_ID, "occ-old-pending", "pending", OLD, OLD);
+      insertDelivery.run("d-old-sending", SEED_TASK_ID, "occ-old-sending", "sending", OLD, OLD);
+      // Fresh terminal rows are inside the 90-day window.
+      insertDelivery.run("d-recent-sent", SEED_TASK_ID, "occ-recent-sent", "sent", RECENT, RECENT);
+
+      const counts = runRetention(sqlite, {
+        now: NOW,
+        activityRetentionDays: 90,
+        // 7 expired rows at batchSize 3 => three chunks (3 + 3 + 1).
+        deliveryBatchSize: 3,
+      });
+      expect(counts.deliveries).toBe(7);
+
+      const remaining = (
+        sqlite.prepare("SELECT id FROM deliveries ORDER BY id ASC").all() as Array<{
+          id: string;
+        }>
+      ).map((row) => row.id);
+      expect(remaining).toEqual(["d-old-pending", "d-old-sending", "d-recent-sent"]);
+
+      // Idempotent: a second pass finds nothing left to prune.
+      expect(
+        runRetention(sqlite, { now: NOW, deliveryBatchSize: 3 }).deliveries,
+      ).toBe(0);
+    } finally {
+      close();
+    }
+  });
+});
+
 describe("retention watermark", () => {
   it("persists the daily prune across a database reopen", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-retention-"));

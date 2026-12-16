@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDatabase, type MorrowDatabase } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import {
@@ -24,6 +27,7 @@ import {
   type PushTransport,
 } from "../src/push.js";
 import { UrlGuardError } from "../src/urlGuard.js";
+import { cancelPendingDeliveriesForTaskIds } from "../src/deliveries.js";
 
 const USER_ID = "01900000-0000-7000-8000-000000000001";
 const SUB_ID = "01900000-0000-7000-8000-0000000000aa";
@@ -74,6 +78,7 @@ interface TaskOverrides {
   nextOccurrenceAt?: string | null;
   nextOccurrenceLocal?: string | null;
   remindAt?: string | null;
+  snoozedUntil?: string | null;
   remindOffsetMinutes?: number | null;
   reminderTimeLocal?: string | null;
   recurrenceMode?: "schedule" | "completion";
@@ -92,11 +97,11 @@ function insertTask(
     .prepare(
       `INSERT INTO tasks
          (id, user_id, list_id, title, status, priority, all_day, timezone, due_at, due_date,
-          remind_at, reminder_time_local, remind_offset_minutes, dtstart_local,
+          remind_at, snoozed_until, reminder_time_local, remind_offset_minutes, dtstart_local,
           next_occurrence_at, next_occurrence_local,
           rrule, recurrence_mode, clamp_policy, missed_count, occurrence_seq,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skip', ?, 0, ?, ?)`,
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skip', ?, 0, ?, ?)`,
     )
     .run(
       id,
@@ -109,6 +114,7 @@ function insertTask(
       overrides.dueAt ?? null,
       overrides.dueDate ?? null,
       overrides.remindAt ?? null,
+      overrides.snoozedUntil ?? null,
       overrides.reminderTimeLocal ?? null,
       overrides.remindOffsetMinutes ?? null,
       overrides.dtstartLocal ?? null,
@@ -251,6 +257,7 @@ describe("scheduler enqueue", () => {
                  'done', '2026-11-02T09:05:00.000Z', NULL, 1, ?, ?, NULL)`,
       )
       .run(taskId, USER_ID, "2026-11-02T09:05:00.000Z", "2026-11-02T09:05:00.000Z");
+    const revBefore = getTask(database, taskId)["rev"];
 
     const result = enqueueDueWork(database.sqlite, {
       now: new Date("2026-11-02T12:00:00.000Z"),
@@ -270,6 +277,8 @@ describe("scheduler enqueue", () => {
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
     expect(task["occurrence_seq"]).toBe(1);
     expect(task["missed_count"]).toBe(0);
+    // Occurrence advance is a real schedule change: rev still bumps.
+    expect(task["rev"]).toBe((revBefore as number) + 1);
   });
 
   it("suppresses a pre-due reminder for a completed recurring exception", () => {
@@ -404,6 +413,74 @@ describe("scheduler enqueue", () => {
     expect(delivery["lease_until"]).toBeNull();
   });
 
+  it("retries (not skips) a claimed delivery when the post-claim task SELECT throws once", async () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Transient lookup failure",
+      remindAt: "2026-11-02T11:59:00.000Z",
+    });
+
+    // One-shot fault injection on the filterClaimedForSend SELECT only:
+    // the first post-claim lookup throws, everything else delegates.
+    const sqlite = database.sqlite as unknown as {
+      prepare: (sql: string) => ReturnType<typeof database.sqlite.prepare>;
+    };
+    const originalPrepare = sqlite.prepare.bind(database.sqlite);
+    let injected = false;
+    sqlite.prepare = ((sql: string) => {
+      if (!injected && sql.includes("recipient_timezone")) {
+        injected = true;
+        throw new Error("injected transient SELECT failure");
+      }
+      return originalPrepare(sql);
+    }) as typeof database.sqlite.prepare;
+
+    let sends = 0;
+    const transport = {
+      async send() {
+        sends += 1;
+        return { statusCode: 201 };
+      },
+    };
+    try {
+      await runSchedulerTick(database.sqlite, {
+        now: new Date("2026-11-02T12:00:05.000Z"),
+        skipLease: true,
+        digests: false,
+        pushOptions: { config: PUSH_CONFIG, transport },
+      });
+    } finally {
+      sqlite.prepare = originalPrepare;
+    }
+
+    expect(injected).toBe(true);
+    expect(sends).toBe(0);
+    const [claimed] = database.sqlite
+      .prepare("SELECT id FROM deliveries WHERE task_id = ?")
+      .all(taskId) as Array<{ id: string }>;
+    const afterThrow = getDelivery(database, claimed!.id);
+    // Not terminally skipped: back to retry with the normal 30s first
+    // backoff (attempts was incremented to 1 at claim) and the error kept.
+    expect(afterThrow["status"]).toBe("retry");
+    expect(afterThrow["next_attempt_at"]).toBe("2026-11-02T12:00:35.000Z");
+    expect(afterThrow["last_error"]).toContain(
+      "task lookup failed: injected transient SELECT failure",
+    );
+    expect(afterThrow["claim_token"]).toBeNull();
+    expect(afterThrow["lease_until"]).toBeNull();
+
+    // Next tick at the retry instant sends normally.
+    await runSchedulerTick(database.sqlite, {
+      now: new Date("2026-11-02T12:00:35.000Z"),
+      skipLease: true,
+      digests: false,
+      pushOptions: { config: PUSH_CONFIG, transport },
+    });
+    expect(sends).toBe(1);
+    expect(getDelivery(database, claimed!.id)["status"]).toBe("sent");
+  });
+
   it("records one skipped webpush row when a task has no subscriptions", () => {
     const database = setup();
     const now = new Date("2026-11-02T12:00:00.000Z");
@@ -529,6 +606,233 @@ describe("scheduler enqueue", () => {
     expect(row["next_attempt_at"]).toBeNull();
   });
 
+  it("re-queues a member delivery cancelled for lost access after a re-share", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-000000000003";
+    const memberSubId = "01900000-0000-7000-8000-0000000000bb";
+    const sharedListId = "01900000-0000-7000-8000-0000000000cc";
+    const now = new Date("2026-11-02T12:00:00.000Z");
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
+         VALUES (?, 'member3', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
+      )
+      .run(memberId, now.toISOString(), now.toISOString());
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared list', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(sharedListId, USER_ID, now.toISOString(), now.toISOString());
+    const shareMember = database.sqlite.prepare(
+      `INSERT INTO list_members (list_id, user_id, role, created_at)
+       VALUES (?, ?, 'member', ?)`,
+    );
+    shareMember.run(sharedListId, memberId, now.toISOString());
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-reenqueue-endpoint",
+    });
+    const taskId = insertTask(database, {
+      title: "Re-shared member delivery",
+      listId: sharedListId,
+      dueAt: "2026-11-02T11:59:00.000Z",
+    });
+    const rowsFor = () =>
+      database.sqlite
+        .prepare(
+          `SELECT id, subscription_id, status, attempts, last_error,
+                  next_attempt_at
+             FROM deliveries WHERE task_id = ? ORDER BY subscription_id`,
+        )
+        .all(taskId) as Array<{
+        id: string;
+        subscription_id: string;
+        status: string;
+        attempts: number;
+        last_error: string | null;
+        next_attempt_at: string | null;
+      }>;
+
+    // Tick 1: owner + member both pending for the occurrence.
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(2);
+    const memberRowAtTick1 = rowsFor().find(
+      (row) => row.subscription_id === memberSubId,
+    );
+    expect(memberRowAtTick1?.status).toBe("pending");
+    // Give the member row retry history so the reset must clear it.
+    database.sqlite
+      .prepare("UPDATE deliveries SET attempts = 2 WHERE id = ?")
+      .run(memberRowAtTick1!.id);
+
+    // Unshare: the shared cancel path skips only the member's row.
+    database.sqlite
+      .prepare("DELETE FROM list_members WHERE list_id = ? AND user_id = ?")
+      .run(sharedListId, memberId);
+    expect(
+      cancelPendingDeliveriesForTaskIds(database.sqlite, [taskId], now),
+    ).toBe(1);
+    let memberRow = rowsFor().find(
+      (row) => row.subscription_id === memberSubId,
+    );
+    expect(memberRow).toMatchObject({
+      status: "skipped",
+      attempts: 2,
+      last_error: "recipient no longer has task access",
+      next_attempt_at: null,
+    });
+
+    // A tick while still unshared must not resurrect the member row.
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(0);
+    memberRow = rowsFor().find((row) => row.subscription_id === memberSubId);
+    expect(memberRow).toMatchObject({
+      status: "skipped",
+      attempts: 2,
+      last_error: "recipient no longer has task access",
+    });
+
+    // Re-share: the next tick resets the same ledger row to pending instead
+    // of being suppressed by the non-partial dedupe unique key.
+    shareMember.run(sharedListId, memberId, now.toISOString());
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(1);
+    const rows = rowsFor();
+    expect(rows).toHaveLength(2);
+    memberRow = rows.find((row) => row.subscription_id === memberSubId);
+    expect(memberRow).toMatchObject({
+      id: memberRowAtTick1!.id,
+      status: "pending",
+      attempts: 0,
+      last_error: null,
+      next_attempt_at: "2026-11-02T12:00:00.000Z",
+    });
+    expect(
+      rows.find((row) => row.subscription_id === SUB_ID),
+    ).toMatchObject({ status: "pending" });
+    expect(getTask(database, taskId)["occurrence_seq"]).toBe(1);
+  });
+
+  it("keeps the '' no-device row skipped when a subscription appears later", () => {
+    const database = setup();
+    const now = new Date("2026-11-02T12:00:00.000Z");
+    const taskId = insertTask(database, {
+      title: "No devices, then a device",
+      dueAt: "2026-11-02T11:59:00.000Z",
+    });
+    const rowsFor = () =>
+      database.sqlite
+        .prepare(
+          `SELECT id, subscription_id, status, last_error FROM deliveries
+            WHERE task_id = ? ORDER BY subscription_id`,
+        )
+        .all(taskId) as Array<{
+        id: string;
+        subscription_id: string;
+        status: string;
+        last_error: string | null;
+      }>;
+
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(1);
+    expect(rowsFor()).toMatchObject([
+      { subscription_id: "", status: "skipped", last_error: "no push subscriptions" },
+    ]);
+    const emptyRowId = rowsFor()[0]!.id;
+
+    // Still no subscription: the '' marker is not resurrected to pending.
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(0);
+    expect(rowsFor()).toHaveLength(1);
+
+    // A subscription appears later: its per-subscription row has a distinct
+    // dedupe key (subscription_id), so it is inserted pending while the ''
+    // no-device marker stays skipped and untouched.
+    insertSubscription(database);
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(1);
+    const rows = rowsFor();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.subscription_id === "")).toMatchObject({
+      id: emptyRowId,
+      status: "skipped",
+      last_error: "no push subscriptions",
+    });
+    expect(rows.find((row) => row.subscription_id === SUB_ID)).toMatchObject({
+      status: "pending",
+      last_error: null,
+    });
+  });
+
+  it("does not resurrect deliveries skipped or dead-lettered for other reasons", () => {
+    const database = setup();
+    const now = new Date("2026-11-02T12:00:00.000Z");
+    const secondSubId = "01900000-0000-7000-8000-0000000000ab";
+    const thirdSubId = "01900000-0000-7000-8000-0000000000ac";
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: secondSubId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/second-device",
+    });
+    const taskId = insertTask(database, {
+      title: "Other terminal reasons stay put",
+      dueAt: "2026-11-02T11:59:00.000Z",
+    });
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(2);
+
+    // One terminal skip for another reason, one dead-letter after retries.
+    database.sqlite
+      .prepare(
+        `UPDATE deliveries
+            SET status = 'skipped', last_error = 'occurrence completed',
+                next_attempt_at = NULL, attempts = 3
+          WHERE subscription_id = ?`,
+      )
+      .run(SUB_ID);
+    database.sqlite
+      .prepare(
+        `UPDATE deliveries
+            SET status = 'dead', last_error = 'five failed attempts',
+                next_attempt_at = NULL, attempts = 5
+          WHERE subscription_id = ?`,
+      )
+      .run(secondSubId);
+
+    // A fresh subscription forces the full createDeliveries path this tick;
+    // the first two rows must survive untouched, dedupe intact.
+    insertSubscription(database, {
+      id: thirdSubId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/third-device",
+    });
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(1);
+
+    const rows = database.sqlite
+      .prepare(
+        `SELECT subscription_id, status, attempts, last_error FROM deliveries
+          WHERE task_id = ? ORDER BY subscription_id`,
+      )
+      .all(taskId) as Array<{
+      subscription_id: string;
+      status: string;
+      attempts: number;
+      last_error: string | null;
+    }>;
+    expect(rows).toHaveLength(3);
+    expect(rows.find((row) => row.subscription_id === SUB_ID)).toMatchObject({
+      status: "skipped",
+      attempts: 3,
+      last_error: "occurrence completed",
+    });
+    expect(
+      rows.find((row) => row.subscription_id === secondSubId),
+    ).toMatchObject({
+      status: "dead",
+      attempts: 5,
+      last_error: "five failed attempts",
+    });
+    expect(
+      rows.find((row) => row.subscription_id === thirdSubId),
+    ).toMatchObject({ status: "pending", attempts: 0, last_error: null });
+  });
+
   it("folds 10 missed days into one digest and keeps the boundary pinned", () => {
     const database = setup();
     insertSubscription(database);
@@ -539,6 +843,7 @@ describe("scheduler enqueue", () => {
       nextOccurrenceAt: "2026-10-24T09:00:00.000Z",
       nextOccurrenceLocal: "2026-10-24T09:00:00",
     });
+    const revBefore = getTask(database, taskId)["rev"];
 
     const now = new Date("2026-11-02T12:00:00.000Z");
     const result = enqueueDueWork(database.sqlite, { now });
@@ -559,6 +864,8 @@ describe("scheduler enqueue", () => {
     expect(task["next_occurrence_local"]).toBe("2026-10-24T09:00:00");
     expect(task["missed_count"]).toBe(10);
     expect(task["occurrence_seq"]).toBe(0);
+    // missed_count is a field-changing update: rev bumps exactly once.
+    expect(task["rev"]).toBe((revBefore as number) + 1);
     expect(result.activities).toBeGreaterThanOrEqual(11);
     const state = database.sqlite
       .prepare("SELECT last_catchup_at FROM scheduler_state WHERE id = 1")
@@ -573,6 +880,33 @@ describe("scheduler enqueue", () => {
     expect(replay.missedInserted).toBe(0);
     expect(getTask(database, taskId)["rev"]).toBe(revAfterFirst);
     expect(getTask(database, taskId)["missed_count"]).toBe(10);
+  });
+
+  it("bounds catch-up at the tick instant inclusive and keeps the boundary pinned", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Window edge",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-10-31T12:00:00",
+      nextOccurrenceAt: "2026-10-31T12:00:00.000Z",
+      nextOccurrenceLocal: "2026-10-31T12:00:00",
+    });
+
+    // The 2026-11-02 occurrence lands exactly on the tick instant: the
+    // bounded (upTo = tick) generation must include it, must not count any
+    // future occurrence, and must leave the schedule-mode boundary pinned.
+    const result = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+
+    expect(result.missedInserted).toBe(3);
+    expect(result.digests).toBe(1);
+    expect(result.deliveriesInserted).toBe(1);
+    expect(count(database, "deliveries")).toBe(1);
+    const task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-10-31T12:00:00.000Z");
+    expect(task["missed_count"]).toBe(3);
   });
 
   it("sends one reminder for a lone overdue occurrence and keeps the boundary", () => {
@@ -611,6 +945,74 @@ describe("scheduler enqueue", () => {
     expect(repeat.deliveriesInserted).toBe(0);
     expect(repeat.digests).toBe(0);
     expect(count(database, "deliveries")).toBe(1);
+  });
+
+  it("does not bump rev when a due-soon one-off reminder is enqueued", () => {
+    const database = setup();
+    insertSubscription(database);
+    // Mirrors an API-created timed task: deriveReminder arms
+    // remind_at = dueAt at rev 1, and a client may queue offline ops
+    // against that rev before the next tick fires the reminder.
+    const taskId = insertTask(database, {
+      title: "Due soon",
+      dueAt: "2026-11-02T09:00:00.000Z",
+      remindAt: "2026-11-02T09:00:00.000Z",
+    });
+    const before = getTask(database, taskId);
+    expect(before["rev"]).toBe(1);
+
+    const result = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+
+    expect(result.deliveriesInserted).toBe(1);
+    expect(
+      count(database, "deliveries", "WHERE task_id = ?", taskId),
+    ).toBe(1);
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE entity_id = ? AND action = 'reminder.enqueued'",
+        taskId,
+      ),
+    ).toBe(1);
+    const after = getTask(database, taskId);
+    // Pure system activity: rev/ETag stable for offline clients...
+    expect(after["rev"]).toBe(before["rev"]);
+    // ...while the consumption bookkeeping still happens.
+    expect(after["remind_at"]).toBeNull();
+    expect(after["occurrence_seq"]).toBe(1);
+    // The activity row must not claim a revision the task never took.
+    const activityRow = database.sqlite
+      .prepare(
+        "SELECT after_json FROM activity WHERE entity_id = ? AND action = 'reminder.enqueued'",
+      )
+      .get(taskId) as { after_json: string };
+    expect(JSON.parse(activityRow.after_json)["rev"]).toBe(after["rev"]);
+  });
+
+  it("does not bump rev when an armless recurring remind_at fires", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Armless series",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: null,
+      remindAt: "2026-11-02T09:00:00.000Z",
+      timezone: "UTC",
+    });
+    const before = getTask(database, taskId);
+
+    const result = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+
+    expect(result.deliveriesInserted).toBe(1);
+    const after = getTask(database, taskId);
+    expect(after["rev"]).toBe(before["rev"]);
+    expect(after["remind_at"]).toBeNull();
   });
 
   it("fires remind_at for a future occurrence without advancing it early", () => {
@@ -732,6 +1134,7 @@ describe("scheduler enqueue", () => {
       nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
       nextOccurrenceLocal: "2026-11-02T09:00:00",
     });
+    const revBeforeFirst = getTask(database, taskId)["rev"];
 
     const first = enqueueDueWork(database.sqlite, {
       now: new Date("2026-11-02T09:01:00.000Z"),
@@ -743,6 +1146,8 @@ describe("scheduler enqueue", () => {
     expect(task["occurrence_seq"]).toBe(0);
     expect(task["missed_count"]).toBe(0);
     expect(task["status"]).toBe("open");
+    // A lone schedule-mode reminder is pure enqueue: no rev bump.
+    expect(task["rev"]).toBe(revBeforeFirst);
     expect(count(database, "deliveries")).toBe(1);
     expect(count(database, "task_completions")).toBe(0);
 
@@ -764,6 +1169,219 @@ describe("scheduler enqueue", () => {
     expect(task["rev"]).toBe(revAfterFirst);
     expect(count(database, "deliveries")).toBe(1);
     expect(count(database, "task_completions")).toBe(0);
+  });
+
+  it("retires a poisoned recurrence series after one scheduler.error", () => {
+    const database = setup();
+    insertSubscription(database);
+    const poisonedId = insertTask(database, {
+      title: "Poisoned series",
+      // Legacy/imported garbage that predates write-time RRULE validation:
+      // recurrenceInputFor builds an input, then generateOccurrences throws.
+      rrule: "not-a-rule",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+    });
+    const healthyId = insertTask(database, {
+      title: "Healthy one-off",
+      dueAt: "2026-11-02T09:00:00.000Z",
+      timezone: "UTC",
+    });
+    const poisonedRevBefore = getTask(database, poisonedId)["rev"];
+    const healthyRevBefore = getTask(database, healthyId)["rev"];
+
+    const now = new Date("2026-11-02T12:00:00.000Z");
+    const first = enqueueDueWork(database.sqlite, { now });
+    expect(first.errors).toBe(0);
+    // The stored boundary is delivered once, mirroring the !input path.
+    expect(first.deliveriesInserted).toBe(2);
+    expect(
+      count(database, "deliveries", "WHERE task_id = ?", poisonedId),
+    ).toBe(1);
+    expect(
+      count(database, "deliveries", "WHERE task_id = ?", healthyId),
+    ).toBe(1);
+
+    const poisoned = getTask(database, poisonedId);
+    expect(poisoned["next_occurrence_at"]).toBeNull();
+    expect(poisoned["next_occurrence_local"]).toBeNull();
+    expect(poisoned["series_ended_at"]).toBe("2026-11-02T12:00:00.000Z");
+    // Series retirement is field-changing: rev bumps exactly once...
+    expect(poisoned["rev"]).toBe((poisonedRevBefore as number) + 1);
+    // ...while the healthy one-off in the same tick was pure enqueue.
+    expect(getTask(database, healthyId)["rev"]).toBe(healthyRevBefore);
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE action = 'scheduler.error' AND entity_id = ?",
+        poisonedId,
+      ),
+    ).toBe(1);
+
+    // Second tick: the retired series is no longer selected, so no new
+    // error (and no repeat healthy delivery) is written.
+    const second = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+    });
+    expect(second.errors).toBe(0);
+    expect(second.deliveriesInserted).toBe(0);
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE action = 'scheduler.error' AND entity_id = ?",
+        poisonedId,
+      ),
+    ).toBe(1);
+    const retired = getTask(database, poisonedId);
+    expect(retired["series_ended_at"]).toBe("2026-11-02T12:00:00.000Z");
+  });
+
+  it("retires a recurring task with no usable dtstart (existing !input path)", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Armless series",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: null,
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+    });
+
+    const result = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+    expect(result.deliveriesInserted).toBe(1);
+    const task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBeNull();
+    expect(task["series_ended_at"]).toBe("2026-11-02T12:00:00.000Z");
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE action = 'scheduler.error' AND entity_id = ?",
+        taskId,
+      ),
+    ).toBe(1);
+  });
+
+  it("does not retire a healthy series on transient infra errors; scheduler.error dedupes hourly", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Healthy series",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+    });
+    // Stand-in for a transient SQLITE_* failure (e.g. SQLITE_BUSY): the
+    // delivery insert throws a generic sqlite error every tick. That class
+    // must never retire the series, but its error log is deduped.
+    database.sqlite.prepare("DROP TABLE deliveries").run();
+    const errorsFor = () =>
+      count(
+        database,
+        "activity",
+        "WHERE action = 'scheduler.error' AND entity_id = ?",
+        taskId,
+      );
+
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+    expect(first.errors).toBe(1);
+    expect(first.activities).toBe(1);
+    expect(errorsFor()).toBe(1);
+    let task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-02T09:00:00.000Z");
+    expect(task["series_ended_at"]).toBeNull();
+
+    // Within the hour the failure is still counted but not re-logged.
+    const second = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+    });
+    expect(second.errors).toBe(1);
+    expect(second.activities).toBe(0);
+    expect(errorsFor()).toBe(1);
+    task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-02T09:00:00.000Z");
+    expect(task["series_ended_at"]).toBeNull();
+
+    // After the dedupe window the same transient failure logs again.
+    const third = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T13:01:00.000Z"),
+    });
+    expect(third.errors).toBe(1);
+    expect(errorsFor()).toBe(2);
+    expect(getTask(database, taskId)["series_ended_at"]).toBeNull();
+  });
+
+  it("retires a poisoned series from the snooze advance and still delivers the snooze", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Poisoned snooze",
+      rrule: "not-a-rule",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      snoozedUntil: "2026-11-02T11:00:00.000Z",
+      timezone: "UTC",
+    });
+
+    // Tick 1: snooze advance generation throws RangeError -> the enqueue
+    // catch retires the series fields and logs one scheduler.error. The
+    // snooze itself stays armed (its savepoint rolled back).
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+    expect(first.errors).toBe(1);
+    expect(first.deliveriesInserted).toBe(0);
+    let task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBeNull();
+    expect(task["next_occurrence_local"]).toBeNull();
+    expect(task["series_ended_at"]).toBe("2026-11-02T12:00:00.000Z");
+    expect(task["snoozed_until"]).toBe("2026-11-02T11:00:00.000Z");
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE action = 'scheduler.error' AND entity_id = ?",
+        taskId,
+      ),
+    ).toBe(1);
+
+    // Tick 2: with no stale boundary the snooze delivers normally and no
+    // second error is logged.
+    const second = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+    });
+    expect(second.errors).toBe(0);
+    expect(second.deliveriesInserted).toBe(1);
+    task = getTask(database, taskId);
+    expect(task["snoozed_until"]).toBeNull();
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE action = 'scheduler.error' AND entity_id = ?",
+        taskId,
+      ),
+    ).toBe(1);
+    const snoozeDelivery = database.sqlite
+      .prepare(
+        "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(taskId) as { occurrence_key: string };
+    expect(snoozeDelivery.occurrence_key).toBe(
+      "snooze:2026-11-02T11:00:00.000Z",
+    );
   });
 
   it("holds non-urgent reminders through quiet hours and lets urgent ones through", () => {
@@ -886,6 +1504,100 @@ describe("scheduler enqueue", () => {
     expect(
       rows.find((row) => row.subscription_id === SUB_ID)!.next_attempt_at,
     ).toBe("2026-11-03T09:00:00.000Z");
+  });
+
+  it("steps occurrence_seq once without bumping rev for a shared all-day occurrence across recipient ticks", () => {
+    const database = setup();
+    const now = "2026-01-01T00:00:00.000Z";
+    const listId = "01900000-0000-7000-8000-0000000000cc";
+    // Four recipients whose local 09:00 on 2026-11-03 arrives in four
+    // separate ticks: Auckland (20:00Z Nov 2), Sydney (22:00Z Nov 2),
+    // Tokyo (00:00Z Nov 3), owner UTC (09:00Z Nov 3).
+    const members = [
+      {
+        userId: "01900000-0000-7000-8000-000000000002",
+        subId: "01900000-0000-7000-8000-0000000000bb",
+        timezone: "Pacific/Auckland",
+        tick: "2026-11-02T20:00:00.000Z",
+      },
+      {
+        userId: "01900000-0000-7000-8000-000000000004",
+        subId: "01900000-0000-7000-8000-0000000000dd",
+        timezone: "Australia/Sydney",
+        tick: "2026-11-02T22:00:00.000Z",
+      },
+      {
+        userId: "01900000-0000-7000-8000-000000000005",
+        subId: "01900000-0000-7000-8000-0000000000ee",
+        timezone: "Asia/Tokyo",
+        tick: "2026-11-03T00:00:00.000Z",
+      },
+    ];
+    for (const member of members) {
+      database.sqlite
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, timezone, created_at, updated_at)
+           VALUES (?, ?, 'not-a-real-hash', ?, ?, ?)`,
+        )
+        .run(member.userId, `member-${member.timezone}`, member.timezone, now, now);
+      insertSubscription(database, {
+        id: member.subId,
+        userId: member.userId,
+        endpoint: `https://fcm.googleapis.com/fcm/send/${member.subId}`,
+      });
+    }
+    insertSubscription(database);
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared all-day 4', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(listId, USER_ID, now, now);
+    const insertMember = database.sqlite.prepare(
+      `INSERT INTO list_members (list_id, user_id, role, created_at)
+       VALUES (?, ?, 'member', ?)`,
+    );
+    for (const member of members) insertMember.run(listId, member.userId, now);
+
+    const taskId = insertTask(database, {
+      title: "Shared birthday 4-way",
+      listId,
+      allDay: true,
+      dueDate: "2026-11-03",
+      timezone: null,
+    });
+    const before = getTask(database, taskId);
+    const initialSeq = before["occurrence_seq"] as number;
+    const initialRev = before["rev"] as number;
+    const deliveryCount = () =>
+      (
+        database.sqlite
+          .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ?")
+          .get(taskId) as { n: number }
+      ).n;
+    const seqRev = () => {
+      const task = getTask(database, taskId);
+      return [task["occurrence_seq"] as number, task["rev"] as number];
+    };
+
+    const ticks = [...members.map((m) => m.tick), "2026-11-03T09:00:00.000Z"];
+    ticks.forEach((tick, index) => {
+      enqueueDueWork(database.sqlite, { now: new Date(tick) });
+      // Seq steps once, on the first tick that inserted a row; rev never
+      // moves — every tick is pure enqueue for this occurrence.
+      expect(seqRev()).toEqual([initialSeq + 1, initialRev]);
+      expect(deliveryCount()).toBe(index + 1);
+    });
+
+    const rows = database.sqlite
+      .prepare(
+        "SELECT subscription_id FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+      )
+      .all(taskId) as Array<{ subscription_id: string }>;
+    expect(rows.map((row) => row.subscription_id)).toEqual(
+      [SUB_ID, ...members.map((m) => m.subId)].sort(),
+    );
   });
 
   it("evaluates quiet hours in each recipient's timezone", () => {
@@ -1475,6 +2187,146 @@ describe("push payload / endpoint guards", () => {
   });
 });
 
+describe("scheduler discharged fallbacks", () => {
+  const NOW = new Date("2026-11-02T12:00:00.000Z");
+
+  it("does not reprocess discharged timed and all-day fallbacks, but processes a new due date", () => {
+    const database = setup();
+    insertSubscription(database);
+    const timedId = insertTask(database, {
+      title: "Timed fallback",
+      dueAt: "2026-11-01T12:00:00.000Z",
+    });
+    const allDayId = insertTask(database, {
+      title: "All-day fallback",
+      allDay: true,
+      dueDate: "2026-11-02",
+      timezone: "UTC",
+    });
+
+    const first = enqueueDueWork(database.sqlite, { now: NOW });
+    expect(first.deliveriesInserted).toBe(2);
+    expect(first.tasksProcessed).toBe(2);
+    expect(count(database, "deliveries")).toBe(2);
+
+    // The fallback fields are never consumed, so both tasks stay
+    // due-selected inside their lookback windows. With a delivery row
+    // already covering every subscription, repeat ticks must not process
+    // them again or insert anything.
+    for (const seconds of [15, 30]) {
+      const repeat = enqueueDueWork(database.sqlite, {
+        now: new Date(NOW.getTime() + seconds * 1_000),
+      });
+      expect(repeat.tasksProcessed).toBe(0);
+      expect(repeat.deliveriesInserted).toBe(0);
+      expect(repeat.activities).toBe(0);
+    }
+    expect(count(database, "deliveries")).toBe(2);
+    expect(
+      count(
+        database,
+        "activity",
+        "WHERE action = 'reminder.enqueued'",
+      ),
+    ).toBe(2);
+    // Fallback state is untouched by the discharged ticks.
+    expect(getTask(database, timedId)["due_at"]).toBe(
+      "2026-11-01T12:00:00.000Z",
+    );
+    expect(getTask(database, timedId)["remind_at"]).toBeNull();
+    expect(getTask(database, timedId)["next_occurrence_at"]).toBeNull();
+    expect(getTask(database, allDayId)["due_date"]).toBe("2026-11-02");
+
+    // A new due date is a new occurrence key: it is processed normally.
+    database.sqlite
+      .prepare("UPDATE tasks SET due_at = ? WHERE id = ?")
+      .run("2026-11-02T09:00:00.000Z", timedId);
+    database.sqlite
+      .prepare("UPDATE tasks SET due_date = ? WHERE id = ?")
+      .run("2026-11-01", allDayId);
+    const next = enqueueDueWork(database.sqlite, {
+      now: new Date(NOW.getTime() + 45_000),
+    });
+    expect(next.tasksProcessed).toBe(2);
+    expect(next.deliveriesInserted).toBe(2);
+    expect(count(database, "deliveries")).toBe(4);
+    expect(
+      count(
+        database,
+        "deliveries",
+        "WHERE occurrence_key = '2026-11-02T09:00:00.000Z'",
+      ),
+    ).toBe(1);
+    expect(
+      count(database, "deliveries", "WHERE occurrence_key = '2026-11-01'"),
+    ).toBe(1);
+  });
+
+  it("skips a seeded discharged fallback until an uncovered subscription appears", () => {
+    const database = setup();
+    insertSubscription(database);
+    // Seed-style discharged state: a reminder row exists for the fallback
+    // key while remind_at/next_occurrence stay null (unchanged fallback).
+    const taskId = insertTask(database, {
+      title: "Seeded discharged",
+      dueAt: "2026-11-02T12:00:00.000Z",
+    });
+    insertDelivery(database, taskId);
+
+    const discharged = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+    });
+    expect(discharged.tasksProcessed).toBe(0);
+    expect(discharged.deliveriesInserted).toBe(0);
+    expect(count(database, "deliveries")).toBe(1);
+
+    // Coverage is per subscription: a newly added device has no row for
+    // this occurrence, so the task is processed once for that device only.
+    const newSubId = "01900000-0000-7000-8000-0000000000bb";
+    insertSubscription(database, {
+      id: newSubId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-endpoint",
+    });
+    const added = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:30.000Z"),
+    });
+    expect(added.tasksProcessed).toBe(1);
+    expect(added.deliveriesInserted).toBe(1);
+    const rows = database.sqlite
+      .prepare("SELECT subscription_id FROM deliveries WHERE task_id = ?")
+      .all(taskId) as Array<{ subscription_id: string }>;
+    expect(rows.map((row) => row.subscription_id).sort()).toEqual(
+      [SUB_ID, newSubId].sort(),
+    );
+
+    const again = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:45.000Z"),
+    });
+    expect(again.tasksProcessed).toBe(0);
+    expect(again.deliveriesInserted).toBe(0);
+    expect(count(database, "deliveries")).toBe(2);
+  });
+
+  it("skips a no-devices fallback once its skipped row exists", () => {
+    const database = setup();
+    const taskId = insertTask(database, {
+      title: "No devices fallback",
+      dueAt: "2026-11-01T12:00:00.000Z",
+    });
+
+    const first = enqueueDueWork(database.sqlite, { now: NOW });
+    expect(first.deliveriesInserted).toBe(1);
+    expect(count(database, "deliveries", "WHERE task_id = ?", taskId)).toBe(1);
+
+    const repeat = enqueueDueWork(database.sqlite, {
+      now: new Date(NOW.getTime() + 15_000),
+    });
+    expect(repeat.tasksProcessed).toBe(0);
+    expect(repeat.deliveriesInserted).toBe(0);
+    expect(count(database, "deliveries", "WHERE task_id = ?", taskId)).toBe(1);
+  });
+});
+
 describe("scheduler due scan", () => {
   const NOW = new Date("2026-11-02T12:00:00.000Z");
 
@@ -1652,6 +2504,32 @@ describe("scheduler due scan", () => {
     expect(dueRows.some((row) => oldIds.has(row.id))).toBe(false);
   }, 30_000);
 
+  it("includes all-day fallbacks three days back but not four", () => {
+    // NOW is 2026-11-02 UTC. The armless all-day fallback lookback is three
+    // UTC days (widened from two so western-hemisphere tasks do not age out
+    // ~1 day early); 2026-10-30 is the inclusive boundary, 2026-10-29 is out.
+    const database = setup();
+    const boundaryId = insertTask(database, {
+      title: "All-day at lookback boundary",
+      allDay: true,
+      dueDate: "2026-10-30",
+    });
+    const outsideId = insertTask(database, {
+      title: "All-day outside lookback",
+      allDay: true,
+      dueDate: "2026-10-29",
+    });
+
+    const query = schedulerDueTasksQuery(NOW.toISOString(), 500);
+    expect(query.params).toContain("2026-10-30");
+    const dueRows = database.sqlite
+      .prepare(query.sql)
+      .all(...query.params) as Array<{ id: string }>;
+    const dueIds = dueRows.map((row) => row.id);
+    expect(dueIds).toContain(boundaryId);
+    expect(dueIds).not.toContain(outsideId);
+  });
+
   it("uses the partial indexes for the all-day and legacy-rrule arms", () => {
     const database = setup();
     const allDayPlan = database.sqlite
@@ -1691,5 +2569,467 @@ describe("scheduler due scan", () => {
         .join("\n")
         .match(/tasks_(snoozed_until|next_occurrence|remind_at|due_at|due_date)_idx/),
     ).not.toBeNull();
+  });
+
+  // -------------------------------------------------------------------------
+  // Rotating due selection (starvation fairness)
+  // -------------------------------------------------------------------------
+
+  function insertPinnedSeries(
+    database: MorrowDatabase,
+    id: string,
+    title: string,
+  ): string {
+    return insertTask(database, {
+      id,
+      title,
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+    });
+  }
+
+  function deliveriesFor(database: MorrowDatabase, taskId: string): number {
+    return count(database, "deliveries", "WHERE task_id = ?", taskId);
+  }
+
+  function seedDueCursor(
+    database: MorrowDatabase,
+    cursor: { tier: number; instant: string | null; id: string },
+  ): void {
+    database.sqlite
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES ('internal.schedulerDueCursor', ?, '2026-11-02T12:00:00.000Z')`,
+      )
+      .run(JSON.stringify(cursor));
+  }
+
+  it("rotates the due window so pinned series cannot starve a tier-2 reminder", () => {
+    const database = setup();
+    insertSubscription(database);
+    const pinnedIds: string[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      pinnedIds.push(
+        insertPinnedSeries(
+          database,
+          `pin-${String(index).padStart(2, "0")}`,
+          `Pinned ${index}`,
+        ),
+      );
+    }
+    const victimId = insertTask(database, {
+      id: "victim-remind",
+      title: "Tier-2 victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+
+    // Reduced-limit probe (Phase-2 shape): 8 pinned-due recurring tasks
+    // re-occupy the tier-1 head of LIMIT 5 every tick without rotation.
+    const firstSeenTick = new Map<string, number>();
+    const tickTimes = [
+      "2026-11-02T12:00:00.000Z",
+      "2026-11-02T12:00:15.000Z",
+      "2026-11-02T12:00:30.000Z",
+    ];
+    tickTimes.forEach((now, index) => {
+      const result = enqueueDueWork(database.sqlite, {
+        now: new Date(now),
+        taskLimit: 5,
+      });
+      expect(result.tasksProcessed).toBe(5);
+      for (const id of [...pinnedIds, victimId]) {
+        if (!firstSeenTick.has(id) && deliveriesFor(database, id) > 0) {
+          firstSeenTick.set(id, index + 1);
+        }
+      }
+      if (index === 0) {
+        // Tick 1 is the canonical head of the order: first five pinned.
+        expect(deliveriesFor(database, victimId)).toBe(0);
+        expect(deliveriesFor(database, pinnedIds[5]!)).toBe(0);
+      }
+    });
+
+    // Within one rotation cycle (<= 3 ticks at limit 5 over 9 due tasks)
+    // the tier-2 victim is reached and every pinned task is first-reminded.
+    expect(firstSeenTick.get(victimId)).toBeLessThanOrEqual(3);
+    for (const id of pinnedIds) {
+      expect(firstSeenTick.get(id)).toBeLessThanOrEqual(3);
+    }
+    expect(firstSeenTick.get(pinnedIds[7]!)).toBeLessThanOrEqual(3);
+
+    // Pinned semantics unchanged: boundaries stay pinned (rotation changed
+    // only which slice ran first) and missed accrual is by boundary date,
+    // not tick count — a single due boundary accrues no missed rows no
+    // matter how many ticks after it a slice first processes the task.
+    for (const id of pinnedIds) {
+      const task = getTask(database, id);
+      expect(task["next_occurrence_at"]).toBe("2026-11-02T09:00:00.000Z");
+      expect(task["missed_count"]).toBe(0);
+    }
+    expect(count(database, "task_completions")).toBe(0);
+  });
+
+  it("is a no-op when the whole due set fits the limit, even with a cursor set", () => {
+    const database = setup();
+    insertSubscription(database);
+    insertPinnedSeries(database, "pin-a", "Pinned A");
+    insertPinnedSeries(database, "pin-b", "Pinned B");
+    insertTask(database, {
+      id: "victim",
+      title: "Remind victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+    // Cursor parked mid-order: without the <= LIMIT no-op, tick 1 would
+    // process in rotated order (pin-b, victim, pin-a).
+    seedDueCursor(database, {
+      tier: 1,
+      instant: "2026-11-02T09:00:00.000Z",
+      id: "pin-a",
+    });
+
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+      taskLimit: 5,
+    });
+    expect(first.tasksProcessed).toBe(3);
+    expect(first.deliveriesInserted).toBe(3);
+    const ordered = database.sqlite
+      .prepare(
+        `SELECT entity_id FROM activity
+          WHERE action = 'reminder.enqueued' ORDER BY seq ASC`,
+      )
+      .all() as Array<{ entity_id: string }>;
+    expect(ordered.map((row) => row.entity_id)).toEqual([
+      "pin-a",
+      "pin-b",
+      "victim",
+    ]);
+
+    // Every later tick still selects the whole remaining set (the victim's
+    // remind_at was consumed on tick 1, leaving the two pinned series),
+    // rather than rotating a subset through the window.
+    const second = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+      taskLimit: 5,
+    });
+    expect(second.tasksProcessed).toBe(2);
+    expect(second.deliveriesInserted).toBe(0);
+  });
+
+  it("never rotates a due snooze (tier 0) behind the cursor", () => {
+    const database = setup();
+    insertSubscription(database);
+    const pinnedIds: string[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      pinnedIds.push(
+        insertPinnedSeries(
+          database,
+          `pin-${String(index).padStart(2, "0")}`,
+          `Pinned ${index}`,
+        ),
+      );
+    }
+    const victimId = insertTask(database, {
+      id: "victim-remind",
+      title: "Tier-2 victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+    const snoozedId = insertTask(database, {
+      id: "snoozed-one",
+      title: "Snoozed one-off",
+      snoozedUntil: "2026-11-02T11:30:00.000Z",
+    });
+    // Cursor just past pin-01: a uniform rotation would leave both the
+    // snooze (tier 0 < cursor tier) and pin-01 out of tick 1's after-pass.
+    seedDueCursor(database, {
+      tier: 1,
+      instant: "2026-11-02T09:00:00.000Z",
+      id: "pin-01",
+    });
+
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+      taskLimit: 5,
+    });
+    expect(first.tasksProcessed).toBe(5);
+    expect(deliveriesFor(database, snoozedId)).toBe(1);
+    expect(deliveriesFor(database, pinnedIds[0]!)).toBe(0);
+    expect(deliveriesFor(database, victimId)).toBe(0);
+    const ordered = database.sqlite
+      .prepare(
+        `SELECT entity_id FROM activity
+          WHERE action = 'reminder.enqueued' ORDER BY seq ASC`,
+      )
+      .all() as Array<{ entity_id: string }>;
+    // The snooze is selected first, ahead of the rotating window.
+    expect(ordered[0]!.entity_id).toBe(snoozedId);
+
+    // Tick 2: the snooze is consumed, rotation resumes after pin-05 and
+    // reaches the victim (and wraps to pin-01).
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+      taskLimit: 5,
+    });
+    expect(deliveriesFor(database, victimId)).toBe(1);
+    expect(deliveriesFor(database, pinnedIds[0]!)).toBe(1);
+    expect(getTask(database, snoozedId)["snoozed_until"]).toBeNull();
+  });
+
+  it("persists the rotation cursor in settings across a DB close/reopen, not just the in-memory WeakMap", () => {
+    // The in-memory cursor copy is keyed by the DB handle (WeakMap), so
+    // only the persisted `internal.schedulerDueCursor` settings row can
+    // position a reopened database's first tick. A temp-file DB is
+    // required here: an `:memory:` database cannot be reopened.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-sched-cursor-"));
+    const dbPath = path.join(dir, "morrow.db");
+    let reopened: MorrowDatabase | undefined;
+    try {
+      const first = openDatabase({ path: dbPath });
+      databases.push(first);
+      first.sqlite
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, timezone, created_at, updated_at)
+           VALUES (?, 'owner', 'not-a-real-hash', 'UTC', ?, ?)`,
+        )
+        .run(USER_ID, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+      insertSubscription(first);
+      const pinnedIds: string[] = [];
+      for (let index = 1; index <= 8; index += 1) {
+        pinnedIds.push(
+          insertPinnedSeries(
+            first,
+            `pin-${String(index).padStart(2, "0")}`,
+            `Pinned ${index}`,
+          ),
+        );
+      }
+      const victimId = insertTask(first, {
+        id: "victim-remind",
+        title: "Tier-2 victim",
+        remindAt: "2026-11-02T11:00:00.000Z",
+      });
+
+      const tick1 = enqueueDueWork(first.sqlite, {
+        now: new Date("2026-11-02T12:00:00.000Z"),
+        taskLimit: 5,
+      });
+      expect(tick1.tasksProcessed).toBe(5);
+      for (const id of pinnedIds.slice(0, 5)) {
+        expect(deliveriesFor(first, id)).toBeGreaterThan(0);
+      }
+      for (const id of [...pinnedIds.slice(5), victimId]) {
+        expect(deliveriesFor(first, id)).toBe(0);
+      }
+      const pin01Before = deliveriesFor(first, pinnedIds[0]!);
+      const pin02Before = deliveriesFor(first, pinnedIds[1]!);
+
+      // The cursor write landed in the persisted settings row (past
+      // pin-05, the last row tick 1 selected)…
+      const cursorRow = first.sqlite
+        .prepare(
+          "SELECT value FROM settings WHERE key = 'internal.schedulerDueCursor'",
+        )
+        .get() as { value: string } | undefined;
+      expect(cursorRow).toBeDefined();
+      expect(JSON.parse(cursorRow!.value)).toMatchObject({
+        tier: 1,
+        id: "pin-05",
+      });
+
+      first.close();
+
+      // …so a brand-new handle (empty WeakMap) resumes after pin-05
+      // instead of restarting at pin-01.
+      reopened = openDatabase({ path: dbPath });
+      databases.push(reopened);
+      const tick2 = enqueueDueWork(reopened.sqlite, {
+        now: new Date("2026-11-02T12:00:15.000Z"),
+        taskLimit: 5,
+      });
+      expect(tick2.tasksProcessed).toBe(5);
+      expect(deliveriesFor(reopened, victimId)).toBeGreaterThan(0);
+      for (const id of pinnedIds.slice(5)) {
+        expect(deliveriesFor(reopened, id)).toBeGreaterThan(0);
+      }
+      // Tick 2 selected a full window (the four rows after pin-05 plus
+      // the wrap row), and pin-01/pin-02 gained no second delivery
+      // (deliveries dedupe per occurrence). A WeakMap-only cursor
+      // would have restarted at pin-01 on the reopened handle and
+      // tick 2 would have re-selected pin-01..pin-05 — the victim and
+      // pin-06..pin-08 assertions above are what exclude that.
+      expect(deliveriesFor(reopened, pinnedIds[0]!)).toBe(pin01Before);
+      expect(deliveriesFor(reopened, pinnedIds[1]!)).toBe(pin02Before);
+    } finally {
+      reopened?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("scheduler nightly backup logging", () => {
+  const ENV_KEYS = [
+    "BACKUP_DIR",
+    "BACKUP_MAX_MB",
+    "BACKUP_MAX_NODES",
+    "BACKUP_AGE_RECIPIENT",
+    "BACKUP_HMAC_KEY",
+    "SECRETS_DIR",
+  ] as const;
+
+  async function withBackupEnv(
+    overrides: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const saved = new Map<string, string | undefined>(
+      ENV_KEYS.map((key) => [key, process.env[key]]),
+    );
+    try {
+      for (const key of ENV_KEYS) {
+        const value = overrides[key];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await fn();
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  function captureLogger() {
+    const info: Array<{ obj: Record<string, unknown>; msg?: string }> = [];
+    const warn: Array<{ obj: Record<string, unknown>; msg?: string }> = [];
+    const error: Array<{ obj: Record<string, unknown>; msg?: string }> = [];
+    return {
+      info,
+      warn,
+      error,
+      logger: {
+        info: (obj: Record<string, unknown>, msg?: string) => {
+          info.push({ obj, msg });
+        },
+        warn: (obj: Record<string, unknown>, msg?: string) => {
+          warn.push({ obj, msg });
+        },
+        error: (obj: Record<string, unknown>, msg?: string) => {
+          error.push({ obj, msg });
+        },
+      },
+    };
+  }
+
+  it("logs at error (not info, no throw) when the nightly backup is not restorable", async () => {
+    const database = setup();
+    // 60 undated tasks put the canonical document well over the 1000-node
+    // restore cap injected below.
+    for (let index = 0; index < 60; index += 1) {
+      insertTask(database, { title: `Backup node filler ${index}` });
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-nightly-"));
+    // buildBackupBytes logs unrestorable exports through the threaded
+    // scheduler logger (backup_not_restorable); silence console as a guard.
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const captured = captureLogger();
+    try {
+      await withBackupEnv(
+        {
+          BACKUP_DIR: path.join(dir, "backups"),
+          SECRETS_DIR: path.join(dir, "secrets"),
+          BACKUP_MAX_NODES: "1000",
+        },
+        async () => {
+          await runSchedulerTick(database.sqlite, {
+            now: new Date("2026-11-02T12:00:00.000Z"),
+            owner: "nightly-backup-test",
+            send: false,
+            digests: false,
+            attachmentSweep: false,
+            nightlyBackup: true,
+            logger: captured.logger,
+          });
+        },
+      );
+
+      // Two error logs: buildBackupBytes reports backup_not_restorable via
+      // the threaded logger, then the nightly wrapper logs its restorability
+      // error with the BACKUP_MAX_MB/BACKUP_MAX_NODES hint.
+      expect(captured.error).toHaveLength(2);
+      expect(captured.error[0]!.msg).toContain("backup_not_restorable");
+      const schedulerError = captured.error.find((call) =>
+        call.msg?.includes("nightly backup completed but is not restorable"),
+      );
+      expect(schedulerError).toBeTruthy();
+      expect(schedulerError!.msg).toContain("not restorable");
+      expect(schedulerError!.msg).toContain("BACKUP_MAX_MB");
+      const obj = schedulerError!.obj;
+      expect(String(obj["name"])).toMatch(/^morrow-.*\.json$/);
+      expect(typeof obj["bytes"]).toBe("number");
+      expect(obj["bytes"] as number).toBeGreaterThan(0);
+      expect(obj["hint"]).toContain("BACKUP_MAX_MB");
+      expect(obj["restorability"]).toMatchObject({
+        restorable: false,
+        maxNodes: 1000,
+      });
+      expect(
+        (obj["restorability"] as { bytes: number }).bytes,
+      ).toBeGreaterThan(0);
+      expect(
+        captured.info.some((call) => call.msg === "nightly backup completed"),
+      ).toBe(false);
+      expect(
+        captured.warn.some((call) => call.msg === "nightly backup failed"),
+      ).toBe(false);
+      const run = database.sqlite
+        .prepare(
+          "SELECT id, bytes, status FROM backup_runs WHERE status = 'nightly'",
+        )
+        .get() as { id: string; bytes: number; status: string } | undefined;
+      expect(run?.status).toBe("nightly");
+      expect(run?.id).toBe(obj["backupId"]);
+      expect(run?.bytes).toBe(obj["bytes"]);
+    } finally {
+      consoleSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the info log when the nightly backup is restorable", async () => {
+    const database = setup();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-nightly-"));
+    const captured = captureLogger();
+    try {
+      await withBackupEnv(
+        {
+          BACKUP_DIR: path.join(dir, "backups"),
+          SECRETS_DIR: path.join(dir, "secrets"),
+        },
+        async () => {
+          await runSchedulerTick(database.sqlite, {
+            now: new Date("2026-11-02T12:00:00.000Z"),
+            owner: "nightly-backup-test",
+            send: false,
+            digests: false,
+            attachmentSweep: false,
+            nightlyBackup: true,
+            logger: captured.logger,
+          });
+        },
+      );
+
+      expect(captured.error).toHaveLength(0);
+      const completed = captured.info.filter(
+        (call) => call.msg === "nightly backup completed",
+      );
+      expect(completed).toHaveLength(1);
+      expect(typeof completed[0]!.obj["backupId"]).toBe("string");
+      expect(completed[0]!.obj["bytes"] as number).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

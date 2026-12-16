@@ -134,6 +134,14 @@ function taskRow(
   };
 }
 
+function revOf(database: MorrowDatabase, taskId: string): number {
+  return (
+    database.sqlite
+      .prepare("SELECT rev FROM tasks WHERE id = ?")
+      .get(taskId) as { rev: number }
+  ).rev;
+}
+
 afterEach(() => {
   while (databases.length > 0) {
     try {
@@ -154,6 +162,7 @@ describe("snoozed reminders", () => {
       snoozed_until: "2026-11-02T12:10:00.000Z",
     });
     insertFiredDelivery(db, taskId, "2026-11-02T11:00:00.000Z");
+    const revBefore = revOf(db, taskId);
 
     // Still snoozed: the row is gated out entirely.
     const early = enqueueDueWork(db.sqlite, {
@@ -169,6 +178,8 @@ describe("snoozed reminders", () => {
       "snooze:2026-11-02T12:10:00.000Z",
     );
     expect(taskRow(db, taskId).snoozed_until).toBeNull();
+    // Snooze expiry alone is pure enqueue: rev/ETag stays put.
+    expect(revOf(db, taskId)).toBe(revBefore);
 
     // Idempotent across ticks.
     const again = enqueueDueWork(db.sqlite, {
@@ -194,6 +205,7 @@ describe("snoozed reminders", () => {
       snoozed_until: "2026-11-02T12:10:00.000Z",
     });
     insertFiredDelivery(db, taskId, "2026-11-02T09:00:00.000Z");
+    const revBefore = revOf(db, taskId);
 
     const result = enqueueDueWork(db.sqlite, {
       now: new Date("2026-11-02T12:11:00.000Z"),
@@ -201,6 +213,8 @@ describe("snoozed reminders", () => {
 
     expect(result.deliveriesInserted).toBe(1);
     expect(result.missedInserted).toBe(0);
+    // Consuming the stale boundary advances the series: rev bumps.
+    expect(revOf(db, taskId)).toBe(revBefore + 1);
     expect(
       db.sqlite
         .prepare("SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ?")
@@ -225,6 +239,7 @@ describe("snoozed reminders", () => {
       snoozed_until: "2026-11-02T12:10:00.000Z",
     });
     insertFiredDelivery(db, taskId, "2026-11-02T09:00:00.000Z");
+    const revBefore = revOf(db, taskId);
 
     const first = enqueueDueWork(db.sqlite, {
       now: new Date("2026-11-02T12:11:00.000Z"),
@@ -239,6 +254,8 @@ describe("snoozed reminders", () => {
           .get(taskId) as { series_ended_at: string | null }
       ).series_ended_at,
     ).not.toBeNull();
+    // Series end is field-changing: rev bumps.
+    expect(revOf(db, taskId)).toBe(revBefore + 1);
 
     // The ended series must stay quiet: no duplicate reminder, miss or digest.
     const second = enqueueDueWork(db.sqlite, {
