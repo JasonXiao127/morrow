@@ -9,8 +9,11 @@
 import { describe, expect, it } from "vitest";
 import { Temporal } from "@js-temporal/polyfill";
 import {
+  applyReminderOffset,
+  deriveReminder,
   hasReminderIntent,
   rearmAfterAdvance,
+  sanitizeReminderOffset,
   type Occurrence,
 } from "../src/index.js";
 
@@ -57,6 +60,181 @@ describe("hasReminderIntent", () => {
         reminderTimeLocal: null,
       }),
     ).toBe(false);
+  });
+});
+
+describe("sanitizeReminderOffset", () => {
+  it("preserves in-range integer offsets, including both bounds", () => {
+    expect(sanitizeReminderOffset(-43_200)).toBe(-43_200);
+    expect(sanitizeReminderOffset(-10)).toBe(-10);
+    expect(sanitizeReminderOffset(0)).toBe(0);
+    expect(sanitizeReminderOffset(43_200)).toBe(43_200);
+  });
+
+  it("normalizes -0 to 0", () => {
+    expect(sanitizeReminderOffset(-0)).toBe(0);
+  });
+
+  it("maps out-of-range, fractional, non-finite and non-numeric values to 0", () => {
+    for (const value of [
+      43_201,
+      -43_201,
+      60_000,
+      1e9,
+      1e12,
+      1.5,
+      -0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      null,
+      undefined,
+      "10",
+      {},
+      [],
+    ]) {
+      expect(sanitizeReminderOffset(value)).toBe(0);
+    }
+  });
+});
+
+describe("applyReminderOffset", () => {
+  const instant = "2026-11-16T09:00:00.000Z";
+
+  it("shifts by a valid offset, including the ±43200 bounds", () => {
+    expect(applyReminderOffset(instant, -10)).toBe("2026-11-16T08:50:00.000Z");
+    expect(applyReminderOffset(instant, 43_200)).toBe("2026-12-16T09:00:00.000Z");
+    expect(applyReminderOffset(instant, -43_200)).toBe("2026-10-17T09:00:00.000Z");
+  });
+
+  it("treats a garbage offset as 0 (the instant itself) and never throws", () => {
+    for (const offset of [
+      null,
+      undefined,
+      0,
+      43_201,
+      60_000,
+      1e9,
+      1e12,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "10",
+    ]) {
+      expect(() => applyReminderOffset(instant, offset)).not.toThrow();
+      expect(applyReminderOffset(instant, offset)).toBe(instant);
+    }
+  });
+
+  it("returns null for a non-strict-UTC-ISO instant instead of verbatim garbage", () => {
+    for (const bad of [
+      "garbage",
+      "",
+      "2026-11-16",
+      "2026-11-16T09:00:00Z",
+      "2026-11-16T09:00:00.000+00:00",
+      "2026-02-30T09:00:00.000Z",
+      null,
+      undefined,
+      1_700_000_000_000,
+      Number.NaN,
+    ]) {
+      expect(() => applyReminderOffset(bad as string, -10)).not.toThrow();
+      expect(applyReminderOffset(bad as string, -10)).toBeNull();
+      expect(applyReminderOffset(bad as string, 0)).toBeNull();
+    }
+  });
+
+  it("never throws across a fuzz grid of offsets and instants", () => {
+    const offsets: unknown[] = [
+      0, -10, 43_200, 43_201, 60_000, 1e9, 1e12, -1e12, 1.5,
+      Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY,
+      null, undefined, "x", {},
+    ];
+    for (const offset of offsets) {
+      for (const value of [instant, "garbage", "", null]) {
+        expect(() =>
+          applyReminderOffset(value as string, offset),
+        ).not.toThrow();
+      }
+    }
+  });
+});
+
+describe("derive/rearm offset parity", () => {
+  const dueAt = "2026-11-16T09:00:00.000Z";
+
+  it("deriveReminder sanitizes poisoned offsets to the due instant", () => {
+    for (const offset of [60_000, 1e12, Number.NaN, 1.5]) {
+      const out = deriveReminder({
+        dueAt,
+        allDay: false,
+        fallbackTimezone: "UTC",
+        remindOffsetMinutes: offset,
+        explicitRemindAt: undefined,
+      });
+      expect(out.remindAt).toBe(dueAt);
+    }
+    expect(
+      deriveReminder({
+        dueAt,
+        allDay: false,
+        fallbackTimezone: "UTC",
+        remindOffsetMinutes: 43_200,
+        explicitRemindAt: undefined,
+      }).remindAt,
+    ).toBe("2026-12-16T09:00:00.000Z");
+  });
+
+  it("rearmAfterAdvance applies the same sanitization on timed and all-day paths", () => {
+    const timed = occurrence({
+      local: "2026-11-16T09:00:00",
+      wall: "2026-11-16T09:00:00",
+      instantIso: dueAt,
+    });
+    // 60000 previously armed +41.7d and 1e12 threw RangeError uncaught here.
+    for (const offset of [60_000, 1e9, 1e12, Number.NaN, 1.5]) {
+      expect(() =>
+        rearmAfterAdvance({
+          next: timed,
+          timezone: "UTC",
+          remindOffsetMinutes: offset,
+          hadReminderIntent: true,
+        }),
+      ).not.toThrow();
+      expect(
+        rearmAfterAdvance({
+          next: timed,
+          timezone: "UTC",
+          remindOffsetMinutes: offset,
+          hadReminderIntent: true,
+        }).remindAt,
+      ).toBe(dueAt);
+    }
+    expect(
+      rearmAfterAdvance({
+        next: timed,
+        timezone: "UTC",
+        remindOffsetMinutes: 43_200,
+        hadReminderIntent: true,
+      }).remindAt,
+    ).toBe("2026-12-16T09:00:00.000Z");
+
+    const allDay = occurrence({
+      local: "2026-11-16",
+      wall: "2026-11-16T09:00:00",
+      instantIso: dueAt,
+      allDay: true,
+    });
+    expect(
+      rearmAfterAdvance({
+        next: allDay,
+        timezone: "UTC",
+        remindOffsetMinutes: 1e12,
+        hadReminderIntent: true,
+      }).remindAt,
+    ).toBe(dueAt);
   });
 });
 

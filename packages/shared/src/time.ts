@@ -61,15 +61,33 @@ export interface ResolvedAllDayReminder extends ResolvedWallTime {
 // Validation
 // ---------------------------------------------------------------------------
 
+/**
+ * Bounded memo for {@link isValidTimeZone}: constructing an
+ * `Intl.DateTimeFormat` per call dominates `resolveWallTime` cost, and zone
+ * validity is pure for the life of the process. Clear-when-full keeps the
+ * map at at most 64 entries without LRU bookkeeping; a miss simply
+ * re-validates. Results are identical with or without the cache.
+ */
+const timeZoneValidityCache = new Map<string, boolean>();
+const TIME_ZONE_VALIDITY_CACHE_MAX = 64;
+
 export function isValidTimeZone(timezone: string): boolean {
   if (!timezone || timezone.length > 128) return false;
+  const cached = timeZoneValidityCache.get(timezone);
+  if (cached !== undefined) return cached;
+  let valid: boolean;
   try {
     // Intl validates IANA names; Temporal accepts the same names.
     new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(0);
-    return true;
+    valid = true;
   } catch {
-    return false;
+    valid = false;
   }
+  if (timeZoneValidityCache.size >= TIME_ZONE_VALIDITY_CACHE_MAX) {
+    timeZoneValidityCache.clear();
+  }
+  timeZoneValidityCache.set(timezone, valid);
+  return valid;
 }
 
 export function isUtcIso(value: string): boolean {
@@ -493,6 +511,20 @@ export function addWallDays(date: WallDate, days: number): WallDate {
 }
 
 export function daysInMonth(year: number, month: number): number {
+  // Reject garbage instead of letting Date.UTC silently roll it over
+  // (month 0/13), map years 0–99 onto 1900–1999, or yield NaN. Exported
+  // only — no internal caller depends on a lenient result.
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    month < 1 ||
+    month > 12 ||
+    year < 100
+  ) {
+    throw new RangeError(
+      `daysInMonth requires an integer year >= 100 and a month in [1, 12]; got year=${String(year)}, month=${String(month)}`,
+    );
+  }
   // Day 0 of the next month is the last day of this month.
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }

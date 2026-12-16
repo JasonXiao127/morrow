@@ -7,6 +7,7 @@ import {
   endOfWallDateExclusive,
   initialSortKey,
   isOccurrenceKey,
+  isValidTimeZone,
   isSortKey,
   isUtcIso,
   isWallDate,
@@ -163,10 +164,76 @@ describe("time formatting and validation", () => {
     expect(daysInMonth(2026, 4)).toBe(30);
   });
 
+  it("daysInMonth returns month lengths for valid inputs", () => {
+    expect(daysInMonth(2026, 1)).toBe(31);
+    expect(daysInMonth(2026, 12)).toBe(31);
+    expect(daysInMonth(2023, 2)).toBe(28);
+    expect(daysInMonth(2000, 2)).toBe(29);
+    expect(daysInMonth(1900, 2)).toBe(28);
+    expect(daysInMonth(100, 1)).toBe(31);
+  });
+
+  it("daysInMonth throws RangeError on garbage instead of rolling over", () => {
+    for (const [year, month] of [
+      [2026, 0],
+      [2026, 13],
+      [2026, -1],
+      [0, 2],
+      [99, 1],
+      [-5, 1],
+      [2026.5, 1],
+      [2026, 1.5],
+      [Number.NaN, 1],
+      [2026, Number.NaN],
+      [Number.POSITIVE_INFINITY, 1],
+      [2026, Number.POSITIVE_INFINITY],
+    ] as const) {
+      expect(() => daysInMonth(year, month)).toThrow(RangeError);
+    }
+    expect(() => daysInMonth("2026" as unknown as number, 1)).toThrow(
+      RangeError,
+    );
+  });
+
   it("maxInstant is a stable anchor helper", () => {
     expect(toUtcIso(maxInstant("2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z"))).toBe(
       "2026-01-02T00:00:00.000Z",
     );
+  });
+});
+
+describe("isValidTimeZone", () => {
+  it("accepts IANA zones and rejects bogus, empty and overlong names", () => {
+    expect(isValidTimeZone("UTC")).toBe(true);
+    expect(isValidTimeZone(NY)).toBe(true);
+    expect(isValidTimeZone("Europe/London")).toBe(true);
+    expect(isValidTimeZone("Mars/Olympus")).toBe(false);
+    expect(isValidTimeZone("Not/AZone")).toBe(false);
+    expect(isValidTimeZone("")).toBe(false);
+    expect(isValidTimeZone("x".repeat(129))).toBe(false);
+  });
+
+  it("stays correct across the bounded cache filling and clearing", () => {
+    // Timing-agnostic: flooding >64 distinct names forces the
+    // clear-when-full eviction; every answer must still match a fresh
+    // Intl validation (cache is behaviour-identical, memo internals are
+    // not exported).
+    const zones =
+      typeof Intl.supportedValuesOf === "function"
+        ? Intl.supportedValuesOf("timeZone")
+        : [];
+    expect(zones.length).toBeGreaterThan(64);
+    for (const zone of zones) {
+      expect(isValidTimeZone(zone)).toBe(true);
+    }
+    for (let i = 0; i < 100; i += 1) {
+      expect(isValidTimeZone(`Bogus/Zone${i}`)).toBe(false);
+    }
+    // Entries cached before the clears still validate correctly afterwards.
+    expect(isValidTimeZone(zones[0] as string)).toBe(true);
+    expect(isValidTimeZone("UTC")).toBe(true);
+    expect(isValidTimeZone("Mars/Olympus")).toBe(false);
+    expect(isValidTimeZone(" UTC ")).toBe(false);
   });
 });
 

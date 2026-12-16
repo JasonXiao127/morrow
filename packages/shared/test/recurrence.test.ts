@@ -518,6 +518,68 @@ describe("generation options and validation", () => {
     ).not.toThrow();
   });
 
+  it("generates inline WKST=MO/SU like the wkst parameter", () => {
+    // 2026-01-04 is a Sunday. With INTERVAL=2;BYDAY=MO,SU the week start
+    // decides whether the Sunday and the following Monday share a week,
+    // so MO and SU must produce different series crossing that boundary.
+    const byWkst = new Map<string, string[]>();
+    for (const wkst of ["MO", "SU"]) {
+      const inline = generateOccurrences(
+        {
+          rrule: `FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;WKST=${wkst}`,
+          dtstartLocal: "2026-01-04T09:00:00",
+          timezone: NY,
+        },
+        { limit: 8 },
+      );
+      const param = generateOccurrences(
+        {
+          rrule: "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU",
+          dtstartLocal: "2026-01-04T09:00:00",
+          timezone: NY,
+          wkst,
+        },
+        { limit: 8 },
+      );
+      expect(inline.map((o) => o.local)).toEqual(param.map((o) => o.local));
+      expect(inline.map((o) => o.index)).toEqual(param.map((o) => o.index));
+      expect(inline.map((o) => o.instantIso)).toEqual(
+        param.map((o) => o.instantIso),
+      );
+      byWkst.set(wkst, inline.map((o) => o.local));
+    }
+    expect(byWkst.get("MO")).not.toEqual(byWkst.get("SU"));
+    // Inline WKST imported verbatim from ICS must validate without the
+    // wkst parameter as well.
+    expect(() =>
+      assertValidRecurrence({
+        rrule: "FREQ=WEEKLY;BYDAY=MO;WKST=MO",
+        dtstartLocal: "2026-01-04T09:00:00",
+        timezone: NY,
+      }),
+    ).not.toThrow();
+  });
+
+  it("rejects inline WKST=9 and an invalid wkst parameter", () => {
+    const rule = (rrule: string): RecurrenceInput => ({
+      rrule,
+      dtstartLocal: "2026-01-04T09:00:00",
+      timezone: NY,
+    });
+    expect(() => assertValidRecurrence(rule("FREQ=WEEKLY;WKST=9"))).toThrow(
+      /WKST/,
+    );
+    expect(() =>
+      generateOccurrences(rule("FREQ=WEEKLY;WKST=9"), { limit: 2 }),
+    ).toThrow(/WKST/);
+    expect(() =>
+      generateOccurrences(
+        { ...rule("FREQ=WEEKLY"), wkst: "9" },
+        { limit: 2 },
+      ),
+    ).toThrow(/WKST/);
+  });
+
   it("keeps a huge COUNT cheap when only the first occurrence is needed", () => {
     const started = performance.now();
     const occurrences = generateOccurrences(
@@ -540,4 +602,87 @@ describe("generation options and validation", () => {
     expect(r.instantIso).toBe("2026-11-01T05:30:00.000Z");
     expect(r.zoned.offset).toBe("-04:00");
   });
+});
+
+// Regression (case #93): for non-stepped COUNT-terminated sparse rules the
+// first collect generates baseLimit matched dates ignoring COUNT. When
+// COUNT (< limit) was already satisfied within them, the undershoot retry
+// used to recollect at maxScan=20000 anyway (100-900ms instead of ~10ms),
+// which could never yield more than the COUNT occurrences already found.
+describe("COUNT-satisfied undershoot retry exclusion", () => {
+  const sparseWeekly: RecurrenceInput = {
+    rrule:
+      "FREQ=WEEKLY;BYMONTHDAY=15;BYDAY=TH,SU,MO;BYHOUR=12;WKST=SU;COUNT=11",
+    dtstartLocal: "2026-04-08T01:30:00",
+    timezone: "Pacific/Apia",
+  };
+
+  it("limit above COUNT returns the exact COUNT occurrences without the maxScan recollect", () => {
+    // Warm up on the limit=COUNT path, which never retried.
+    const atCount = generateOccurrences(sparseWeekly, { limit: 11 });
+    const started = performance.now();
+    const occurrences = generateOccurrences(sparseWeekly, { limit: 61 });
+    const elapsed = performance.now() - started;
+    expect(occurrences.map((o) => o.local)).toEqual([
+      "2026-04-08T01:30:00",
+      "2026-06-15T12:30:00",
+      "2026-10-15T12:30:00",
+      "2026-11-15T12:30:00",
+      "2027-02-15T12:30:00",
+      "2027-03-15T12:30:00",
+      "2027-04-15T12:30:00",
+      "2027-07-15T12:30:00",
+      "2027-08-15T12:30:00",
+      "2027-11-15T12:30:00",
+      "2028-05-15T12:30:00",
+    ]);
+    expect(occurrences.map((o) => o.index)).toEqual([
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    ]);
+    // Byte-identical to the limit=COUNT result.
+    const tuple = (list: typeof occurrences) =>
+      list.map((o) => [o.index, o.local, o.wall, o.instantIso, o.occurrenceKey]);
+    expect(tuple(occurrences)).toEqual(tuple(atCount));
+    // Pre-fix the limit=61 call recollected 20000 matched dates (~800ms).
+    expect(elapsed).toBeLessThan(400);
+  }, 5_000);
+
+  it("still retries when COUNT is not reached at baseLimit (after undershoot)", () => {
+    // The estimate assumes ~5 matches per weekly period, but BYDAY expands
+    // to 7/week, so the first collect ends (~84 weeks of matches, valid
+    // count ~591 < COUNT=1000) before the anchor and finds nothing after
+    // it. The maxScan retry must still run and find the anchor-crossing
+    // occurrences; indexes count DTSTART plus the 728 preceding noons.
+    const occurrences = generateOccurrences(
+      {
+        rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=12;COUNT=1000",
+        dtstartLocal: "2026-01-05T09:00:00",
+        timezone: "UTC",
+      },
+      { after: "2028-01-03T09:00:00.000Z", limit: 5 },
+    );
+    expect(occurrences.map((o) => o.local)).toEqual([
+      "2028-01-03T12:00:00",
+      "2028-01-04T12:00:00",
+      "2028-01-05T12:00:00",
+      "2028-01-06T12:00:00",
+      "2028-01-07T12:00:00",
+    ]);
+    expect(occurrences.map((o) => o.index)).toEqual([729, 730, 731, 732, 733]);
+  }, 5_000);
+
+  it("does not retry the after-undershoot when COUNT ended before the anchor", () => {
+    // Same undershooting shape, but COUNT=10 is consumed by candidates at
+    // or before the anchor: the series has ended, so no retry may run and
+    // the result stays empty.
+    const occurrences = generateOccurrences(
+      {
+        rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=12;COUNT=10",
+        dtstartLocal: "2026-01-05T09:00:00",
+        timezone: "UTC",
+      },
+      { after: "2028-01-03T09:00:00.000Z", limit: 5 },
+    );
+    expect(occurrences).toEqual([]);
+  }, 5_000);
 });

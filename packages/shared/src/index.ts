@@ -37,7 +37,7 @@ let uuidSequence = 0;
 function randomSequence(): number {
   const buf = new Uint32Array(1);
   globalThis.crypto.getRandomValues(buf);
-  return buf[0] % 0x1000;
+  return (buf[0] ?? 0) % 0x1000;
 }
 
 /**
@@ -74,7 +74,7 @@ export function uuidv7(now: number = Date.now()): string {
   const timeHex = ms.toString(16).padStart(12, "0");
   const seqHex = uuidSequence.toString(16).padStart(3, "0");
   // rand_a = 12 bits (counter), rand_b = 62 random bits, variant = 10xx.
-  const variant = ((Number.parseInt(randomHex[0], 16) & 0x3) | 0x8).toString(16);
+  const variant = ((Number.parseInt(randomHex[0] ?? "0", 16) & 0x3) | 0x8).toString(16);
   const randB = randomHex.slice(1, 16);
   const hex = `${timeHex}7${seqHex}${variant}${randB}`;
 
@@ -317,12 +317,76 @@ export type ListUpdate = z.infer<typeof listUpdateSchema>;
 // Tasks
 // ---------------------------------------------------------------------------
 
+/**
+ * Well-formed-Unicode check for user text: rejects unpaired surrogates
+ * (which JSON.stringify round-trips but UTF-8 encoders/SQLite mangle).
+ * Prefers the native `String.prototype.isWellFormed()` (Node >= 21, this
+ * repo runs Node 22) and falls back to a manual code-unit scan elsewhere.
+ */
+function hasWellFormedUnicode(value: string): boolean {
+  const native = (
+    value as string & { isWellFormed?: () => boolean }
+  ).isWellFormed;
+  if (typeof native === "function") return native.call(value);
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Task title: single-line user text. Control characters (C0, including NUL
+ * and interior newlines — leading/trailing whitespace incl. \n is already
+ * removed by `.trim()` — plus DEL and the C1 range) and lone surrogates are
+ * rejected at the schema so POST and PATCH share one 400 `invalid_task`
+ * surface.
+ */
+export const taskTitleSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(1000)
+  .refine(
+    (value) => !/[\u0000-\u001f\u007f-\u009f]/.test(value),
+    "title must not contain control characters",
+  )
+  .refine(
+    hasWellFormedUnicode,
+    "title must be well-formed Unicode (no lone surrogates)",
+  );
+
+/**
+ * Task notes: multi-line user text. Only NUL is rejected among C0 controls
+ * (notes legitimately carry \t, \n, \r and other pasted text); lone
+ * surrogates are rejected. Nullability/optionality is layered on by the
+ * create/patch field maps below.
+ */
+export const taskNotesSchema = z
+  .string()
+  .max(100_000)
+  .refine(
+    (value) => !value.includes("\u0000"),
+    "notes must not contain NUL",
+  )
+  .refine(
+    hasWellFormedUnicode,
+    "notes must be well-formed Unicode (no lone surrogates)",
+  );
+
 const taskWritableFields = {
-  title: z.string().trim().min(1).max(1000),
-  notes: z.string().max(100_000).nullable().optional(),
+  title: taskTitleSchema,
+  notes: taskNotesSchema.nullable().optional(),
   status: taskStatusSchema.optional(),
-  // Older clients and the capture sheet send null for "no priority"; treat it
-  // the same as an omitted field. The write path coalesces to 0.
+  // Null means "no priority" (= 0): POST coalesces it to 0, and PATCH
+  // coalesces an explicit null to 0 as well (matching POST). Only an
+  // absent field retains the stored priority on PATCH.
   priority: z.number().int().min(0).max(4).nullable().optional(),
   listId: listIdSchema.nullable().optional(),
   dueAt: utcIsoSchema.nullable().optional(),
@@ -368,28 +432,28 @@ function refineTaskFields(
     value.recurrenceUntilUtc != null || value.recurrenceUntilDate != null;
   if (value.recurrenceCount != null && hasUntil) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["recurrenceCount"],
       message: "recurrence COUNT and UNTIL are mutually exclusive",
     });
   }
   if (value.recurrenceUntilUtc != null && value.recurrenceUntilDate != null) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["recurrenceUntilUtc"],
       message: "recurrenceUntilUtc and recurrenceUntilDate are mutually exclusive",
     });
   }
   if (value.allDay === true && value.dueAt != null && value.dueDate == null) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["dueDate"],
       message: "all-day tasks require dueDate (no UTC-midnight dueAt)",
     });
   }
   if (value.rrule != null && value.dtstartLocal == null) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["dtstartLocal"],
       message: "recurring tasks require dtstartLocal",
     });
@@ -571,16 +635,44 @@ export function etagForRev(rev: number): string {
   return `"rev-${rev}"`;
 }
 
-/** Parse `If-Match: "rev-N"` → N, or null when missing/malformed. */
+/**
+ * Parsed REST `If-Match` header (RFC 9110 §13.1.1): either the wildcard
+ * (matches any current representation) or a list of strong `"rev-N"` tags
+ * (any exact match wins). Weak tags (`W/"rev-N"`) are never accepted here —
+ * they parse as malformed and callers answer 412, matching the REST
+ * contract. CalDAV has its own opaque-tag parser (`caldavVtodo.ts`) and is
+ * unaffected by this shape.
+ */
+export interface ParsedIfMatch {
+  wildcard: boolean;
+  revs: number[];
+}
+
+/** Parse `If-Match` → wildcard/list form, or null when missing/malformed. */
 export function parseIfMatch(
   header: string | string[] | undefined,
-): number | null {
+): ParsedIfMatch | null {
   if (!header) return null;
-  const v = Array.isArray(header) ? header[0] : header;
-  if (!v || v.trim() === "*") return null;
-  const m = /^\s*"rev-(\d+)"\s*$/.exec(v);
-  if (!m) return null;
-  return Number.parseInt(m[1], 10);
+  const raw = (Array.isArray(header) ? header.join(",") : header).trim();
+  if (raw === "") return null;
+  if (raw === "*") return { wildcard: true, revs: [] };
+  const revs: number[] = [];
+  for (const part of raw.split(",")) {
+    const m = /^\s*"rev-(\d+)"\s*$/.exec(part);
+    if (!m || m[1] === undefined) return null;
+    revs.push(Number.parseInt(m[1], 10));
+  }
+  if (revs.length === 0) return null;
+  return { wildcard: false, revs };
+}
+
+/** True when a parsed `If-Match` permits the write against `currentRev`. */
+export function ifMatchAllows(
+  parsed: ParsedIfMatch | null,
+  currentRev: number,
+): boolean {
+  if (!parsed) return false;
+  return parsed.wildcard || parsed.revs.includes(currentRev);
 }
 
 // ---------------------------------------------------------------------------

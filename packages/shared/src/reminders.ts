@@ -70,22 +70,39 @@ function effectiveTimezone(input: ReminderDerivationInput): string {
   return isValidTimeZone(candidate) ? candidate : "UTC";
 }
 
-function offsetMinutes(input: ReminderDerivationInput): number {
-  const v = input.remindOffsetMinutes;
-  if (typeof v !== "number" || !Number.isSafeInteger(v)) return 0;
-  if (v < -43_200 || v > 43_200) return 0;
-  return v;
+/**
+ * Single sanitization rule for reminder offsets, shared by derivation and
+ * re-arming so both paths agree on poisoned stored values. Mirrors the
+ * original `deriveReminder`-only clamp exactly: a non-number, a non-integer
+ * (`Number.isSafeInteger` also rejects NaN and ±Infinity), or a magnitude
+ * beyond ±43200 minutes (30 days, the REST writability bound) becomes 0 —
+ * "remind at the due instant" — rather than clamping to the bound.
+ */
+export function sanitizeReminderOffset(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return 0;
+  if (value < -43_200 || value > 43_200) return 0;
+  return value === 0 ? 0 : value;
 }
 
-/** Apply `remindOffsetMinutes` to a UTC instant. */
+/**
+ * Apply `remindOffsetMinutes` to a UTC instant.
+ *
+ * Returns null when `instantIso` is not a strict UTC ISO storage string
+ * (never the input verbatim) and never throws: the offset runs through
+ * {@link sanitizeReminderOffset}, so any numeric or garbage offset maps to
+ * a safe in-range value (garbage → 0, i.e. the instant itself).
+ */
 export function applyReminderOffset(
   instantIso: string,
-  offsetMin: number | null | undefined,
-): string {
-  if (!offsetMin) return instantIso;
+  offsetMin: unknown,
+): string | null {
+  if (typeof instantIso !== "string" || !isUtcIso(instantIso)) return null;
+  const offset = sanitizeReminderOffset(offsetMin);
   const ms = Date.parse(instantIso);
-  if (Number.isNaN(ms)) return instantIso;
-  return toUtcIso(new Date(ms + offsetMin * 60_000));
+  if (Number.isNaN(ms)) return null;
+  const shifted = new Date(ms + offset * 60_000);
+  if (Number.isNaN(shifted.getTime())) return null;
+  return toUtcIso(shifted);
 }
 
 function resolveAllDayInstant(
@@ -138,7 +155,7 @@ function recurrenceInputFor(
  */
 export function deriveReminder(input: ReminderDerivationInput): DerivedReminder {
   const tz = effectiveTimezone(input);
-  const offset = offsetMinutes(input);
+  const offset = sanitizeReminderOffset(input.remindOffsetMinutes);
   const hasExplicit = input.explicitRemindAt !== undefined;
   const explicit: string | null = hasExplicit
     ? (input.explicitRemindAt ?? null)
@@ -304,7 +321,10 @@ function rearmRemindAt(
   input: AdvanceRearmInput,
 ): string | null {
   if (!next.allDay) {
-    return applyReminderOffset(next.instantIso, input.remindOffsetMinutes ?? 0);
+    return applyReminderOffset(
+      next.instantIso,
+      sanitizeReminderOffset(input.remindOffsetMinutes),
+    );
   }
   // All-day reminders are a wall-clock preference (default 09:00 local), not an
   // offset from the raw occurrence instant.
@@ -317,7 +337,7 @@ function rearmRemindAt(
     const resolved = resolveAllDayReminder(next.local.slice(0, 10), time, tz);
     return applyReminderOffset(
       resolved.instantIso,
-      input.remindOffsetMinutes ?? 0,
+      sanitizeReminderOffset(input.remindOffsetMinutes),
     );
   } catch {
     // A bad wall time or date must not abort the advance; the series keeps
@@ -366,7 +386,10 @@ export function reResolveReminderForTimezone(
     // Wall may be a date (all-day) — resolve at 09:00 is handled by the
     // caller via resolveAllDayReminder; here we handle full datetimes.
     const resolved = resolveWallTime(wallLocal, tz);
-    return applyReminderOffset(resolved.instantIso, offsetMin ?? 0);
+    return applyReminderOffset(
+      resolved.instantIso,
+      sanitizeReminderOffset(offsetMin),
+    );
   } catch {
     return null;
   }

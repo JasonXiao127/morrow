@@ -9,6 +9,13 @@
  *    `resolveWallTime` (Temporal, `compatible`), which owns the DST rules.
  *  - COUNT and UNTIL are mutually exclusive. COUNT includes DTSTART and counts
  *    valid occurrences (including clamped month-end occurrences).
+ *  - A nonexistent wall time can resolve onto the next real occurrence
+ *    (NY gap 02:30 -> 03:30 EDT; the Apia-skipped 2011-12-30). When two
+ *    *consecutive* generated candidates share an instant, only the first
+ *    is emitted; the duplicate still consumes its index and COUNT.
+ *    Deciding on the raw preceding candidate (before UNTIL/`upTo`/`after`
+ *    filtering) keeps the window property: `upTo`-filtered equals
+ *    unbounded-filtered.
  *  - Invalid dates are skipped by default. `clamp_policy = 'last-day'` fills
  *    only the months/years where the requested day does not exist, with the
  *    last day of that month. For a DTSTART on the last day of a month this is
@@ -48,6 +55,7 @@ import {
   resolveWallTime,
   toInstant,
   toUtcIso,
+  wallDateTimeInZone,
   type InstantInput,
   type UtcIso,
   type WallDate,
@@ -104,6 +112,13 @@ export interface GenerateOptions {
   limit?: number;
   /** Return only occurrences strictly after this instant. */
   after?: InstantInput;
+  /**
+   * Return only occurrences at or before this instant (inclusive), and stop
+   * generating base dates shortly after it instead of materializing up to
+   * `limit` future occurrences. An occurrence exactly at `upTo` is included,
+   * matching a scheduler tick whose window end is `now`.
+   */
+  upTo?: InstantInput;
   /** Safety cap while scanning an old/unbounded series. Defaults to 20,000. */
   maxScan?: number;
 }
@@ -196,6 +211,27 @@ function validateNumericOption(
       throw new RangeError(`${label} must be between ${range}`);
     }
   }
+}
+
+/**
+ * `RRule.parseString` represents WKST as a `Weekday` object
+ * (`{ weekday: 6, n: undefined }`), not the numeric weekday the numeric
+ * validator (and rrule's own Options type) expect. Unwrap Weekday-like
+ * objects to their numeric weekday before validation so inline `WKST=MO`
+ * rules validate; a weekday outside 0..6 still fails validation below.
+ */
+function unwrapWeekdayValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(unwrapWeekdayValue);
+  if (value !== null && typeof value === "object") {
+    const weekday = (value as { weekday?: unknown }).weekday;
+    if (typeof weekday === "number") return weekday;
+  }
+  return value;
+}
+
+function normalizeWkstOption(options: Partial<Options>): void {
+  if (options.wkst === undefined || options.wkst === null) return;
+  options.wkst = unwrapWeekdayValue(options.wkst) as Partial<Options>["wkst"];
 }
 
 /**
@@ -364,6 +400,7 @@ function parseRuleText(text: string): {
       "FREQ=SECONDLY and FREQ=MINUTELY are not supported; use HOURLY or coarser",
     );
   }
+  normalizeWkstOption(options);
   validateParsedOptions(options);
   if (
     options.interval !== undefined &&
@@ -389,7 +426,11 @@ function parseInput(input: RecurrenceInput): ParsedRecurrence {
     if (wkstOptions.wkst === undefined || wkstOptions.wkst === null) {
       throw new RangeError(`invalid WKST: ${input.wkst}`);
     }
-    options.wkst = wkstOptions.wkst;
+    // Same Weekday-object unwrapping as the inline path, then range-check
+    // so a parser change yielding an out-of-range weekday still rejects.
+    const wkstValue = unwrapWeekdayValue(wkstOptions.wkst);
+    validateNumericOption(wkstValue, "WKST", 0, 6, true);
+    options.wkst = wkstValue as Partial<Options>["wkst"];
   }
 
   const allDay = input.allDay === true;
@@ -512,14 +553,992 @@ function isSet(value: unknown): boolean {
 // rrule generation + clamp policy
 // ---------------------------------------------------------------------------
 
+/**
+ * Floating (wall-clock carrier) cutoff for an `upTo` instant. The wall time
+ * of `upTo` in the task timezone plus two days of slack covers every UTC
+ * offset and DST shift (including a skipped day) between a floating local
+ * time and its resolved instant, so no occurrence at or before `upTo` can
+ * have a floating time beyond this cutoff. `collectBaseDates` still pushes
+ * the first base date past the cutoff as a sentinel: `applyLastDayClamp`
+ * needs a base date in the following month/year to fill a clamped
+ * occurrence inside the window, and the caller filters the sentinel and
+ * any clamp additions back out by instant.
+ */
+const UPTO_FLOATING_SLACK_MS = 2 * 24 * 60 * 60 * 1000;
+
+function floatingStopMsForUpTo(parsed: ParsedRecurrence, upToMs: number): number {
+  const wall = wallDateTimeInZone(upToMs, parsed.timezone);
+  return floatingFromWall(wall).getTime() + UPTO_FLOATING_SLACK_MS;
+}
+
+function numericOptionList(value: unknown): number[] {
+  if (value === null || value === undefined) return [];
+  const entries = Array.isArray(value) ? value : [value];
+  return entries.filter(
+    (entry): entry is number =>
+      typeof entry === "number" && Number.isFinite(entry),
+  );
+}
+
+function weekdayOptionList(value: unknown): number[] {
+  if (value === null || value === undefined) return [];
+  const entries = Array.isArray(value) ? value : [value];
+  const out: number[] = [];
+  for (const entry of entries) {
+    if (typeof entry === "number") {
+      out.push(entry);
+    } else if (Array.isArray(entry)) {
+      // Internal bynweekday tuples are `[weekday, ordinal]`.
+      if (typeof entry[0] === "number") out.push(entry[0]);
+    } else if (entry !== null && typeof entry === "object") {
+      const weekday = (entry as { weekday?: unknown }).weekday;
+      if (typeof weekday === "number") out.push(weekday);
+    } else if (typeof entry === "string") {
+      const weekday = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"].indexOf(
+        entry.toUpperCase(),
+      );
+      if (weekday >= 0) out.push(weekday);
+    }
+  }
+  return out;
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const remainder = x % y;
+    x = y;
+    y = remainder;
+  }
+  return x;
+}
+
+// Upper-bound month lengths (February counts leap years) for the
+// impossibility check below: conservative, so a leap-only day (Feb 29)
+// is never declared impossible.
+const MONTH_DAYS_UPPER = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+// Proleptic Gregorian calendar arithmetic (no Date allocation per stepped
+// period; the direct stepped scanner and the cycle proof below iterate up
+// to a full 400-year cycle).
+function isLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+const MONTH_DAYS_NONLEAP = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DAYS_BEFORE_MONTH_NONLEAP = [
+  0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334,
+];
+
+function monthLength(leap: boolean, month: number): number {
+  return MONTH_DAYS_NONLEAP[month - 1]! + (leap && month === 2 ? 1 : 0);
+}
+
+function dayOfYearFor(year: number, month: number, day: number): number {
+  return (
+    DAYS_BEFORE_MONTH_NONLEAP[month - 1]! +
+    (isLeapYear(year) && month > 2 ? 1 : 0) +
+    day
+  );
+}
+
+/**
+ * Sound subset proofs that a rule can produce no matched date at all.
+ * Only ever returns true when a filter intersection is empty for every
+ * calendar date, so generation can skip the rrule iterator entirely
+ * (which otherwise marches period by period toward year 9999, and for
+ * HOURLY+BYHOUR parity mismatches never returns from its hour-advance
+ * loop). DTSTART is still emitted by the caller path in
+ * `collectBaseDates`, matching RFC 5545 first-instance semantics.
+ */
+function hasImpossibleFilterIntersection(parsed: ParsedRecurrence): boolean {
+  const options = parsed.options;
+  // BYMONTHDAY x BYMONTH: every entry must fit in at least one selected
+  // month. An absent BYMONTH uses all twelve months (a superset of any
+  // frequency default), which stays conservative. Skipped for last-day
+  // clamp monthly/yearly series, where a nonexistent day such as Feb 31
+  // is filled by clamping instead of matching. Clamp is a no-op for
+  // WEEKLY/DAILY/HOURLY, so the check still applies there.
+  const monthDayEntries = [
+    ...numericOptionList(options.bymonthday),
+    ...numericOptionList(options.bynmonthday),
+  ];
+  const clampApplies =
+    parsed.clampPolicy === "last-day" &&
+    (options.freq === Frequency.MONTHLY || options.freq === Frequency.YEARLY);
+  if (monthDayEntries.length > 0 && !clampApplies) {
+    const months = isSet(options.bymonth)
+      ? numericOptionList(options.bymonth)
+      : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const possible = monthDayEntries.some((entry) =>
+      months.some(
+        (month) =>
+          MONTH_DAYS_UPPER[month] !== undefined &&
+          MONTH_DAYS_UPPER[month]! >= Math.abs(entry),
+      ),
+    );
+    if (!possible) return true;
+  }
+  // HOURLY stepping lands only on hours congruent to DTSTART's hour
+  // modulo gcd(INTERVAL, 24). A BYHOUR set with no such hour can never
+  // match (this is the parity hang: even stepped hours vs odd BYHOUR).
+  if (options.freq === Frequency.HOURLY && isSet(options.byhour)) {
+    const interval = Math.max(1, options.interval ?? 1);
+    const step = gcd(interval, 24);
+    const startHour = floatingFromWall(parsed.dtstart).getUTCHours();
+    const possible = numericOptionList(options.byhour).some(
+      (hour) => (((hour - startHour) % step) + step) % step === 0,
+    );
+    if (!possible) return true;
+  }
+  // BYYEARDAY x (BYMONTH and/or BYMONTHDAY): a year-day entry can land on
+  // at most two calendar dates, one in a leap year and one in a non-leap
+  // year (e.g. 366 is Dec 31 only in leap years, 60 is Feb 29 in leap
+  // years and Mar 1 otherwise; negative entries count back from Dec 31).
+  // If no such date satisfies the selected months/month-days, no date in
+  // any year can match (example proven impossible: BYYEARDAY=366 with
+  // BYMONTH=2). An absent BYMONTH/BYMONTHDAY imposes no constraint here,
+  // which stays conservative. Last-day clamping cannot rescue this
+  // intersection: `applyLastDayClamp` returns dates unchanged whenever
+  // BYYEARDAY is set, so no clamped date is ever added for these rules.
+  const yearDayEntries = numericOptionList(options.byyearday);
+  if (
+    yearDayEntries.length > 0 &&
+    (isSet(options.bymonth) || monthDayEntries.length > 0)
+  ) {
+    const selectedMonths = isSet(options.bymonth)
+      ? new Set(numericOptionList(options.bymonth))
+      : null;
+    const possible = yearDayEntries.some((entry) => {
+      for (const leap of [false, true]) {
+        const daysInYear = leap ? 366 : 365;
+        const doy = entry > 0 ? entry : daysInYear + entry + 1;
+        if (doy < 1 || doy > daysInYear) continue;
+        let month = 1;
+        let day = doy;
+        while (day > monthLength(leap, month)) {
+          day -= monthLength(leap, month);
+          month += 1;
+        }
+        if (selectedMonths && !selectedMonths.has(month)) continue;
+        if (monthDayEntries.length > 0) {
+          const dim = monthLength(leap, month);
+          const monthDayOk = monthDayEntries.some((monthDay) =>
+            monthDay > 0
+              ? monthDay === day
+              : day === dim + monthDay + 1,
+          );
+          if (!monthDayOk) continue;
+        }
+        return true;
+      }
+      return false;
+    });
+    if (!possible) return true;
+  }
+  // DAILY/HOURLY with a BYSETPOS that selects nothing from the constant
+  // per-period time set can never yield a candidate (rrule yields no
+  // callback at all for such periods, so no stop check would ever run).
+  // Period-set size is an upper bound from the raw expansion lists
+  // (HOURLY+BYHOUR uses the stripped per-hour set: minutes x seconds;
+  // DAILY expands hours x minutes x seconds), so a position beyond the
+  // bound is beyond the actual set size too.
+  if (
+    (options.freq === Frequency.DAILY ||
+      options.freq === Frequency.HOURLY) &&
+    isSet(options.bysetpos)
+  ) {
+    const expansionCount = (value: unknown): number => {
+      if (!isSet(value)) return 1;
+      const list = numericOptionList(value);
+      return list.length > 0 ? list.length : Number.POSITIVE_INFINITY;
+    };
+    const periodSize =
+      options.freq === Frequency.HOURLY
+        ? expansionCount(options.byminute) *
+          expansionCount(options.bysecond)
+        : expansionCount(options.byhour) *
+          expansionCount(options.byminute) *
+          expansionCount(options.bysecond);
+    const positions = numericOptionList(options.bysetpos);
+    if (
+      positions.length > 0 &&
+      positions.every((pos) => Math.abs(pos) > periodSize)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface SteppedFilterPlan {
+  hours: Set<number> | null;
+  months: Set<number> | null;
+  monthDays: number[] | null;
+  weekdays: Set<number> | null;
+  yearDays: number[] | null;
+  periodMs: number;
+}
+
+/**
+ * For DAILY and HOURLY the stepped period is a single day/hour, so
+ * BYMONTH/BYMONTHDAY/BYDAY/BYYEARDAY (and BYHOUR for HOURLY) are pure
+ * filters on the stepped candidate, never expansions. rrule only calls
+ * the `all` callback for candidates that pass those filters, so a rule
+ * whose filters never pass never reaches any stop check. Stripping the
+ * pure filters makes the iterator yield every stepped candidate; the
+ * plan re-applies them here per candidate, letting the caller evaluate
+ * the floating stop (and the Gregorian-cycle exhaustion bound below) on
+ * every step.
+ * BYSETPOS stays in the rule, applied per stepped period before the
+ * manual filter drops whole periods. For DAILY the stripped date
+ * filters do not alter the within-day time set, so this is equivalent
+ * to the raw rule. For HOURLY+BYHOUR it is a deliberate deviation from
+ * raw rrule, not an equivalence: stripping BYHOUR makes rrule apply
+ * BYSETPOS within each stepped hour's BYMINUTE/BYSECOND set before the
+ * manual BYHOUR filter — the per-hour selection RFC 5545 prescribes
+ * for a HOURLY interval. Raw rrule instead yields a spurious first
+ * candidate outside BYHOUR for e.g.
+ * `FREQ=HOURLY;BYMINUTE=0,30;BYHOUR=9,17;BYSETPOS=-1` with DTSTART
+ * 2026-01-01T08:00 (2026-01-01T19:00:00, then 09:30, 17:30, ...), where
+ * the transformed path correctly yields 09:30, 17:30, ... (a pinning
+ * test covers this). Positive-BYSETPOS selections, and negative
+ * selections when DTSTART's hour is in BYHOUR, were verified identical
+ * between the raw and transformed paths and must stay identical.
+ * BYWEEKNO/BYEASTER keep the original rrule path (their masks are not
+ * replicated here).
+ */
+function steppedFilterPlan(
+  parsed: ParsedRecurrence,
+  allowPlain = false,
+): SteppedFilterPlan | null {
+  const options = parsed.options;
+  const freq = options.freq;
+  if (freq !== Frequency.DAILY && freq !== Frequency.HOURLY) return null;
+  if (isSet(options.byweekno) || isSet(options.byeaster)) return null;
+  const stripHour = freq === Frequency.HOURLY && isSet(options.byhour);
+  const monthDays = [
+    ...numericOptionList(options.bymonthday),
+    ...numericOptionList(options.bynmonthday),
+  ];
+  const weekdays = [
+    ...weekdayOptionList(options.byweekday),
+    ...weekdayOptionList(options.bynweekday),
+  ];
+  const yearDays = numericOptionList(options.byyearday);
+  const hasDayFilters =
+    isSet(options.bymonth) ||
+    monthDays.length > 0 ||
+    isSet(options.byweekday) ||
+    isSet(options.bynweekday) ||
+    yearDays.length > 0;
+  // Seeded seek/restart segments pass allowPlain so even an unfiltered
+  // DAILY/HOURLY rule gets a plan: the direct scanner (with the seeded
+  // stop model) is what makes fast-forwarding an old plain series cheap.
+  // The unseeded path is unchanged and keeps the rrule path for plain rules.
+  if (!allowPlain && !stripHour && !hasDayFilters) return null;
+  // A weekday filter we cannot decode falls back to the original path
+  // rather than filtering everything out.
+  if (
+    (isSet(options.byweekday) || isSet(options.bynweekday)) &&
+    weekdays.length === 0
+  ) {
+    return null;
+  }
+  return {
+    hours: stripHour ? new Set(numericOptionList(options.byhour)) : null,
+    months: isSet(options.bymonth)
+      ? new Set(numericOptionList(options.bymonth))
+      : null,
+    monthDays: monthDays.length > 0 ? monthDays : null,
+    weekdays: weekdays.length > 0 ? new Set(weekdays) : null,
+    yearDays: yearDays.length > 0 ? yearDays : null,
+    periodMs: freq === Frequency.HOURLY ? 3_600_000 : 86_400_000,
+  };
+}
+
+function steppedCandidateMatches(
+  date: Date,
+  plan: SteppedFilterPlan,
+): boolean {
+  // Extracted lazily in filter order (months first: most sparse HOURLY
+  // scans are rejected there) and computed with table arithmetic rather
+  // than Date allocations, because the no-floating-stop scan can visit
+  // up to a full 400-year cycle of periods (see below).
+  let month = 0;
+  if (plan.months) {
+    month = date.getUTCMonth() + 1;
+    if (!plan.months.has(month)) return false;
+  }
+  if (plan.monthDays) {
+    if (month === 0) month = date.getUTCMonth() + 1;
+    const year = date.getUTCFullYear();
+    const daysInMonth = monthLength(isLeapYear(year), month);
+    const dayOfMonth = date.getUTCDate();
+    const matched = plan.monthDays.some((entry) =>
+      entry > 0 ? entry === dayOfMonth : dayOfMonth === daysInMonth + entry + 1,
+    );
+    if (!matched) return false;
+  }
+  // rrule treats ordinal BYDAY as a plain weekday filter above MONTHLY.
+  if (plan.weekdays) {
+    const weekday = (date.getUTCDay() + 6) % 7;
+    if (!plan.weekdays.has(weekday)) return false;
+  }
+  if (plan.yearDays) {
+    if (month === 0) month = date.getUTCMonth() + 1;
+    const year = date.getUTCFullYear();
+    const dayOfYear = dayOfYearFor(year, month, date.getUTCDate());
+    const daysInYear = isLeapYear(year) ? 366 : 365;
+    const matched = plan.yearDays.some((entry) =>
+      entry > 0 ? entry === dayOfYear : dayOfYear === daysInYear + entry + 1,
+    );
+    if (!matched) return false;
+  }
+  if (plan.hours && !plan.hours.has(date.getUTCHours())) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Stepped-period exhaustion bound (no-floating-stop generation only)
+// ---------------------------------------------------------------------------
+
+// The proleptic Gregorian calendar, weekdays included, repeats every 400
+// years = 146,097 days. Stepped DAILY/HOURLY candidate datetimes therefore
+// repeat their exact calendar datetime every
+// L = cyclePeriods / gcd(INTERVAL, cyclePeriods) periods (cyclePeriods is
+// 146,097 days or 3,506,328 hours), because L * INTERVAL is a multiple of
+// the cycle. Allowing L+1 consecutive unmatched periods (generation
+// stops only once that allowance is exceeded) proves no later period
+// can match either; the extra period covers a first period whose
+// candidates were partly dropped as before-DTSTART (its surviving
+// repeat one cycle later is then still observed). Stopping
+// on this bound is therefore series *exhaustion* (`exhausted: true`),
+// never silent truncation masquerading as end-of-series: callers must not
+// retry it with a larger matched limit expecting more matches. The old
+// fixed 200k total-period cap violated this (HOURLY Feb-29-Sunday needs
+// ~245k hourly periods before its second match) and its retry reused the
+// same ceiling, so a reachable sparse series was reported as ended.
+//
+// Residual worst case, honestly: the rrule fallback below (used when the
+// direct scanner is ineligible — unsorted/duplicated DAILY expansion
+// lists or INTERVAL beyond one cycle) walks the same L-period bound
+// through rrule, measured at
+// ~13s for a full 400-year HOURLY cycle per match gap on the reference
+// machine, with memory bounded by chunked runs (see collectBaseDates).
+// Stop-aware generation (below) normally stops fallback scans at the
+// COUNT/`after` prefix `collectOccurrences` needs, so that full-cycle
+// time is only paid when no such prefix exists within the matched cap
+// (or stop-aware modelling had to disable itself for an exotic
+// generation order). The direct arithmetic scanner exists precisely to
+// keep the common (well-formed) lists far below 1s. A floating stop
+// (upTo/UNTIL) always bounds generation first and never reaches either
+// bound; a very wide floating window is bounded by the window itself.
+const GREGORIAN_CYCLE_DAYS = 146_097;
+
+function steppedCyclePeriods(
+  parsed: ParsedRecurrence,
+  plan: SteppedFilterPlan,
+): number {
+  const interval = Math.max(1, parsed.options.interval ?? 1);
+  const cycle =
+    plan.periodMs === 3_600_000
+      ? GREGORIAN_CYCLE_DAYS * 24
+      : GREGORIAN_CYCLE_DAYS;
+  return cycle / gcd(interval, cycle);
+}
+
+function strictlyIncreasing(values: number[]): boolean {
+  for (let i = 1; i < values.length; i += 1) {
+    if (!(values[i]! > values[i - 1]!)) return false;
+  }
+  return true;
+}
+
+interface SteppedGenerationResult {
+  dates: Date[];
+  hitLimit: boolean;
+  exhausted: boolean;
+}
+
+// Stop-aware generation for the no-floating-stop case (no UNTIL, no
+// `upTo`): `collectOccurrences` then stops after the COUNT-th valid
+// candidate or after the `stopAt`-th output (a non-duplicate candidate
+// strictly after `afterMs`), whichever comes first. Modelling that
+// prefix during generation lets the scanners stop there instead of
+// materialising the heuristic matched cap (`baseLimit`), which for a
+// sparse rule can mean millennia of extra matches (e.g. an `after`
+// estimate of ~18k matched dates for a rule matching 6 times a year).
+// The model is exact for the returned prefix: DTSTART is the first
+// valid entry whether it is generated or inserted at `collectBaseDates`
+// return, every later generated candidate increments the valid count,
+// and consecutive-duplicate/`after` decisions follow resolved instants
+// in generation order, exactly as `collectOccurrences` applies them.
+// It is only created when no UNTIL/`upTo` branch can intervene.
+interface StopAwareState {
+  count: number | null;
+  stopAt: number | null;
+  afterMs: number | null;
+  validCount: number;
+  outputs: number;
+  prevInstantMs: number;
+  disabled: boolean;
+}
+
+function createStopAwareState(
+  parsed: ParsedRecurrence,
+  dtstart: Date,
+  afterMs: number | null,
+  stopAt: number | null,
+): StopAwareState | null {
+  if (stopAt === null && parsed.count === null) return null;
+  const instantMs = toInstant(
+    resolveOccurrence(dtstart, 0, parsed).instantIso,
+  ).epochMilliseconds;
+  return {
+    count: parsed.count,
+    stopAt,
+    afterMs,
+    validCount: 1,
+    outputs: afterMs === null || instantMs > afterMs ? 1 : 0,
+    prevInstantMs: instantMs,
+    disabled: false,
+  };
+}
+
+function stopAwareInitialTrigger(state: StopAwareState | null): boolean {
+  if (state === null || state.disabled) return false;
+  return (
+    (state.count !== null && state.validCount >= state.count) ||
+    (state.stopAt !== null && state.outputs >= state.stopAt)
+  );
+}
+
+function stopAwareCountReached(state: StopAwareState): boolean {
+  return state.count !== null && state.validCount >= state.count;
+}
+
+/**
+ * Seed for a seek/restart segment: generation resumes mid-series instead
+ * of at DTSTART. `validCount`/`prevInstantMs` continue the enumeration
+ * accounting exactly where the skipped span (arithmetic seek) or the
+ * previous segment (chunked continuation) left off, and candidates at or
+ * before `dropBeforeMs` (with the first `dropEqualAlready` candidates
+ * exactly at it already consumed) are dropped by generation so no
+ * candidate is processed twice or skipped.
+ */
+interface SegmentSeed {
+  validCount: number;
+  prevInstantMs: number | null;
+  dropBeforeMs: number;
+  dropEqualAlready: number;
+}
+
+function createSeededStopAwareState(
+  parsed: ParsedRecurrence,
+  seed: SegmentSeed,
+  afterMs: number | null,
+  stopAt: number | null,
+): StopAwareState {
+  return {
+    count: parsed.count,
+    stopAt,
+    afterMs,
+    validCount: seed.validCount,
+    outputs: 0,
+    prevInstantMs: seed.prevInstantMs ?? Number.NEGATIVE_INFINITY,
+    disabled: false,
+  };
+}
+
+/** Returns true when generation has produced a sufficient prefix. */
+function modelStopAwareCandidate(
+  state: StopAwareState,
+  instantMs: number,
+): boolean {
+  if (state.disabled) return false;
+  const duplicate = instantMs === state.prevInstantMs;
+  state.prevInstantMs = instantMs;
+  state.validCount += 1;
+  if (
+    !duplicate &&
+    (state.afterMs === null || instantMs > state.afterMs)
+  ) {
+    state.outputs += 1;
+  }
+  return stopAwareInitialTrigger(state);
+}
+
+// A candidate whose floating time is at least this far behind the wall
+// time of `after` provably resolves at or before `after` (the seek
+// proof in `computeArithmeticSeek`, with a doubled margin): every UTC
+// offset / DST / dateline shift between a floating time and its
+// resolved instant is far inside two days, and the extra two days
+// cover the wall-clock carrier's own offset sign. Such a candidate is
+// never an output, and duplicate-or-not it consumes exactly one valid
+// index, so the stop model can account for it without a Temporal
+// resolution (the expensive step, ~0.1ms per candidate).
+const STOP_MODEL_PREWINDOW_MARGIN_MS = 2 * UPTO_FLOATING_SLACK_MS;
+
+function modelStopAwarePreWindowCandidate(state: StopAwareState): boolean {
+  if (state.disabled) return false;
+  // The exact instant is unknown, but it is provably <= afterMs: mark
+  // prevInstantMs with a value no resolved instant can equal. The
+  // next resolved candidate therefore cannot be miscounted as (or
+  // miss counting as) a duplicate output: a duplicate of this
+  // candidate would share its instant and also be <= afterMs, hence
+  // not an output either way; a candidate > afterMs provably is not
+  // a duplicate of this one.
+  state.prevInstantMs = Number.NaN;
+  state.validCount += 1;
+  return stopAwareInitialTrigger(state);
+}
+
+function isProvablyAtOrBeforeAfter(
+  floatingMs: number,
+  wallAfterMs: number | null,
+): boolean {
+  return (
+    wallAfterMs !== null &&
+    floatingMs <= wallAfterMs - STOP_MODEL_PREWINDOW_MARGIN_MS
+  );
+}
+
+// rrule's CallbackIterResult retains every accepted candidate of an
+// `.all()` run internally, so a fallback scan must chunk its runs (see
+// collectBaseDates) to keep that retention bounded.
+const STEP_CHUNK_CANDIDATES = 20_000;
+
+/**
+ * Selected within-period candidate offsets (ms from the period floor)
+ * for a DAILY/HOURLY rule, in generation order. Returns null for shapes
+ * whose rrule order this cannot reproduce (unsorted or duplicated DAILY
+ * expansion lists, undecodable expansions); returns [] when BYSETPOS
+ * selects nothing. Duplicate effective BYSETPOS selections are kept
+ * (one entry per BYSETPOS position, duplicates adjacently after the
+ * sort): rrule emits the candidate once per selecting position, and
+ * the collect loop's consecutive-duplicate collapse consumes the
+ * repeat's index/COUNT without emitting it. Shared by the direct
+ * scanner and the arithmetic seek counter so both agree on the
+ * per-period candidate set by construction.
+ */
+function steppedSelectedOffsets(parsed: ParsedRecurrence): number[] | null {
+  const options = parsed.options;
+  const isHourly = options.freq === Frequency.HOURLY;
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const expansionList = (
+    value: unknown,
+    fallback: number,
+    sortUnsorted: boolean,
+  ): number[] | null => {
+    if (!isSet(value)) return [fallback];
+    const list = numericOptionList(value);
+    if (list.length === 0) return null;
+    // HOURLY BYMINUTE/BYSECOND: rrule builds sorted masks (preserving
+    // duplicate entries adjacently), so sorting reproduces its order.
+    if (sortUnsorted) return [...list].sort((a, b) => a - b);
+    return strictlyIncreasing(list) ? list : null;
+  };
+  const minutes = expansionList(
+    options.byminute,
+    dtstart.getUTCMinutes(),
+    isHourly,
+  );
+  const seconds = expansionList(
+    options.bysecond,
+    dtstart.getUTCSeconds(),
+    isHourly,
+  );
+  const hours = isHourly
+    ? null
+    : expansionList(options.byhour, dtstart.getUTCHours(), false);
+  if (!minutes || !seconds || (!isHourly && !hours)) return null;
+
+  // Candidate offsets within one period, non-decreasing (strictly
+  // increasing except for preserved HOURLY duplicate entries), so the
+  // nested loops are chronological.
+  const offsets: number[] = [];
+  if (isHourly) {
+    for (const minute of minutes)
+      for (const second of seconds)
+        offsets.push((minute * 60 + second) * 1000);
+  } else {
+    for (const hour of hours!)
+      for (const minute of minutes)
+        for (const second of seconds)
+          offsets.push(((hour * 60 + minute) * 60 + second) * 1000);
+  }
+
+  if (!isSet(options.bysetpos)) return offsets;
+  const positions = numericOptionList(options.bysetpos);
+  if (positions.length === 0) return null;
+  const indices: number[] = [];
+  for (const pos of positions) {
+    const idx = pos > 0 ? pos - 1 : offsets.length + pos;
+    if (idx < 0 || idx >= offsets.length) continue;
+    // Duplicate effective selections (e.g. BYSETPOS=1,1 or 1,-2 over a
+    // two-candidate set) duplicate the candidate in rrule: emit one
+    // entry per position here, exactly as generated. The collect
+    // loop's consecutive-duplicate collapse then emits the first and
+    // consumes index/COUNT for each repeat, byte-identical to the
+    // rrule fallback this replaces (which quadratically recollected
+    // for `after` queries because this function used to bail to null).
+    indices.push(idx);
+  }
+  indices.sort((a, b) => a - b);
+  return indices.map((idx) => offsets[idx]!);
+}
+
+/**
+ * Fast direct stepped scanner used only when there is no floating stop
+ * (no `upTo`, no UNTIL) — the case the old period cap truncated. It
+ * reproduces the stripped-rrule + manual-filter semantics of
+ * `collectBaseDates` (including the deliberate BYSETPOS deviation
+ * documented on `steppedFilterPlan`) with plain integer stepping and
+ * table calendar arithmetic, generating Date objects only for matched
+ * candidates, and stops once unmatched periods exceed the L+1
+ * allowance (see the cycle argument above). Returns null for shapes whose rrule
+ * behaviour it would not faithfully reproduce (unsorted or duplicated
+ * DAILY expansion lists and duplicated HOURLY BYHOUR-list shapes rrule
+ * preserves in input order there — whereas HOURLY BYMINUTE/BYSECOND are
+ * mask-built sorted by rrule, duplicates preserved, and are sorted
+ * here to match — undecodable expansions, or INTERVAL beyond one full
+ * cycle), so the caller falls back to the rrule path with the same
+ * cycle bound. Duplicate effective BYSETPOS selections are emitted
+ * once per position (see `steppedSelectedOffsets`); the collect loop's
+ * consecutive-duplicate collapse consumes the repeats.
+ */
+function collectSteppedDirectDates(
+  parsed: ParsedRecurrence,
+  plan: SteppedFilterPlan,
+  limit: number,
+  stopState: StopAwareState | null,
+  seed: SegmentSeed | null = null,
+): SteppedGenerationResult | null {
+  const options = parsed.options;
+  const isHourly = options.freq === Frequency.HOURLY;
+  const interval = options.interval ?? 1;
+  if (!Number.isInteger(interval) || interval < 1) return null;
+  const cycleUnits = isHourly
+    ? GREGORIAN_CYCLE_DAYS * 24
+    : GREGORIAN_CYCLE_DAYS;
+  if (interval > cycleUnits) return null;
+
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const dtMinute = dtstart.getUTCMinutes();
+  const dtSecond = dtstart.getUTCSeconds();
+  const dtHour = dtstart.getUTCHours();
+
+  const selectedOffsets = steppedSelectedOffsets(parsed);
+  if (selectedOffsets === null) return null;
+  if (selectedOffsets.length === 0) {
+    // Defensive: the BYSETPOS-empty proof in
+    // `hasImpossibleFilterIntersection` normally returns first.
+    return { dates: [], hitLimit: false, exhausted: true };
+  }
+
+  const gapCap = steppedCyclePeriods(parsed, plan) + 1;
+  const stepMs = interval * plan.periodMs;
+  // Offset of the period floor (hour / day start) from the period start
+  // tracked by the cursor, which starts exactly at DTSTART.
+  const floorOffsetMs = isHourly
+    ? (dtMinute * 60 + dtSecond) * 1000
+    : ((dtHour * 60 + dtMinute) * 60 + dtSecond) * 1000;
+  const dtstartMs = dtstart.getTime();
+
+  const dates: Date[] = [];
+  let matchedCount = 0;
+  let unmatchedPeriods = 0;
+  let seedEqualSeen = 0;
+  // Lazily computed wall-clock carrier of `after` for the stop model's
+  // pre-window fast path (see modelStopAwarePreWindowCandidate).
+  let wallAfterMs: number | null = null;
+  const cursor = new Date(dtstartMs);
+  for (;;) {
+    if (matchedCount >= limit) {
+      return { dates, hitLimit: true, exhausted: false };
+    }
+    const periodStartMs = cursor.getTime();
+    if (!Number.isFinite(periodStartMs)) {
+      // Beyond the JS Date range no candidate can be materialised;
+      // treat as exhausted rather than looping on an invalid date.
+      return { dates, hitLimit: false, exhausted: true };
+    }
+    if (cursor.getUTCFullYear() > 9999) {
+      // Wall times are YYYY-formatted and the rrule iterator stops at
+      // year 9999; periods beyond it are outside the representable
+      // domain (resolving one would throw), so the series ends there
+      // exactly as on the rrule path.
+      return { dates, hitLimit: false, exhausted: true };
+    }
+    if (plan.months && !plan.months.has(cursor.getUTCMonth() + 1)) {
+      // Every period before the next allowed month starts is in a
+      // disallowed month and cannot match: skip them arithmetically
+      // (crediting them to the unmatched gap) and land exactly on the
+      // first stepped period in that month, which is then processed
+      // normally below. This keeps sparse BYMONTH scans (e.g. a
+      // February-only HOURLY rule) proportional to allowed months
+      // instead of all 3.5M cycle hours.
+      const nowTotalMonths =
+        cursor.getUTCFullYear() * 12 + cursor.getUTCMonth();
+      let targetMs = Number.POSITIVE_INFINITY;
+      for (let ahead = 1; ahead <= 12; ahead += 1) {
+        const total = nowTotalMonths + ahead;
+        const month = (total % 12) + 1;
+        if (plan.months.has(month)) {
+          targetMs = Date.UTC(Math.floor(total / 12), month - 1, 1);
+          break;
+        }
+      }
+      const skipPeriods = Math.ceil((targetMs - periodStartMs) / stepMs);
+      if (Number.isFinite(skipPeriods) && skipPeriods > 0) {
+        unmatchedPeriods += skipPeriods;
+        cursor.setTime(periodStartMs + skipPeriods * stepMs);
+        continue;
+      }
+    }
+    let matchedThisPeriod = false;
+    if (steppedCandidateMatches(cursor, plan)) {
+      const floorMs = periodStartMs - floorOffsetMs;
+      for (const offset of selectedOffsets) {
+        const candidateMs = floorMs + offset;
+        // rrule drops selected candidates before DTSTART (only
+        // possible in the first period); they consume no index.
+        if (candidateMs < dtstartMs) continue;
+        if (seed) {
+          // Seek/restart segment: candidates already consumed by the
+          // skipped span or a previous segment are dropped here. The
+          // restart period did match (it produced the drop point), so
+          // credit it as matched rather than counting it unmatched.
+          if (candidateMs < seed.dropBeforeMs) {
+            matchedThisPeriod = true;
+            continue;
+          }
+          if (candidateMs === seed.dropBeforeMs) {
+            seedEqualSeen += 1;
+            if (seedEqualSeen <= seed.dropEqualAlready) {
+              matchedThisPeriod = true;
+              continue;
+            }
+          }
+        }
+        if (matchedCount >= limit) {
+          return { dates, hitLimit: true, exhausted: false };
+        }
+        const candidateDate = new Date(candidateMs);
+        const firstPushed = matchedCount === 0;
+        dates.push(candidateDate);
+        matchedCount += 1;
+        matchedThisPeriod = true;
+        if (
+          stopState &&
+          (seed !== null || !(firstPushed && candidateMs === dtstartMs))
+        ) {
+          if (stopState.afterMs !== null) {
+            if (wallAfterMs === null) {
+              wallAfterMs = floatingFromWall(
+                wallDateTimeInZone(stopState.afterMs, parsed.timezone),
+              ).getTime();
+            }
+            if (isProvablyAtOrBeforeAfter(candidateMs, wallAfterMs)) {
+              if (modelStopAwarePreWindowCandidate(stopState)) {
+                return {
+                  dates,
+                  hitLimit: false,
+                  exhausted: stopAwareCountReached(stopState),
+                };
+              }
+              continue;
+            }
+          }
+          const instantMs = toInstant(
+            resolveOccurrence(candidateDate, 0, parsed).instantIso,
+          ).epochMilliseconds;
+          if (modelStopAwareCandidate(stopState, instantMs)) {
+            return {
+              dates,
+              hitLimit: false,
+              exhausted: stopAwareCountReached(stopState),
+            };
+          }
+        }
+      }
+    }
+    if (matchedThisPeriod) {
+      unmatchedPeriods = 0;
+    } else {
+      unmatchedPeriods += 1;
+      if (unmatchedPeriods > gapCap) {
+        return { dates, hitLimit: false, exhausted: true };
+      }
+    }
+    cursor.setTime(periodStartMs + stepMs);
+  }
+}
+
+/**
+ * Expansion lists with rrule's DTSTART-derived defaults made explicit.
+ * Chunked fallback rules start at period floors (midnight / top of the
+ * hour), where those defaults would otherwise silently change.
+ */
+function resolvedExpansionOptions(
+  parsed: ParsedRecurrence,
+): Partial<Options> | null {
+  const options = parsed.options;
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const resolve = (value: unknown, fallback: number): number[] | null => {
+    if (!isSet(value)) return [fallback];
+    const list = numericOptionList(value);
+    return list.length > 0 ? list : null;
+  };
+  const minutes = resolve(options.byminute, dtstart.getUTCMinutes());
+  const seconds = resolve(options.bysecond, dtstart.getUTCSeconds());
+  if (!minutes || !seconds) return null;
+  if (options.freq === Frequency.HOURLY) {
+    return { byminute: minutes, bysecond: seconds };
+  }
+  const hours = resolve(options.byhour, dtstart.getUTCHours());
+  if (!hours) return null;
+  return { byhour: hours, byminute: minutes, bysecond: seconds };
+}
+
+/**
+ * Whether rrule's generation order for this rule is chronological
+ * within each period. The unseeded stop-aware model requires this
+ * (it assumes DTSTART — generated or inserted — is the first valid
+ * candidate; a DTSTART-equal candidate generated after others is
+ * detected at runtime, but a model trigger on an earlier candidate
+ * could stop generation before that detection), and so do the
+ * arithmetic seek and the seeded segment restarts, whose
+ * `dropBeforeMs` seed assumes the last generated candidate of a
+ * segment is its chronological maximum. rrule preserves input
+ * order for the within-day time expansions, so unsorted or
+ * duplicated BYHOUR/BYMINUTE/BYSECOND lists are unsafe here; day
+ * masks (BYDAY/BYMONTH/BYMONTHDAY/BYYEARDAY/BYWEEKNO) are applied by
+ * calendar position and stay chronological. Duplicated WEEKLY
+ * weekdays are excluded conservatively (mask order for those is not
+ * relied on). One exemption: HOURLY BYMINUTE/BYSECOND lists are
+ * mask-built and sorted by rrule (duplicates preserved adjacently),
+ * so their generation order is chronological regardless of input
+ * order — the direct scanner already sorts them to match. HOURLY
+ * BYHOUR stays checked (conservatively) like every BYHOUR list.
+ * Shapes failing this check skip the seek, the seeded segment
+ * restarts, the plan-branch stop model, and the initial DTSTART
+ * trigger, falling through to plain rrule-order enumeration (the
+ * recollect-with-growing-cap path), which is always correct.
+ */
+function stopModelGenerationOrderSafe(parsed: ParsedRecurrence): boolean {
+  const options = parsed.options;
+  const isHourly = options.freq === Frequency.HOURLY;
+  const timeExpansions: Array<[unknown, boolean]> = [
+    [options.byhour, false],
+    [options.byminute, isHourly],
+    [options.bysecond, isHourly],
+  ];
+  for (const [value, maskSorted] of timeExpansions) {
+    if (maskSorted) continue;
+    if (!isSet(value)) continue;
+    const list = numericOptionList(value);
+    if (list.length === 0 || !strictlyIncreasing(list)) return false;
+  }
+  if (options.freq === Frequency.WEEKLY) {
+    const weekdays = [
+      ...weekdayOptionList(options.byweekday),
+      ...weekdayOptionList(options.bynweekday),
+    ];
+    if (new Set(weekdays).size !== weekdays.length) return false;
+  }
+  return true;
+}
+
 function collectBaseDates(
   parsed: ParsedRecurrence,
   maxScan: number,
   baseLimit: number,
-): Date[] {
+  floatingStopMs: number | null = null,
+  stopAt: number | null = null,
+  afterMs: number | null = null,
+  seed: SegmentSeed | null = null,
+): { dates: Date[]; hitLimit: boolean; exhausted: boolean } {
+  const dtstart = floatingFromWall(parsed.dtstart);
+  if (hasImpossibleFilterIntersection(parsed)) {
+    // A seeded segment has already accounted for DTSTART itself (the
+    // impossible proof means it is the only enumeration member), so it
+    // must not be emitted again here.
+    return seed
+      ? { dates: [], hitLimit: false, exhausted: true }
+      : { dates: [dtstart], hitLimit: false, exhausted: true };
+  }
+
+  const plan = steppedFilterPlan(parsed, seed !== null);
+  const limit = Math.min(maxScan, Math.max(1, baseLimit));
+  // Unsorted-expansion shapes (see stopModelGenerationOrderSafe) get
+  // no stop-aware model at all: neither the initial DTSTART trigger
+  // below nor the plan/non-plan branch stop checks may fire, because
+  // both assume DTSTART is the first valid candidate and generation
+  // is chronological. Seeded calls for such shapes should not occur
+  // (collectOccurrences gates the segment machinery on the same
+  // check); disabling the model here too keeps any seeded call on
+  // the plain enumerate-to-limit behaviour.
+  const generationOrderSafe = stopModelGenerationOrderSafe(parsed);
+  const stopState =
+    floatingStopMs === null && generationOrderSafe
+      ? seed
+        ? createSeededStopAwareState(parsed, seed, afterMs, stopAt)
+        : createStopAwareState(parsed, dtstart, afterMs, stopAt)
+      : null;
+  if (stopAwareInitialTrigger(stopState)) {
+    // DTSTART alone already reaches COUNT or the requested output
+    // count (`collectOccurrences` breaks on it); no generation needed.
+    // A seeded segment whose COUNT was consumed by the skipped span
+    // likewise needs no generation (and must not emit its restart
+    // floor as a candidate).
+    return {
+      dates: seed ? [] : [dtstart],
+      hitLimit: false,
+      exhausted: stopState !== null && stopAwareCountReached(stopState),
+    };
+  }
+
+  // No floating stop: prefer the direct arithmetic scanner, which can
+  // walk a full Gregorian cycle of stepped periods cheaply and prove
+  // exhaustion (see collectSteppedDirectDates). With a floating stop
+  // (upTo/UNTIL) generation is already bounded by the window, so the
+  // original rrule path below is kept exactly as before.
+  if (plan !== null && floatingStopMs === null) {
+    const direct = collectSteppedDirectDates(
+      parsed,
+      plan,
+      limit,
+      stopState,
+      seed,
+    );
+    if (direct !== null) {
+      if (
+        seed === null &&
+        !direct.dates.some((d) => d.getTime() === dtstart.getTime())
+      ) {
+        direct.dates.unshift(dtstart);
+      }
+      return direct;
+    }
+  }
+
+  const ruleOptions: Partial<Options> = { ...parsed.options };
+  if (plan !== null) {
+    const stripped = ruleOptions as Record<string, unknown>;
+    delete stripped.bymonth;
+    delete stripped.bymonthday;
+    delete stripped.bynmonthday;
+    delete stripped.byweekday;
+    delete stripped.bynweekday;
+    delete stripped.byyearday;
+    if (parsed.options.freq === Frequency.HOURLY) delete stripped.byhour;
+  }
   const rule = new RRule({
-    ...parsed.options,
-    dtstart: floatingFromWall(parsed.dtstart),
+    ...ruleOptions,
+    dtstart,
     // COUNT/UNTIL are applied after valid-occurrence generation.
     count: null,
     until: null,
@@ -527,20 +1546,788 @@ function collectBaseDates(
   });
 
   const dates: Date[] = [];
-  const limit = Math.min(maxScan, Math.max(1, baseLimit));
-  rule.all((date, index) => {
-    if (index >= limit) return false;
+  const gapCapPeriods =
+    plan !== null && floatingStopMs === null
+      ? steppedCyclePeriods(parsed, plan) + 1
+      : null;
+  let hitLimit = false;
+  let exhausted = false;
+  let stoppedEarly = false;
+  let matchedCount = 0;
+  let unmatchedPeriods = 0;
+  let lastPeriodId: number | null = null;
+  let currentPeriodMatched = false;
+  let currentPeriodCountedUnmatched = false;
+  let generatedSeen = 0;
+  let seedEqualSeen = 0;
+  // Lazily computed wall-clock carrier of `after` for the stop model's
+  // pre-window fast path, plus the model application shared by the
+  // plan and non-plan branches below.
+  let wallAfterMs: number | null = null;
+  const unseededStopModelSafe = generationOrderSafe;
+  const modelStopCandidate = (date: Date): boolean => {
+    if (!stopState) return false;
+    if (stopState.afterMs !== null) {
+      if (wallAfterMs === null) {
+        wallAfterMs = floatingFromWall(
+          wallDateTimeInZone(stopState.afterMs, parsed.timezone),
+        ).getTime();
+      }
+      if (isProvablyAtOrBeforeAfter(date.getTime(), wallAfterMs)) {
+        return modelStopAwarePreWindowCandidate(stopState);
+      }
+    }
+    const instantMs = toInstant(
+      resolveOccurrence(date, 0, parsed).instantIso,
+    ).epochMilliseconds;
+    return modelStopAwareCandidate(stopState, instantMs);
+  };
+  const stepCandidate = (date: Date, index: number): boolean => {
+    if (seed) {
+      // Candidates already consumed before this segment (skipped span
+      // or previous segment) are dropped without counting toward the
+      // segment limit, the stop model, or the emitted list. Returning
+      // before period tracking is safe: the drop point's period was
+      // already matched by the earlier enumeration, so at worst the
+      // cycle-exhaustion allowance is spent one period later.
+      const candidateMs = date.getTime();
+      if (candidateMs < seed.dropBeforeMs) return true;
+      if (candidateMs === seed.dropBeforeMs) {
+        seedEqualSeen += 1;
+        if (seedEqualSeen <= seed.dropEqualAlready) return true;
+      }
+    }
+    if (plan !== null) {
+      // The stripped rule yields every stepped candidate (a superset of
+      // the matched set). Apply the plan's filters here, and evaluate
+      // the floating stop and the cycle exhaustion bound on every
+      // stepped candidate, matched or not, so periods whose filters
+      // never pass cannot walk the iterator toward year 9999.
+      if (matchedCount >= limit) {
+        hitLimit = true;
+        stoppedEarly = true;
+        return false;
+      }
+      const periodId = Math.floor(date.getTime() / plan.periodMs);
+      if (periodId !== lastPeriodId) {
+        lastPeriodId = periodId;
+        currentPeriodMatched = false;
+        currentPeriodCountedUnmatched = false;
+      }
+      const candidateMs = date.getTime();
+      const isDtstartCandidate = candidateMs === dtstart.getTime();
+      // A DTSTART-equal candidate generated after other candidates
+      // (unsorted-expansion quirks) invalidates the stop-aware model's
+      // DTSTART-first assumption; disable it rather than approximate.
+      if (
+        stopState &&
+        seed === null &&
+        isDtstartCandidate &&
+        generatedSeen > 0
+      ) {
+        stopState.disabled = true;
+      }
+      const firstGenerated = generatedSeen === 0;
+      generatedSeen += 1;
+      let stopTriggered = false;
+      if (steppedCandidateMatches(date, plan)) {
+        dates.push(date);
+        matchedCount += 1;
+        currentPeriodMatched = true;
+        unmatchedPeriods = 0;
+        if (
+          stopState &&
+          (seed !== null || !(isDtstartCandidate && firstGenerated))
+        ) {
+          stopTriggered = modelStopCandidate(date);
+        }
+      } else if (!currentPeriodMatched && !currentPeriodCountedUnmatched) {
+        currentPeriodCountedUnmatched = true;
+        unmatchedPeriods += 1;
+      }
+      // Stop after pushing this candidate: a matched candidate past the
+      // cutoff is kept as the clamp sentinel described above.
+      if (floatingStopMs !== null && date.getTime() > floatingStopMs) {
+        stoppedEarly = true;
+        return false;
+      }
+      if (stopTriggered) {
+        stoppedEarly = true;
+        exhausted =
+          stopState !== null && stopAwareCountReached(stopState);
+        return false;
+      }
+      if (gapCapPeriods !== null && unmatchedPeriods > gapCapPeriods) {
+        // Exceeding the L+1 unmatched-period allowance proves no later
+        // period can match (see the cycle argument above) — exhaustion,
+        // not truncation, so `hitLimit` stays false and no retry follows.
+        exhausted = true;
+        stoppedEarly = true;
+        return false;
+      }
+      return true;
+    }
+    if (seed) {
+      // Seeded segments limit by kept candidates, not by the rrule
+      // callback index (which also counts seed-dropped candidates at
+      // the segment head).
+      if (matchedCount >= limit) {
+        hitLimit = true;
+        stoppedEarly = true;
+        return false;
+      }
+    } else if (index >= limit) {
+      hitLimit = true;
+      stoppedEarly = true;
+      return false;
+    }
     dates.push(date);
+    matchedCount += 1;
+    // Stop shortly past the window end (keeping this first date past the
+    // cutoff as the clamp sentinel described above) rather than walking
+    // `limit` occurrences into the future.
+    if (floatingStopMs !== null && date.getTime() > floatingStopMs) {
+      stoppedEarly = true;
+      return false;
+    }
+    // Stop-aware model for the non-plan branch. Seeded segments have
+    // always modelled every kept candidate (their seed accounting
+    // already placed DTSTART/skipped candidates correctly). Unseeded
+    // generation now models too — gated on chronological generation
+    // order (see stopModelGenerationOrderSafe) and on the same
+    // runtime DTSTART-late detection as the plan branch — so a sparse
+    // plan-null rule (e.g. DAILY;BYWEEKNO=20;BYDAY=MO, whose plan is
+    // null) stops as soon as the requested COUNT/output prefix is
+    // generated instead of enumerating to the matched limit (which
+    // for an `after` query meant walking rrule through thousands of
+    // years of periods to fill a heuristic cap, then resolving every
+    // candidate in the collect loop).
+    if (stopState && (seed !== null || unseededStopModelSafe)) {
+      const candidateMs = date.getTime();
+      const isDtstartCandidate = candidateMs === dtstart.getTime();
+      if (
+        seed === null &&
+        isDtstartCandidate &&
+        generatedSeen > 0
+      ) {
+        stopState.disabled = true;
+      }
+      const firstGenerated = generatedSeen === 0;
+      generatedSeen += 1;
+      if (
+        !stopState.disabled &&
+        (seed !== null || !(isDtstartCandidate && firstGenerated))
+      ) {
+        if (modelStopCandidate(date)) {
+          stoppedEarly = true;
+          exhausted = stopAwareCountReached(stopState);
+          return false;
+        }
+      }
+    } else {
+      generatedSeen += 1;
+    }
     return true;
-  });
+  };
+
+  const explicitExpansions =
+    plan !== null && floatingStopMs === null
+      ? resolvedExpansionOptions(parsed)
+      : null;
+  if (plan !== null && floatingStopMs === null && explicitExpansions !== null) {
+    // Segmented fallback: rrule's `.all()` retains every yielded
+    // candidate internally for the whole run, so a long no-stop scan
+    // would accumulate millions of Dates. Run the stripped rule in
+    // chunks of at most STEP_CHUNK_CANDIDATES accepted candidates,
+    // restarting each chunk at the floor of the first unprocessed
+    // period (a stepped-grid boundary, so later chunks generate the
+    // same periods in the same order) with expansion defaults made
+    // explicit. Chunk boundaries are only taken between periods, so
+    // no period is split or skipped.
+    const planPeriodMs = plan.periodMs;
+    let chunkStartMs = dtstart.getTime();
+    for (;;) {
+      const chunkRule = new RRule({
+        ...ruleOptions,
+        ...explicitExpansions,
+        dtstart: new Date(chunkStartMs),
+        count: null,
+        until: null,
+        tzid: null,
+      });
+      let chunkCandidates = 0;
+      let boundary = false;
+      let nextChunkStartMs = chunkStartMs;
+      chunkRule.all((date, index) => {
+        if (lastPeriodId !== null && chunkCandidates >= STEP_CHUNK_CANDIDATES) {
+          const periodId = Math.floor(date.getTime() / planPeriodMs);
+          if (periodId !== lastPeriodId) {
+            boundary = true;
+            nextChunkStartMs = periodId * planPeriodMs;
+            return false;
+          }
+        }
+        const cont = stepCandidate(date, index);
+        if (cont) chunkCandidates += 1;
+        return cont;
+      });
+      if (!boundary) break;
+      chunkStartMs = nextChunkStartMs;
+    }
+  } else {
+    rule.all(stepCandidate);
+  }
+  // The iterator ran to its natural end without a limit/stop
+  // intervention: no further base dates exist.
+  if (!stoppedEarly) exhausted = true;
 
   // RFC 5545: DTSTART is the first instance even when it does not match the
-  // BY* filters. COUNT includes it.
-  const dtstart = floatingFromWall(parsed.dtstart);
-  if (!dates.some((d) => d.getTime() === dtstart.getTime())) {
+  // BY* filters. COUNT includes it. Seeded segments already accounted
+  // for the original DTSTART in their seed, and their own dtstart is a
+  // restart point, not a series member to insert.
+  if (
+    seed === null &&
+    !dates.some((d) => d.getTime() === dtstart.getTime())
+  ) {
     dates.unshift(dtstart);
   }
-  return dates;
+  return { dates, hitLimit, exhausted };
+}
+
+// ---------------------------------------------------------------------------
+// Segment restarts (chunked continuation) and arithmetic seek
+// ---------------------------------------------------------------------------
+
+/**
+ * Expansion defaults frozen from the ORIGINAL dtstart, for use in a
+ * restarted rule whose dtstart is a segment point (a period floor).
+ * Without these, rrule would re-derive
+ * BYHOUR/BYMINUTE/BYSECOND (and WEEKLY BYDAY / MONTHLY BYMONTHDAY /
+ * simple YEARLY BYMONTH+BYMONTHDAY) defaults from the restart point
+ * and silently change the series. Returns null when a restart cannot
+ * be made exact (last-day clamp MONTHLY/YEARLY, whose fill logic is
+ * anchored on the original dtstart/months; YEARLY BYWEEKNO/BYYEARDAY/
+ * BYEASTER expansions) — those shapes use the
+ * recollect-with-growing-cap fallback in `collectOccurrences`.
+ * YEARLY with an explicit BYDAY but no BYMONTH/BYMONTHDAY restarts
+ * exactly: the given weekday list is preserved verbatim in the
+ * restarted options, BYMONTH/BYMONTHDAY stay absent (so no
+ * dtstart-derived month/day default is frozen in — the defaults
+ * below are gated on BYDAY being absent), and a restart at a year
+ * floor regenerates the full year's weekday expansion (rrule
+ * applies BYSETPOS to the full period set before dropping
+ * pre-DTSTART candidates, so the seed's drop of the consumed prefix
+ * reproduces the original selection byte-identically).
+ */
+function restartExpansionOptions(
+  parsed: ParsedRecurrence,
+): Partial<Options> | null {
+  const options = parsed.options;
+  const freq = options.freq;
+  if (
+    parsed.clampPolicy === "last-day" &&
+    (freq === Frequency.MONTHLY || freq === Frequency.YEARLY)
+  ) {
+    return null;
+  }
+  if (freq === Frequency.YEARLY) {
+    if (
+      isSet(options.byweekno) ||
+      isSet(options.byyearday) ||
+      isSet(options.byeaster)
+    ) {
+      return null;
+    }
+  }
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const out: Partial<Options> = {};
+  if (!isSet(options.byminute)) out.byminute = [dtstart.getUTCMinutes()];
+  if (!isSet(options.bysecond)) out.bysecond = [dtstart.getUTCSeconds()];
+  if (freq !== Frequency.HOURLY && !isSet(options.byhour)) {
+    out.byhour = [dtstart.getUTCHours()];
+  }
+  if (
+    freq === Frequency.WEEKLY &&
+    !isSet(options.byweekday) &&
+    !isSet(options.bynweekday)
+  ) {
+    out.byweekday = [(dtstart.getUTCDay() + 6) % 7] as Partial<
+      Options
+    >["byweekday"];
+  }
+  if (
+    freq === Frequency.MONTHLY &&
+    !isSet(options.bymonthday) &&
+    !isSet(options.bynmonthday) &&
+    !isSet(options.byweekday) &&
+    !isSet(options.bynweekday) &&
+    !isSet(options.byyearday) &&
+    !isSet(options.byweekno) &&
+    !isSet(options.byeaster)
+  ) {
+    out.bymonthday = [dtstart.getUTCDate()];
+  }
+  if (freq === Frequency.YEARLY) {
+    if (
+      !isSet(options.bymonth) &&
+      !isSet(options.byweekday) &&
+      !isSet(options.bynweekday)
+    ) {
+      out.bymonth = [dtstart.getUTCMonth() + 1];
+    }
+    if (
+      !isSet(options.bymonthday) &&
+      !isSet(options.bynmonthday) &&
+      !isSet(options.byweekday) &&
+      !isSet(options.bynweekday)
+    ) {
+      out.bymonthday = [dtstart.getUTCDate()];
+    }
+  }
+  return out;
+}
+
+function makeRestartParsed(
+  parsed: ParsedRecurrence,
+  startMs: number,
+  frozen: Partial<Options>,
+): ParsedRecurrence {
+  return {
+    ...parsed,
+    dtstart: wallFromFloating(new Date(startMs)),
+    options: { ...parsed.options, ...frozen },
+  };
+}
+
+/**
+ * Floating ms of the start of the period containing `ms` on the
+ * rule's own grid (hour / day / WKST week / month / year). Restart
+ * segments begin at a period floor, never mid-period: rrule applies
+ * BYSETPOS to the first period's candidate set as filtered by
+ * dtstart, so a mid-period restart would select a different set
+ * (e.g. BYSETPOS=2 of a partial week). At a floor the full period
+ * set is generated and the segment seed drops the already-consumed
+ * prefix of that period instead.
+ */
+function periodFloorFloatingMs(parsed: ParsedRecurrence, ms: number): number {
+  const freq = parsed.options.freq;
+  if (freq === Frequency.HOURLY) return Math.floor(ms / 3_600_000) * 3_600_000;
+  if (freq === Frequency.DAILY) return Math.floor(ms / 86_400_000) * 86_400_000;
+  if (freq === Frequency.WEEKLY) {
+    return weekStartFloatingMs(ms, effectiveWkst(parsed));
+  }
+  const date = new Date(ms);
+  if (freq === Frequency.MONTHLY) {
+    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+  }
+  return Date.UTC(date.getUTCFullYear(), 0, 1);
+}
+
+/** Floating ms of the WKST-week start (midnight) containing `ms`. */
+function weekStartFloatingMs(ms: number, wkst: number): number {
+  const dayNumber = Math.floor(ms / 86_400_000);
+  // 1970-01-01 was a Thursday: Mon=0 weekday of dayNumber is (n+3) mod 7.
+  const weekday = (((dayNumber + 3) % 7) + 7) % 7;
+  const offset = (((weekday - wkst) % 7) + 7) % 7;
+  return (dayNumber - offset) * 86_400_000;
+}
+
+function effectiveWkst(parsed: ParsedRecurrence): number {
+  const raw = unwrapWeekdayValue(parsed.options.wkst);
+  // rrule's default WKST is MO (0); parseInput already range-validated
+  // any explicit value.
+  return typeof raw === "number" && raw >= 0 && raw <= 6 ? raw : 0;
+}
+
+interface SkippedSpanCount {
+  count: number;
+  lastMs: number | null;
+  dtstartGenerated: boolean;
+}
+
+/**
+ * Count generated candidates in stepped periods [0, k) of a
+ * DAILY/HOURLY rule, using the same selected offsets and filter plan
+ * as generation. Returns null for shapes excluded from arithmetic
+ * seek: BYWEEKNO/BYEASTER/BYYEARDAY (date masks not reproduced here),
+ * or offsets the direct scanner cannot reproduce. BYSETPOS of either
+ * sign is counted exactly: negative positions resolve against the
+ * full (constant-size) per-period offset set in
+ * `steppedSelectedOffsets` — the same full-set-then-drop-before-
+ * DTSTART semantics the direct scanner and rrule both use — and
+ * duplicate effective selections count once per position, matching
+ * the collect loop's duplicate consumption. Periods in months
+ * excluded by BYMONTH contribute zero and are skipped arithmetically
+ * (mirroring the direct scanner), so a sparse BYMONTH rule's skipped
+ * span is proportional to allowed months, not to all hours/days.
+ */
+function countSteppedBefore(
+  parsed: ParsedRecurrence,
+  k: number,
+): SkippedSpanCount | null {
+  const options = parsed.options;
+  if (
+    isSet(options.byweekno) ||
+    isSet(options.byeaster) ||
+    isSet(options.byyearday)
+  ) {
+    return null;
+  }
+  const offsets = steppedSelectedOffsets(parsed);
+  if (offsets === null) return null;
+
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const dtstartMs = dtstart.getTime();
+  const isHourly = options.freq === Frequency.HOURLY;
+  const interval = Math.max(1, options.interval ?? 1);
+  const periodMs = isHourly ? 3_600_000 : 86_400_000;
+  const stepMs = interval * periodMs;
+  const dtMinute = dtstart.getUTCMinutes();
+  const dtSecond = dtstart.getUTCSeconds();
+  const dtHour = dtstart.getUTCHours();
+  const floorOffsetMs = isHourly
+    ? (dtMinute * 60 + dtSecond) * 1000
+    : ((dtHour * 60 + dtMinute) * 60 + dtSecond) * 1000;
+  const floor0Ms = dtstartMs - floorOffsetMs;
+
+  const plan = steppedFilterPlan(parsed);
+  if (plan === null) {
+    // No date filters: every period yields the same selected offsets.
+    if (offsets.length === 0) {
+      return { count: 0, lastMs: null, dtstartGenerated: false };
+    }
+    let firstKept = 0;
+    let firstLastMs: number | null = null;
+    for (const offset of offsets) {
+      const candidateMs = floor0Ms + offset;
+      if (candidateMs < dtstartMs) continue;
+      firstKept += 1;
+      firstLastMs = candidateMs;
+    }
+    const count = firstKept + (k - 1) * offsets.length;
+    const lastMs =
+      k >= 2
+        ? floor0Ms + (k - 1) * stepMs + offsets[offsets.length - 1]!
+        : firstLastMs;
+    return {
+      count,
+      lastMs,
+      dtstartGenerated: offsets.includes(floorOffsetMs),
+    };
+  }
+
+  let count = 0;
+  let lastMs: number | null = null;
+  let dtstartGenerated = false;
+  let cursorMs = dtstartMs;
+  let i = 0;
+  // With BYMONTH as the only filter, every period in an allowed month
+  // matches, so a whole month's run of periods counts arithmetically
+  // (the first period is still handled per-offset below, for its
+  // before-DTSTART drops). Without this, the Feb-hours of a
+  // BYMONTH=2 HOURLY seek to year 9999 are still millions of loop
+  // iterations even though the excluded months are skipped.
+  const onlyMonthsPlan =
+    plan.months !== null &&
+    !plan.monthDays &&
+    !plan.weekdays &&
+    !plan.yearDays &&
+    !plan.hours;
+  while (i < k) {
+    const cursor = new Date(cursorMs);
+    if (plan.months && !plan.months.has(cursor.getUTCMonth() + 1)) {
+      // Every period before the next allowed month starts is in a
+      // disallowed month and contributes zero candidates (mirrors
+      // the direct scanner's month skip): jump arithmetically to
+      // the first stepped period in that month instead of iterating
+      // each excluded hour/day. BYMONTHDAY/BYDAY/BYYEARDAY/BYHOUR
+      // filters within allowed months are still evaluated per
+      // period below, exactly as before.
+      const nowTotalMonths =
+        cursor.getUTCFullYear() * 12 + cursor.getUTCMonth();
+      let targetMs = Number.POSITIVE_INFINITY;
+      for (let ahead = 1; ahead <= 12; ahead += 1) {
+        const total = nowTotalMonths + ahead;
+        const month = (total % 12) + 1;
+        if (plan.months.has(month)) {
+          targetMs = Date.UTC(Math.floor(total / 12), month - 1, 1);
+          break;
+        }
+      }
+      const skipPeriods = Math.ceil((targetMs - cursorMs) / stepMs);
+      if (Number.isFinite(skipPeriods) && skipPeriods > 0) {
+        const advance = Math.min(skipPeriods, k - i);
+        cursorMs += advance * stepMs;
+        i += advance;
+        continue;
+      }
+    }
+    if (onlyMonthsPlan && i > 0) {
+      const monthEndMs = Date.UTC(
+        cursor.getUTCFullYear(),
+        cursor.getUTCMonth() + 1,
+        1,
+      );
+      const runPeriods = Math.min(
+        Math.ceil((monthEndMs - cursorMs) / stepMs),
+        k - i,
+      );
+      if (runPeriods > 0) {
+        if (offsets.length > 0) {
+          count += runPeriods * offsets.length;
+          lastMs =
+            cursorMs +
+            (runPeriods - 1) * stepMs -
+            floorOffsetMs +
+            offsets[offsets.length - 1]!;
+        }
+        cursorMs += runPeriods * stepMs;
+        i += runPeriods;
+        continue;
+      }
+    }
+    if (steppedCandidateMatches(cursor, plan)) {
+      const floorMs = cursorMs - floorOffsetMs;
+      for (const offset of offsets) {
+        const candidateMs = floorMs + offset;
+        if (candidateMs < dtstartMs) continue;
+        count += 1;
+        lastMs = candidateMs;
+        if (candidateMs === dtstartMs) dtstartGenerated = true;
+      }
+    }
+    cursorMs += stepMs;
+    i += 1;
+  }
+  return { count, lastMs, dtstartGenerated };
+}
+
+/**
+ * Count generated candidates in weekly periods [0, k). The week start
+ * is computed from the effective WKST (rrule default MO), so
+ * WKST-sensitive interval alignment is handled rather than excluded.
+ * Excluded (chunked restart handles them): any BYSETPOS (per-week
+ * selection count varies with filters), BYWEEKNO/BYEASTER/BYYEARDAY,
+ * ordinal BYDAY (bynweekday), duplicated weekdays, and unsorted or
+ * duplicated BYHOUR/BYMINUTE/BYSECOND lists (rrule order/multiplicity
+ * there is not reproduced). Plain BYDAY weekdays, BYMONTH and
+ * BYMONTHDAY filters, and strictly-increasing time expansions are
+ * counted exactly per week.
+ */
+function countWeeklyBefore(
+  parsed: ParsedRecurrence,
+  k: number,
+  week0Ms: number,
+): SkippedSpanCount | null {
+  const options = parsed.options;
+  if (
+    isSet(options.bysetpos) ||
+    isSet(options.byweekno) ||
+    isSet(options.byeaster) ||
+    isSet(options.byyearday) ||
+    isSet(options.bynweekday)
+  ) {
+    return null;
+  }
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const dtstartMs = dtstart.getTime();
+
+  let weekdays: number[];
+  if (isSet(options.byweekday)) {
+    weekdays = weekdayOptionList(options.byweekday);
+    if (weekdays.length === 0) return null;
+    if (new Set(weekdays).size !== weekdays.length) return null;
+  } else {
+    weekdays = [(dtstart.getUTCDay() + 6) % 7];
+  }
+  const strictList = (value: unknown, fallback: number): number[] | null => {
+    if (!isSet(value)) return [fallback];
+    const list = numericOptionList(value);
+    if (list.length === 0 || !strictlyIncreasing(list)) return null;
+    return list;
+  };
+  const hours = strictList(options.byhour, dtstart.getUTCHours());
+  const minutes = strictList(options.byminute, dtstart.getUTCMinutes());
+  const seconds = strictList(options.bysecond, dtstart.getUTCSeconds());
+  if (!hours || !minutes || !seconds) return null;
+  const timeOffsets: number[] = [];
+  for (const hour of hours)
+    for (const minute of minutes)
+      for (const second of seconds)
+        timeOffsets.push(((hour * 60 + minute) * 60 + second) * 1000);
+
+  const months = isSet(options.bymonth)
+    ? new Set(numericOptionList(options.bymonth))
+    : null;
+  if (months !== null && months.size === 0) return null;
+  const monthDays = [
+    ...numericOptionList(options.bymonthday),
+    ...numericOptionList(options.bynmonthday),
+  ];
+
+  const wkst = effectiveWkst(parsed);
+  const stepMs = Math.max(1, options.interval ?? 1) * 604_800_000;
+  let count = 0;
+  let lastMs: number | null = null;
+  let dtstartGenerated = false;
+  for (let i = 0; i < k; i += 1) {
+    const weekStartMs = week0Ms + i * stepMs;
+    for (const weekday of weekdays) {
+      const dayOffset = (((weekday - wkst) % 7) + 7) % 7;
+      const dayMs = weekStartMs + dayOffset * 86_400_000;
+      const dayDate = new Date(dayMs);
+      if (months && !months.has(dayDate.getUTCMonth() + 1)) continue;
+      if (monthDays.length > 0) {
+        const year = dayDate.getUTCFullYear();
+        const month = dayDate.getUTCMonth() + 1;
+        const dayOfMonth = dayDate.getUTCDate();
+        const daysInMonth = monthLength(isLeapYear(year), month);
+        const matched = monthDays.some((entry) =>
+          entry > 0
+            ? entry === dayOfMonth
+            : dayOfMonth === daysInMonth + entry + 1,
+        );
+        if (!matched) continue;
+      }
+      for (const offset of timeOffsets) {
+        const candidateMs = dayMs + offset;
+        if (candidateMs < dtstartMs) continue;
+        count += 1;
+        if (lastMs === null || candidateMs > lastMs) lastMs = candidateMs;
+        if (candidateMs === dtstartMs) dtstartGenerated = true;
+      }
+    }
+  }
+  return { count, lastMs, dtstartGenerated };
+}
+
+interface ArithmeticSeek {
+  seekStartMs: number;
+  skippedValidCount: number;
+  lastSkippedInstantMs: number;
+}
+
+/**
+ * Arithmetic fast-forward for an `after` query far ahead of DTSTART.
+ * The seek target is the wall time of `after` minus the existing
+ * 2-day floating/instant slack (which covers every UTC offset and
+ * DST/dateline shift between a floating time and its instant — see
+ * UPTO_FLOATING_SLACK_MS) minus two further base periods (so BY
+ * expansions earlier in the anchor's own period — a Monday of the
+ * anchor week, an earlier BYHOUR of the anchor day — are generated,
+ * not skipped). The starting period index is that target floored to
+ * the rule's period grid; every candidate before the seek start then
+ * has floating time at least the slack+2 periods behind the anchor
+ * wall time and resolves at or before `after`. Valid candidates in
+ * the skipped span are counted exactly (including the DTSTART-insert
+ * member and duplicate-instant consumption, which are ordinary
+ * generated candidates for this accounting), and the last skipped
+ * candidate's instant seeds consecutive-duplicate suppression.
+ *
+ * Eligibility is deliberately narrow; ineligible shapes fall back to
+ * chunked enumeration from DTSTART in `collectOccurrences`:
+ *  - FREQ must be DAILY, HOURLY or WEEKLY (MONTHLY/YEARLY counting
+ *    would need per-period candidate-set simulation incl. clamp
+ *    fills; their candidate counts are far smaller and the chunked
+ *    restart path bounds them).
+ *  - UTC UNTIL is admitted only in the two provable cases (see the
+ *    seek-start check below): UNTIL at/after `after` (every skipped
+ *    candidate resolves at or before `after`, hence at or before
+ *    UNTIL, and counts exactly), or UNTIL's floating stop before the
+ *    seek start (no segment candidate can satisfy UNTIL, so the
+ *    seeded segment is provably empty). The boundary case in between
+ *    — UNTIL inside the slack window around the skipped span — stays
+ *    excluded, because there a skipped candidate's UNTIL inclusion
+ *    depends on its resolved instant (non-monotonic across a
+ *    dateline jump), which cheap counting cannot decide. Local UNTIL
+ *    is counted exactly (floating comparison) and only when it is
+ *    not inside the skipped span.
+ *  - Per-freq exclusions in countSteppedBefore/countWeeklyBefore
+ *    (BYWEEKNO, BYYEARDAY, BYEASTER, weekly BYSETPOS/ordinal BYDAY,
+ *    undecodable expansions).
+ */
+function computeArithmeticSeek(
+  parsed: ParsedRecurrence,
+  afterMs: number,
+): ArithmeticSeek | null {
+  const options = parsed.options;
+  const freq = options.freq;
+  if (
+    freq !== Frequency.DAILY &&
+    freq !== Frequency.HOURLY &&
+    freq !== Frequency.WEEKLY
+  ) {
+    return null;
+  }
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const dtstartMs = dtstart.getTime();
+  const wallAfterMs = floatingFromWall(
+    wallDateTimeInZone(afterMs, parsed.timezone),
+  ).getTime();
+  const periodBaseMs =
+    freq === Frequency.HOURLY
+      ? 3_600_000
+      : freq === Frequency.DAILY
+        ? 86_400_000
+        : 604_800_000;
+  const stepMs = Math.max(1, options.interval ?? 1) * periodBaseMs;
+  const targetMs = wallAfterMs - UPTO_FLOATING_SLACK_MS - 2 * periodBaseMs;
+  if (targetMs <= dtstartMs) return null;
+
+  let floor0Ms: number;
+  if (freq === Frequency.HOURLY) {
+    floor0Ms =
+      dtstartMs -
+      (dtstart.getUTCMinutes() * 60 + dtstart.getUTCSeconds()) * 1000;
+  } else if (freq === Frequency.DAILY) {
+    floor0Ms =
+      dtstartMs -
+      ((dtstart.getUTCHours() * 60 + dtstart.getUTCMinutes()) * 60 +
+        dtstart.getUTCSeconds()) *
+        1000;
+  } else {
+    floor0Ms = weekStartFloatingMs(dtstartMs, effectiveWkst(parsed));
+  }
+  const k = Math.floor((targetMs - floor0Ms) / stepMs);
+  if (k <= 0) return null;
+  const seekStartMs = floor0Ms + k * stepMs;
+  if (
+    parsed.until?.kind === "local" &&
+    floatingFromWall(parsed.until.value).getTime() < seekStartMs
+  ) {
+    return null;
+  }
+  if (parsed.until?.kind === "utc") {
+    const untilMs = toInstant(parsed.until.value).epochMilliseconds;
+    // Admitted only where the skipped span's UNTIL accounting is
+    // provable without resolving candidates (see the eligibility
+    // note above): UNTIL at/after `after` means every skipped
+    // candidate (resolved at or before `after`) counts; a floating
+    // stop before the seek start means the seeded segment can
+    // contain no UNTIL-satisfying candidate, so the skipped count
+    // cannot affect the (empty) result. Note the seeded segment
+    // itself resolves candidates near the UNTIL boundary normally
+    // through `collectOccurrences`.
+    if (
+      untilMs < afterMs &&
+      floatingStopMsForUpTo(parsed, untilMs) >= seekStartMs
+    ) {
+      return null;
+    }
+  }
+
+  const skipped =
+    freq === Frequency.WEEKLY
+      ? countWeeklyBefore(parsed, k, floor0Ms)
+      : countSteppedBefore(parsed, k);
+  if (skipped === null) return null;
+
+  const skippedValidCount = skipped.count + (skipped.dtstartGenerated ? 0 : 1);
+  const lastSkippedMs = skipped.count > 0 ? skipped.lastMs! : dtstartMs;
+  const lastSkippedInstantMs = toInstant(
+    resolveOccurrence(new Date(lastSkippedMs), 0, parsed).instantIso,
+  ).epochMilliseconds;
+  return { seekStartMs, skippedValidCount, lastSkippedInstantMs };
 }
 
 /**
@@ -580,10 +2367,16 @@ function applyLastDayClamp(
     const days = Array.isArray(options.bymonthday)
       ? options.bymonthday
       : [options.bymonthday as number];
-    if (days.length !== 1 || !Number.isInteger(days[0]) || days[0] < 1) {
+    const onlyDay = days[0];
+    if (
+      days.length !== 1 ||
+      onlyDay === undefined ||
+      !Number.isInteger(onlyDay) ||
+      onlyDay < 1
+    ) {
       return dates;
     }
-    targetDay = days[0];
+    targetDay = onlyDay;
   }
 
   if (targetDay <= 28) return dates;
@@ -593,10 +2386,17 @@ function applyLastDayClamp(
       ? options.bymonth
       : [options.bymonth as number]
     : null;
-  if (byMonth && (byMonth.length !== 1 || byMonth[0] < 1 || byMonth[0] > 12)) {
+  const onlyMonth = byMonth?.[0];
+  if (
+    byMonth &&
+    (byMonth.length !== 1 ||
+      onlyMonth === undefined ||
+      onlyMonth < 1 ||
+      onlyMonth > 12)
+  ) {
     return dates;
   }
-  const targetMonth = byMonth ? byMonth[0] : dtstartMonth;
+  const targetMonth = onlyMonth ?? dtstartMonth;
 
   if (freq === Frequency.MONTHLY && byMonth) {
     // BYMONTH with monthly recurrence may intentionally skip months.
@@ -613,6 +2413,7 @@ function applyLastDayClamp(
   const existingYears = new Set(sorted.map((d) => d.getUTCFullYear()));
   const additions: Date[] = [];
   const last = sorted[sorted.length - 1];
+  if (!last) return dates;
 
   if (freq === Frequency.MONTHLY) {
     let year = dtstart.getUTCFullYear();
@@ -656,7 +2457,8 @@ function applyLastDayClamp(
   const all = [...sorted, ...additions].sort((a, b) => a.getTime() - b.getTime());
   const deduped: Date[] = [];
   for (const date of all) {
-    if (deduped.length === 0 || deduped[deduped.length - 1].getTime() !== date.getTime()) {
+    const previous = deduped[deduped.length - 1];
+    if (previous === undefined || previous.getTime() !== date.getTime()) {
       deduped.push(date);
     }
   }
@@ -721,31 +2523,361 @@ function collectOccurrences(
   baseLimit: number,
   stopAt: number | null,
   afterMs: number | null = null,
-): Occurrence[] {
-  const clamped = applyLastDayClamp(
-    collectBaseDates(parsed, maxScan, baseLimit),
-    parsed,
+  upToMs: number | null = null,
+): {
+  occurrences: Occurrence[];
+  hitBaseLimit: boolean;
+  exhausted: boolean;
+  countSatisfied: boolean;
+} {
+  // Floating-time bound for a UTC UNTIL, mirroring the `upTo` slack above:
+  // floating times past wall(until)+2d cannot resolve to an instant at or
+  // before UNTIL in any zone, so scanning may stop there. Local UNTIL
+  // bounds floating times directly because they are monotonic.
+  const untilUtcFloatingStopMs =
+    parsed.until?.kind === "utc"
+      ? floatingStopMsForUpTo(
+          parsed,
+          toInstant(parsed.until.value).epochMilliseconds,
+        )
+      : null;
+  // Effective generation stop: the tighter of the `upTo` window stop and
+  // the UNTIL stop. Base generation keeps the first matched date past
+  // the stop as the clamp sentinel (see collectBaseDates), so deriving
+  // timing bounds from UNTIL here does not lose clamp fills at or
+  // before UNTIL; occurrences past UNTIL are filtered below as before.
+  // With neither bound present, generation falls back to the matched
+  // limit and, for stepped-filter plans, the stepped-period cap.
+  const untilFloatingStopMs =
+    parsed.until === null
+      ? null
+      : parsed.until.kind === "local"
+        ? floatingFromWall(parsed.until.value).getTime()
+        : untilUtcFloatingStopMs;
+  const upToFloatingStopMs =
+    upToMs === null ? null : floatingStopMsForUpTo(parsed, upToMs);
+  const floatingStops = [untilFloatingStopMs, upToFloatingStopMs].filter(
+    (stop): stop is number => stop !== null,
   );
+  const floatingStopMs =
+    floatingStops.length > 0 ? Math.min(...floatingStops) : null;
   const out: Occurrence[] = [];
   let validCount = 0;
+  // Consecutive-duplicate suppression (see header). Tracked on the raw
+  // preceding generated candidate, updated for every candidate before any
+  // UNTIL/`upTo`/`after` decision below, so filtering can never change
+  // whether a pair dedupes — that is what keeps
+  // `generate({upTo}) == generate().filter(<= upTo)`. Only equality with
+  // the immediately preceding candidate counts: a distinct intermediate
+  // instant (the non-monotonic Apia sub-daily sequences, whose instants
+  // fall back after the dateline jump) breaks consecutiveness even when
+  // that intermediate is itself filtered out by the window or UNTIL, and
+  // such later occurrences are kept exactly as before.
+  let prevCandidateMs: number | null = null;
+  // Last raw candidate processed, and whether its instant is still
+  // unresolved because it was fast-counted below (its Date is kept so
+  // the instant can be resolved on demand if a later candidate needs
+  // the duplicate comparison, or when seeding the next segment).
+  let prevCandidateDate: Date | null = null;
+  let prevCandidateStale = false;
+  // Lazily computed floating carriers for the fast pre-window count
+  // in processDates (see below).
+  let fastWallAfterMs: number | null = null;
+  let fastWallUntilMs: number | null = null;
+  const localUntilFloatingMs =
+    parsed.until?.kind === "local"
+      ? floatingFromWall(parsed.until.value).getTime()
+      : null;
+  const utcUntilMs =
+    parsed.until?.kind === "utc"
+      ? toInstant(parsed.until.value).epochMilliseconds
+      : null;
 
-  for (const date of clamped) {
+  // Process one segment's candidates through the exact per-candidate
+  // semantics below. Returns true when processing is terminal (COUNT
+  // consumed, local UNTIL passed, UTC floating bound passed, or the
+  // requested output count filled) and no later segment may produce
+  // more occurrences for this query.
+  const processDates = (dates: Date[]): boolean => {
+    if (parsed.count !== null && validCount >= parsed.count) return true;
+    for (const date of dates) {
+    // Fast pre-window counting: a candidate provably resolving at or
+    // before `after` (floating time at least the doubled slack behind
+    // wall(after) — see modelStopAwarePreWindowCandidate) and
+    // provably not after UNTIL (local: exact floating comparison;
+    // UTC: the same doubled-slack proof against wall(UNTIL)) is
+    // never an output, and duplicate-or-not it consumes exactly one
+    // valid index — the `upTo` branch cannot intervene either, as
+    // its instant is at or before `after`. Counting it without a
+    // Temporal resolution is therefore byte-identical, and avoids
+    // resolving every pre-window candidate of a long chunked series
+    // (the previous behaviour). Its instant is left stale; it is
+    // resolved on demand below if the next resolved candidate needs
+    // the duplicate comparison, and at segment boundaries before
+    // seeding. Candidates inside the slack window around `after` or
+    // UNTIL always take the exact resolved path.
+    if (afterMs !== null) {
+      fastWallAfterMs ??= floatingFromWall(
+        wallDateTimeInZone(afterMs, parsed.timezone),
+      ).getTime();
+      if (isProvablyAtOrBeforeAfter(date.getTime(), fastWallAfterMs)) {
+        const untilOk =
+          parsed.until === null
+            ? true
+            : parsed.until.kind === "local"
+              ? localUntilFloatingMs !== null &&
+                date.getTime() <= localUntilFloatingMs
+              : utcUntilMs !== null &&
+                isProvablyAtOrBeforeAfter(
+                  date.getTime(),
+                  (fastWallUntilMs ??= floatingFromWall(
+                    wallDateTimeInZone(utcUntilMs, parsed.timezone),
+                  ).getTime()),
+                );
+        if (untilOk) {
+          prevCandidateDate = date;
+          prevCandidateStale = true;
+          validCount += 1;
+          if (parsed.count !== null && validCount >= parsed.count) return true;
+          continue;
+        }
+      }
+    }
     const occurrence = resolveOccurrence(date, validCount, parsed);
-    if (parsed.until && isAfterUntil(occurrence, parsed.until)) break;
+    const occurrenceMs = toInstant(occurrence.instantIso).epochMilliseconds;
+    if (prevCandidateStale && prevCandidateDate !== null) {
+      prevCandidateMs = toInstant(
+        resolveOccurrence(prevCandidateDate, 0, parsed).instantIso,
+      ).epochMilliseconds;
+      prevCandidateStale = false;
+    }
+    const isConsecutiveDuplicate =
+      prevCandidateMs !== null && occurrenceMs === prevCandidateMs;
+    prevCandidateMs = occurrenceMs;
+    prevCandidateDate = date;
+    prevCandidateStale = false;
+    if (parsed.until && isAfterUntil(occurrence, parsed.until)) {
+      if (parsed.until.kind === "local") return true;
+      // UTC UNTIL compares instants, which are NOT monotonic in floating
+      // order: skipped wall times (e.g. Pacific/Apia skipping 2011-12-30)
+      // resolve a day later, so instants rise past UNTIL and then drop back
+      // at the first real post-jump local times. Keep scanning (without
+      // consuming an index) until the floating bound above, past which no
+      // later occurrence can qualify. The clamped list is already finite:
+      // base generation is capped by `baseLimit`/`maxScan` (and by the
+      // `upTo` floating sentinel when `upTo` is present).
+      if (
+        untilUtcFloatingStopMs !== null &&
+        date.getTime() > untilUtcFloatingStopMs
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (isConsecutiveDuplicate) {
+      // The preceding candidate resolved to this same instant (a
+      // nonexistent wall time shifted onto a real occurrence). One
+      // delivery at that instant is correct, so emit nothing here. The
+      // duplicate is still a generated series member, so it consumes its
+      // index and COUNT exactly once — the same single consumption the
+      // `upTo`/`after` paths below would have applied — keeping later
+      // indexes stable and ending a COUNT series after COUNT members.
+      validCount += 1;
+      if (parsed.count !== null && validCount >= parsed.count) return true;
+      continue;
+    }
+    // Inclusive window end: an occurrence exactly at `upTo` is returned.
+    // Instants are not monotonic in floating order (dateline skip above),
+    // so the first instant past `upTo` does not end the series: later
+    // post-jump occurrences can fall back at or before `upTo`. Continue
+    // filtering instead of breaking. These occurrences are still valid
+    // series members, so they consume an index and COUNT. Scanning stays
+    // bounded because `collectBaseDates` already stopped base generation
+    // shortly past wall(upTo)+2d (plus its sentinel), so `clamped` holds
+    // only the window, that slack, and clamp additions derived from it.
+    if (upToMs !== null && occurrenceMs > upToMs) {
+      validCount += 1;
+      if (parsed.count !== null && validCount >= parsed.count) return true;
+      continue;
+    }
     validCount += 1;
 
-    const occurrenceMs = toInstant(occurrence.instantIso).epochMilliseconds;
     if (afterMs !== null && occurrenceMs <= afterMs) {
       // Still respect COUNT: if the series ended before the anchor, stop.
-      if (parsed.count !== null && validCount >= parsed.count) break;
+      if (parsed.count !== null && validCount >= parsed.count) return true;
       continue;
     }
 
     out.push(occurrence);
-    if (parsed.count !== null && validCount >= parsed.count) break;
-    if (stopAt !== null && out.length >= stopAt) break;
+    if (parsed.count !== null && validCount >= parsed.count) return true;
+    if (stopAt !== null && out.length >= stopAt) return true;
+    }
+    return false;
+  };
+
+  // Segment machinery. A scan-cap hit must never masquerade as
+  // end-of-series (an old HOURLY series falsely ended at the 20k cap
+  // before reaching `after`), so generation continues until a
+  // terminal condition, proven exhaustion, or the floating-stop
+  // sentinel — never merely because a segment limit was reached.
+  // Seek-eligible shapes jump straight to the segment containing
+  // `after` with exact skipped-span accounting; other restartable
+  // shapes enumerate in chunks, restarting each chunk at the last
+  // consumed candidate with frozen expansion defaults and seeded
+  // COUNT/duplicate accounting. Shapes that cannot restart exactly
+  // (restartExpansionOptions null: last-day clamp MONTHLY/YEARLY and
+  // the excluded YEARLY forms) recollect from DTSTART with a doubling
+  // cap instead, which terminates because generation to year 9999 is
+  // finite.
+  // Unsorted-expansion shapes (see stopModelGenerationOrderSafe)
+  // skip the arithmetic seek and the seeded segment restarts
+  // entirely: a segment seed drops candidates before its
+  // `dropBeforeMs` (the segment's last generated candidate),
+  // assuming generation order is chronological, so an unsorted
+  // expansion would re-emit (or drop) same-period candidates
+  // across a restart. Both gates below therefore fail closed to
+  // the recollect-with-growing-cap path, which re-enumerates from
+  // DTSTART in plain rrule order and is always correct.
+  const generationOrderSafe = stopModelGenerationOrderSafe(parsed);
+  const frozen = generationOrderSafe ? restartExpansionOptions(parsed) : null;
+  const seek =
+    generationOrderSafe && afterMs !== null
+      ? computeArithmeticSeek(parsed, afterMs)
+      : null;
+  let hitBaseLimit = false;
+  let exhausted = false;
+  if (frozen === null && seek === null) {
+    let tryMax = maxScan;
+    let firstTry = true;
+    for (;;) {
+      const base = firstTry
+        ? collectBaseDates(
+            parsed,
+            maxScan,
+            baseLimit,
+            floatingStopMs,
+            stopAt,
+            afterMs,
+            null,
+          )
+        : collectBaseDates(
+            parsed,
+            tryMax,
+            tryMax,
+            floatingStopMs,
+            stopAt,
+            afterMs,
+            null,
+          );
+      firstTry = false;
+      hitBaseLimit = base.hitLimit;
+      exhausted = base.exhausted;
+      out.length = 0;
+      validCount = 0;
+      prevCandidateMs = null;
+      prevCandidateDate = null;
+      prevCandidateStale = false;
+      const terminal = processDates(applyLastDayClamp(base.dates, parsed));
+      if (
+        terminal ||
+        base.exhausted ||
+        !base.hitLimit ||
+        (parsed.count !== null && validCount >= parsed.count) ||
+        (stopAt !== null && out.length >= stopAt)
+      ) {
+        break;
+      }
+      tryMax *= 2;
+    }
+  } else {
+    // frozen is non-null whenever seek is non-null (seek freqs are
+    // DAILY/HOURLY/WEEKLY, which restartExpansionOptions always
+    // accepts), so the assertions below cannot fire.
+    let segParsed = parsed;
+    let segSeed: SegmentSeed | null = null;
+    let segStartMs = floatingFromWall(parsed.dtstart).getTime();
+    let segMaxScan = maxScan;
+    let segBaseLimit = baseLimit;
+    if (seek) {
+      segParsed = makeRestartParsed(parsed, seek.seekStartMs, frozen!);
+      segSeed = {
+        validCount: seek.skippedValidCount,
+        prevInstantMs: seek.lastSkippedInstantMs,
+        dropBeforeMs: seek.seekStartMs,
+        dropEqualAlready: 0,
+      };
+      segStartMs = seek.seekStartMs;
+      validCount = seek.skippedValidCount;
+      prevCandidateMs = seek.lastSkippedInstantMs;
+    }
+    const segChunkLimit = Math.min(MAX_SCAN, Math.max(1000, maxScan));
+    let segments = 0;
+    for (;;) {
+      if (
+        segSeed !== null &&
+        floatingStopMs !== null &&
+        segStartMs > floatingStopMs
+      ) {
+        break;
+      }
+      const base = collectBaseDates(
+        segParsed,
+        segMaxScan,
+        segBaseLimit,
+        floatingStopMs,
+        stopAt,
+        afterMs,
+        segSeed,
+      );
+      hitBaseLimit = base.hitLimit;
+      exhausted = base.exhausted;
+      const terminal = processDates(applyLastDayClamp(base.dates, parsed));
+      if (terminal || base.exhausted || !base.hitLimit) break;
+      if (parsed.count !== null && validCount >= parsed.count) break;
+      if (stopAt !== null && out.length >= stopAt) break;
+      if (base.dates.length === 0) break;
+      segments += 1;
+      if (segments > 1_000_000) break;
+      const lastGenMs = base.dates[base.dates.length - 1]!.getTime();
+      if (new Date(lastGenMs).getUTCFullYear() > 9999) break;
+      let trailing = 0;
+      for (let i = base.dates.length - 1; i >= 0; i -= 1) {
+        if (base.dates[i]!.getTime() !== lastGenMs) break;
+        trailing += 1;
+      }
+      const restartStartMs = periodFloorFloatingMs(parsed, lastGenMs);
+      // The next segment's seed prevInstant must be exact: resolve a
+      // fast-counted last candidate on demand (one resolution per
+      // segment boundary, not per candidate).
+      if (prevCandidateStale && prevCandidateDate !== null) {
+        prevCandidateMs = toInstant(
+          resolveOccurrence(prevCandidateDate, 0, parsed).instantIso,
+        ).epochMilliseconds;
+        prevCandidateStale = false;
+      }
+      segParsed = makeRestartParsed(parsed, restartStartMs, frozen!);
+      segSeed = {
+        validCount,
+        prevInstantMs: prevCandidateMs,
+        dropBeforeMs: lastGenMs,
+        dropEqualAlready: trailing,
+      };
+      segStartMs = restartStartMs;
+      segMaxScan = segChunkLimit;
+      segBaseLimit = segChunkLimit;
+    }
   }
-  return out;
+  return {
+    occurrences: out,
+    hitBaseLimit,
+    exhausted,
+    // True when the COUNT-th valid candidate was consumed (validCount
+    // counts duplicates and window/`after`-filtered members too, and
+    // every COUNT break above follows such an increment). Generation
+    // ignores COUNT, so hitBaseLimit can be set even though the series
+    // has already ended; a retry could never yield more occurrences.
+    countSatisfied: parsed.count !== null && validCount >= parsed.count,
+  };
 }
 
 const FREQUENCY_APPROX_MS: Record<number, number> = {
@@ -780,8 +2912,9 @@ function estimateBaseLimit(
 }
 
 /**
- * Generate valid occurrences, optionally only those strictly after an instant.
- * Returns at most `options.limit` (default 100).
+ * Generate valid occurrences, optionally only those strictly after an
+ * instant and at or before `options.upTo`. Returns at most
+ * `options.limit` (default 100).
  */
 export function generateOccurrences(
   input: RecurrenceInput,
@@ -807,6 +2940,10 @@ export function generateOccurrences(
   const afterMs = options.after
     ? toInstant(options.after).epochMilliseconds
     : null;
+  const upToMs =
+    options.upTo != null ? toInstant(options.upTo).epochMilliseconds : null;
+  // An empty (after, upTo] window can contain no occurrence.
+  if (afterMs !== null && upToMs !== null && upToMs <= afterMs) return [];
   // `limit` is the output bound. Collecting up to COUNT as well makes a valid
   // but huge COUNT (the API accepts any positive integer) scan the full 50k
   // safety cap just to return the first occurrence.
@@ -819,24 +2956,44 @@ export function generateOccurrences(
     baseLimit = Math.min(maxScan, estimateBaseLimit(parsed, afterMs, limit));
   }
 
-  let occurrences = collectOccurrences(
+  let collected = collectOccurrences(
     parsed,
     maxScan,
     baseLimit,
     stopAt,
     afterMs,
+    upToMs,
   );
+  let occurrences = collected.occurrences;
 
   // The heuristic can undershoot for sparse rules (e.g. Feb 29). Retry once
-  // with the full safety cap rather than return a false "series ended".
-  if (afterMs !== null && occurrences.length === 0 && baseLimit < maxScan) {
+  // with the full safety cap rather than return a false "series ended". The
+  // retry is also bounded: an `upTo` cutoff still stops base generation at
+  // the window end, and a window that already filled `limit` never retries.
+  // A proven-exhausted generation (impossibility proof or the L+1-period
+  // Gregorian-cycle bound in collectBaseDates) enumerates every match the
+  // series can ever produce, so retrying it with a larger matched limit
+  // could only rescan the same bound — never retry those. Likewise never
+  // retry a COUNT-satisfied collect: occurrences.length < limit then only
+  // means COUNT < limit, and recollecting at maxScan would rescan the same
+  // COUNT prefix (the transformed DAILY/HOURLY path usually already stops
+  // via its stop-aware model and reports exhausted). UNTIL series have no
+  // COUNT, so countSatisfied is false and their retry logic is unchanged.
+  const undershot =
+    !collected.exhausted &&
+    !collected.countSatisfied &&
+    baseLimit < maxScan &&
+    ((afterMs !== null && occurrences.length === 0) ||
+      (collected.hitBaseLimit && occurrences.length < limit));
+  if (undershot) {
     occurrences = collectOccurrences(
       parsed,
       maxScan,
       maxScan,
       stopAt,
       afterMs,
-    );
+      upToMs,
+    ).occurrences;
   }
 
   return occurrences.slice(0, limit);
