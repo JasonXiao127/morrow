@@ -10,8 +10,8 @@
  * Two layers:
  * - `guardUrl` is synchronous and inspects only the literal URL (creation-time
  *   validation, and the cheap re-check before every send).
- * - `guardResolvedUrl` resolves every A/AAAA answer and reclassifies it. Call it
- *   immediately before the network request, with redirects disabled, so a
+ * - `resolveGuardedUrl` resolves every A/AAAA answer and reclassifies it. Call
+ *   it immediately before the network request, with redirects disabled, so a
  *   rebinding host cannot bounce the request to an internal address.
  */
 import dns from "node:dns/promises";
@@ -255,17 +255,6 @@ export async function resolveGuardedUrl(
   }
   const address = addresses[0]!;
   return { url, address, family: (net.isIP(address) || 4) as 4 | 6 };
-}
-
-/**
- * Keep every answer for the URL's host and reject it if any address is
- * disallowed.
- */
-export async function guardResolvedUrl(
-  raw: string | URL,
-  options: UrlGuardOptions = {},
-): Promise<URL> {
-  return (await resolveGuardedUrl(raw, options)).url;
 }
 
 export type PinnedLookup = (

@@ -29,6 +29,8 @@ import {
   authenticateMcpToken,
   ensureMcpTokenFromEnv,
   getActiveMcpServer,
+  revokeMcpToken,
+  rotateMcpToken,
   startMcpServer,
   stopMcpServer,
 } from "../src/mcp.js";
@@ -195,6 +197,11 @@ describe("restore under load", () => {
 
     const oldScheduler = getActiveScheduler();
     const oldMcp = getActiveMcpServer();
+
+    // The operator revoked the env-bootstrap token before the restore. The
+    // tombstone must survive the swap so a later boot cannot resurrect it.
+    expect(revokeMcpToken(getDb(), "primary")).toBe(true);
+    expect(authenticateMcpToken(getDb(), MCP_TOKEN).ok).toBe(false);
 
     let blockedStatus = 0;
     let blockedReadStatus = 0;
@@ -375,9 +382,20 @@ describe("restore under load", () => {
     const newMcp = getActiveMcpServer();
     expect(newMcp).not.toBeNull();
     expect(newMcp).not.toBe(oldMcp);
-    // A fresh token can be bootstrapped into the new DB and authenticates.
+    // A simulated next-boot bootstrap must respect the restore tombstone:
+    // restore converted the (already revoked) env primary to a revoked
+    // tombstone instead of deleting it, so the env token does not resurrect.
     ensureMcpTokenFromEnv(getDb());
-    expect(authenticateMcpToken(getDb(), MCP_TOKEN).ok).toBe(true);
+    expect(authenticateMcpToken(getDb(), MCP_TOKEN).ok).toBe(false);
+    const tombstone = getDb()
+      .prepare("SELECT revoked_at FROM mcp_tokens WHERE id = 'primary'")
+      .get() as { revoked_at: string | null } | undefined;
+    expect(tombstone?.revoked_at).toBeTruthy();
+    // The explicit operator reissue path (Settings rotation after login)
+    // still works, and does not revive the env token.
+    const rotated = rotateMcpToken(getDb());
+    expect(authenticateMcpToken(getDb(), rotated.token).ok).toBe(true);
+    expect(authenticateMcpToken(getDb(), MCP_TOKEN).ok).toBe(false);
 
     // Operations/proposals are cleared as part of restore invalidation.
     expect(
@@ -391,4 +409,29 @@ describe("restore under load", () => {
       },
     ).toEqual({ n: 0 });
   });
+
+  it("omits mcp from maintenance.restarted when MCP is disabled", async () => {
+    const exported = await exportBackup(getDb() as unknown as BackupDb, {
+      backupDir,
+      exportedAt: new Date().toISOString(),
+    });
+    const previousMcpEnabled = process.env["MCP_ENABLED"];
+    process.env["MCP_ENABLED"] = "false";
+    try {
+      // Boot options were recorded when MCP started above, so the restart
+      // attempt reaches the kill-switch check and `startMcpServer` returns
+      // null: the restore must not claim `mcp` restarted.
+      const result = await restoreDatabaseFromBackup(
+        resolveDatabasePath(),
+        exported.bytes,
+        { backupDir, actor: "test" },
+      );
+      expect(result.maintenance.restarted).toContain("scheduler");
+      expect(result.maintenance.restarted).not.toContain("mcp");
+      expect(getActiveMcpServer()).toBeNull();
+    } finally {
+      if (previousMcpEnabled === undefined) delete process.env["MCP_ENABLED"];
+      else process.env["MCP_ENABLED"] = previousMcpEnabled;
+    }
+  }, 30_000);
 });

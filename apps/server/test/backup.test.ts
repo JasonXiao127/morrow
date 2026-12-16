@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,9 +9,14 @@ import {
   BACKUP_FORMAT,
   BACKUP_MAX_BYTES,
   BACKUP_SCHEMA_VERSION,
+  BACKUP_SETTINGS_ALLOWLIST,
   BACKUP_TABLE_ALLOWLIST,
   BACKUP_VERSION,
   BackupVerificationError,
+  assertBackupDirOutsideSecrets,
+  backupActivityTruncation,
+  backupActivityWarnings,
+  buildBackupBytes,
   createBackupDocument,
   decodeAndVerifyBackup,
   exportBackup,
@@ -32,6 +37,7 @@ import {
   type BackupDb,
   type BackupPayload,
 } from "../src/backup.js";
+import { restoreIntoDb } from "../src/restore.js";
 import { SEED_NOW, SEED_USER_ID, seedSecretsDb } from "./helpers.js";
 
 const NOW = "2026-11-02T12:00:00.000Z";
@@ -200,6 +206,33 @@ describe("backup format", () => {
     expect(parsed.data.settings["vapidPrivateKey"]).toBeUndefined();
   });
 
+  it("round-trips hermesNotifyProposals=false through export/restore (D5)", async () => {
+    expect(BACKUP_SETTINGS_ALLOWLIST).toContain("hermesNotifyProposals");
+    const data = sampleData();
+    data.settings["hermesNotifyProposals"] = false;
+    const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+    const parsed = readDocument(bytes) as {
+      data: { settings: Record<string, unknown> };
+    };
+    expect(parsed.data.settings["hermesNotifyProposals"]).toBe(false);
+
+    const target = openDatabase({ path: ":memory:" });
+    try {
+      const applied = await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      expect(applied.warnings).toEqual([]);
+      const row = target.sqlite
+        .prepare("SELECT value FROM settings WHERE key = 'hermesNotifyProposals'")
+        .get() as { value: string } | undefined;
+      expect(row).toBeTruthy();
+      expect(JSON.parse(row!.value)).toBe(false);
+    } finally {
+      target.close();
+    }
+  });
+
   it("omits the legacy conversations key from a new export", () => {
     const data = sampleData();
     data.conversations = [
@@ -252,6 +285,8 @@ describe("backup format", () => {
         exportedAt: NOW,
         appVersion: BACKUP_APP_VERSION,
         schemaVersion: BACKUP_SCHEMA_VERSION,
+        activityTotalAtExport: 0,
+        activityOldestSeq: null,
         data,
       };
       const payloadBytes = serializeBackupPayload(payload);
@@ -290,6 +325,8 @@ describe("backup format", () => {
         exportedAt: NOW,
         appVersion: BACKUP_APP_VERSION,
         schemaVersion: BACKUP_SCHEMA_VERSION,
+        activityTotalAtExport: 0,
+        activityOldestSeq: null,
         data,
       };
       const payloadBytes = serializeBackupPayload(payload);
@@ -325,6 +362,8 @@ describe("backup format", () => {
       exportedAt: NOW,
       appVersion: BACKUP_APP_VERSION,
       schemaVersion: BACKUP_SCHEMA_VERSION,
+      activityTotalAtExport: 0,
+      activityOldestSeq: null,
       data,
     };
     const payloadBytes = serializeBackupPayload(payload);
@@ -386,6 +425,8 @@ describe("backup format", () => {
       exportedAt: NOW,
       appVersion: BACKUP_APP_VERSION,
       schemaVersion: 1,
+      activityTotalAtExport: 0,
+      activityOldestSeq: null,
       data,
     };
     const bytes = serializeBackupDocument({
@@ -412,6 +453,8 @@ describe("backup format", () => {
         exportedAt: NOW,
         appVersion: BACKUP_APP_VERSION,
         schemaVersion,
+        activityTotalAtExport: 0,
+        activityOldestSeq: null,
         data,
       };
       const bytes = serializeBackupDocument({
@@ -455,6 +498,475 @@ describe("backup format", () => {
       handle.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("signs activity-truncation metadata on a capped export (total 5005, oldest seq 6)", async () => {
+    const handle = openDatabase({ path: ":memory:" });
+    try {
+      const insert = handle.sqlite.prepare(
+        `INSERT INTO activity
+           (action, entity_type, entity_id, summary, created_at)
+         VALUES ('task.create', 'task', ?, ?, ?)`,
+      );
+      const total = BACKUP_ACTIVITY_LIMIT + 5;
+      handle.sqlite.transaction(() => {
+        for (let i = 0; i < total; i += 1) {
+          insert.run(`task-${i}`, `row ${i}`, NOW);
+        }
+      })();
+
+      const built = await buildBackupBytes(
+        handle.sqlite as unknown as BackupDb,
+        { exportedAt: NOW },
+      );
+      expect(built.document.activityTotalAtExport).toBe(total);
+      expect(built.document.activityOldestSeq).toBe(
+        total - BACKUP_ACTIVITY_LIMIT + 1,
+      );
+      expect(built.document.data.activity).toHaveLength(BACKUP_ACTIVITY_LIMIT);
+      expect(backupActivityTruncation(built.document)).toEqual({
+        truncated: true,
+        activityTotalAtExport: total,
+        activityOldestSeq: 6,
+        retained: BACKUP_ACTIVITY_LIMIT,
+      });
+      expect(backupActivityWarnings(built.document)[0]).toMatch(
+        /activity_truncated:.*5000 of 5005.*oldest retained seq 6/,
+      );
+      expect(verifyBackupBytes(built.bytes).ok).toBe(true);
+
+      // Dry-run surfaces the warning; counts still reflect the document.
+      const dry = await importBackup(built.bytes, { dryRun: true });
+      expect(dry.activityTruncated).toBe(true);
+      expect(dry.warnings[0]).toMatch(/activity_truncated/);
+      expect(dry.counts.activity).toBe(BACKUP_ACTIVITY_LIMIT);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("logs backup_activity_truncated on a capped export, and stays quiet when complete", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const handle = openDatabase({ path: ":memory:" });
+    try {
+      const insert = handle.sqlite.prepare(
+        `INSERT INTO activity
+           (action, entity_type, entity_id, summary, created_at)
+         VALUES ('task.create', 'task', ?, ?, ?)`,
+      );
+      const total = BACKUP_ACTIVITY_LIMIT + 5;
+      handle.sqlite.transaction(() => {
+        for (let i = 0; i < total; i += 1) {
+          insert.run(`task-${i}`, `row ${i}`, NOW);
+        }
+      })();
+      const built = await buildBackupBytes(
+        handle.sqlite as unknown as BackupDb,
+        { exportedAt: NOW },
+      );
+      expect(built.document.activityTotalAtExport).toBe(total);
+      // Truncated exports are still restorable: only the log line fires.
+      expect(built.restorability.restorable).toBe(true);
+      const truncationLogs = errSpy.mock.calls
+        .map((call) => String(call[0] ?? ""))
+        .filter((line) => line.includes("backup_activity_truncated"));
+      expect(truncationLogs).toHaveLength(1);
+      expect(truncationLogs[0]).toContain(
+        `activityTotalAtExport=${total}`,
+      );
+      expect(truncationLogs[0]).toContain(
+        `retainedActivity=${BACKUP_ACTIVITY_LIMIT}`,
+      );
+
+      errSpy.mockClear();
+      const small = openDatabase({ path: ":memory:" });
+      try {
+        small.sqlite
+          .prepare(
+            `INSERT INTO activity
+               (action, entity_type, entity_id, summary, created_at)
+             VALUES ('task.create', 'task', 'task-1', 'row', ?)`,
+          )
+          .run(NOW);
+        const complete = await buildBackupBytes(
+          small.sqlite as unknown as BackupDb,
+          { exportedAt: NOW },
+        );
+        expect(complete.document.activityTotalAtExport).toBe(1);
+        const quietLogs = errSpy.mock.calls
+          .map((call) => String(call[0] ?? ""))
+          .filter((line) => line.includes("backup_activity_truncated"));
+        expect(quietLogs).toHaveLength(0);
+      } finally {
+        small.close();
+      }
+    } finally {
+      handle.close();
+      errSpy.mockRestore();
+    }
+  });
+
+  it("always carries metadata on untruncated exports (total == retained, no warning)", async () => {
+    const data = sampleData();
+    data.activity = [
+      {
+        seq: 7,
+        action: "task.create",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "created",
+        created_at: NOW,
+      },
+      {
+        seq: 8,
+        action: "task.update",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "renamed",
+        created_at: NOW,
+      },
+    ];
+    const { document, bytes } = createBackupDocument(data, {
+      exportedAt: NOW,
+    });
+    expect(document.activityTotalAtExport).toBe(2);
+    expect(document.activityOldestSeq).toBe(7);
+    expect(backupActivityTruncation(document).truncated).toBe(false);
+    expect(backupActivityWarnings(document)).toEqual([]);
+
+    const dry = await importBackup(bytes, { dryRun: true });
+    expect(dry.activityTruncated).toBe(false);
+    expect(dry.warnings).toEqual([]);
+
+    // Empty activity: total 0, oldest null — present, not omitted.
+    const empty = createBackupDocument(sampleData(), { exportedAt: NOW });
+    expect(empty.document.activityTotalAtExport).toBe(0);
+    expect(empty.document.activityOldestSeq).toBeNull();
+    const parsed = readDocument(empty.bytes) as Record<string, unknown>;
+    expect(parsed["activityTotalAtExport"]).toBe(0);
+    expect(parsed["activityOldestSeq"]).toBeNull();
+  });
+
+  it("imports old-format documents without metadata (unknown completeness warning, D6)", async () => {
+    const data = sampleData();
+    delete (data.settings as Record<string, unknown>)["vapidPrivateKey"];
+    data.activity = [
+      {
+        seq: 42,
+        action: "task.create",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "created",
+        created_at: NOW,
+      },
+    ];
+    // Hand-signed the pre-metadata way: no activity fields in the payload.
+    const payload: BackupPayload = {
+      format: BACKUP_FORMAT,
+      version: 1,
+      exportedAt: NOW,
+      appVersion: BACKUP_APP_VERSION,
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      data,
+    };
+    const bytes = serializeBackupDocument({
+      ...payload,
+      sha256: sha256Hex(serializeBackupPayload(payload)),
+    });
+    const verified = verifyBackupBytes(bytes);
+    expect(verified.ok).toBe(true);
+    expect(verified.document?.activityTotalAtExport).toBeUndefined();
+
+    const dry = await importBackup(bytes, { dryRun: true });
+    expect(dry.activityTruncated).toBe(false);
+    expect(dry.warnings).toEqual([
+      "Activity completeness unknown: this pre-metadata backup may contain truncated activity history.",
+    ]);
+
+    const target = openDatabase({ path: ":memory:" });
+    try {
+      const applied = await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      expect(applied.activityTruncated).toBe(false);
+      expect(applied.warnings).toEqual([
+        "Activity completeness unknown: this pre-metadata backup may contain truncated activity history.",
+      ]);
+      expect(
+        target.sqlite.prepare("SELECT COUNT(*) AS n FROM activity").get(),
+      ).toEqual({ n: 1 });
+    } finally {
+      target.close();
+    }
+  });
+
+  it("tags pre-metadata documents at the export cap with the stronger tier (D6)", () => {
+    const atCap = {
+      activityTotalAtExport: undefined,
+      activityOldestSeq: undefined,
+      data: {
+        activity: Array.from({ length: BACKUP_ACTIVITY_LIMIT }, (_, i) => ({
+          seq: i + 1,
+        })),
+      },
+    } as unknown as Parameters<typeof backupActivityWarnings>[0];
+    const warnings = backupActivityWarnings(atCap);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      "Activity completeness unknown: this pre-metadata backup may contain truncated activity history.",
+    );
+    expect(warnings[0]).toContain("(retained rows are at the export cap)");
+    // Still not a proven truncation.
+    expect(backupActivityTruncation(atCap).truncated).toBe(false);
+    expect(backupActivityTruncation(atCap).activityTotalAtExport).toBeNull();
+
+    // Below the cap: base warning only. No activity at all: no warning.
+    const belowCap = {
+      data: { activity: [{ seq: 1 }] },
+    } as unknown as Parameters<typeof backupActivityWarnings>[0];
+    expect(backupActivityWarnings(belowCap)).toEqual([
+      "Activity completeness unknown: this pre-metadata backup may contain truncated activity history.",
+    ]);
+    const empty = {
+      data: { activity: [] },
+    } as unknown as Parameters<typeof backupActivityWarnings>[0];
+    expect(backupActivityWarnings(empty)).toEqual([]);
+  });
+
+  it("requires activity metadata in v2 and rejects versions outside 1-2", () => {
+    const data = sampleData();
+    const sign = (payload: BackupPayload): Uint8Array =>
+      serializeBackupDocument({
+        ...payload,
+        sha256: sha256Hex(serializeBackupPayload(payload)),
+      });
+    const base: BackupPayload = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: NOW,
+      appVersion: BACKUP_APP_VERSION,
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      // sampleData() has no activity rows; the missing-key cases below only
+      // trip the v2 presence gate (cross-checks run when a key is present).
+      activityTotalAtExport: (data.activity?.length ?? 0) as number,
+      activityOldestSeq: null,
+      data,
+    };
+    // v2 missing either metadata key is rejected even when correctly signed.
+    const missingBoth = { ...base } as BackupPayload;
+    delete missingBoth.activityTotalAtExport;
+    delete missingBoth.activityOldestSeq;
+    const missingBothResult = verifyBackupBytes(sign(missingBoth));
+    expect(missingBothResult.ok).toBe(false);
+    expect(missingBothResult.errors.join("; ")).toMatch(
+      /activityTotalAtExport is required in backup version 2/,
+    );
+    expect(missingBothResult.errors.join("; ")).toMatch(
+      /activityOldestSeq is required in backup version 2/,
+    );
+    const missingOldest = { ...base } as BackupPayload;
+    delete missingOldest.activityOldestSeq;
+    expect(verifyBackupBytes(sign(missingOldest)).ok).toBe(false);
+    // Versions outside the accepted 1|2 range are rejected.
+    for (const version of [0, 3] as const) {
+      const result = verifyBackupBytes(
+        sign({ ...base, version: version as BackupPayload["version"] }),
+      );
+      expect(result.ok).toBe(false);
+      expect(result.errors.join("; ")).toMatch(/unsupported backup version/);
+    }
+    // v1 tolerates absent metadata (covered by the old-format test above)
+    // and also accepts present metadata — validated exactly like v2.
+    const v1Data = sampleData();
+    delete (v1Data.settings as Record<string, unknown>)["vapidPrivateKey"];
+    v1Data.activity = [
+      {
+        seq: 6,
+        action: "task.create",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "created",
+        created_at: NOW,
+      },
+    ];
+    const v1Base: BackupPayload = {
+      ...base,
+      version: 1,
+      activityTotalAtExport: 5005,
+      activityOldestSeq: 6,
+      data: v1Data,
+    };
+    expect(verifyBackupBytes(sign(v1Base)).ok).toBe(true);
+    const v1Forged = verifyBackupBytes(
+      sign({ ...v1Base, activityOldestSeq: 999 }),
+    );
+    expect(v1Forged.ok).toBe(false);
+    expect(v1Forged.errors.join("; ")).toMatch(
+      /activityOldestSeq must equal the oldest retained activity seq \(6\)/,
+    );
+  });
+
+  it("restoreIntoDb propagates the truncation warning for a capped document", () => {
+    const data = sampleData();
+    delete (data.settings as Record<string, unknown>)["vapidPrivateKey"];
+    data.activity = [
+      {
+        seq: 6,
+        action: "task.create",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "created",
+        created_at: NOW,
+      },
+    ];
+    const payload: BackupPayload = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: NOW,
+      appVersion: BACKUP_APP_VERSION,
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      activityTotalAtExport: 5005,
+      activityOldestSeq: 6,
+      data,
+    };
+    const bytes = serializeBackupDocument({
+      ...payload,
+      sha256: sha256Hex(serializeBackupPayload(payload)),
+    });
+    const verified = verifyBackupBytes(bytes);
+    expect(verified.ok).toBe(true);
+
+    const target = openDatabase({ path: ":memory:" });
+    try {
+      const result = restoreIntoDb(
+        target.sqlite as unknown as BackupDb,
+        verified.document!,
+      );
+      expect(result.activityTruncated).toBe(true);
+      expect(result.warnings[0]).toMatch(
+        /activity_truncated:.*1 of 5005.*oldest retained seq 6/,
+      );
+      expect(result.counts["activity"]).toBe(1);
+    } finally {
+      target.close();
+    }
+  });
+
+  it("rejects tampered or malformed truncation metadata", () => {
+    const data = sampleData();
+    data.activity = [
+      {
+        seq: 7,
+        action: "task.create",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "created",
+        created_at: NOW,
+      },
+      {
+        seq: 8,
+        action: "task.update",
+        entity_type: "task",
+        entity_id: "task-1",
+        summary: "renamed",
+        created_at: NOW,
+      },
+    ];
+    const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+    const text = new TextDecoder().decode(bytes);
+    expect(text).toContain('"activityTotalAtExport":2');
+    // Same-length edit, sha footer untouched: sha mismatch, like any tamper.
+    const tampered = text.replace(
+      '"activityTotalAtExport":2',
+      '"activityTotalAtExport":9',
+    );
+    const rejected = verifyBackupBytes(new TextEncoder().encode(tampered));
+    expect(rejected.ok).toBe(false);
+    expect(rejected.errors.join("; ")).toMatch(/sha256/);
+
+    // Correctly signed but ill-typed / inconsistent metadata is rejected too.
+    const basePayload: BackupPayload = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: NOW,
+      appVersion: BACKUP_APP_VERSION,
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      activityTotalAtExport: 2,
+      activityOldestSeq: 7,
+      data,
+    };
+    const signPayload = (payload: BackupPayload): Uint8Array =>
+      serializeBackupDocument({
+        ...payload,
+        sha256: sha256Hex(serializeBackupPayload(payload)),
+      });
+    const badType: BackupPayload = {
+      ...basePayload,
+      activityTotalAtExport: "5005" as unknown as number,
+    };
+    const badTypeResult = verifyBackupBytes(signPayload(badType));
+    expect(badTypeResult.ok).toBe(false);
+    expect(badTypeResult.errors.join("; ")).toMatch(
+      /activityTotalAtExport must be/,
+    );
+
+    const tooSmall = signPayload({
+      ...basePayload,
+      activityTotalAtExport: 1,
+      activityOldestSeq: 7,
+    });
+    const tooSmallResult = verifyBackupBytes(tooSmall);
+    expect(tooSmallResult.ok).toBe(false);
+    expect(tooSmallResult.errors.join("; ")).toMatch(
+      /activityTotalAtExport is less than/,
+    );
+  });
+
+  it("cross-checks activityOldestSeq against the retained activity rows", () => {
+    const data = sampleData();
+    data.activity = [
+      { seq: 10, action: "task.create", entity_type: "task", entity_id: "task-1", summary: "created", created_at: NOW },
+      { seq: 11, action: "task.update", entity_type: "task", entity_id: "task-1", summary: "renamed", created_at: NOW },
+    ];
+    // Forged oldest (999) with retained seqs 10-11: correctly signed, but
+    // the metadata no longer matches the rows it claims to describe.
+    const forged = createBackupDocument(data, {
+      exportedAt: NOW,
+      activityTotalAtExport: 2,
+      activityOldestSeq: 999,
+    });
+    const forgedResult = verifyBackupBytes(forged.bytes);
+    expect(forgedResult.ok).toBe(false);
+    expect(forgedResult.errors.join("; ")).toMatch(
+      /activityOldestSeq must equal the oldest retained activity seq \(10\)/,
+    );
+
+    // Correct oldest (the minimum retained seq) verifies.
+    const correct = createBackupDocument(data, {
+      exportedAt: NOW,
+      activityTotalAtExport: 2,
+      activityOldestSeq: 10,
+    });
+    expect(verifyBackupBytes(correct.bytes).ok).toBe(true);
+
+    // No activity rows: oldest must be null (and null passes).
+    const empty = createBackupDocument(sampleData(), {
+      exportedAt: NOW,
+      activityTotalAtExport: 0,
+      activityOldestSeq: null,
+    });
+    expect(verifyBackupBytes(empty.bytes).ok).toBe(true);
+    const emptyForged = createBackupDocument(sampleData(), {
+      exportedAt: NOW,
+      activityTotalAtExport: 0,
+      activityOldestSeq: 999,
+    });
+    const emptyForgedResult = verifyBackupBytes(emptyForged.bytes);
+    expect(emptyForgedResult.ok).toBe(false);
+    expect(emptyForgedResult.errors.join("; ")).toMatch(
+      /activityOldestSeq must be null when the backup contains no activity rows/,
+    );
   });
 
   it("rejects a wrong format or future schema version", () => {
@@ -685,6 +1197,92 @@ describe("M3 export ledger + retention", () => {
     expect(keep).not.toContain("ancient");
   });
 
+  it("selectBackupsToRetain never prunes the newest backup overall (retention floor)", () => {
+    const now = Date.parse("2026-11-02T12:00:00.000Z");
+    // All past every window: the newest ancient backup survives.
+    const allAncient = selectBackupsToRetain(
+      [
+        { id: "ancient-old", createdAt: "2020-01-01T00:00:00.000Z" },
+        { id: "ancient-newest", createdAt: "2020-06-01T00:00:00.000Z" },
+        { id: "ancient-mid", createdAt: "2020-03-01T00:00:00.000Z" },
+      ],
+      now,
+    );
+    expect(allAncient.keep).toEqual(["ancient-newest"]);
+    expect(allAncient.prune).toEqual(
+      expect.arrayContaining(["ancient-old", "ancient-mid"]),
+    );
+
+    // A single past-window backup is the newest overall: kept.
+    expect(
+      selectBackupsToRetain(
+        [{ id: "only", createdAt: "2019-01-01T00:00:00.000Z" }],
+        now,
+      ).keep,
+    ).toEqual(["only"]);
+  });
+
+  it("selectBackupsToRetain keeps the newest garbage-dated entry by file mtime", () => {
+    const now = Date.parse("2026-11-02T12:00:00.000Z");
+    const garbage = selectBackupsToRetain(
+      [
+        { id: "garbage-old", createdAt: "not-a-date", mtimeMs: Date.parse("2020-01-01T00:00:00.000Z") },
+        { id: "garbage-newest", createdAt: "also-garbage", mtimeMs: Date.parse("2020-06-01T00:00:00.000Z") },
+        { id: "garbage-mid", createdAt: "", mtimeMs: Date.parse("2020-03-01T00:00:00.000Z") },
+      ],
+      now,
+    );
+    expect(garbage.keep).toEqual(["garbage-newest"]);
+    expect(garbage.prune).toEqual(
+      expect.arrayContaining(["garbage-old", "garbage-mid"]),
+    );
+
+    // Mixed: an unparseable entry whose file mtime is newest overall wins
+    // the floor over an older parseable (already past-window) entry.
+    const mixed = selectBackupsToRetain(
+      [
+        { id: "parseable-old", createdAt: "2020-01-01T00:00:00.000Z" },
+        { id: "garbage-newer-file", createdAt: "garbage", mtimeMs: Date.parse("2021-01-01T00:00:00.000Z") },
+      ],
+      now,
+    );
+    expect(mixed.keep).toEqual(["garbage-newer-file"]);
+    expect(mixed.prune).toEqual(["parseable-old"]);
+  });
+
+  it("pruneBackups keeps the newest garbage-dated backup by file mtime", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-"));
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    try {
+      seedSecretsDb(db);
+      const garbagePath = path.join(dir, "morrow-garbage.json");
+      fs.writeFileSync(garbagePath, "{}");
+      const garbageMtime = new Date("2020-06-01T00:00:00.000Z");
+      fs.utimesSync(garbagePath, garbageMtime, garbageMtime);
+      db.prepare(
+        `INSERT INTO backup_runs (id, path, sha256, bytes, schema_version, created_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run("garbage-run", garbagePath, "0".repeat(64), 2, 1, "garbage-date", "manual");
+      const ancientPath = path.join(dir, "morrow-20200101T000000000Z-abcdef.json");
+      fs.writeFileSync(ancientPath, "{}");
+      db.prepare(
+        `INSERT INTO backup_runs (id, path, sha256, bytes, schema_version, created_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run("ancient-run", ancientPath, "1".repeat(64), 2, 1, "2020-01-01T00:00:00.000Z", "manual");
+
+      const { kept, pruned } = pruneBackups(db, dir, Date.parse(NOW));
+      expect(kept).toContain("garbage-run");
+      expect(pruned.map((p) => p.id)).toEqual(["ancient-run"]);
+      expect(fs.existsSync(garbagePath)).toBe(true);
+      expect(fs.existsSync(ancientPath)).toBe(false);
+      expect(listBackupRuns(db).map((r) => r.id)).toContain("garbage-run");
+    } finally {
+      close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("pruneBackups deletes pruned files + ledger rows", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-"));
     const { sqlite, close } = openDatabase({ path: ":memory:" });
@@ -712,6 +1310,48 @@ describe("M3 export ledger + retention", () => {
       expect(pruned.map((p) => p.id)).toContain("ancient-run");
       expect(fs.existsSync(ancientPath)).toBe(false);
       expect(listBackupRuns(db).map((r) => r.id)).not.toContain("ancient-run");
+    } finally {
+      close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pruneBackups leaves files and rows untouched when the DELETE transaction rolls back", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-"));
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    try {
+      seedSecretsDb(db);
+      // A fresh run exists so the retention floor keeps it and both
+      // ancient runs are genuinely prunable.
+      await exportBackup(db, { backupDir: dir, exportedAt: NOW });
+      const badPath = path.join(dir, "morrow-20200103T000000000Z-badbad.json");
+      const goodPath = path.join(dir, "morrow-20200102T000000000Z-goodgood.json");
+      fs.writeFileSync(badPath, "{}");
+      fs.writeFileSync(goodPath, "{}");
+      const insertRun = db.prepare(
+        `INSERT INTO backup_runs (id, path, sha256, bytes, schema_version, created_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertRun.run("bad-run", badPath, "2".repeat(64), 2, 1, "2020-01-03T00:00:00.000Z", "manual");
+      insertRun.run("good-run", goodPath, "3".repeat(64), 2, 1, "2020-01-02T00:00:00.000Z", "manual");
+      // Force the DELETE of bad-run (processed first, newest ancient) to
+      // fail inside the prune transaction: the whole transaction must
+      // roll back and no file may have been unlinked yet.
+      db.prepare(
+        `CREATE TRIGGER prune_fail BEFORE DELETE ON backup_runs
+         WHEN OLD.id = 'bad-run'
+         BEGIN SELECT RAISE(ABORT, 'forced prune delete failure'); END`,
+      ).run();
+
+      expect(() => pruneBackups(db, dir, Date.parse(NOW))).toThrow(
+        /forced prune delete failure/,
+      );
+      expect(fs.existsSync(badPath)).toBe(true);
+      expect(fs.existsSync(goodPath)).toBe(true);
+      const ids = listBackupRuns(db).map((r) => r.id);
+      expect(ids).toContain("bad-run");
+      expect(ids).toContain("good-run");
     } finally {
       close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -797,15 +1437,69 @@ describe("M3 export ledger + retention", () => {
         "manual",
       );
 
-      const { pruned } = await runBackupNow(db, {
+      const { pruned, restorability } = await runBackupNow(db, {
         backupDir: dir,
         exportedAt: NOW,
       });
+      expect(restorability.restorable).toBe(true);
       const entry = pruned.find((p) => p.id === "ancient-run");
       expect(entry?.path).toBe(path.basename(ancientPath));
       expect(entry?.path).not.toContain(path.sep);
       expect(fs.existsSync(ancientPath)).toBe(false);
     } finally {
+      close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("assertBackupDirOutsideSecrets canonicalizes symlinks (S2)", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-overlap-"));
+    try {
+      const secrets = path.join(base, "secrets");
+      fs.mkdirSync(secrets);
+      const link = path.join(base, "backup-link");
+      fs.symlinkSync(secrets, link, "dir");
+      // Symlinked backup dir pointing at the secrets dir: refused.
+      expect(() => assertBackupDirOutsideSecrets(link, secrets)).toThrow(
+        /BACKUP_DIR must not overlap SECRETS_DIR/,
+      );
+      // Not-yet-existing nested path under an existing secrets ancestor.
+      expect(() =>
+        assertBackupDirOutsideSecrets(
+          path.join(secrets, "nested", "backups"),
+          secrets,
+        ),
+      ).toThrow(/BACKUP_DIR must not overlap SECRETS_DIR/);
+      // Legit sibling directory passes.
+      const sibling = path.join(base, "backups");
+      fs.mkdirSync(sibling);
+      expect(() =>
+        assertBackupDirOutsideSecrets(sibling, secrets),
+      ).not.toThrow();
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("runBackupNow threads restorability through (small caps injected, D4)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-backup-"));
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    const db = sqlite as unknown as BackupDb;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      seedSecretsDb(db);
+      const ok = await runBackupNow(db, { backupDir: dir, exportedAt: NOW });
+      expect(ok.restorability.restorable).toBe(true);
+
+      const capped = await runBackupNow(db, {
+        backupDir: dir,
+        exportedAt: NOW,
+        restoreMaxBytes: 10,
+      });
+      expect(capped.restorability.restorable).toBe(false);
+      expect(capped.restorability.maxBytes).toBe(10);
+    } finally {
+      errorSpy.mockRestore();
       close();
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -21,8 +21,15 @@ import {
   undoProposal,
 } from "@morrow/agent";
 import { getDb } from "@morrow/db";
+import { isValidTimeZone } from "@morrow/shared";
 import { authenticateRequest, isOwner } from "./auth.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
+import {
+  checkIdempotencyKey,
+  payloadHashFor,
+  replayOrConflict,
+  storeOperationTx,
+} from "./httpSupport.js";
 import { mcpTenancyMode } from "./mcp.js";
 import { publishLatestActivity } from "./sse.js";
 
@@ -74,7 +81,14 @@ const applySchema = z.object({
     .regex(/^[0-9a-f]{64}$/i)
     .optional(),
   baseRev: z.number().int().min(0).optional(),
-  overrides: z.record(z.string(), applyOverrideSchema).optional(),
+  // Overrides are keyed by operation index; a proposal holds at most
+  // MAX_PROPOSAL_OPERATIONS (20) operations, matching the array caps above.
+  overrides: z
+    .record(z.string(), applyOverrideSchema)
+    .refine((value) => Object.keys(value).length <= 20, {
+      message: "at most 20 overrides",
+    })
+    .optional(),
 });
 
 const undoProposalSchema = z.object({
@@ -175,14 +189,42 @@ export async function registerProposalRoutes(
   app.post("/api/assistant/plan-my-day", async (req, reply) => {
     const auth = requireProposalUser(req, reply);
     if (!auth) return;
+    // Format first: a present-but-invalid Idempotency-Key is a 400 before
+    // any proposal is built or persisted.
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return;
+    const key = checkedKey.key;
     const parsed = planSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
-      return badRequest(req, reply, "Check the plan request.", "invalid_request");
+      // Schema messages are static strings; surface the first issue as the
+      // detail (same pattern as task create), generic fallback otherwise.
+      const detail =
+        parsed.error.issues[0]?.message ?? "Check the plan request.";
+      return badRequest(req, reply, detail, "invalid_request");
     }
     const store = userStore(auth.user.id);
-    const plan = buildPlanMyDay(store, {
-      timezone: parsed.data.timezone?.trim() || undefined,
+    const timezone = parsed.data.timezone?.trim() || undefined;
+    const opId = key ? `plan-my-day:create:${auth.user.id}:${key}` : null;
+    const payloadHash = key
+      ? payloadHashFor({
+          timezone: timezone ?? null,
+          conversationId: parsed.data.conversationId ?? null,
+        })
+      : null;
+    // Same key + same payload replays the stored result (no second
+    // proposal); same key + different payload is a 409 conflict.
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      etag: false,
     });
+    if (replay) return replay;
+    // Same validator + code as POST /api/capture/parse (captureParse.ts):
+    // a well-formed string that is not a known IANA zone is a clean 400,
+    // never a RangeError from Intl inside buildPlanMyDay/wallDateInZone.
+    // Numeric/empty timezones already fail planSchema above (400).
+    if (timezone !== undefined && !isValidTimeZone(timezone)) {
+      return badRequest(req, reply, "Unknown timezone.", "invalid_timezone");
+    }
+    const plan = buildPlanMyDay(store, { timezone });
     if (plan.operations.length === 0) {
       return reply.send({ proposal: null, summary: plan.summary, plan });
     }
@@ -192,8 +234,19 @@ export async function registerProposalRoutes(
         summary: plan.summary,
         operations: plan.operations,
       });
+      const result = { proposal, summary: plan.summary, plan };
+      if (opId && payloadHash) {
+        storeOperationTx({
+          opId,
+          kind: "plan-my-day-create",
+          entityId: proposal.id,
+          baseRev: null,
+          payloadHash,
+          result,
+        });
+      }
       publishLatestActivity("proposal", proposal.id);
-      return reply.send({ proposal, summary: plan.summary, plan });
+      return reply.send(result);
     } catch (error) {
       return problemFromError(req, reply, error);
     }
@@ -203,7 +256,23 @@ export async function registerProposalRoutes(
   app.get("/api/proposals", async (req, reply) => {
     const auth = requireProposalUser(req, reply);
     if (!auth) return;
-    const query = req.query as {
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>;
+    // Repeated scalar keys parse to arrays; binding one as a SQL parameter
+    // throws RangeError (500). Reject consistently for every scalar here —
+    // including `limit`, rather than keeping its former benign parseInt
+    // coercion — so dup-param handling has one rule across these routes.
+    for (const key of ["status", "conversationId", "limit"]) {
+      const value = rawQuery[key];
+      if (value !== undefined && typeof value !== "string") {
+        return badRequest(
+          req,
+          reply,
+          `${key} must appear at most once.`,
+          "invalid_request",
+        );
+      }
+    }
+    const query = rawQuery as {
       status?: string;
       conversationId?: string;
       limit?: string;
@@ -246,12 +315,10 @@ export async function registerProposalRoutes(
     if (!id) return notFound(req, reply);
     const parsed = applySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
-      return badRequest(
-        req,
-        reply,
-        "Check the selected proposal items.",
-        "invalid_request",
-      );
+      const detail =
+        parsed.error.issues[0]?.message ??
+        "Check the selected proposal items.";
+      return badRequest(req, reply, detail, "invalid_request");
     }
     const store = userStore(auth.user.id);
     try {
@@ -315,7 +382,9 @@ export async function registerProposalRoutes(
     if (!id) return notFound(req, reply);
     const parsed = undoProposalSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
-      return badRequest(req, reply, "Check the undo request.", "invalid_request");
+      const detail =
+        parsed.error.issues[0]?.message ?? "Check the undo request.";
+      return badRequest(req, reply, detail, "invalid_request");
     }
     const store = userStore(auth.user.id);
     try {
@@ -354,7 +423,9 @@ export async function registerProposalRoutes(
     if (!auth) return;
     const parsed = undoBatchSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Check the undo request.", "invalid_request");
+      const detail =
+        parsed.error.issues[0]?.message ?? "Check the undo request.";
+      return badRequest(req, reply, detail, "invalid_request");
     }
     // The store is bound to the authenticated principal; activity rows carry
     // user_id and activityForBatch filters by it, so a foreign batch is

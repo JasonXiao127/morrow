@@ -15,9 +15,10 @@
  *
  * Cross-cutting (§5):
  * - Errors: application/problem+json {type,title,status,detail,code,traceId}.
- * - ETag: bootstrap sends `ETag: "rev-N"`; `requireIfMatch()` + 428/412
- *   helpers are provided for M1 task/list mutations (If-Match required on
- *   PATCH/DELETE/snooze/restore; missing → 428; stale → 412; semantic → 409).
+ * - ETag: bootstrap sends `ETag: "rev-N"`; `checkIfMatch()` in
+ *   `httpSupport.ts` (+ 428/412 helpers) guards M1 task/list mutations
+ *   (If-Match required on PATCH/DELETE/snooze/restore; missing → 428;
+ *   stale → 412; semantic → 409).
  * - Idempotency: `Idempotency-Key` on POST setup replays the stored result
  *   from the `operations` table; M1 wires the same helper into task writes.
  */
@@ -45,8 +46,13 @@ import {
 } from "./activity.js";
 import {
   resolveBackupMaxBytes,
+  BackupEncryptionUnavailableError,
   BackupVerificationError,
+  assertDocumentAppliesToScratchDb,
+  backupActivityTruncation,
+  backupActivityWarnings,
   buildBackupBytes,
+  backupRestorabilityForBytes,
   getBackupRun,
   isSecretLikeKey,
   listBackupRuns,
@@ -77,13 +83,13 @@ import {
   loginRequestSchema,
   newId,
   nowIso,
-  parseIfMatch,
   setupRequestSchema,
   stepUpRequestSchema,
 } from "@morrow/shared";
 import {
   SESSION_COOKIE,
   authenticateRequest,
+  buildSessionCookie,
   countUsers,
   createFirstUserAtomic,
   createSession,
@@ -110,8 +116,6 @@ import {
   conflict,
   forbidden,
   notFound,
-  preconditionFailed,
-  preconditionRequired,
   sendProblem,
   unauthorized,
 } from "./errors.js";
@@ -122,6 +126,35 @@ import { readWorkspaceEpoch } from "./workspaceEpoch.js";
 
 const APP_VERSION = "1.1.0";
 
+/**
+ * Bootstrap task cap. Kept at 5,000 deliberately: raising it would blow the
+ * client's in-memory/IndexedDB offline snapshot budget. Instead the response
+ * carries additive `tasksTotal` / `tasksTruncated` fields so clients can tell
+ * the user the snapshot is partial.
+ */
+export const BOOTSTRAP_TASKS_LIMIT = 5_000;
+
+export interface BootstrapTasksMeta {
+  tasksTotal: number;
+  tasksTruncated: boolean;
+}
+
+/** Pure truncation flag for the bootstrap task list (unit-tested directly). */
+export function bootstrapTasksMeta(
+  tasksTotal: unknown,
+  returned: number,
+): BootstrapTasksMeta {
+  const safeReturned =
+    Number.isSafeInteger(returned) && returned >= 0 ? returned : 0;
+  const total =
+    typeof tasksTotal === "number" &&
+    Number.isSafeInteger(tasksTotal) &&
+    tasksTotal >= 0
+      ? tasksTotal
+      : safeReturned;
+  return { tasksTotal: total, tasksTruncated: total > safeReturned };
+}
+
 
 /** Cookie name: __Host- prefix in secure contexts, plain fallback for http dev. */
 export function sessionCookieName(): string {
@@ -130,15 +163,18 @@ export function sessionCookieName(): string {
     : "reminders_session";
 }
 
-function setSessionCookie(reply: FastifyReply, token: string): void {
-  const cfg = loadConfig();
-  reply.setCookie(sessionCookieName(), token, {
-    path: "/",
-    httpOnly: true,
-    secure: cfg.isSecureCookies,
-    sameSite: "strict",
-    maxAge: cfg.sessionIdleSeconds,
-  });
+function setSessionCookie(
+  reply: FastifyReply,
+  token: string,
+  maxAgeSeconds?: number,
+): void {
+  // Shared builder with auth.ts so login issuance and the rolling-expiry
+  // re-issue in authenticateRequest always use identical name/attributes.
+  const spec = buildSessionCookie(
+    token,
+    maxAgeSeconds ?? loadConfig().sessionIdleSeconds,
+  );
+  reply.setCookie(spec.name, spec.value, spec.options);
 }
 
 function clearSessionCookie(reply: FastifyReply): void {
@@ -154,34 +190,6 @@ function clearSessionCookie(reply: FastifyReply): void {
   reply.clearCookie(sessionCookieName(), opts);
   reply.clearCookie(SESSION_COOKIE, { ...opts, secure: true });
   reply.clearCookie("reminders_session", { ...opts, secure: false });
-}
-
-// ---------------------------------------------------------------------------
-// If-Match / ETag (§5 concurrency) — M1 task/list mutations use this.
-// ---------------------------------------------------------------------------
-
-/**
- * Enforce `If-Match: "rev-N"` against currentRev.
- * Returns true when the caller may proceed; otherwise sends 428 (missing)
- * or 412 (stale) and returns false.
- */
-export function requireIfMatch(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  currentRev: number,
-): boolean {
-  const raw = req.headers["if-match"];
-  if (raw === undefined) {
-    preconditionRequired(req, reply);
-    return false;
-  }
-  const want = parseIfMatch(raw);
-  if (want === null || want !== currentRev) {
-    reply.header("ETag", etagForRev(currentRev));
-    preconditionFailed(req, reply, currentRev);
-    return false;
-  }
-  return true;
 }
 
 import {
@@ -291,6 +299,12 @@ const OWNER_ONLY_SETTING_KEYS = new Set([
   "hermesMode",
   "hermesApprovalPolicy",
   "hermesGatewayUrl",
+  "hermesNotifyProposals",
+  // Internal sync bookkeeping (R12): owner-only reads. These are the only
+  // workspace.*/caldav.* settings keys in the codebase; the top-level
+  // bootstrap `workspaceEpoch` number is not a settings key and stays.
+  "workspace.epoch",
+  "caldav.syncEpoch",
   // Workspace-level time and notification behavior; these are not per-user
   // rows in the settings table.
   "timezone",
@@ -309,6 +323,32 @@ const PER_USER_PREFERENCE_KEYS = new Set([
   "locale",
   "theme",
 ]);
+
+/**
+ * Hermes configuration keys writable through PATCH /api/settings. Changing
+ * any of them to a different stored value requires a fresh step-up, like the
+ * dedicated MCP/backup routes; a same-value write is a no-op and does not.
+ */
+const HERMES_STEP_UP_KEYS = new Set([
+  "hermesMode",
+  "hermesApprovalPolicy",
+  "hermesGatewayUrl",
+  "hermesNotifyProposals",
+]);
+
+/** Encode a settings value exactly as the PATCH writer persists it. */
+function encodedSettingValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+/** Decode a stored settings row the way readSettings() does. */
+function decodedStoredSetting(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+}
 
 function settingsForUser(
   settings: Record<string, unknown>,
@@ -691,7 +731,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET /api/auth/session ----------------------------------------------
   app.get("/api/auth/session", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return reply.send({ authenticated: false });
     return reply.send({
       authenticated: true,
@@ -716,7 +756,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const parsed = stepUpRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -742,7 +782,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     "/api/auth/change-password",
     { config: { rateLimit: { max: 10, timeWindow: "10 minutes" } } },
     async (req, reply) => {
-      const auth = authenticateRequest(req);
+      const auth = authenticateRequest(req, reply);
       if (!auth) return unauthorized(req, reply);
       const body =
         req.body !== null && typeof req.body === "object"
@@ -818,7 +858,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     "/api/me",
     { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } },
     async (req, reply) => {
-      const auth = authenticateRequest(req);
+      const auth = authenticateRequest(req, reply);
       if (!auth) return unauthorized(req, reply);
       return reply.send({
         user: publicUser(auth.user),
@@ -835,7 +875,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     "/api/me",
     { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
     async (req, reply) => {
-      const auth = authenticateRequest(req);
+      const auth = authenticateRequest(req, reply);
       if (!auth) return unauthorized(req, reply);
       const body =
         req.body !== null && typeof req.body === "object"
@@ -862,7 +902,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET /api/auth/sessions ----------------------------------------------
   app.get("/api/auth/sessions", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const sessions = listSessions(auth.user.id).map((s) => ({
       id: s.id,
@@ -878,7 +918,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- DELETE /api/auth/sessions/:id ----------------------------------------
   app.delete("/api/auth/sessions/:id", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const id = (req.params as { id?: string })?.id;
     if (!id || typeof id !== "string" || id.length > 64) {
@@ -973,7 +1013,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET /api/bootstrap ----------------------------------------------------
   app.get("/api/bootstrap", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const cfg = loadConfig();
     const db = getDb();
@@ -1011,15 +1051,37 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           `SELECT t.* FROM tasks t
             WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL
             ORDER BY CASE WHEN t.status = 'open' THEN 0 ELSE 1 END ASC,
-                     t.created_at DESC
-            LIMIT 5000`,
+                     t.created_at DESC, t.id DESC
+            LIMIT ?`,
         )
-        .all(auth.user.id, auth.user.id, auth.user.id) as Array<
-          Record<string, unknown>
-        >;
+        .all(
+          auth.user.id,
+          auth.user.id,
+          auth.user.id,
+          BOOTSTRAP_TASKS_LIMIT,
+        ) as Array<Record<string, unknown>>;
     } catch {
       tasks = [];
     }
+    // Accessible-task total for the truncation flag: same access SQL as the
+    // capped list above, so `tasksTotal > tasks.length` means the 5,000-row
+    // cap actually cut rows. Falls back to the returned count on failure.
+    let tasksTotalCount = tasks.length;
+    try {
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM tasks t
+            WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL`,
+        )
+        .get(auth.user.id, auth.user.id, auth.user.id) as
+        | { n?: unknown }
+        | undefined;
+      tasksTotalCount =
+        typeof row?.n === "number" ? row.n : tasks.length;
+    } catch {
+      tasksTotalCount = tasks.length;
+    }
+    const tasksMeta = bootstrapTasksMeta(tasksTotalCount, tasks.length);
     try {
       tags = db
         .prepare(
@@ -1042,17 +1104,31 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       tags = [];
     }
     try {
+      // Restrict to the capped task set above (same access SQL, deleted_at
+      // filter, ORDER BY with id tie-break, and LIMIT) so an over-cap
+      // workspace does not return unbounded task_tags rows. Params are
+      // access x3 + limit + user, matching placeholder order.
       taskTags = db
         .prepare(
-          `SELECT tt.task_id, tt.tag_id FROM task_tags tt
-             JOIN tasks t ON t.id = tt.task_id
+          `WITH capped AS (
+             SELECT t.id FROM tasks t
+              WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL
+              ORDER BY CASE WHEN t.status = 'open' THEN 0 ELSE 1 END ASC,
+                       t.created_at DESC, t.id DESC
+              LIMIT ?
+           )
+           SELECT tt.task_id, tt.tag_id FROM task_tags tt
+             JOIN capped c ON c.id = tt.task_id
              JOIN tags tg ON tg.id = tt.tag_id
-            WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL
-              AND tg.deleted_at IS NULL AND tg.user_id = ?`,
+            WHERE tg.deleted_at IS NULL AND tg.user_id = ?`,
         )
-        .all(auth.user.id, auth.user.id, auth.user.id, auth.user.id) as Array<
-        Record<string, unknown>
-      >;
+        .all(
+          auth.user.id,
+          auth.user.id,
+          auth.user.id,
+          BOOTSTRAP_TASKS_LIMIT,
+          auth.user.id,
+        ) as Array<Record<string, unknown>>;
     } catch {
       taskTags = [];
     }
@@ -1091,6 +1167,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       settings: visibleSettings(isOwner(auth.user)),
       lists,
       tasks,
+      // Additive cap signal: the list above is capped at
+      // BOOTSTRAP_TASKS_LIMIT, so clients can warn that the offline snapshot
+      // is partial when tasksTruncated is true.
+      tasksTotal: tasksMeta.tasksTotal,
+      tasksTruncated: tasksMeta.tasksTruncated,
       dailyNotes,
       tags,
       taskTags,
@@ -1108,9 +1189,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     });
   });
 
-  // ---- GET /api/events (SSE stub; M2 full) -----------------------------------
+  // ---- GET /api/events (delegates to sseHandler) ---------------------------
   app.get("/api/events", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) {
       return unauthorized(req, reply);
     }
@@ -1161,6 +1242,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         },
       );
     }
+    if (err instanceof BackupEncryptionUnavailableError) {
+      // Configured-but-invalid BACKUP_AGE_RECIPIENT: typed 503, never a
+      // generic 500 and never a plaintext fallback export.
+      return sendProblem(req, reply, 503, "Service Unavailable", {
+        detail: err.message,
+        code: err.code,
+      });
+    }
     if (err instanceof RestoreError || err instanceof ActivityError) {
       if (err.status === 503) reply.header("retry-after", "5");
       const title =
@@ -1202,21 +1291,28 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     // Pure read: build bytes in memory. No file, no backup_runs row. A
     // snapshot is persisted only by POST /api/backup/run.
-    const result = await buildBackupBytes(m3db());
-    const body = Buffer.from(result.bytes);
-    if (result.age?.enabled) {
-      reply.header("x-backup-age", "age");
-      reply.header("x-backup-age-recipient", result.age.recipient ?? "");
+    try {
+      const result = await buildBackupBytes(m3db(), { logger: req.log });
+      const body = Buffer.from(result.bytes);
+      if (!result.restorability.restorable) {
+        reply.header("x-morrow-backup-restorable", "false");
+      }
+      if (result.age?.enabled) {
+        reply.header("x-backup-age", "age");
+        reply.header("x-backup-age-recipient", result.age.recipient ?? "");
+      }
+      return reply
+        .header("cache-control", "no-store")
+        .header(
+          "content-type",
+          result.encrypted ? "application/octet-stream" : "application/json",
+        )
+        .header("content-disposition", `attachment; filename="${result.name}"`)
+        .header("x-backup-sha256", result.sha256)
+        .send(body);
+    } catch (err) {
+      return m3problem(req, reply, err);
     }
-    return reply
-      .header("cache-control", "no-store")
-      .header(
-        "content-type",
-        result.encrypted ? "application/octet-stream" : "application/json",
-      )
-      .header("content-disposition", `attachment; filename="${result.name}"`)
-      .header("x-backup-sha256", result.sha256)
-      .send(body);
     },
   );
 
@@ -1235,20 +1331,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         "Confirm your password first.",
       );
     }
-    const { run, pruned } = await runBackupNow(m3db(), { status: "nightly" });
-    return reply.send({
-      run: {
-        id: run.id,
-        name: run.name,
-        sha256: run.sha256,
-        bytes: run.bytes,
-        schemaVersion: run.schemaVersion,
-        createdAt: run.createdAt,
-        status: run.status,
-        downloadUrl: `/api/backup/download/${run.id}`,
-      },
-      pruned: pruned.map((p) => ({ id: p.id, path: p.path })),
-    });
+    try {
+      const { run, pruned, restorability } = await runBackupNow(m3db(), {
+        status: "nightly",
+        logger: req.log,
+      });
+      return reply.send({
+        run: {
+          id: run.id,
+          name: run.name,
+          sha256: run.sha256,
+          bytes: run.bytes,
+          schemaVersion: run.schemaVersion,
+          createdAt: run.createdAt,
+          status: run.status,
+          downloadUrl: `/api/backup/download/${run.id}`,
+        },
+        pruned: pruned.map((p) => ({ id: p.id, path: p.path })),
+        // Additive: whether this snapshot would still pass the restore
+        // byte/node gates (mirrors the export download header).
+        restorability,
+      });
+    } catch (err) {
+      return m3problem(req, reply, err);
+    }
     },
   );
 
@@ -1295,6 +1401,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return m3problem(req, reply, err);
     }
     const encrypted = file.entry.name.endsWith(".age");
+    // Mirror GET /api/backup/export: flag a stored file that would no
+    // longer pass the restore gates. Semantics: header absent when
+    // judged restorable, "false" only when judged unrestorable, and
+    // "unknown" when the bytes cannot be judged at all (null - e.g. an
+    // age file with no identity configured).
+    const restorability = await backupRestorabilityForBytes(file.bytes);
+    if (!restorability) {
+      reply.header("x-morrow-backup-restorable", "unknown");
+    } else if (!restorability.restorable) {
+      reply.header("x-morrow-backup-restorable", "false");
+    }
     return reply
       .header(
         "content-type",
@@ -1366,7 +1483,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           code: "backup_too_large",
         });
       }
-      const query = req.query as { dryRun?: string } | undefined;
+      const query = req.query as { dryRun?: unknown } | undefined;
+      if (query?.dryRun !== undefined && typeof query.dryRun !== "string") {
+        return sendProblem(req, reply, 400, "Bad Request", {
+          detail: "dryRun must appear at most once.",
+          code: "invalid_request",
+        });
+      }
       const dryRun = query?.dryRun === "1" || query?.dryRun === "true";
       let document;
       try {
@@ -1383,11 +1506,32 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           document.data,
         );
         const diff = computeRestoreDiff(live, incoming);
+        // Temp-apply the verified (owner-remapped) document to a scratch
+        // :memory: DB so FK/CHECK/UNIQUE/NOT NULL failures reject here with
+        // the same 400 invalid_backup shape instead of passing the preview
+        // and failing only at live restore. This runs last on purpose: the
+        // route owner check, fresh step-up, rate limit, multipart/size
+        // gates, upload verification, and the diff above all precede it,
+        // and the scratch apply never touches the live DB or sessions. It
+        // is a full apply (seconds on a 5000-task backup) with no dedicated
+        // timeout; the gates above are its abuse bound.
+        try {
+          assertDocumentAppliesToScratchDb({ ...document, data: incoming });
+        } catch (err) {
+          return m3problem(req, reply, err);
+        }
         return reply.send({
           dryRun: true,
           sha256: document.sha256,
           exportedAt: document.exportedAt,
           schemaVersion: document.schemaVersion,
+          // Signed export-cap metadata: counts.activity alone cannot tell a
+          // complete 5,000-row log from a truncated one (additive fields;
+          // counts shape unchanged). Older documents without the metadata
+          // report false (`activityTruncated`) plus an unknown-completeness
+          // warning in `warnings` when they carry any activity rows.
+          activityTruncated: backupActivityTruncation(document).truncated,
+          warnings: backupActivityWarnings(document),
           bytes: fileBytes.byteLength,
           // Report every collection the schema carries, so a dry run never
           // under-reports what an apply would replace.
@@ -1413,7 +1557,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         const outcome = await restoreDatabaseFromBackup(
           resolveDatabasePath(),
           fileBytes,
-          { actor: "user", actorId: auth.user.id, document },
+          { actor: "user", actorId: auth.user.id, document, logger: req.log },
         );
         return reply.send({ dryRun: false, ...outcome });
       } catch (err) {
@@ -1424,13 +1568,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET/PATCH /api/settings (non-secret settings only) ----------------------
   app.get("/api/settings", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     return reply.send({ settings: visibleSettings(isOwner(auth.user)) });
   });
 
   app.patch("/api/settings", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const owner = isOwner(auth.user);
     const perUser = mcpTenancyMode() === "per_user";
@@ -1510,6 +1654,51 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       }
     }
     const db = getDb();
+    // Hermes keys stay owner-only for members (the loop above rejects them
+    // with owner_only before this point, in every tenancy mode), so this
+    // gate is reached only by an actor allowed to write them. A change to a
+    // different effective value needs a fresh step-up — the same
+    // isStepUpFresh mechanism as PATCH /api/mcp and the backup routes — and
+    // nothing in the body is written when it is missing. Same-value writes
+    // are no-ops. An absent row's effective value is the documented default
+    // every reader falls back to (panel: hermesMode "off",
+    // hermesApprovalPolicy "always_review", hermesGatewayUrl ""), so
+    // submitting those defaults on a fresh install is a no-op, not a change.
+    const hermesEffectiveDefaults: Record<string, unknown> = {
+      hermesMode: "off",
+      hermesApprovalPolicy: "always_review",
+      hermesGatewayUrl: "",
+      // Absent row reads as on (see readHermesSettings), so submitting
+      // `true` on a fresh install is a no-op, not a step-up change.
+      hermesNotifyProposals: true,
+    };
+    let hermesChanged = false;
+    for (const key of HERMES_STEP_UP_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+      const row = db
+        .prepare(
+          "SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL",
+        )
+        .get(key) as { value: string } | undefined;
+      const effectiveValue = row
+        ? decodedStoredSetting(row.value)
+        : hermesEffectiveDefaults[key];
+      if (
+        encodedSettingValue(effectiveValue) !==
+        encodedSettingValue(body[key])
+      ) {
+        hermesChanged = true;
+        break;
+      }
+    }
+    if (hermesChanged && !isStepUpFresh(auth.session)) {
+      return forbidden(
+        req,
+        reply,
+        "step_up_required",
+        "Confirm your password first.",
+      );
+    }
     const now = nowIso();
     const tx = db.transaction(() => {
       for (const [key, value] of Object.entries(body)) {
@@ -1536,9 +1725,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET /api/activity (seq cursor for SSE replay) ------------------------------
   app.get("/api/activity", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
-    const query = req.query as
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>;
+    // Same scalar rule as tasks/proposals: repeated keys parse to arrays.
+    // Number(array) was benign here (NaN → invalid_cursor/default limit),
+    // but reject uniformly so dup-param handling has one meaning.
+    for (const key of ["cursor", "limit", "order"]) {
+      const value = rawQuery[key];
+      if (value !== undefined && typeof value !== "string") {
+        return sendProblem(req, reply, 400, "Bad Request", {
+          detail: `${key} must appear at most once.`,
+          code: "invalid_request",
+        });
+      }
+    }
+    const query = rawQuery as
       | { cursor?: string; limit?: string; order?: string }
       | undefined;
     const order = query?.order === "desc" ? "desc" : "asc";
@@ -1569,7 +1771,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- POST /api/activity/:id/undo (single-op revert) ------------------------------
   app.post("/api/activity/:id/undo", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const raw = (req.params as { id?: string })?.id ?? "";
     const seq = /^\d{1,15}$/.test(raw) ? Number(raw) : Number.NaN;
@@ -1633,7 +1835,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET /api/tasks/:id/ledger (§9 one-liner backing data) -------------------------
   app.get("/api/tasks/:id/ledger", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const id = (req.params as { id?: string })?.id ?? "";
     if (!id || id.length > 64) return notFound(req, reply);
@@ -1690,7 +1892,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- GET /api/trash (Recently Deleted, §9) -------------------------------------------
   app.get("/api/trash", async (req, reply) => {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const db = getDb();
     const tasks = db
@@ -1711,7 +1913,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     reply: FastifyReply,
     table: "tasks" | "lists",
   ) {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     const id = (req.params as { id?: string })?.id ?? "";
     if (!id || id.length > 64) return notFound(req, reply);
@@ -1804,7 +2006,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     reply: FastifyReply,
     table: "tasks" | "lists",
   ) {
-    const auth = authenticateRequest(req);
+    const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
     if (!isStepUpFresh(auth.session)) {
       return forbidden(
@@ -1898,6 +2100,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- 404 → problem+json (with SPA fallback for client routes) -----------
   app.setNotFoundHandler((req, reply) => {
+    // Missing static assets must never fall through to the SPA document:
+    // after a deploy churns hashed filenames, an HTML response for a
+    // stale `/assets/*.js` masks the real miss as a blank page. Genuine
+    // client routes and `/sw.js` (served by the static plugin when it
+    // exists) are unaffected; `/api/*` 404s keep their problem+json.
+    const requestPathname = req.url.split("?")[0] ?? "";
+    if (requestPathname.startsWith("/assets/")) {
+      return reply.code(404).send();
+    }
     if (
       (req.method === "GET" || req.method === "HEAD") &&
       !req.url.startsWith("/api/") &&

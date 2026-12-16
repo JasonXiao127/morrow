@@ -10,6 +10,7 @@ import { getDb } from "@morrow/db";
 import { isWallDate, nowIso } from "@morrow/shared";
 import { requireAuth } from "./authz.js";
 import { badRequest } from "./errors.js";
+import { checkIdempotencyKey } from "./httpSupport.js";
 
 export const DAILY_NOTE_MAX_CHARS = 100_000;
 
@@ -141,6 +142,11 @@ export async function registerDailyNoteRoutes(
   app.put("/api/daily-notes/:date", async (req, reply) => {
     const auth = requireAuth(req, reply);
     if (!auth) return reply;
+    // Format gate only: the PUT is naturally idempotent by (user, date) —
+    // a retry rewrites the same content — so no key store/replay is needed,
+    // but a present-but-invalid key still fails closed with 400.
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
     const date = (req.params as { date?: string }).date ?? "";
     if (!isWallDate(date)) {
       return badRequest(req, reply, "date must be YYYY-MM-DD.");

@@ -61,6 +61,15 @@ export interface CalDavTask {
   /** Present on an overridden occurrence resource. Canonical date or UTC ISO. */
   recurrence_id?: string | null;
   recurrence_range?: string | null;
+  /**
+   * Internal only (never serialized): true on a RECURRENCE-ID virtual task
+   * whose patch supplies its own timing — an explicit DTSTART in the patch,
+   * or patched DUE/all-day values differing from the base row. Absent/false
+   * means DTSTART/DUE are base-inherited, so time-range matching must use
+   * the RECURRENCE-ID occurrence slot instead of the base interval. Set at
+   * virtual-exception construction in caldav.ts, where base and patch meet.
+   */
+  recurrence_timing_patched?: boolean;
   rev: number;
   created_at: string;
   updated_at: string;
@@ -790,6 +799,14 @@ export function parseDurationMinutes(value: string): number | null {
 }
 
 /**
+ * Reminder offsets are capped at ±43200 minutes (30 days) — the same bound
+ * REST enforces at validation. A TRIGGER beyond it is rejected here (the
+ * TRIGGER site only): `parseDurationMinutes` itself stays uncapped because
+ * callers also use it for VTODO `DURATION`, where long values are legitimate.
+ */
+const MAX_TRIGGER_MINUTES = 43_200;
+
+/**
  * Parse exactly one VTODO from a VCALENDAR object. VEVENT is rejected because
  * the CalDAV collection only advertises VTODO. VTIMEZONE blocks and ALARM
  * properties are scoped so a VTIMEZONE DTSTART can never overwrite the task
@@ -889,7 +906,24 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
           alarm.triggerAt = absolute.instant;
         } else {
           const minutes = parseDurationMinutes(value);
-          if (minutes !== null) alarm.triggerMinutes = minutes;
+          if (minutes !== null) {
+            // Syntactically valid but beyond the storable offset range:
+            // reject the whole object in the valid-calendar-data style
+            // used for out-of-range SEQUENCE/dates, rather than storing a
+            // poisoned offset or silently clamping the alarm to 30 days.
+            // (A malformed duration above still parses to null and is
+            // ignored, as before.)
+            if (
+              !Number.isFinite(minutes) ||
+              Math.abs(minutes) > MAX_TRIGGER_MINUTES
+            ) {
+              throw new CalDavIcsError(
+                "invalid_calendar_data",
+                `TRIGGER duration exceeds the maximum reminder offset of ${MAX_TRIGGER_MINUTES} minutes.`,
+              );
+            }
+            alarm.triggerMinutes = minutes;
+          }
         }
       }
       continue;

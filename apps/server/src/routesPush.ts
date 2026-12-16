@@ -144,6 +144,17 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
+      // Parity with GET vapid + POST test (R12): a valid subscription on an
+      // unconfigured server is a 503, never a stored-but-undeliverable row.
+      // Endpoint validation above stays first (SSRF 400s unchanged).
+      const gateConfig = loadPushConfig();
+      if (!gateConfig.enabled || !gateConfig.publicKey) {
+        return sendProblem(req, reply, 503, "Push Not Configured", {
+          detail: "Web Push is not configured on this server.",
+          code: "push_not_configured",
+        });
+      }
+
       const db = getDb();
       const endpointHash = sha256Hex(endpoint);
       const existing = db
@@ -219,6 +230,17 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
         now,
         now,
       );
+
+      // A successful subscription is the remedy for the restore advisory:
+      // push_resubscribe_required is a workspace-global settings row, so the
+      // first successful subscribe after a restore clears it for everyone.
+      try {
+        db.prepare(
+          "DELETE FROM settings WHERE key = 'push_resubscribe_required'",
+        ).run();
+      } catch {
+        // Advisory flag only; never fail a good subscription on clearing it.
+      }
 
       return reply.send({ ok: true, id });
     },

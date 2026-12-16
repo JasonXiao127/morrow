@@ -228,8 +228,10 @@ export function reportKind(body: string): {
   };
 }
 
+// `time-range` is supported (see timeRangeFromBody). The filters below stay
+// unsupported: a well-formed calendar-query using one is rejected with the
+// `supported-filter` precondition (403).
 const UNSUPPORTED_FILTERS = new Set([
-  "time-range",
   "prop-filter",
   "param-filter",
   "text-match",
@@ -241,4 +243,94 @@ export function unsupportedFilterPrecondition(body: string): string | null {
     (tag) => !tag.closing && UNSUPPORTED_FILTERS.has(tag.local),
   );
   return found ? "supported-filter" : null;
+}
+
+const XML_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]*$/;
+
+/**
+ * Bounded well-formedness check over the same scanner the handlers use:
+ * exactly one root element, balanced open/close tags, valid element names, and
+ * no unterminated `<...` left in the text (the scanner stops at a missing `>`).
+ * This is only used to distinguish malformed DAV request bodies (400) from
+ * well-formed bodies that ask for an unsupported report/filter (403); it is
+ * not a general XML validator.
+ */
+export function isWellFormedXml(xml: string): boolean {
+  if (xml.trim() === "") return false;
+  const { source, tags } = scanXmlTags(xml);
+  if (tags.length === 0) return false;
+  const trimmed = source.trim();
+  if (!trimmed.startsWith("<") || !trimmed.endsWith(">")) return false;
+  const stack: string[] = [];
+  let roots = 0;
+  for (const tag of tags) {
+    if (!XML_NAME_RE.test(tag.name)) return false;
+    if (tag.closing) {
+      if (stack.pop() !== tag.name) return false;
+    } else if (!tag.selfClosing) {
+      if (stack.length === 0) {
+        roots += 1;
+        if (roots > 1) return false;
+      }
+      stack.push(tag.name);
+    } else if (stack.length === 0) {
+      roots += 1;
+      if (roots > 1) return false;
+    }
+  }
+  if (stack.length !== 0 || roots !== 1) return false;
+  // An unterminated tag makes the scanner stop early and leaves a raw `<` in
+  // the remaining text.
+  if (source.replace(/<[^>]*>/g, "").includes("<")) return false;
+  return true;
+}
+
+export interface CalDavTimeRange {
+  /** Inclusive lower bound in epoch ms, or null when the attribute is absent/open. */
+  startMs: number | null;
+  /** Exclusive upper bound in epoch ms, or null when the attribute is absent/open. */
+  endMs: number | null;
+}
+
+function icalRangeMs(value: string | undefined): number | null {
+  if (value === undefined) return null;
+  const trimmed = value.trim().toUpperCase();
+  const date = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+  if (date) {
+    return Date.UTC(
+      Number.parseInt(date[1] as string, 10),
+      Number.parseInt(date[2] as string, 10) - 1,
+      Number.parseInt(date[3] as string, 10),
+    );
+  }
+  const dateTime =
+    /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(trimmed);
+  if (dateTime) {
+    return Date.UTC(
+      Number.parseInt(dateTime[1] as string, 10),
+      Number.parseInt(dateTime[2] as string, 10) - 1,
+      Number.parseInt(dateTime[3] as string, 10),
+      Number.parseInt(dateTime[4] as string, 10),
+      Number.parseInt(dateTime[5] as string, 10),
+      Number.parseInt(dateTime[6] as string, 10),
+    );
+  }
+  return null;
+}
+
+/**
+ * Parse the first `<time-range start="..." end="..."/>` element. Either
+ * attribute may be absent (an open bound); a DATE value is the midnight UTC
+ * boundary of that date and a floating DATE-TIME is read as UTC, matching the
+ * VTODO parser. Returns null when the query carries no time-range at all.
+ */
+export function timeRangeFromBody(body: string): CalDavTimeRange | null {
+  const tag = scanXmlTags(body).tags.find(
+    (candidate) => !candidate.closing && candidate.local === "time-range",
+  );
+  if (!tag) return null;
+  return {
+    startMs: icalRangeMs(tag.attrs["start"]),
+    endMs: icalRangeMs(tag.attrs["end"]),
+  };
 }

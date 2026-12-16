@@ -81,7 +81,17 @@ export async function registerSearchRoutes(app: FastifyInstance): Promise<void> 
   app.get("/api/search", async (req: FastifyRequest, reply) => {
     const auth = authenticateRequest(req);
     if (!auth) return unauthorized(req, reply);
-    const q = (req.query ?? {}) as Record<string, string | undefined>;
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>;
+    // Repeated scalar keys parse to arrays. Reject them (400) rather than
+    // coercing/crashing: `q.trim()` throws on an array, `limit` would
+    // silently coerce via parseInt, and a dup cursor is ambiguous.
+    for (const key of ["q", "limit", "cursor"]) {
+      const value = rawQuery[key];
+      if (value !== undefined && typeof value !== "string") {
+        return badRequest(req, reply, `${key} must appear at most once.`, "invalid_request");
+      }
+    }
+    const q = rawQuery as Record<string, string | undefined>;
     const query = (q["q"] ?? "").trim();
     if (query === "") {
       // An empty query is not an error for the search sheet: no results.

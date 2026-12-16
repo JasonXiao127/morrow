@@ -26,6 +26,7 @@
  */
 import crypto from "node:crypto";
 import https from "node:https";
+import net from "node:net";
 import { type BetterDb } from "@morrow/db";
 import { recordActivity } from "@morrow/domain";
 import {
@@ -35,17 +36,23 @@ import {
   toUtcIso,
   wallDateInZone,
 } from "@morrow/shared";
-import * as webpush from "web-push";
+// `web-push` is CommonJS and its functions live on `module.exports`, which
+// Node ESM exposes only as the default export. A namespace import
+// (`import * as webpush`) therefore has no `setVapidDetails`/
+// `sendNotification` at runtime even though the types declare them, and
+// every real send died with "not a function". Import the default properly
+// and resolve it through `resolveWebPushClient` at send time.
+import webpushImport from "web-push";
+import type { PushSubscription, RequestOptions, SendResult } from "web-push";
 import { TASK_ACCESS_SQL } from "./access.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
 import { readSecret } from "./config.js";
-import { guardResolvedUrl, guardUrl, pinnedLookupFor, resolveGuardedUrl, UrlGuardError } from "./urlGuard.js";
+import { classifyHost, guardUrl, isPrivateClass, pinnedLookupFor, resolveGuardedUrl, UrlGuardError } from "./urlGuard.js";
 import type { ClaimedDelivery } from "./scheduler.js";
 
 export const PUSH_TIMEOUT_MS = 5_000;
 export const PUSH_MAX_PAYLOAD_BYTES = 2_048;
 export const PUSH_MAX_ATTEMPTS = 5;
-export const PUSH_LEASE_MS = 60_000;
 export const BATCH_WINDOW_MS = 15 * 60 * 1000;
 
 const TTL_REMINDER = 900;
@@ -101,7 +108,8 @@ export interface PushConfig {
 }
 
 let configCache: PushConfig | null = null;
-let vapidConfigured = false;
+/** Fingerprint (subject + keys) last validated via `setVapidDetails`. */
+let vapidConfiguredFor: string | null = null;
 
 function envSecret(name: string, fileName: string): string | null {
   return readSecret(name, fileName);
@@ -136,7 +144,7 @@ export function loadPushConfig(): PushConfig {
     privateKey,
     subject,
   };
-  vapidConfigured = false;
+  vapidConfiguredFor = null;
   return configCache;
 }
 
@@ -147,7 +155,46 @@ export function isPushConfigured(): boolean {
 /** Test hook after changing env/files. */
 export function resetPushConfigCache(): void {
   configCache = null;
-  vapidConfigured = false;
+  vapidConfiguredFor = null;
+}
+
+/** The slice of the real `web-push` client this module sends through. */
+export interface WebPushClient {
+  setVapidDetails(subject: string, publicKey: string, privateKey: string): void;
+  sendNotification(
+    subscription: PushSubscription,
+    payload: string,
+    options?: RequestOptions,
+  ): Promise<SendResult>;
+}
+
+/**
+ * Resolve the real `web-push` client behind the default import, unwrapping
+ * one extra `.default` layer if a loader double-wraps the CommonJS export.
+ * This is the object every real send goes through, so it must expose both
+ * functions; a namespace-shaped object (the old `import * as` bug) fails
+ * loudly here instead of at the first production send. Resolved lazily at
+ * send time, never at module import.
+ */
+export function resolveWebPushClient(): WebPushClient {
+  const wrapped = webpushImport as unknown as { default?: unknown };
+  const candidate: unknown = wrapped?.default ?? webpushImport;
+  if (
+    candidate === null ||
+    (typeof candidate !== "object" && typeof candidate !== "function")
+  ) {
+    throw new Error("web-push default export is not an object");
+  }
+  const client = candidate as Partial<WebPushClient>;
+  if (
+    typeof client.setVapidDetails !== "function" ||
+    typeof client.sendNotification !== "function"
+  ) {
+    throw new Error(
+      "web-push default export does not expose setVapidDetails/sendNotification",
+    );
+  }
+  return candidate as WebPushClient;
 }
 
 function vapidDetails(config: PushConfig): {
@@ -158,10 +205,20 @@ function vapidDetails(config: PushConfig): {
   if (!config.enabled || !config.publicKey || !config.privateKey) {
     throw new PushNotConfiguredError();
   }
-  if (!vapidConfigured) {
+  const fingerprint = [config.subject, config.publicKey, config.privateKey].join(
+    "\u0000",
+  );
+  if (vapidConfiguredFor !== fingerprint) {
     // Validates the subject + key format early. Throws on malformed keys.
-    webpush.setVapidDetails(config.subject, config.publicKey, config.privateKey);
-    vapidConfigured = true;
+    // Keyed by the resolved config so a caller-supplied config (captured
+    // after the enabled check in the send path) is honored, not just the
+    // process env config loaded at first use.
+    resolveWebPushClient().setVapidDetails(
+      config.subject,
+      config.publicKey,
+      config.privateKey,
+    );
+    vapidConfiguredFor = fingerprint;
   }
   return {
     subject: config.subject,
@@ -245,6 +302,107 @@ export function validatePushEndpoint(endpoint: string): URL {
   return url;
 }
 
+/**
+ * The single validated destination for one push endpoint send: the
+ * `{ address, family }` pair `resolveGuardedUrl` returned for the endpoint
+ * host. Send paths thread this to the transport (see
+ * `PushTransportRequest.resolvedTarget`) so the transport pins its socket
+ * lookup to the address that was actually classified, instead of resolving
+ * the hostname again and letting a rebinding answer decide the destination.
+ * `hostname` is optional caller metadata: when a caller supplies a target
+ * through `PushSendOptions`, it is only applied to endpoints whose hostname
+ * matches; targets built by `resolvePushSendTarget` below carry exactly
+ * `{ address, family }`.
+ */
+export interface PushResolvedTarget {
+  address: string;
+  family: 4 | 6;
+  hostname?: string;
+}
+
+/**
+ * Re-check a caller-supplied target against the same classification the
+ * resolver applies (`allowPrivate: false` for push: metadata/reserved are
+ * never allowed, private/loopback/link-local are blocked). Returns a
+ * normalized copy, `undefined` when the target was validated for a different
+ * hostname, and throws `UrlGuardError` for a blocked address so callers take
+ * the same dead/disable path as a send-time guard rejection.
+ */
+function normalizePushResolvedTarget(
+  target: PushResolvedTarget,
+  endpoint: string,
+): PushResolvedTarget | undefined {
+  let hostname: string | undefined;
+  try {
+    hostname = new URL(endpoint).hostname
+      .replace(/^\[|\]$/g, "")
+      .toLowerCase();
+  } catch {
+    return undefined;
+  }
+  const suppliedHost = target.hostname
+    ?.trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "")
+    .toLowerCase();
+  if (suppliedHost && hostname && suppliedHost !== hostname) return undefined;
+  const cls = classifyHost(target.address);
+  if (cls === "metadata") {
+    throw new UrlGuardError(
+      "blocked_metadata_url",
+      "Cloud metadata endpoints are never allowed.",
+    );
+  }
+  if (cls === "reserved") {
+    throw new UrlGuardError(
+      "blocked_url",
+      "Reserved/multicast addresses are not allowed.",
+    );
+  }
+  if (isPrivateClass(cls)) {
+    throw new UrlGuardError(
+      "private_address",
+      "Private, loopback and link-local addresses are blocked.",
+    );
+  }
+  const family =
+    target.family === 4 || target.family === 6
+      ? target.family
+      : ((net.isIP(target.address) || 4) as 4 | 6);
+  return suppliedHost
+    ? { address: target.address, family, hostname: suppliedHost }
+    : { address: target.address, family };
+}
+
+/**
+ * The one send-time resolution for a push endpoint. A caller-supplied
+ * `options.resolvedTarget` (the result of `resolveGuardedUrl` immediately
+ * before the send, threaded through `PushSendOptions`) is re-classified and
+ * reused; otherwise, when a custom/any-public relay makes a send-time DNS
+ * guard necessary, the endpoint is resolved here exactly once and the
+ * validated pair is returned for the transport to pin. Returns `undefined`
+ * for the known-provider allowlist path, preserving the previous behaviour
+ * of not resolving at send time there.
+ */
+async function resolvePushSendTarget(
+  endpoint: string,
+  options: PushSendOptions,
+): Promise<PushResolvedTarget | undefined> {
+  if (options.resolvedTarget) {
+    const supplied = normalizePushResolvedTarget(options.resolvedTarget, endpoint);
+    if (supplied) return supplied;
+    // Validated for a different host: ignore it and fall through to the
+    // fresh guard resolution below when one is required.
+  }
+  if (!needsSendTimeDnsGuard()) return undefined;
+  const resolved = await resolveGuardedUrl(endpoint, {
+    allowPrivate: false,
+    allowHttp: false,
+    allowPort443Only: true,
+  });
+  return { address: resolved.address, family: resolved.family };
+}
+
 // ---------------------------------------------------------------------------
 // Payload / Topic
 // ---------------------------------------------------------------------------
@@ -259,7 +417,7 @@ export interface PushNotificationPayload {
   deliveryId: string;
   tag?: string;
   badgeCount?: number;
-  kind?: "reminder" | "digest" | "test";
+  kind?: "reminder" | "digest" | "test" | "proposal";
 }
 
 function safeSameOriginPath(value: unknown): string {
@@ -367,6 +525,25 @@ export interface PushTransportRequest {
   urgency: "high" | "normal";
   topic: string;
   timeoutMs: number;
+  /**
+   * Resolved VAPID config captured by the caller after its enabled check.
+   * The default transport sends with exactly this config; custom transports
+   * may ignore it. Absent only for direct `PushTransport` callers, which
+   * fall back to the env config.
+   */
+  config?: PushConfig;
+  /**
+   * The validated `{ address, family }` destination the send-time guard
+   * resolved for this subscription's endpoint. The default transport pins
+   * its TLS lookup to this address and does not resolve the hostname again;
+   * a custom transport that opens its own connection must pin to the same
+   * address instead of re-resolving `subscription.endpoint` unpinned (that
+   * validation/transport mismatch is what this field exists to close).
+   * Absent only on the known-provider path where no send-time guard runs,
+   * or for direct `PushTransport` callers that construct requests
+   * themselves.
+   */
+  resolvedTarget?: PushResolvedTarget;
 }
 
 export interface PushTransportResult {
@@ -380,12 +557,34 @@ export interface PushTransport {
 
 const defaultTransport: PushTransport = {
   async send(request) {
-    const config = loadPushConfig();
+    const config = request.config ?? loadPushConfig();
     // A custom relay resolves at registration time and again before the send.
-    // Pin the second answer into the TLS lookup so a rebinding DNS server
+    // Pin the validated answer into the TLS lookup so a rebinding DNS server
     // cannot swap in a loopback/private address between check and connect.
+    // The send paths already resolved the endpoint once and threaded the
+    // result in as `request.resolvedTarget`; use it directly instead of
+    // resolving a second time. Only a direct transport caller that supplied
+    // no target falls back to resolving here (still pinned, still guarded).
     let agent: https.Agent | undefined;
-    if (needsSendTimeDnsGuard()) {
+    const supplied = request.resolvedTarget
+      ? normalizePushResolvedTarget(
+          request.resolvedTarget,
+          request.subscription.endpoint,
+        )
+      : undefined;
+    if (supplied) {
+      let servername: string | undefined;
+      try {
+        servername = new URL(request.subscription.endpoint).hostname;
+      } catch {
+        servername = undefined;
+      }
+      agent = new https.Agent({
+        lookup: pinnedLookupFor(supplied.address),
+        ...(servername ? { servername } : {}),
+        keepAlive: false,
+      });
+    } else if (needsSendTimeDnsGuard()) {
       const target = await resolveGuardedUrl(request.subscription.endpoint, {
         allowPrivate: false,
         allowHttp: false,
@@ -398,7 +597,8 @@ const defaultTransport: PushTransport = {
       });
     }
     try {
-      const result = await webpush.sendNotification(
+      const client = resolveWebPushClient();
+      const result = await client.sendNotification(
         request.subscription,
         request.payload,
         {
@@ -920,6 +1120,21 @@ export interface PushSendOptions {
   now?: Date;
   transport?: PushTransport;
   config?: PushConfig;
+  /**
+   * Optional pre-validated destination (the `{ address, family }` result of
+   * `resolveGuardedUrl` run immediately before the send), threaded per send
+   * to the transport as `PushTransportRequest.resolvedTarget`. When present
+   * and applicable to a subscription's endpoint hostname, it replaces the
+   * send-time guard resolution in `resolvePushSendTarget`; its address is
+   * still re-classified (private/loopback/metadata/reserved stay blocked)
+   * before use. A target carrying `hostname` is only applied to matching
+   * endpoints, so one options object stays safe across the batch and
+   * multi-device senders (`sendClaimedDeliveries`, `sendTestPush`,
+   * `sendDirectPush`); a bare target is trusted as applying to the single
+   * delivery/device it was validated for. When absent, each send path
+   * resolves through the send-time guard itself, exactly once.
+   */
+  resolvedTarget?: PushResolvedTarget;
   /** Per-recipient badge counts, shared across one send batch. */
   badgeCache?: Map<string, number>;
   logger?: {
@@ -1025,25 +1240,23 @@ export async function processDelivery(
     };
   }
 
-  if (needsSendTimeDnsGuard()) {
-    try {
-      await guardResolvedUrl(context.subscription.endpoint, {
-        allowPrivate: false,
-        allowHttp: false,
-        allowPort443Only: true,
-      });
-    } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "endpoint DNS guard failed";
-      disableSubscription(db, context.subscription.id, reason, now);
-      updateDeliveryState(db, claimed, {
-        status: "dead",
-        nextAttemptAt: null,
-        error: "invalid push endpoint",
-        now,
-      });
-      return { id: claimed.id, status: "dead", error: reason };
-    }
+  let resolvedTarget: PushResolvedTarget | undefined;
+  try {
+    resolvedTarget = await resolvePushSendTarget(
+      context.subscription.endpoint,
+      options,
+    );
+  } catch (error) {
+    const reason =
+      error instanceof Error ? error.message : "endpoint DNS guard failed";
+    disableSubscription(db, context.subscription.id, reason, now);
+    updateDeliveryState(db, claimed, {
+      status: "dead",
+      nextAttemptAt: null,
+      error: "invalid push endpoint",
+      now,
+    });
+    return { id: claimed.id, status: "dead", error: reason };
   }
 
   if (!config.enabled) {
@@ -1085,6 +1298,8 @@ export async function processDelivery(
         urgency: urgencyFor(context.task.priority, claimed.kind),
         topic,
         timeoutMs: PUSH_TIMEOUT_MS,
+        config,
+        ...(resolvedTarget ? { resolvedTarget } : {}),
       }),
       PUSH_TIMEOUT_MS,
     );
@@ -1253,27 +1468,22 @@ export async function sendTestPush(
       );
       continue;
     }
-    if (needsSendTimeDnsGuard()) {
-      try {
-        await guardResolvedUrl(subscription.endpoint, {
-          allowPrivate: false,
-          allowHttp: false,
-          allowPort443Only: true,
-        });
-      } catch (error) {
-        disableSubscription(
-          db,
-          subscription.id,
-          error instanceof Error ? error.message : "endpoint DNS guard failed",
-          now,
-        );
-        result.disabled += 1;
-        result.failed += 1;
-        result.errors.push(
-          error instanceof Error ? error.message : "endpoint DNS guard failed",
-        );
-        continue;
-      }
+    let resolvedTarget: PushResolvedTarget | undefined;
+    try {
+      resolvedTarget = await resolvePushSendTarget(subscription.endpoint, options);
+    } catch (error) {
+      disableSubscription(
+        db,
+        subscription.id,
+        error instanceof Error ? error.message : "endpoint DNS guard failed",
+        now,
+      );
+      result.disabled += 1;
+      result.failed += 1;
+      result.errors.push(
+        error instanceof Error ? error.message : "endpoint DNS guard failed",
+      );
+      continue;
     }
     try {
       const response = await withTimeout(
@@ -1287,6 +1497,8 @@ export async function sendTestPush(
           urgency: "high",
           topic,
           timeoutMs: PUSH_TIMEOUT_MS,
+          config,
+          ...(resolvedTarget ? { resolvedTarget } : {}),
         }),
         PUSH_TIMEOUT_MS,
       );
@@ -1328,6 +1540,20 @@ export interface DirectPushResult {
 }
 
 /**
+ * `sendDirectPush` options. The topic/ttl/urgency overrides exist for
+ * coalesced user-level notifications (proposals share one 15-minute topic
+ * per user); when absent, the long-standing brief defaults apply unchanged:
+ * per-delivery topic, 24h TTL, normal urgency.
+ */
+export interface DirectPushOptions extends PushSendOptions {
+  /** Push-service `Topic` override; also used as the payload tag when the payload carries none. */
+  topic?: string;
+  /** Seconds a push service may retain the message. Defaults to the digest TTL. */
+  ttl?: number;
+  urgency?: "high" | "normal";
+}
+
+/**
  * v0.2 briefs have no `deliveries.task_id` row. Send one payload to every
  * enabled device without inventing a synthetic task; failures still disable
  * dead subscriptions, and the caller records the result in activity.
@@ -1338,7 +1564,7 @@ export async function sendDirectPush(
   payload: Omit<PushNotificationPayload, "deliveryId"> & {
     deliveryId?: string;
   },
-  options: PushSendOptions = {},
+  options: DirectPushOptions = {},
 ): Promise<DirectPushResult> {
   const config = options.config ?? loadPushConfig();
   if (!config.enabled) {
@@ -1355,12 +1581,12 @@ export async function sendDirectPush(
     )
     .all(userId) as TestSubscriptionRow[];
   const deliveryId = payload.deliveryId ?? newId();
+  const topic = options.topic ?? pushTopic("brief", deliveryId);
   const serialized = serializePushPayload({
     ...payload,
     deliveryId,
-    tag: payload.tag ?? pushTopic("brief", deliveryId),
+    tag: payload.tag ?? topic,
   });
-  const topic = pushTopic("brief", deliveryId);
   const result: DirectPushResult = {
     sent: 0,
     failed: 0,
@@ -1368,26 +1594,21 @@ export async function sendDirectPush(
     skipped: subscriptions.length === 0,
   };
   for (const subscription of subscriptions) {
+    let resolvedTarget: PushResolvedTarget | undefined;
     try {
       validatePushEndpoint(subscription.endpoint);
-      if (needsSendTimeDnsGuard()) {
-        try {
-          await guardResolvedUrl(subscription.endpoint, {
-            allowPrivate: false,
-            allowHttp: false,
-            allowPort443Only: true,
-          });
-        } catch (error) {
-          disableSubscription(
-            db,
-            subscription.id,
-            error instanceof Error ? error.message : "endpoint DNS guard failed",
-            now,
-          );
-          result.failed += 1;
-          result.disabled += 1;
-          continue;
-        }
+      try {
+        resolvedTarget = await resolvePushSendTarget(subscription.endpoint, options);
+      } catch (error) {
+        disableSubscription(
+          db,
+          subscription.id,
+          error instanceof Error ? error.message : "endpoint DNS guard failed",
+          now,
+        );
+        result.failed += 1;
+        result.disabled += 1;
+        continue;
       }
       const response = await withTimeout(
         transport.send({
@@ -1396,10 +1617,12 @@ export async function sendDirectPush(
             keys: { p256dh: subscription.p256dh, auth: subscription.auth },
           },
           payload: serialized,
-          ttl: TTL_DIGEST,
-          urgency: "normal",
+          ttl: options.ttl ?? TTL_DIGEST,
+          urgency: options.urgency ?? "normal",
           topic,
           timeoutMs: PUSH_TIMEOUT_MS,
+          config,
+          ...(resolvedTarget ? { resolvedTarget } : {}),
         }),
         PUSH_TIMEOUT_MS,
       );

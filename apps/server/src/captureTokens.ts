@@ -22,8 +22,13 @@ import {
 import { authenticateRequest, isStepUpFresh, sha256Hex } from "./auth.js";
 import { checkIdempotencyKey, publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import { taskMutationService } from "./taskWrites.js";
-import { parseCapture } from "./captureParse.js";
+import {
+  INVALID_CAPTURE_TEXT_CODE,
+  invalidCaptureTextDetail,
+  parseCapture,
+} from "./captureParse.js";
 import { badRequest, forbidden, notFound, sendProblem, unauthorized } from "./errors.js";
+import { defaultRemindTimeSetting } from "./tasks.js";
 
 const MAX_TOKENS = 20;
 /** New credentials are bounded; legacy rows stay NULL until rotated. */
@@ -189,6 +194,40 @@ function captureOperationId(
   return `capture:${scope}:${tokenId}:${sha256Hex(key)}`;
 }
 
+/** The shared parser's all-day reminder default (packages/shared/src/capture.ts). */
+const PARSER_DEFAULT_ALL_DAY_REMINDER_TIME = "09:00:00";
+
+/**
+ * Effective `reminder_time_local` for a captured task.
+ *
+ * Creation-time `defaultRemindTime` parity with direct POST /api/tasks: the
+ * parser's all-day "09:00:00" is always its default (an explicit
+ * reminder-at-time phrase on an all-day task parses as a timed task instead),
+ * so a valid setting replaces exactly that value before derivation and
+ * persistence. Anything else is returned untouched: a non-default
+ * `reminderTimeLocal`, any timed parse, and any parse carrying an explicit
+ * `remindAt`. Exported for unit coverage of the preservation cases the
+ * parser itself cannot produce.
+ */
+export function effectiveCaptureReminderTimeLocal(
+  parsed: {
+    allDay: boolean;
+    remindAt: string | null;
+    reminderTimeLocal: string | null;
+  },
+  defaultRemindTime: string | null,
+): string | null {
+  if (
+    parsed.allDay &&
+    parsed.remindAt === null &&
+    parsed.reminderTimeLocal === PARSER_DEFAULT_ALL_DAY_REMINDER_TIME &&
+    defaultRemindTime !== null
+  ) {
+    return defaultRemindTime;
+  }
+  return parsed.reminderTimeLocal;
+}
+
 function createCapturedTask(
   token: CaptureTokenRow,
   text: string,
@@ -208,7 +247,21 @@ function createCapturedTask(
     );
   }
   const tz = timezone || user.timezone || "UTC";
-  const capture = parseCapture(text, tz);
+  let capture: ReturnType<typeof parseCapture>;
+  try {
+    capture = parseCapture(text, tz);
+  } catch (err) {
+    // Narrow mapping (same as /api/capture/parse): the parser's RangeErrors
+    // on user text are input errors — become the typed CaptureInputError
+    // the handlers map to 400. Other errors propagate as programming faults.
+    if (err instanceof RangeError) {
+      throw new CaptureInputError(
+        INVALID_CAPTURE_TEXT_CODE,
+        invalidCaptureTextDetail(err),
+      );
+    }
+    throw err;
+  }
   let listId: string | null = null;
   if (capture.listName) {
     const list = getDb()
@@ -233,14 +286,33 @@ function createCapturedTask(
     const inbox = list?.is_inbox === 1 || list?.is_inbox === true;
     listId = list && !inbox ? list.id : null;
   }
+  // Same creation-time default as POST /api/tasks (see tasks.ts): swap the
+  // parser's all-day default for the `defaultRemindTime` setting when one is
+  // stored, feeding both derivation (a parsed offset still applies on top,
+  // and an explicit `remindAt` still wins there) and the persisted
+  // `reminder_time_local`, so later re-arms keep the creation-time value.
+  // `defaultRemindTimeSetting()` reads the single workspace-global settings
+  // row — there is no per-user settings table — which is the same source
+  // direct creation uses for the task owner. The parser output returned to
+  // callers (`parsed`) is left as-is.
+  const effectiveReminderTimeLocal = effectiveCaptureReminderTimeLocal(
+    capture,
+    defaultRemindTimeSetting(),
+  );
   const derived = deriveReminder({
     dueAt: capture.dueAt,
     dueDate: capture.dueDate,
     allDay: capture.allDay,
     timezone: tz,
     fallbackTimezone: tz,
-    reminderTimeLocal: capture.reminderTimeLocal,
-    remindOffsetMinutes: 0,
+    reminderTimeLocal: effectiveReminderTimeLocal,
+    // A parsed `remind me 15m before` offset (-15) must survive into
+    // derivation/re-arming. No double-shift: when the parser already
+    // shifted its absolute `remindAt`, `deriveReminder` treats that
+    // explicit instant as winning and does not apply the offset again
+    // (same precedence as tasks.ts create); the offset is only applied
+    // here when there is no explicit remindAt (e.g. all-day tasks).
+    remindOffsetMinutes: capture.remindOffsetMinutes ?? 0,
     explicitRemindAt: capture.remindAt ?? undefined,
     rrule: capture.rrule,
     dtstartLocal: capture.dtstartLocal,
@@ -262,9 +334,10 @@ function createCapturedTask(
     all_day: capture.allDay ? 1 : 0,
     timezone: tz,
     remind_at: capture.remindAt ?? derived.remindAt,
-    reminder_time_local: capture.reminderTimeLocal,
+    reminder_time_local: effectiveReminderTimeLocal,
     remind_offset_minutes:
-      capture.dueAt != null || capture.dueDate != null ? 0 : null,
+      capture.remindOffsetMinutes ??
+      (capture.dueAt != null || capture.dueDate != null ? 0 : null),
     snoozed_until: null,
     dtstart_local: capture.dtstartLocal,
     next_occurrence_at: derived.nextOccurrenceAt,
@@ -570,7 +643,18 @@ export async function registerCaptureTokenRoutes(
     "/api/inbound/email",
     { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
     async (req, reply) => {
-      const query = req.query as { token?: string } | undefined;
+      const query = req.query as { token?: unknown } | undefined;
+      // A repeated `token` parses to an array and would crash `.trim()`.
+      // Reject it like other scalar dup params (400 problem+json) instead
+      // of falling back to the header token.
+      if (query?.token !== undefined && typeof query.token !== "string") {
+        return badRequest(
+          req,
+          reply,
+          "token must appear at most once.",
+          "invalid_request",
+        );
+      }
       const raw = query?.token?.trim() || tokenFromRequest(req);
       if (!raw) {
         return unauthorized(
@@ -645,6 +729,11 @@ export async function registerCaptureTokenRoutes(
       try {
         result = createCapturedTask(token, body, undefined, dedupe);
       } catch (error) {
+        // Same typed-input mapping as quick capture: parser input errors
+        // (e.g. NUL in subject/body) are 400s, not 500s.
+        if (error instanceof CaptureInputError) {
+          return badRequest(req, reply, error.message, error.code);
+        }
         if (error instanceof CaptureConflictError) {
           return sendProblem(req, reply, 409, "Conflict", {
             detail: error.message,

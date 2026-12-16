@@ -23,6 +23,24 @@
  * - Deliveries use `INSERT OR IGNORE` on
  *   `(task_id, occurrence_key, kind, channel, subscription_id)`, so a retry of
  *   the same tick (crash, duplicate process, repeated catch-up) is a no-op.
+ *   The one exception: a row skipped solely because the recipient had lost
+ *   task access (`LOST_ACCESS_DELIVERY_ERROR`) is reset to `pending` in place
+ *   when that recipient is eligible again, instead of the dedupe key
+ *   suppressing the re-created delivery forever.
+ * - Pure enqueue (delivery + system activity, plus consumption of the armed
+ *   `remind_at` / `next_occurrence_*` / `snoozed_until` and the `occurrence_seq`
+ *   step) never bumps task `rev`/ETag: a client that queued offline ops at the
+ *   pre-tick rev must not take a false 412 when it reconnects. Only
+ *   field-changing scheduler updates bump `rev` — advancing the next
+ *   occurrence, incrementing `missed_count`, retiring/ending a series.
+ * - A series whose recurrence definition the shared engine cannot parse
+ *   (legacy/imported rows predating write-time validation) is retired on
+ *   first sight: one `scheduler.error`, then `next_occurrence_*` cleared
+ *   and `series_ended_at` stamped (the primary path also delivers the
+ *   stored boundary once). Only
+ *   recurrence-engine `RangeError`s retire; transient `SQLITE_*` failures
+ *   retry next tick, and every source's `scheduler.error` is deduped to
+ *   one row per entity per hour.
  *
  * ## Catch-up / digest
  * A single tick with `>= 2` due boundaries is a downtime event: the missed
@@ -74,10 +92,14 @@ import {
   type RecurrenceInput,
 } from "@morrow/shared";
 import { publishActivity, type ActivityEventRow } from "./sse.js";
+import {
+  sweepOrphanAttachmentFiles,
+  ATTACHMENT_UPLOAD_GRACE_MS,
+} from "./attachments.js";
 import { runRetention } from "./retention.js";
 import { maybeSendDigests } from "./digests.js";
 import { deliveryRecipientLostAccess } from "./deliveries.js";
-import { updateTaskRow } from "@morrow/domain";
+import { LOST_ACCESS_DELIVERY_ERROR, updateTaskRow } from "@morrow/domain";
 import { isMaintenanceActive } from "./maintenance.js";
 import { pruneChanges } from "./caldavSync.js";
 import {
@@ -185,6 +207,8 @@ export interface TickOptions extends EnqueueOptions, ClaimOptions {
   activityRetentionDays?: number;
   /** Run morning/weekly brief checks in this tick (default on when sending). */
   digests?: boolean;
+  /** Run the hourly orphan-attachment sweep in this tick (default on). */
+  attachmentSweep?: boolean;
 }
 
 export interface SchedulerHandle {
@@ -431,6 +455,13 @@ function activity(
   nowIso: string,
   after: Record<string, unknown>,
   summary: string,
+  // Rev the task row will carry after this tick. Defaults to `task.rev + 1`,
+  // which is right for the field-changing paths (occurrence advance,
+  // missed_count, series end) whose `updateTaskRow` below bumps once.
+  // Pure-enqueue callers pass `task.rev`: no task column meaningfully changes,
+  // so the activity (and the SSE envelope derived from it) must not claim a
+  // revision the row never took.
+  options: { rev?: number } = {},
 ): ActivityInput {
   return {
     batch_id: batchId,
@@ -439,7 +470,7 @@ function activity(
     entity_type: "task",
     entity_id: task.id,
     before_json: null,
-    after_json: JSON.stringify({ ...after, rev: task.rev + 1 }),
+    after_json: JSON.stringify({ ...after, rev: options.rev ?? task.rev + 1 }),
     summary,
     created_at: nowIso,
   };
@@ -489,6 +520,12 @@ function dueFromOccurrence(occurrence: Occurrence): DueOccurrence {
 /**
  * Occurrences at or after the stored boundary that are already due. The first
  * element is normally the stored `next_occurrence_at` itself.
+ *
+ * `upTo` is the tick instant (inclusive), so generation stops at the window
+ * end instead of materializing `catchupLimit` occurrences far beyond `now`
+ * for every due task in the tick. The `<= nowIso` filter is kept as a
+ * belt-and-braces guard; the stored boundary stays pinned by the caller
+ * exactly as before when nothing is due in the window.
  */
 function collectDueOccurrences(
   input: RecurrenceInput,
@@ -499,6 +536,7 @@ function collectDueOccurrences(
   const after = new Date(Date.parse(nextOccurrenceAt) - 1).toISOString();
   const occurrences = generateOccurrences(input, {
     after,
+    upTo: nowIso,
     limit: Math.max(1, catchupLimit),
   });
   return occurrences
@@ -657,6 +695,70 @@ function resolveStoredAllDayLocal(task: TaskRow): string | null {
 // Delivery enqueue
 // ---------------------------------------------------------------------------
 
+/**
+ * Reset a lost-access-skipped delivery to `pending` in place, returning its
+ * id, or null when no resurrectable row exists.
+ *
+ * `deliveries_dedupe_unique` is not partial, so a row cancelled to `skipped`
+ * when a member was unshared would otherwise suppress the re-created
+ * delivery for that occurrence forever, even after the member is re-shared.
+ * Only the exact lost-access marker qualifies: other terminal skips
+ * (`occurrence completed`, `task snoozed`, `no push subscriptions`, ...) and
+ * `dead` rows stay untouched. The caller only invokes this for a
+ * subscription in the eligible set, and access is re-checked here so a
+ * still-unshared recipient (e.g. a removed task creator, whom
+ * `enabledSubscriptionsFor` still lists) is never resurrected. The `''`
+ * no-device marker is never a candidate: it only exists when the eligible
+ * set was empty, and per-subscription rows have a distinct dedupe key.
+ */
+function resetLostAccessSkippedDelivery(
+  db: BetterDb,
+  taskId: string,
+  occurrenceKey: string,
+  kind: "reminder" | "digest",
+  subscriptionId: string,
+  nextAttemptAt: string | null,
+  nowIso: string,
+): string | null {
+  if (!subscriptionId) return null;
+  const existing = db
+    .prepare(
+      `SELECT id, status, last_error FROM deliveries
+        WHERE task_id = ? AND occurrence_key = ? AND kind = ?
+          AND channel = 'webpush' AND subscription_id = ?`,
+    )
+    .get(taskId, occurrenceKey, kind, subscriptionId) as
+    | { id: string; status: string; last_error: string | null }
+    | undefined;
+  if (
+    !existing ||
+    existing.status !== "skipped" ||
+    existing.last_error !== LOST_ACCESS_DELIVERY_ERROR
+  ) {
+    return null;
+  }
+  if (
+    deliveryRecipientLostAccess(db, {
+      channel: "webpush",
+      subscription_id: subscriptionId,
+      task_id: taskId,
+    })
+  ) {
+    return null;
+  }
+  const info = db
+    .prepare(
+      `UPDATE deliveries
+          SET status = 'pending', attempts = 0, next_attempt_at = ?,
+              last_status = NULL, last_error = NULL, claim_token = NULL,
+              lease_until = NULL, sent_at = NULL, deleted_at = NULL,
+              updated_at = ?, rev = rev + 1
+        WHERE id = ? AND status = 'skipped' AND last_error = ?`,
+    )
+    .run(nextAttemptAt, nowIso, existing.id, LOST_ACCESS_DELIVERY_ERROR);
+  return info.changes > 0 ? existing.id : null;
+}
+
 function createDeliveries(
   db: BetterDb,
   task: TaskRow,
@@ -729,6 +831,22 @@ function createDeliveries(
     if (info.changes > 0) {
       inserted += 1;
       ids.push(id);
+    } else {
+      // Dedupe hit: the only resurrectable occupant is a row skipped solely
+      // for lost access whose recipient is eligible again (see helper).
+      const resetId = resetLostAccessSkippedDelivery(
+        db,
+        task.id,
+        occurrenceKey,
+        kind,
+        subscription.id,
+        nextAttemptAt,
+        nowIso,
+      );
+      if (resetId) {
+        inserted += 1;
+        ids.push(resetId);
+      }
     }
   }
   return {
@@ -779,13 +897,228 @@ function enabledSubscriptionsFor(
 // Enqueue
 // ---------------------------------------------------------------------------
 
+/**
+ * Rotating due-selection cursor (starvation fairness).
+ *
+ * Pinned-due recurring tasks stay due by design until the user handles
+ * them, and a due one-off's `remind_at` is consumed on first fire — but a
+ * recurring series whose boundary never advances re-occupies the head of
+ * the tier-ordered LIMIT on every tick. With >= LIMIT such tasks, later
+ * tiers (and pinned tasks past the LIMIT) would never be selected at all.
+ * The rotatable tiers (1+) therefore rotate: each tick continues the
+ * canonical (tier, sort-instant, id) order just past the previous tick's
+ * last selected row and wraps to the beginning to fill the window. Every
+ * tier keeps its priority order *within* a tick's window; consecutive
+ * ticks cover different slices, so every due task is reached within one
+ * full cycle of `ceil(due / limit)` ticks.
+ *
+ * Tier 0 (due snoozes) is exempt: a snooze is a deliberate user re-arm, so
+ * due snoozes are always selected first, ahead of the rotating window,
+ * and never wait for the cursor to come around. When the whole due set
+ * fits in the window the cursor is a no-op — the wrap pass selects
+ * everything and the result is re-sorted into canonical order, identical
+ * to the pre-rotation selection. Pinned-task semantics are untouched:
+ * missed accrual is derived from boundary dates in `processRecurringTask`,
+ * never from tick counts, so a pinned task first processed a cycle late
+ * accrues exactly the same missed rows as one processed immediately.
+ *
+ * Persistence: `scheduler_state` (singleton id=1) has no cursor column and
+ * adding one needs a migration, so the cursor lives in `settings` under an
+ * `internal.*` key — the same bookkeeping pattern as the retention
+ * watermark (`internal.retentionLastRunAt`). `readSettings` filters
+ * `internal.*`, so the cursor never reaches the settings JSON or a backup;
+ * on restore it simply restarts from the beginning of the order. An
+ * in-memory copy keyed by DB handle covers hosts where the settings write
+ * is unavailable. The write happens inside the enqueue transaction, so a
+ * rolled-back tick also rolls the cursor back.
+ */
+export interface DueSelectionCursor {
+  tier: number;
+  /** COALESCE(snoozed, next, remind, due_at) sort instant; null sorts last in its tier. */
+  instant: string | null;
+  id: string;
+}
+
+export interface SchedulerDueTasksQueryOptions {
+  /**
+   * Tier window: "all" is the legacy unfiltered scan (default, used by the
+   * exported-query tests); "snoozed" is tier 0 only; "rotatable" is tiers
+   * 1+ (everything the rotating cursor may slice).
+   */
+  scope?: "all" | "snoozed" | "rotatable";
+  /** Exclusive lower bound in canonical (tier, instant, id) order. */
+  after?: DueSelectionCursor | null;
+  /** Inclusive upper bound in canonical order (the wrap-around pass). */
+  upTo?: DueSelectionCursor | null;
+}
+
+const DUE_CURSOR_SETTING_KEY = "internal.schedulerDueCursor";
+const dueCursorMemory = new WeakMap<BetterDb, DueSelectionCursor>();
+
+/** Mirror of the tier CASE in `schedulerDueTasksQuery`, for cursor/sort keys. */
+function dueTierOf(task: TaskRow, nowIso: string): number {
+  if (task.snoozed_until !== null && task.snoozed_until <= nowIso) return 0;
+  if (task.next_occurrence_at !== null && task.next_occurrence_at <= nowIso)
+    return 1;
+  if (task.remind_at !== null && task.remind_at <= nowIso) return 2;
+  if (task.all_day === 1 && task.due_date !== null) return 3;
+  if (task.due_at !== null) return 4;
+  return 5;
+}
+
+function dueSortInstantOf(task: TaskRow): string | null {
+  return (
+    task.snoozed_until ??
+    task.next_occurrence_at ??
+    task.remind_at ??
+    task.due_at
+  );
+}
+
+function dueCursorOf(task: TaskRow, nowIso: string): DueSelectionCursor {
+  return {
+    tier: dueTierOf(task, nowIso),
+    instant: dueSortInstantOf(task),
+    id: task.id,
+  };
+}
+
+/** Canonical due order: tier, NULL instants last, instant, then id (the SQL tiebreak). */
+function compareDueRows(a: TaskRow, b: TaskRow, nowIso: string): number {
+  const tierA = dueTierOf(a, nowIso);
+  const tierB = dueTierOf(b, nowIso);
+  if (tierA !== tierB) return tierA - tierB;
+  const instantA = dueSortInstantOf(a);
+  const instantB = dueSortInstantOf(b);
+  if ((instantA === null) !== (instantB === null))
+    return instantA === null ? 1 : -1;
+  if (instantA !== null && instantB !== null && instantA !== instantB)
+    return instantA < instantB ? -1 : 1;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  return 0;
+}
+
+function isDueSelectionCursor(value: unknown): value is DueSelectionCursor {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return false;
+  const cursor = value as Record<string, unknown>;
+  return (
+    typeof cursor["tier"] === "number" &&
+    Number.isInteger(cursor["tier"]) &&
+    (cursor["tier"] as number) >= 1 &&
+    (cursor["tier"] as number) <= 5 &&
+    (cursor["instant"] === null || typeof cursor["instant"] === "string") &&
+    typeof cursor["id"] === "string" &&
+    (cursor["id"] as string).length > 0
+  );
+}
+
+function readDueCursor(db: BetterDb): DueSelectionCursor | null {
+  try {
+    const row = db
+      .prepare(
+        "SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL",
+      )
+      .get(DUE_CURSOR_SETTING_KEY) as { value: string } | undefined;
+    if (row) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        parsed = null;
+      }
+      if (isDueSelectionCursor(parsed)) {
+        dueCursorMemory.set(db, parsed);
+        return parsed;
+      }
+    }
+  } catch {
+    // No readable settings table: fall through to the in-memory copy.
+  }
+  return dueCursorMemory.get(db) ?? null;
+}
+
+function writeDueCursor(
+  db: BetterDb,
+  cursor: DueSelectionCursor,
+  nowIso: string,
+): void {
+  dueCursorMemory.set(db, cursor);
+  try {
+    db.prepare(
+      `INSERT INTO settings (key, value, rev, updated_at)
+       VALUES (?, ?, 1, ?)
+       ON CONFLICT(key) DO UPDATE
+         SET value = excluded.value,
+             rev = settings.rev + 1,
+             updated_at = excluded.updated_at`,
+    ).run(DUE_CURSOR_SETTING_KEY, JSON.stringify(cursor), nowIso);
+  } catch {
+    // Best effort: the in-memory copy above still advances this process.
+  }
+}
+
+function runDueQuery(
+  db: BetterDb,
+  nowIso: string,
+  limit: number,
+  options: SchedulerDueTasksQueryOptions,
+): TaskRow[] {
+  const query = schedulerDueTasksQuery(nowIso, limit, options);
+  return db.prepare(query.sql).all(...query.params) as TaskRow[];
+}
+
 function selectDueTasks(
   db: BetterDb,
   nowIso: string,
   limit: number,
 ): TaskRow[] {
-  const query = schedulerDueTasksQuery(nowIso, limit);
-  return db.prepare(query.sql).all(...query.params) as TaskRow[];
+  // Tier 0 (due snoozes) first, every tick, never rotated behind the cursor.
+  const snoozed = runDueQuery(db, nowIso, limit, { scope: "snoozed" });
+  if (snoozed.length >= limit) return snoozed;
+  const remaining = limit - snoozed.length;
+
+  const cursor = readDueCursor(db);
+  let rotatable: TaskRow[];
+  let rotatableExhausted: boolean;
+  if (cursor) {
+    const after = runDueQuery(db, nowIso, remaining, {
+      scope: "rotatable",
+      after: cursor,
+    });
+    rotatable = after;
+    // A full first pass may still have truncated (or be exactly exhausted);
+    // only a short first pass proves the wrap pass can see every row.
+    rotatableExhausted = after.length < remaining;
+    if (rotatableExhausted) {
+      const wrapLimit = remaining - after.length;
+      const wrap = runDueQuery(db, nowIso, wrapLimit, {
+        scope: "rotatable",
+        upTo: cursor,
+      });
+      rotatable = [...after, ...wrap];
+      rotatableExhausted = wrap.length < wrapLimit;
+    }
+  } else {
+    rotatable = runDueQuery(db, nowIso, remaining, { scope: "rotatable" });
+    rotatableExhausted = rotatable.length < remaining;
+  }
+
+  if (rotatable.length > 0) {
+    writeDueCursor(
+      db,
+      dueCursorOf(rotatable[rotatable.length - 1]!, nowIso),
+      nowIso,
+    );
+  }
+  const selected = [...snoozed, ...rotatable];
+  // Whole due set fits: the cursor must be a no-op (identical selection and
+  // processing order to the un-rotated scan). The first pass exhausting the
+  // rotatable tiers proves nothing was truncated.
+  if (rotatableExhausted) {
+    selected.sort((a, b) => compareDueRows(a, b, nowIso));
+  }
+  return selected;
 }
 
 // Bounded history for the one-off fallback arms. Old open rows stay visible in
@@ -794,7 +1127,12 @@ function selectDueTasks(
 // `due_at` / all-day `due_date` arms; armed snooze, recurrence, and `remind_at`
 // sources are real pending work and stay unbounded.
 const ONE_OFF_DUE_LOOKBACK_DAYS = 7;
-const ALL_DAY_DUE_LOOKBACK_DAYS = 2;
+// UTC lookback for the armless all-day fallback arm. Three days (not two)
+// covers the maximum account-timezone skew around UTC today (UTC-12…+14):
+// with two days, a western-hemisphere task whose UTC due_date is already
+// three days back aged out of the fallback ~1 day early and never fired.
+// Armed tasks are unaffected — they select via `remind_at`/`next_occurrence_at`.
+const ALL_DAY_DUE_LOOKBACK_DAYS = 3;
 
 /**
  * The exact due-scan SQL + bound parameters. Exported for tests that assert
@@ -805,8 +1143,8 @@ const ALL_DAY_DUE_LOOKBACK_DAYS = 2;
  * - the one-off `due_at` fallback only looks back seven days, so a backlog of
  *   old overdue rows cannot occupy the LIMIT;
  * - the all-day fallback only considers wall dates inside the UTC+14 horizon
- *   and two days back, so neither future all-day tasks nor last year's
- *   backlog can flood the LIMIT;
+ *   and three days back (see ALL_DAY_DUE_LOOKBACK_DAYS), so neither future
+ *   all-day tasks nor last year's backlog can flood the LIMIT;
  * - the legacy recurring arm is only for rows without a resolved
  *   `next_occurrence_at`, and compares the wall column directly (not
  *   `substr(...)`) so the partial index is usable.
@@ -817,11 +1155,15 @@ const ALL_DAY_DUE_LOOKBACK_DAYS = 2;
  * occupy the LIMIT and starve a newly armed reminder. Fallbacks stay
  * selectable across recipient timezones: an all-day reminder may need a
  * second tick for a member whose local 09:00 has not arrived yet.
+ * `t.id` is the final tiebreak so the canonical order is total — the
+ * rotating cursor in `selectDueTasks` compares (tier, sort instant, id)
+ * tuples against it.
  */
 export function schedulerDueTasksQuery(
   nowIso: string,
   limit: number,
-): { sql: string; params: Array<string | number> } {
+  options: SchedulerDueTasksQueryOptions = {},
+): { sql: string; params: Array<string | number | null> } {
   const todayUtc = wallDateInZone(nowIso, "UTC");
   // Inclusive wall-date horizon covers UTC+14 recipients (their local date is
   // one day ahead of UTC). The legacy arm uses an exclusive ISO upper bound so
@@ -832,6 +1174,65 @@ export function schedulerDueTasksQuery(
   const dueAtLookback = new Date(
     Date.parse(nowIso) - ONE_OFF_DUE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
   ).toISOString();
+  const tierExpr = `CASE
+                   WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ? THEN 0
+                   WHEN t.next_occurrence_at IS NOT NULL AND t.next_occurrence_at <= ? THEN 1
+                   WHEN t.remind_at IS NOT NULL AND t.remind_at <= ? THEN 2
+                   WHEN t.all_day = 1 AND t.due_date IS NOT NULL THEN 3
+                   WHEN t.due_at IS NOT NULL THEN 4
+                   ELSE 5
+                 END`;
+  const instantExpr =
+    "COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at)";
+  // Params are appended in exact textual placeholder order as the SQL is
+  // assembled: outer WHERE + IN arms first, then the scope/cursor
+  // predicates and ORDER BY below, then LIMIT in the return statement.
+  const params: Array<string | number | null> = [
+    nowIso,
+    nowIso,
+    nowIso,
+    nowIso,
+    dueAtLookback,
+    nowIso,
+    allDayLookback,
+    allDayHorizon,
+    legacyHorizonExclusive,
+  ];
+  const tierSql = (): string => {
+    params.push(nowIso, nowIso, nowIso);
+    return tierExpr;
+  };
+  // Lexicographic (tier, NULL-flag, instant, id) comparison against the
+  // cursor. `IS` (not `=`) for the instant equality branch so NULL sort
+  // instants (all-day fallbacks) compare correctly; the definite id
+  // branch resolves the NULL produced by `instant > NULL` in SQLite's
+  // three-valued logic.
+  const tuplePredicate = (
+    cursor: DueSelectionCursor,
+    inclusive: boolean,
+  ): string => {
+    const nullFlag = cursor.instant === null ? 1 : 0;
+    const cmp = inclusive ? "<" : ">";
+    const idCmp = inclusive ? "<=" : ">";
+    const instantNull = `(${instantExpr} IS NULL)`;
+    let predicate = `(${tierSql()} ${cmp} ?`;
+    params.push(cursor.tier);
+    predicate += ` OR (${tierSql()} = ? AND ${instantNull} ${cmp} ?)`;
+    params.push(cursor.tier, nullFlag);
+    predicate += ` OR (${tierSql()} = ? AND ${instantNull} = ? AND ${instantExpr} ${cmp} ?)`;
+    params.push(cursor.tier, nullFlag, cursor.instant);
+    predicate += ` OR (${tierSql()} = ? AND ${instantNull} = ? AND ${instantExpr} IS ? AND t.id ${idCmp} ?))`;
+    params.push(cursor.tier, nullFlag, cursor.instant, cursor.id);
+    return predicate;
+  };
+  let extra = "";
+  if (options.scope === "snoozed")
+    extra += ` AND (${tierSql()} = 0)`;
+  else if (options.scope === "rotatable")
+    extra += ` AND (${tierSql()} >= 1)`;
+  if (options.after) extra += ` AND ${tuplePredicate(options.after, false)}`;
+  if (options.upTo) extra += ` AND ${tuplePredicate(options.upTo, true)}`;
+
   const sql = `SELECT t.*, u.timezone AS user_timezone
        FROM tasks t
        JOIN users u ON u.id = t.user_id
@@ -866,34 +1267,15 @@ export function schedulerDueTasksQuery(
               AND next_occurrence_local IS NOT NULL
               AND next_occurrence_local < ?
          )
-       ORDER BY CASE
-                  WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ? THEN 0
-                  WHEN t.next_occurrence_at IS NOT NULL AND t.next_occurrence_at <= ? THEN 1
-                  WHEN t.remind_at IS NOT NULL AND t.remind_at <= ? THEN 2
-                  WHEN t.all_day = 1 AND t.due_date IS NOT NULL THEN 3
-                  WHEN t.due_at IS NOT NULL THEN 4
-                  ELSE 5
-                END ASC,
-                (COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) IS NULL) ASC,
-                COALESCE(t.snoozed_until, t.next_occurrence_at, t.remind_at, t.due_at) ASC
+       ${extra}
+       ORDER BY ${tierSql()} ASC,
+                (${instantExpr} IS NULL) ASC,
+                ${instantExpr} ASC,
+                t.id ASC
        LIMIT ?`;
   return {
     sql,
-    params: [
-      nowIso,
-      nowIso,
-      nowIso,
-      nowIso,
-      dueAtLookback,
-      nowIso,
-      allDayLookback,
-      allDayHorizon,
-      legacyHorizonExclusive,
-      nowIso,
-      nowIso,
-      nowIso,
-      limit,
-    ],
+    params: [...params, limit],
   };
 }
 
@@ -924,6 +1306,125 @@ interface ProcessContext {
   subscriptions: SubscriptionRow[];
 }
 
+/**
+ * Recurrence-invalid classification.
+ *
+ * The shared recurrence engine (`packages/shared/src/recurrence.ts`) signals
+ * an unparseable/invalid series definition exclusively with `RangeError`:
+ * `parseInput`/`parseRuleText` throw it for bad RRULE text, malformed
+ * `dtstart_local`, WKST/COUNT/UNTIL conflicts, and unknown timezones, and
+ * Temporal wall-time parsing raises `RangeError` too. `generateOccurrences`
+ * and `nextOccurrenceAfter` both funnel through that parser.
+ *
+ * Transient infrastructure failures must NOT retire a healthy series, and
+ * they never look like that: better-sqlite3 reports `database is locked`
+ * (`SQLITE_BUSY`) and constraint failures as plain `Error`s carrying a
+ * `SQLITE_*` `code`, not `RangeError`s. So only a `RangeError` without an
+ * `SQLITE_*` code counts as recurrence-invalid; everything else is retried
+ * on the next tick (with error logging deduped, below).
+ */
+function isInvalidRecurrenceError(error: unknown): boolean {
+  if (!(error instanceof RangeError)) return false;
+  const code = (error as { code?: unknown }).code;
+  return !(typeof code === "string" && code.startsWith("SQLITE_"));
+}
+
+/**
+ * One `scheduler.error` per entity per hour is enough signal. Identical
+ * errors (same action + entity type/id) inside the window are skipped at
+ * insert time; the processing failure itself is still counted in
+ * `EnqueueResult.errors` by the caller.
+ */
+const SCHEDULER_ERROR_DEDUPE_MS = 60 * 60 * 1_000;
+
+function schedulerErrorLoggedRecently(
+  db: BetterDb,
+  entityType: string,
+  entityId: string,
+  nowIso: string,
+): boolean {
+  const since = new Date(Date.parse(nowIso) - SCHEDULER_ERROR_DEDUPE_MS).toISOString();
+  try {
+    const row = db
+      .prepare(
+        `SELECT 1 AS found FROM activity
+          WHERE action = 'scheduler.error' AND entity_type = ? AND entity_id = ?
+            AND created_at >= ?
+          LIMIT 1`,
+      )
+      .get(entityType, entityId, since) as { found: number } | undefined;
+    return row !== undefined;
+  } catch {
+    // An unreadable activity table must not suppress the only error signal
+    // entirely; the insert attempt below reports its own failure.
+    return false;
+  }
+}
+
+/**
+ * Retire an unresolvable recurring series exactly once: log one
+ * `scheduler.error`, deliver the stored boundary once (so the user still
+ * gets that occurrence), then clear `next_occurrence_*` and stamp
+ * `series_ended_at` so later ticks stop selecting the poisoned series.
+ */
+function retireUnresolvableRecurringTask(
+  db: BetterDb,
+  task: TaskRow,
+  ctx: ProcessContext,
+  errorDetail: string,
+): TaskProcessResult {
+  const result: TaskProcessResult = {
+    deliveries: 0,
+    missed: 0,
+    digests: 0,
+    activities: [],
+  };
+  result.activities.push(
+    activity(
+      ctx.batchId,
+      ctx.owner,
+      "scheduler.error",
+      task,
+      ctx.nowIso,
+      { error: errorDetail, nextOccurrenceAt: task.next_occurrence_at },
+      `Recurrence could not be resolved for "${task.title}"`,
+    ),
+  );
+  const occurrenceKey = storedOccurrenceKey(task);
+  const created = createDeliveries(db, task, occurrenceKey, "reminder", ctx);
+  result.deliveries += created.inserted;
+  if (created.inserted > 0) {
+    result.activities.push(
+      activity(
+        ctx.batchId,
+        ctx.owner,
+        "reminder.enqueued",
+        task,
+        ctx.nowIso,
+        {
+          occurrenceKey,
+          deliveryIds: created.ids,
+          skippedNoDevices: created.skippedNoDevices,
+        },
+        created.skippedNoDevices
+          ? `Reminder due, no devices: "${task.title}"`
+          : `Reminder queued: "${task.title}"`,
+      ),
+    );
+  }
+  updateTaskRow(
+    db,
+    task.id,
+    {
+      next_occurrence_at: null,
+      next_occurrence_local: null,
+      series_ended_at: ctx.nowIso,
+    },
+    { updatedAt: ctx.nowIso, requireLive: true },
+  );
+  return result;
+}
+
 function processRecurringTask(
   db: BetterDb,
   task: TaskRow,
@@ -940,67 +1441,33 @@ function processRecurringTask(
     // A task with `next_occurrence_at` but no usable rule cannot be advanced
     // by the recurrence engine. Deliver the stored boundary once, then clear
     // it so the next tick does not loop forever.
-    result.activities.push(
-      activity(
-        ctx.batchId,
-        ctx.owner,
-        "scheduler.error",
-        task,
-        ctx.nowIso,
-        { error: "invalid recurrence", nextOccurrenceAt: task.next_occurrence_at },
-        `Recurrence could not be resolved for "${task.title}"`,
-      ),
-    );
-    const occurrenceKey = storedOccurrenceKey(task);
-    const created = createDeliveries(
-      db,
-      task,
-      occurrenceKey,
-      "reminder",
-      ctx,
-    );
-    result.deliveries += created.inserted;
-    if (created.inserted > 0) {
-      result.activities.push(
-        activity(
-          ctx.batchId,
-          ctx.owner,
-          "reminder.enqueued",
-          task,
-          ctx.nowIso,
-          {
-            occurrenceKey,
-            deliveryIds: created.ids,
-            skippedNoDevices: created.skippedNoDevices,
-          },
-          created.skippedNoDevices
-            ? `Reminder due, no devices: "${task.title}"`
-            : `Reminder queued: "${task.title}"`,
-        ),
-      );
-    }
-    updateTaskRow(
-      db,
-      task.id,
-      {
-        next_occurrence_at: null,
-        next_occurrence_local: null,
-        series_ended_at: ctx.nowIso,
-      },
-      { updatedAt: ctx.nowIso, requireLive: true },
-    );
-    return result;
+    return retireUnresolvableRecurringTask(db, task, ctx, "invalid recurrence");
   }
 
   const storedAt = task.next_occurrence_at;
   if (!storedAt) return result;
 
-  let rawDue = collectDueOccurrences(
-    input,
-    storedAt,
-    ctx.nowIso,
-    ctx.catchupLimit,
-  );
+  let rawDue: DueOccurrence[];
+  try {
+    rawDue = collectDueOccurrences(
+      input,
+      storedAt,
+      ctx.nowIso,
+      ctx.catchupLimit,
+    );
+  } catch (error) {
+    // Only the shared recurrence parser's invalid-definition signal
+    // (RangeError from generateOccurrences/parseInput) retires the series.
+    // Anything else (e.g. a transient DB error raised while resolving
+    // occurrences) propagates to enqueueDueWork, which retries next tick.
+    if (!isInvalidRecurrenceError(error)) throw error;
+    return retireUnresolvableRecurringTask(
+      db,
+      task,
+      ctx,
+      error instanceof Error ? error.message.slice(0, 300) : "invalid recurrence",
+    );
+  }
   if (rawDue.length === 0) {
     // The stored boundary is not a valid occurrence (e.g. a timezone change
     // left an old instant behind). Deliver that boundary once rather than
@@ -1077,6 +1544,8 @@ function processRecurringTask(
           created.skippedNoDevices
             ? `Reminder due, no devices: "${task.title}"`
             : `Reminder queued: "${task.title}"`,
+          // Pure enqueue: completion mode never touches the task row.
+          { rev: task.rev },
         ),
       );
     }
@@ -1136,6 +1605,10 @@ function processRecurringTask(
     result.deliveries += created.inserted;
     if (digest) result.digests += created.inserted;
     if (created.inserted > 0) {
+      // A lone reminder is pure enqueue (no task update below). The digest
+      // and exception-prefix paths bump rev exactly once via the
+      // missed_count / occurrence-advance updates below.
+      const willBump = resolvedPrefix > 0 || result.missed > 0;
       result.activities.push(
         activity(
           ctx.batchId,
@@ -1155,6 +1628,7 @@ function processRecurringTask(
             : digest
               ? `Digest queued: "${task.title}" (${due.length} missed)`
               : `Reminder queued: "${task.title}"`,
+          { rev: task.rev + (willBump ? 1 : 0) },
         ),
       );
     }
@@ -1207,6 +1681,129 @@ function processRecurringTask(
   return result;
 }
 
+/**
+ * Whether any earlier tick has already inserted a delivery row for this
+ * occurrence. Mirrors the `INSERT OR IGNORE` dedupe in `createDeliveries`:
+ * the unique key is `(task_id, occurrence_key, kind, channel,
+ * subscription_id)` and is not a partial index, so existence is any row
+ * for the task + occurrence key (reminder for one-offs; digest included
+ * for legacy recurring-fallback rows sharing the key), regardless of
+ * subscription, status, or soft deletion.
+ */
+function deliveryExistsForOccurrence(
+  db: BetterDb,
+  taskId: string,
+  occurrenceKey: string,
+): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS found FROM deliveries
+        WHERE task_id = ? AND occurrence_key = ?
+          AND kind IN ('reminder', 'digest')
+        LIMIT 1`,
+    )
+    .get(taskId, occurrenceKey) as { found: number } | undefined;
+  return row !== undefined;
+}
+
+/**
+ * Occurrence key of the legacy due-date fallback, derived without the
+ * all-day Temporal resolution `dueFallbackInstant` needs to prove the
+ * instant is due: timed keys are `due_at` plus the reminder offset, all-day
+ * keys are the wall date. Returns null when there is no usable fallback
+ * date (the caller then falls through to the full processing path).
+ */
+function fallbackOccurrenceKey(task: TaskRow): string | null {
+  if (task.all_day === 1) {
+    const raw = task.due_date ?? task.next_occurrence_local;
+    if (!raw) return null;
+    const key = raw.slice(0, 10);
+    return isWallDate(key) ? key : null;
+  }
+  if (!task.due_at || !isUtcIso(task.due_at)) return null;
+  try {
+    return applyReminderOffset(task.due_at, task.remind_offset_minutes ?? 0);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when a fallback-only one-off task has already been discharged for
+ * its current occurrence: no armed source is due (an armed `next_*` /
+ * `remind_at` still has to be consumed by the full path, which clears it),
+ * and every currently eligible subscription already carries the
+ * reminder/webpush row `createDeliveries` would insert for the fallback
+ * key — or, with no subscriptions, the `''` skipped row it would insert.
+ * The lookup rides the `(task_id, occurrence_key)` prefix of
+ * `deliveries_dedupe_unique`.
+ *
+ * Coverage, not mere existence, is the discharge condition: a shared
+ * all-day occurrence delivers one recipient per tick as each local
+ * reminder time arrives, and a subscription added after the first tick
+ * still gets its row on the next one. Both shapes keep at least one
+ * eligible subscription uncovered and fall through to full processing,
+ * so only the repeat-tick work is skipped — the all-day Temporal
+ * resolutions, the per-subscription `INSERT OR IGNORE` attempts, and
+ * (in the enqueue loop) the per-task savepoint. Retry/dead-letter state
+ * lives on the existing delivery rows and is untouched.
+ *
+ * One existence shape is not coverage: a row skipped solely for lost
+ * access whose recipient has since regained access. It falls through so
+ * `createDeliveries` can reset it to `pending`; while the recipient is
+ * still locked out it counts as discharged, so the row stays skipped
+ * without repeat-tick work.
+ */
+function isDischargedFallback(
+  db: BetterDb,
+  task: TaskRow,
+  nowIso: string,
+  subscriptions: SubscriptionRow[],
+): boolean {
+  if (
+    (task.next_occurrence_at !== null && task.next_occurrence_at <= nowIso) ||
+    (task.remind_at !== null && task.remind_at <= nowIso)
+  ) {
+    return false;
+  }
+  const key = fallbackOccurrenceKey(task);
+  if (!key) return false;
+  const rows = db
+    .prepare(
+      `SELECT subscription_id, status, last_error FROM deliveries
+        WHERE task_id = ? AND occurrence_key = ?
+          AND kind = 'reminder' AND channel = 'webpush'`,
+    )
+    .all(task.id, key) as Array<{
+    subscription_id: string;
+    status: string;
+    last_error: string | null;
+  }>;
+  if (subscriptions.length === 0) {
+    return rows.some((row) => row.subscription_id === "");
+  }
+  const bySubscription = new Map(
+    rows.map((row) => [row.subscription_id, row]),
+  );
+  return subscriptions.every((subscription) => {
+    const row = bySubscription.get(subscription.id);
+    if (!row) return false;
+    if (
+      row.status === "skipped" &&
+      row.last_error === LOST_ACCESS_DELIVERY_ERROR
+    ) {
+      // Uncovered only when the recipient can receive again; a recipient
+      // who is still locked out stays discharged (row remains skipped).
+      return deliveryRecipientLostAccess(db, {
+        channel: "webpush",
+        subscription_id: subscription.id,
+        task_id: task.id,
+      });
+    }
+    return true;
+  });
+}
+
 function processOneOffTask(
   db: BetterDb,
   task: TaskRow,
@@ -1218,6 +1815,13 @@ function processOneOffTask(
     digests: 0,
     activities: [],
   };
+  // Discharged fallback (see isDischargedFallback): the due_at / due_date
+  // fields are never consumed, so a delivered fallback task is re-selected
+  // every tick inside its lookback window. Skip before the Temporal
+  // all-day resolutions and the deduped insert attempts below.
+  if (isDischargedFallback(db, task, ctx.nowIso, ctx.subscriptions)) {
+    return result;
+  }
   const dueKeys: Array<{
     key: string;
     source: "next" | "remind" | "due_at" | "due_date";
@@ -1293,6 +1897,20 @@ function processOneOffTask(
   const clearRemind =
     Boolean(task.remind_at) && task.remind_at! <= ctx.nowIso;
 
+  // Snapshot, before this tick's inserts, whether a delivery already
+  // existed for each occurrence key. A shared all-day occurrence inserts
+  // one recipient's row per tick as each recipient's local reminder time
+  // arrives; only the first such tick may step `occurrence_seq` (below),
+  // otherwise seq would advance once per recipient tick for a single
+  // occurrence. Neither tick bumps `rev`.
+  const existedBeforeTick = new Map(
+    dueKeys.map((entry) => [
+      entry.key,
+      deliveryExistsForOccurrence(db, task.id, entry.key),
+    ]),
+  );
+  let firstDeliveryForOccurrence = false;
+
   for (const entry of dueKeys) {
     const created = createDeliveries(
       db,
@@ -1302,6 +1920,9 @@ function processOneOffTask(
       ctx,
       scopedSubscriptions,
     );
+    if (created.inserted > 0 && !existedBeforeTick.get(entry.key)) {
+      firstDeliveryForOccurrence = true;
+    }
     result.deliveries += created.inserted;
     if (created.inserted > 0) {
       result.activities.push(
@@ -1320,6 +1941,8 @@ function processOneOffTask(
           created.skippedNoDevices
             ? `Reminder due, no devices: "${task.title}"`
             : `Reminder queued: "${task.title}"`,
+          // Pure enqueue (see rev policy at the top of this file).
+          { rev: task.rev },
         ),
       );
     }
@@ -1333,6 +1956,14 @@ function processOneOffTask(
   if (result.deliveries === 0 && !clearRemind && !hasNextSource) {
     return result;
   }
+  // A later recipient tick for an occurrence an earlier tick already
+  // delivered: new rows were inserted above, but seq must not bump again.
+  // Skip the task update entirely when no armed field needs clearing.
+  const laterRecipientTick =
+    result.deliveries > 0 && !firstDeliveryForOccurrence;
+  if (laterRecipientTick && !clearRemind && !hasNextSource) {
+    return result;
+  }
 
   updateTaskRow(
       db,
@@ -1343,11 +1974,19 @@ function processOneOffTask(
         ? null
         : task.next_occurrence_local,
       remind_at: clearRemind ? null : task.remind_at,
-      // One occurrence, regardless of how many recipient rows it produced.
+      // One occurrence, regardless of how many recipient rows it produced,
+      // and stepped only on the first tick that inserted a row for it.
       occurrence_seq:
-        task.occurrence_seq + (result.deliveries > 0 ? 1 : 0),
+        task.occurrence_seq + (firstDeliveryForOccurrence ? 1 : 0),
     },
-    { updatedAt: ctx.nowIso, requireLive: true },
+    {
+      updatedAt: ctx.nowIso,
+      requireLive: true,
+      // Consumption of the armed reminder is system bookkeeping, not a user
+      // revision: never bump rev here (first tick included), or a client
+      // that queued offline ops at the pre-tick rev takes a false 412.
+      bumpRev: false,
+    },
   );
 
   return result;
@@ -1417,6 +2056,9 @@ function processRecurringRemindAt(
         created.skippedNoDevices
           ? `Reminder due, no devices: "${task.title}"`
           : `Reminder queued: "${task.title}"`,
+        // Pure enqueue: clearing the fired remind_at below is consumption,
+        // not a revision.
+        { rev: task.rev },
       ),
     );
   }
@@ -1430,7 +2072,7 @@ function processRecurringRemindAt(
       db,
       task.id,
       { remind_at: null },
-      { updatedAt: ctx.nowIso, requireLive: true },
+      { updatedAt: ctx.nowIso, requireLive: true, bumpRev: false },
     );
   }
 
@@ -1527,7 +2169,14 @@ function processSnooze(
           : task.occurrence_seq,
       series_ended_at: ended ? ctx.nowIso : task.series_ended_at,
     },
-    { updatedAt: ctx.nowIso, requireLive: true },
+    {
+      updatedAt: ctx.nowIso,
+      requireLive: true,
+      // Expiry alone (clearing snoozed_until) is pure enqueue and must not
+      // move rev/ETag. Consuming a stale boundary advances the series (or
+      // ends it), which is a real schedule change and keeps the bump.
+      ...(advance ? {} : { bumpRev: false }),
+    },
   );
 
   const occurrenceKey = `snooze:${until}`;
@@ -1551,6 +2200,7 @@ function processSnooze(
         created.skippedNoDevices
           ? `Snooze due, no devices: "${task.title}"`
           : `Snooze reminder queued: "${task.title}"`,
+        { rev: task.rev + (advance ? 1 : 0) },
       ),
     );
   }
@@ -1607,6 +2257,9 @@ function processTask(
         const armed: TaskRow = {
           ...task,
           next_occurrence_at: storedInstant,
+          // The backfill above is a field-changing update and bumped rev;
+          // carry that into the snapshot so activity revs stay truthful.
+          rev: task.rev + 1,
         };
         return processRecurringTask(db, armed, ctx);
       } catch {
@@ -1652,7 +2305,6 @@ export function enqueueDueWork(
   const run = db.transaction(() => {
     const tasks = selectDueTasks(db, nowIso, taskLimit);
     for (const task of tasks) {
-      summary.tasksProcessed += 1;
       const cacheKey = `${task.user_id}|${task.list_id ?? ""}`;
       let subscriptions = subscriptionCache.get(cacheKey);
       if (!subscriptions) {
@@ -1669,6 +2321,20 @@ export function enqueueDueWork(
         subscriptions,
       };
 
+      // Discharged fallback-only one-offs are not processed at all: no
+      // per-task savepoint, no Temporal resolutions (see
+      // isDischargedFallback). Snooze and recurrence routing keep their
+      // own paths; the same check inside processOneOffTask covers
+      // armless recurring rows that fall through to it.
+      if (
+        !task.rrule &&
+        !(task.snoozed_until && task.snoozed_until <= nowIso) &&
+        isDischargedFallback(db, task, nowIso, subscriptions)
+      ) {
+        continue;
+      }
+      summary.tasksProcessed += 1;
+
       let localActivities: ActivityInput[] = [];
       try {
         // A savepoint per task keeps one broken recurrence from rolling back
@@ -1681,6 +2347,34 @@ export function enqueueDueWork(
         localActivities = processed.activities;
       } catch (error) {
         summary.errors += 1;
+        // Belt-and-braces retirement for recurrence generation outside
+        // processRecurringTask's collect path (snooze advance, the
+        // resolved-prefix nextOccurrenceAfter). The per-task savepoint has
+        // rolled back, so only the series fields are cleared here — no
+        // delivery is synthesized (a snoozed task delivers its snooze on
+        // the next tick once the stale boundary is gone). Classification
+        // is the same isInvalidRecurrenceError gate: SQLITE_BUSY /
+        // constraint / generic errors never retire a healthy series.
+        let retiredSeries = false;
+        if (task.rrule && isInvalidRecurrenceError(error)) {
+          try {
+            updateTaskRow(
+              db,
+              task.id,
+              {
+                next_occurrence_at: null,
+                next_occurrence_local: null,
+                series_ended_at: nowIso,
+              },
+              { updatedAt: nowIso, requireLive: true },
+            );
+            retiredSeries = true;
+          } catch {
+            // Best effort: the deduped scheduler.error below still records
+            // the failure, and the next tick retries the retirement once
+            // the transient fault clears.
+          }
+        }
         localActivities = [
           activity(
             batchId,
@@ -1692,11 +2386,23 @@ export function enqueueDueWork(
               error: error instanceof Error ? error.message.slice(0, 300) : "unknown",
             },
             `Scheduler could not process "${task.title}"`,
+            // A transient failure with no retirement bumped nothing.
+            { rev: task.rev + (retiredSeries ? 1 : 0) },
           ),
         ];
       }
 
       for (const input of localActivities) {
+        // Dedupe identical scheduler.error rows per entity within the
+        // hour (covers both this catch and errors returned by a process
+        // path), so a not-yet-retired poisoned or transiently failing
+        // task cannot write an activity row every 15s tick.
+        if (
+          input.action === "scheduler.error" &&
+          schedulerErrorLoggedRecently(db, input.entity_type, input.entity_id, nowIso)
+        ) {
+          continue;
+        }
         try {
           published.push(insertActivity(db, input));
           summary.activities += 1;
@@ -1907,6 +2613,7 @@ function filterClaimedForSend(
   claimed: ClaimedDelivery[],
   now: Date,
   quiet: QuietHoursSetting | null,
+  logger?: SchedulerLogger,
 ): ClaimedDelivery[] {
   if (claimed.length === 0) return claimed;
   const nowIso = asIso(now);
@@ -1952,8 +2659,59 @@ function filterClaimedForSend(
             WHERE t.id = ?`,
         )
         .get(delivery.subscription_id, delivery.task_id) as typeof row;
-    } catch {
-      row = undefined;
+    } catch (err) {
+      // A thrown SELECT is transient (lock, IO), not "task gone": marking
+      // the delivery skipped here would permanently drop a reminder for a
+      // database hiccup. Leave it for retry with the normal push retry
+      // marking (status 'retry', next_attempt_at = now + 30s * 2^(attempts-1)
+      // capped at 1h, claim released) and record the lookup failure in
+      // last_error. Only a successfully-executed SELECT that finds no
+      // open task falls through to the permanent skip below.
+      const message =
+        err instanceof Error ? err.message : String(err);
+      const backoffMs = Math.min(
+        60 * 60 * 1000,
+        30_000 * 2 ** Math.max(0, delivery.attempts - 1),
+      );
+      const retryAt = toUtcIso(new Date(now.getTime() + backoffMs));
+      try {
+        db.prepare(
+          `UPDATE deliveries
+           SET status = 'retry', next_attempt_at = ?, claim_token = NULL,
+               lease_until = NULL, last_error = ?, updated_at = ?, rev = rev + 1
+           WHERE id = ? AND claim_token = ? AND status = 'sending'`,
+        ).run(
+          retryAt,
+          `task lookup failed: ${message}`.slice(0, 500),
+          nowIso,
+          delivery.id,
+          delivery.claim_token,
+        );
+      } catch (retryError) {
+        // Even the retry marking failed (same transient fault): leave the
+        // row in 'sending' so lease reclaim returns it to 'retry' on a
+        // later tick, and log rather than silently swallowing it.
+        if (logger?.error) {
+          logger.error(
+            {
+              deliveryId: delivery.id,
+              taskId: delivery.task_id,
+              err: retryError instanceof Error ? retryError.message : String(retryError),
+            },
+            "scheduler: task lookup and retry marking failed for claimed delivery",
+          );
+        } else {
+          console.error(
+            "scheduler: task lookup and retry marking failed for claimed delivery",
+            {
+              deliveryId: delivery.id,
+              taskId: delivery.task_id,
+              err: retryError instanceof Error ? retryError.message : String(retryError),
+            },
+          );
+        }
+      }
+      continue;
     }
 
     if (!row || row.deleted_at || row.status !== "open") {
@@ -2015,10 +2773,15 @@ function filterClaimedForSend(
         `UPDATE deliveries
          SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
              lease_until = NULL,
-             last_error = 'recipient no longer has task access',
+             last_error = ?,
              updated_at = ?, rev = rev + 1
          WHERE id = ? AND claim_token = ? AND status = 'sending'`,
-      ).run(nowIso, delivery.id, delivery.claim_token);
+      ).run(
+        LOST_ACCESS_DELIVERY_ERROR,
+        nowIso,
+        delivery.id,
+        delivery.claim_token,
+      );
       continue;
     }
 
@@ -2104,10 +2867,6 @@ function resolveTickWaiters(): void {
   }
 }
 
-export function schedulerTickActive(): boolean {
-  return activeTicks > 0;
-}
-
 /** Restore calls this after taking the gate so no tick can touch the handle. */
 export async function waitForSchedulerIdle(
   timeoutMs = 30_000,
@@ -2184,7 +2943,7 @@ async function runSchedulerTickInner(
   const sendable =
     options.send === false
       ? []
-      : filterClaimedForSend(db, claimed, now, quiet);
+      : filterClaimedForSend(db, claimed, now, quiet, logger);
 
   let results: PushDeliveryResult[] = [];
   if (options.send !== false && sendable.length > 0) {
@@ -2280,6 +3039,9 @@ async function runSchedulerTickInner(
     options.activityRetentionDays ?? 90,
     logger,
   );
+  if (options.attachmentSweep !== false) {
+    maybeRunAttachmentSweep(db, now, logger);
+  }
   // Briefs are user-level notifications and share the scheduler lease.
   // Tests and `send:false` calls do not touch the network.
   if (options.send !== false && options.digests !== false) {
@@ -2390,6 +3152,80 @@ export function maybeRunRetention(
   }
 }
 
+let lastAttachmentSweepAt = 0;
+const ATTACHMENT_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const ATTACHMENT_SWEEP_WATERMARK_KEY = "internal.attachmentSweepLastRunAt";
+
+/**
+ * Hourly orphan-attachment sweep (same watermark pattern as retention:
+ * persisted in `settings` under an `internal.*` key so a container restart
+ * does not re-sweep immediately, with the in-process timestamp as fallback).
+ * The sweeper itself owns the grace window for in-flight `.upload-*` temp
+ * files (`ATTACHMENT_UPLOAD_GRACE_MS`); failures are logged and never fail
+ * the tick.
+ */
+export function maybeRunAttachmentSweep(
+  db: BetterDb,
+  now: Date,
+  logger?: SchedulerLogger,
+): void {
+  let stored = 0;
+  try {
+    const row = db
+      .prepare(
+        "SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL",
+      )
+      .get(ATTACHMENT_SWEEP_WATERMARK_KEY) as { value: string } | undefined;
+    if (row) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        parsed = row.value;
+      }
+      const ms =
+        typeof parsed === "number" ? parsed : Date.parse(String(parsed));
+      if (Number.isFinite(ms)) stored = ms;
+    }
+  } catch {
+    // A missing/unreadable settings table must not break the tick.
+  }
+  const lastRun = Math.max(stored, lastAttachmentSweepAt);
+  if (now.getTime() - lastRun < ATTACHMENT_SWEEP_INTERVAL_MS) return;
+  lastAttachmentSweepAt = now.getTime();
+  try {
+    db.prepare(
+      `INSERT INTO settings (key, value, rev, updated_at)
+       VALUES (?, ?, 1, ?)
+       ON CONFLICT(key) DO UPDATE
+         SET value = excluded.value,
+             rev = settings.rev + 1,
+             updated_at = excluded.updated_at`,
+    ).run(
+      ATTACHMENT_SWEEP_WATERMARK_KEY,
+      JSON.stringify(now.toISOString()),
+      now.toISOString(),
+    );
+  } catch {
+    // Persistence is an optimization; the in-process timestamp still
+    // rate-limits this process.
+  }
+  try {
+    const result = sweepOrphanAttachmentFiles(db, {
+      now,
+      uploadGraceMs: ATTACHMENT_UPLOAD_GRACE_MS,
+    });
+    if (result.removed > 0 || result.errors > 0) {
+      logger?.info({ result }, "swept orphan attachment files");
+    }
+  } catch (error) {
+    logger?.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      "attachment sweep failed",
+    );
+  }
+}
+
 /**
  * App-scheduled nightly JSON backup (supported path §6). Runs under the
  * scheduler lease so only one process backs up. Skips when a nightly run
@@ -2411,7 +3247,11 @@ async function maybeRunNightlyBackup(
       )
       .get() as { created_at: string } | undefined;
     last = row?.created_at ?? null;
-  } catch {
+  } catch (error) {
+    opts.logger?.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      "nightly backup skipped: could not read the last nightly backup run",
+    );
     return;
   }
   if (last) {
@@ -2423,7 +3263,26 @@ async function maybeRunNightlyBackup(
   // Lazy import keeps the scheduler testable without pulling backup I/O
   // into every tick; the module has no scheduler dependency.
   const { runBackupNow } = await import("./backup.js");
-  const { run } = await runBackupNow(db as never, { status: "nightly" });
+  const { run, restorability } = await runBackupNow(db as never, {
+    status: "nightly",
+    logger: opts.logger,
+  });
+  if (restorability?.restorable === false) {
+    // Written but unrestorable: the snapshot would fail the restore
+    // byte/node gates, so log at error (never throw — the tick continues,
+    // matching the failure path above) with the caps in restorability.
+    opts.logger?.error(
+      {
+        backupId: run.id,
+        name: run.name,
+        bytes: run.bytes,
+        restorability,
+        hint: "raise BACKUP_MAX_MB and/or BACKUP_MAX_NODES so the nightly backup passes the restore caps",
+      },
+      "nightly backup completed but is not restorable: exceeds restore caps (BACKUP_MAX_MB/BACKUP_MAX_NODES)",
+    );
+    return;
+  }
   opts.logger?.info(
     { backupId: run.id, bytes: run.bytes },
     "nightly backup completed",
@@ -2555,112 +3414,3 @@ export function restartSchedulerAfterRestore(): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Ledger one-liner (§4)
-// ---------------------------------------------------------------------------
-
-export interface DeliveryLedger {
-  nextAt: string | null;
-  deviceCount: number;
-  lastSentAt: string | null;
-  state: "armed" | "waiting" | "degraded" | "off";
-  line: string;
-}
-
-/**
- * One-line delivery ledger used by Task detail:
- * "Next Fri 9:00 · 2 devices · Last sent 2h ago".
- *
- * The caller formats `nextAt`/`lastSentAt` in the user's zone; this helper is
- * deliberately locale-free so the same line can be produced server-side.
- *
- * Web Push rows are visible only to the owner of the subscription that
- * received them.
- */
-export function deliveryLedger(
-  db: BetterDb,
-  taskId: string,
-  userId: string,
-): DeliveryLedger {
-  let nextAt: string | null = null;
-  let deviceCount = 0;
-  let lastSentAt: string | null = null;
-  try {
-    const task = db
-      .prepare(
-        `SELECT next_occurrence_at, remind_at FROM tasks WHERE id = ?`,
-      )
-      .get(taskId) as
-      | { next_occurrence_at: string | null; remind_at: string | null }
-      | undefined;
-    nextAt = task?.next_occurrence_at ?? task?.remind_at ?? null;
-    // Device count is per viewer: a workspace-wide count leaks how many people
-    // are subscribed in other accounts.
-    const devices = db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM push_subscriptions
-         WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
-      )
-      .get(userId) as { n: number };
-    deviceCount = devices?.n ?? 0;
-    const sent = db
-      .prepare(
-        `SELECT d.sent_at
-           FROM deliveries d
-          WHERE d.task_id = ? AND d.status = 'sent' AND d.sent_at IS NOT NULL
-            AND (
-              (d.channel = 'webpush' AND EXISTS (
-                SELECT 1 FROM push_subscriptions ps
-                 WHERE ps.id = d.subscription_id AND ps.user_id = ?
-              ))
-              OR (d.channel = 'webpush' AND d.subscription_id = '')
-            )
-          ORDER BY d.sent_at DESC LIMIT 1`,
-      )
-      .get(taskId, userId) as
-      | { sent_at: string }
-      | undefined;
-    lastSentAt = sent?.sent_at ?? null;
-    const failed = db
-      .prepare(
-        `SELECT COUNT(*) AS n
-           FROM deliveries d
-          WHERE d.task_id = ? AND d.status = 'dead'
-            AND (
-              (d.channel = 'webpush' AND EXISTS (
-                SELECT 1 FROM push_subscriptions ps
-                 WHERE ps.id = d.subscription_id AND ps.user_id = ?
-              ))
-              OR (d.channel = 'webpush' AND d.subscription_id = '')
-            )`,
-      )
-      .get(taskId, userId) as { n: number };
-    const state: DeliveryLedger["state"] =
-      (failed?.n ?? 0) > 0
-        ? "degraded"
-        : deviceCount === 0
-          ? "off"
-          : nextAt
-            ? "armed"
-            : "waiting";
-    return {
-      nextAt,
-      deviceCount,
-      lastSentAt,
-      state,
-      line: [
-        nextAt ? `Next ${nextAt}` : "No next reminder",
-        `${deviceCount} ${deviceCount === 1 ? "device" : "devices"}`,
-        lastSentAt ? `Last sent ${lastSentAt}` : "Nothing sent yet",
-      ].join(" · "),
-    };
-  } catch {
-    return {
-      nextAt,
-      deviceCount,
-      lastSentAt,
-      state: "off",
-      line: "No next reminder · 0 devices · Nothing sent yet",
-    };
-  }
-}

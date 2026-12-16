@@ -10,6 +10,7 @@ import { z } from "zod";
 import { getDb } from "@morrow/db";
 import { recordActivity } from "@morrow/domain";
 import {
+  etagForRev,
   initialSortKey,
   newId,
   nowIso,
@@ -20,18 +21,41 @@ import {
 import { canAccessTask } from "./access.js";
 import { requireAuth } from "./authz.js";
 import { badRequest, notFound, sendProblem } from "./errors.js";
+import {
+  checkIdempotencyKey,
+  payloadHashFor,
+  replayOrConflict,
+  storeOperationTx,
+} from "./httpSupport.js";
 
 const MAX_SUBTASKS = 200;
 
 const createSchema = z.object({
   id: uuidSchema.optional(),
-  title: z.string().trim().min(1).max(500),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .refine(
+      (value) => !/[\u007f-\u009f]/.test(value),
+      "title must not contain DEL or C1 control characters",
+    ),
   done: z.boolean().optional(),
 });
 
 const patchSchema = z
   .object({
-    title: z.string().trim().min(1).max(500).optional(),
+    title: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .refine(
+        (value) => !/[\u007f-\u009f]/.test(value),
+        "title must not contain DEL or C1 control characters",
+      )
+      .optional(),
     done: z.boolean().optional(),
   })
   .refine((value) => value.title !== undefined || value.done !== undefined, {
@@ -115,17 +139,54 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
   app.post("/api/tasks/:id/subtasks", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
+    // Format first: a present-but-invalid Idempotency-Key is a 400 before
+    // any replay or body logic (mirrors task create).
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const taskId = (req.params as { id?: string }).id ?? "";
     if (!liveTask(auth.user.id, taskId)) return notFound(req, reply);
     const parsed = createSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid subtask.", "invalid_subtask");
+      // Schema messages are static strings; surface the first issue as the
+      // detail (same pattern as task create), generic fallback otherwise.
+      const detail =
+        parsed.error.issues[0]?.message ?? "Invalid subtask.";
+      return badRequest(req, reply, detail, "invalid_subtask");
     }
+    const opId = key
+      ? `subtask:create:${auth.user.id}:${taskId}:${key}`
+      : null;
+    const payloadHash = key
+      ? payloadHashFor({
+          id: parsed.data.id ?? null,
+          taskId,
+          title: parsed.data.title,
+          done: parsed.data.done ?? false,
+        })
+      : null;
+    // Key-store gate before the client-UUID replay: same key with a
+    // different payload hash is a 409 even when the client id also matches.
+    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    if (replay) return replay;
     if (parsed.data.id) {
       const existing = getSubtask(auth.user.id, parsed.data.id);
       if (existing && existing.deleted_at === null) {
+        // Record the key against this payload so later reuse of the key
+        // with a different payload conflicts (same shape as task create).
+        if (opId && payloadHash) {
+          storeOperationTx({
+            opId,
+            kind: "subtask-create",
+            entityId: existing.id,
+            baseRev: null,
+            payloadHash,
+            result: existing,
+          });
+        }
         return reply
           .code(200)
+          .header("ETag", etagForRev(existing.rev))
           .header("idempotent-replayed", "true")
           .send(existing);
       }
@@ -180,6 +241,16 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
           now,
           now,
         );
+      if (opId && payloadHash) {
+        storeOperationTx({
+          opId,
+          kind: "subtask-create",
+          entityId: id,
+          baseRev: null,
+          payloadHash,
+          result: getSubtask(auth.user.id, id),
+        });
+      }
       return true;
     });
     let inserted: boolean;
@@ -219,7 +290,7 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
       row,
       `added subtask "${row.title}"`,
     );
-    return reply.code(201).send(row);
+    return reply.code(201).header("ETag", etagForRev(row.rev)).send(row);
   });
 
   app.patch("/api/subtasks/:id", async (req, reply) => {
@@ -230,7 +301,9 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
     if (!existing || existing.deleted_at !== null) return notFound(req, reply);
     const parsed = patchSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid subtask patch.", "invalid_subtask");
+      const detail =
+        parsed.error.issues[0]?.message ?? "Invalid subtask patch.";
+      return badRequest(req, reply, detail, "invalid_subtask");
     }
     const now = nowIso();
     getDb()
@@ -258,7 +331,7 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
       row,
       `updated subtask "${row.title}"`,
     );
-    return reply.send(row);
+    return reply.header("ETag", etagForRev(row.rev)).send(row);
   });
 
   app.delete("/api/subtasks/:id", async (req, reply) => {
@@ -283,6 +356,8 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
       null,
       `deleted subtask "${existing.title}"`,
     );
-    return reply.send({ ok: true, id });
+    return reply
+      .header("ETag", etagForRev(existing.rev + 1))
+      .send({ ok: true, id, rev: existing.rev + 1 });
   });
 }

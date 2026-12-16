@@ -170,6 +170,10 @@ export async function runResetPassword(
     // Revoke the reset account's MCP bearers. Per-user modes must not let an
     // old bearer survive a password reset; other accounts are untouched.
     revokeAllMcpTokens(db, target!.id);
+    // A successful CLI reset is the remedy for the restore advisory flag
+    // (workspace-global settings row set by restore.ts). Login alone must
+    // not clear it; deleting the row makes readSettings omit the flag.
+    db.prepare("DELETE FROM settings WHERE key = 'login_reset_required'").run();
   });
   tx();
   stdout.write(

@@ -17,6 +17,12 @@ export interface HermesSettings {
   mode: HermesMode;
   approvalPolicy: HermesApprovalPolicy;
   gatewayUrl: string | null;
+  /**
+   * Push-notify when Hermes creates a pending proposal (`hermesNotifyProposals`
+   * setting). Effective-default ON: only an explicitly stored `false`
+   * disables it, mirroring how an absent `hermesMode` row means `off`.
+   */
+  hermesNotifyProposals: boolean;
 }
 
 function readSetting(db: BetterDb, key: string): unknown {
@@ -54,7 +60,11 @@ export function readHermesSettings(db: BetterDb): HermesSettings {
   const gatewayUrl =
     (typeof configuredUrl === "string" && configuredUrl.trim()) ||
     (envUrl && envUrl !== "" ? envUrl : null);
-  return { mode, approvalPolicy, gatewayUrl };
+  // Absent (or any non-`false` stored value) means on; the PATCH writer only
+  // ever stores real booleans for this key (see settingsGuards.ts).
+  const hermesNotifyProposals =
+    readSetting(db, "hermesNotifyProposals") !== false;
+  return { mode, approvalPolicy, gatewayUrl, hermesNotifyProposals };
 }
 
 export interface LlmConfig {

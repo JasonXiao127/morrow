@@ -389,6 +389,13 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     if (name.length < 1 || name.length > 200) {
       return badRequest(req, reply, "List name must be 1–200 characters.");
     }
+    if (/[\u007f-\u009f]/.test(name)) {
+      return badRequest(
+        req,
+        reply,
+        "List name must not contain DEL or C1 control characters.",
+      );
+    }
     const rawId = body["id"];
     if (rawId !== undefined && (typeof rawId !== "string" || !UUID_V7_RE.test(rawId))) {
       return badRequest(req, reply, "List id must be a UUIDv7 when provided.");
@@ -427,29 +434,10 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const pinnedOrder = parsePinnedOrder(body["pinnedOrder"]);
     if (!pinnedOrder.ok) return badRequest(req, reply, pinnedOrder.detail);
 
-    // Client-UUID replay: same id, live row → identical result (not a copy).
-    if (rawId !== undefined) {
-      const existing = getList(auth.user.id, rawId);
-      if (existing) {
-        if (existing.deleted_at !== null) {
-          return sendCurrentProblem(
-            req,
-            reply,
-            409,
-            "tombstoned",
-            "That list ID was deleted; create with a new ID.",
-            conflictCurrent(existing),
-          );
-        }
-        return reply
-          .code(200)
-          .header("ETag", etagForRev(existing.rev))
-          .header("idempotent-replayed", "true")
-          .send(existing);
-      }
-    }
-
-    // Idempotency-Key replay (offline outbox retries after a dropped response).
+    // Idempotency-Key gate BEFORE the client-UUID replay (mirrors task
+    // create): a present-but-invalid key is a 400, and reuse of a recorded
+    // key with a different payload is a 409 even when the client id also
+    // matches an existing row.
     const checkedKey = checkIdempotencyKey(req, reply);
     if (!checkedKey.ok) return reply;
     const key = checkedKey.key;
@@ -468,6 +456,40 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash);
     if (replay) return replay;
+
+    // Client-UUID replay: same id, live row → identical result (not a copy).
+    if (rawId !== undefined) {
+      const existing = getList(auth.user.id, rawId);
+      if (existing) {
+        if (existing.deleted_at !== null) {
+          return sendCurrentProblem(
+            req,
+            reply,
+            409,
+            "tombstoned",
+            "That list ID was deleted; create with a new ID.",
+            conflictCurrent(existing),
+          );
+        }
+        // Record the key against this payload so later reuse of the key
+        // with a different payload conflicts (same shape as task create).
+        if (opId && payloadHash) {
+          storeOperationTx({
+            opId,
+            kind: "list-create",
+            entityId: existing.id,
+            baseRev: null,
+            payloadHash,
+            result: existing,
+          });
+        }
+        return reply
+          .code(200)
+          .header("ETag", etagForRev(existing.rev))
+          .header("idempotent-replayed", "true")
+          .send(existing);
+      }
+    }
 
     const now = nowIso();
     const id = rawId ?? newId();
@@ -605,6 +627,13 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       const name = typeof body["name"] === "string" ? body["name"].trim() : "";
       if (name.length < 1 || name.length > 200) {
         return badRequest(req, reply, "List name must be 1–200 characters.");
+      }
+      if (/[\u007f-\u009f]/.test(name)) {
+        return badRequest(
+          req,
+          reply,
+          "List name must not contain DEL or C1 control characters.",
+        );
       }
       patch.name = name;
     }

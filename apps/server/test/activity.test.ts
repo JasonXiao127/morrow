@@ -186,6 +186,7 @@ describe("activity log + undo", () => {
       );
       const seq = recordActivity(db, {
         actor: "user",
+        actorId: USER_ID,
         action: "task.delete",
         entityType: "task",
         entityId: TASK_ID,
@@ -208,6 +209,7 @@ describe("activity log + undo", () => {
       const after = db.prepare("SELECT * FROM tasks WHERE id = ?").get(TASK_ID);
       const seq = recordActivity(db, {
         actor: "user",
+        actorId: USER_ID,
         action: "task.create",
         entityType: "task",
         entityId: TASK_ID,
@@ -230,6 +232,7 @@ describe("activity log + undo", () => {
       const after = db.prepare("SELECT * FROM tasks WHERE id = ?").get(TASK_ID);
       const seq = recordActivity(db, {
         actor: "user",
+        actorId: USER_ID,
         action: "task.update",
         entityType: "task",
         entityId: TASK_ID,

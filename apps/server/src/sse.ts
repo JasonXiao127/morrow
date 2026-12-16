@@ -11,6 +11,20 @@
  * - Heartbeat comment every 20s (inside the plan's 15–25s window).
  * - `Last-Event-ID` (or `?lastEventId=`) replays `activity` rows in seq order;
  *   without it we start at the current MAX(seq) and send only a hello cursor.
+ * - Cursor integrity: a requested cursor ahead of MAX(seq) (reconnect after a
+ *   restore to an older DB), beyond MAX_SAFE_INTEGER, or negative is clamped
+ *   into [0, MAX(seq)] so the stream can never be poisoned forever; a
+ *   non-numeric cursor is treated as a fresh connect. Both cases emit a
+ *   `resync` frame (see below) so the client refetches its bootstrap snapshot.
+ * - `resync` frame: `event: resync` with
+ *   `data: {"v":1,"type":"resync","at":"…","cursor":N,"reason":"…"}` and an
+ *   `id:` line carrying the (clamped/current) cursor. Reasons:
+ *   `malformed_cursor` (non-numeric Last-Event-ID), `cursor_clamped` (cursor
+ *   was ahead of MAX(seq)), `replay_truncated` (more than REPLAY_MAX visible
+ *   rows sat behind the cursor; the middle of the backlog is skipped and the
+ *   stream continues live from the current MAX(seq)). Clients must refetch
+ *   bootstrap/all queries on `resync` — events between the old cursor and the
+ *   new one were not (and will not be) delivered on this stream.
  * - Every activity insert publishes its exact row after commit. The domain
  *   write path schedules a microtask; the server re-reads the row by seq and
  *   fans it out, so a rolled-back transaction publishes nothing. There is no
@@ -55,8 +69,69 @@ interface SseEnvelope {
 interface SseClient {
   lastSeq: number;
   userId: string | null;
+  /**
+   * True while the connect-time replay batch is being written. The client is
+   * registered in `clients` before replay (so publishes racing the replay are
+   * captured, not lost), but while this flag is set `publishActivity` buffers
+   * rows in `pending` instead of sending: a live row must never overtake
+   * replayed rows or advance `lastSeq` past a replay gap. Buffered rows are
+   * flushed in seq order, deduped by cursor, once replay finishes. Replay
+   * itself is synchronous today, but this keeps the invariant if an `await`
+   * is ever introduced into the replay block.
+   */
+  replaying: boolean;
+  pending: ActivityEventRow[];
   send: (row: ActivityEventRow) => void;
   close: () => void;
+}
+
+/** The only row fields visibility needs; full activity rows satisfy this. */
+export interface ActivityVisibilityRow {
+  actor_id?: string | null;
+  entity_type?: string | null;
+  entity_id?: string | null;
+}
+
+type DbHandle = ReturnType<typeof getDb>;
+// Minimal structural view of a better-sqlite3 statement: prepare() without
+// explicit bind-parameter generics yields get(...unknown[]), which matches.
+interface PreparedStmt {
+  get(...params: unknown[]): unknown;
+}
+type VisibilityStmtKey =
+  | "task"
+  | "list"
+  | "delivery"
+  | "subtask"
+  | "attachment"
+  | "tag"
+  | "proposal";
+
+// Prepared-statement cache keyed by DB handle identity (WeakMap), so a
+// restore that swaps in a new handle can never reuse statements bound to
+// the old one. getDb() returns the same sqlite object until close/restore,
+// and each new handle is a distinct WeakMap key.
+const visibilityStmtCache = new WeakMap<
+  object,
+  Partial<Record<VisibilityStmtKey, PreparedStmt>>
+>();
+
+function visibilityStmt(
+  db: DbHandle,
+  key: VisibilityStmtKey,
+  sql: string,
+): PreparedStmt {
+  let perDb = visibilityStmtCache.get(db);
+  if (!perDb) {
+    perDb = {};
+    visibilityStmtCache.set(db, perDb);
+  }
+  let stmt = perDb[key];
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    perDb[key] = stmt;
+  }
+  return stmt;
 }
 
 /**
@@ -64,40 +139,44 @@ interface SseClient {
  * stream scopes user actions by actor_id and scheduler/system actions by the
  * entity they touched. A row that cannot be attributed is not broadcast.
  */
-export function activityVisibleTo(row: ActivityEventRow, userId: string): boolean {
+export function activityVisibleTo(
+  row: ActivityVisibilityRow,
+  userId: string,
+): boolean {
   if (row.actor_id === userId) return true;
   const db = getDb();
   try {
     if (row.entity_type === "task" && row.entity_id) {
-      const task = db
-        .prepare(
-          `SELECT 1 AS ok FROM tasks t
+      const task = visibilityStmt(
+        db,
+        "task",
+        `SELECT 1 AS ok FROM tasks t
             WHERE t.id = ? AND (${TASK_ACCESS_SQL})`,
-        )
-        .get(row.entity_id, userId, userId, userId) as
+      ).get(row.entity_id, userId, userId, userId) as
         | { ok: number }
         | undefined;
       return Boolean(task);
     }
     if (row.entity_type === "list" && row.entity_id) {
-      const list = db
-        .prepare(
-          `SELECT 1 AS ok FROM lists l
+      const list = visibilityStmt(
+        db,
+        "list",
+        `SELECT 1 AS ok FROM lists l
             WHERE l.id = ? AND (l.user_id = ? OR EXISTS (
               SELECT 1 FROM list_members lm
                WHERE lm.list_id = l.id AND lm.user_id = ?
             ))`,
-        )
-        .get(row.entity_id, userId, userId) as { ok: number } | undefined;
+      ).get(row.entity_id, userId, userId) as { ok: number } | undefined;
       return Boolean(list);
     }
     if (row.entity_type === "delivery" && row.entity_id) {
       // Task access is not enough for delivery rows: a shared-list member must
       // not see another recipient's push status or error text. Match the push
       // subscription owner, then require task access.
-      const delivery = db
-        .prepare(
-          `SELECT 1 AS ok FROM deliveries d
+      const delivery = visibilityStmt(
+        db,
+        "delivery",
+        `SELECT 1 AS ok FROM deliveries d
              JOIN tasks t ON t.id = d.task_id
             WHERE d.id = ? AND (
               EXISTS (
@@ -105,40 +184,41 @@ export function activityVisibleTo(row: ActivityEventRow, userId: string): boolea
                  WHERE ps.id = d.subscription_id AND ps.user_id = ?
               )
             ) AND (${TASK_ACCESS_SQL})`,
-        )
-        .get(row.entity_id, userId, userId, userId, userId) as
+      ).get(row.entity_id, userId, userId, userId, userId) as
         | { ok: number }
         | undefined;
       return Boolean(delivery);
     }
     if (row.entity_type === "subtask" && row.entity_id) {
-      const subtask = db
-        .prepare(
-          `SELECT 1 AS ok FROM subtasks s
+      const subtask = visibilityStmt(
+        db,
+        "subtask",
+        `SELECT 1 AS ok FROM subtasks s
              JOIN tasks t ON t.id = s.task_id
             WHERE s.id = ? AND (${TASK_ACCESS_SQL})`,
-        )
-        .get(row.entity_id, userId, userId, userId) as
+      ).get(row.entity_id, userId, userId, userId) as
         | { ok: number }
         | undefined;
       return Boolean(subtask);
     }
     if (row.entity_type === "attachment" && row.entity_id) {
-      const attachment = db
-        .prepare(
-          `SELECT 1 AS ok FROM attachments a
+      const attachment = visibilityStmt(
+        db,
+        "attachment",
+        `SELECT 1 AS ok FROM attachments a
              JOIN tasks t ON t.id = a.task_id
             WHERE a.id = ? AND (${TASK_ACCESS_SQL})`,
-        )
-        .get(row.entity_id, userId, userId, userId) as
+      ).get(row.entity_id, userId, userId, userId) as
         | { ok: number }
         | undefined;
       return Boolean(attachment);
     }
     if (row.entity_type === "tag" && row.entity_id) {
-      const tag = db
-        .prepare("SELECT 1 AS ok FROM tags WHERE id = ? AND user_id = ?")
-        .get(row.entity_id, userId) as { ok: number } | undefined;
+      const tag = visibilityStmt(
+        db,
+        "tag",
+        "SELECT 1 AS ok FROM tags WHERE id = ? AND user_id = ?",
+      ).get(row.entity_id, userId) as { ok: number } | undefined;
       return Boolean(tag);
     }
     if (row.entity_type === "brief") {
@@ -148,12 +228,12 @@ export function activityVisibleTo(row: ActivityEventRow, userId: string): boolea
       // Per-user (ADR-06): only the proposing account sees its proposal
       // activity. In the default owner-only mode this is equivalent to the
       // old owner check because every proposal belongs to the owner.
-      const proposal = db
-        .prepare(
-          `SELECT 1 AS ok FROM proposals
+      const proposal = visibilityStmt(
+        db,
+        "proposal",
+        `SELECT 1 AS ok FROM proposals
             WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-        )
-        .get(row.entity_id, userId) as { ok: number } | undefined;
+      ).get(row.entity_id, userId) as { ok: number } | undefined;
       return Boolean(proposal);
     }
   } catch {
@@ -215,6 +295,14 @@ export function publishActivity(rows: ActivityEventRow[]): void {
     for (const row of rows) {
       if (row.seq <= client.lastSeq) continue;
       if (client.userId && !activityVisibleTo(row, client.userId)) continue;
+      if (client.replaying) {
+        // Replay is in flight: buffer instead of sending so a live row can
+        // never jump ahead of (and permanently skip) replayed rows. The
+        // handler flushes `pending` in seq order after replay, deduped by
+        // cursor; visibility was already checked above.
+        client.pending.push(row);
+        continue;
+      }
       try {
         client.send(row);
         // The send closure advances its local cursor for replay; the shared
@@ -311,8 +399,9 @@ export function pauseSseAndCloseClients(): number {
  * its fair share); a saturated server returns 503 (transient, retryable).
  *
  * Tunables: SSE_MAX_CONNECTIONS (global, default 100),
- * SSE_MAX_CONNECTIONS_PER_USER (default 10). Zero disables that class
- * entirely (useful for tests that force the full path).
+ * SSE_MAX_CONNECTIONS_PER_USER (default 10). A parsed value <= 0 disables
+ * that class entirely (unlimited). Missing, empty, or unparseable values
+ * fall back to the defaults above — they are NOT treated as unlimited.
  */
 export function sseConnectionLimits(
   env: NodeJS.ProcessEnv = process.env,
@@ -320,7 +409,7 @@ export function sseConnectionLimits(
   const parse = (raw: string | undefined, fallback: number): number => {
     if (raw === undefined || raw.trim() === "") return fallback;
     const n = Number.parseInt(raw.trim(), 10);
-    return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+    return Number.isSafeInteger(n) ? n : fallback;
   };
   return {
     maxTotal: parse(env["SSE_MAX_CONNECTIONS"], 100),
@@ -339,10 +428,13 @@ export function tryAcquireSseSlot(
   env: NodeJS.ProcessEnv = process.env,
 ): { ok: true } | { ok: false; code: "user_full" | "global_full" } {
   const { maxTotal, maxPerUser } = sseConnectionLimits(env);
-  if (sseUserConnectionCount(userId) >= maxPerUser) {
+  // A parsed cap <= 0 means unlimited for that class (see above); only a
+  // positive cap can be saturated. Slot bookkeeping below is unchanged, so
+  // releaseSseSlot stays symmetric whether or not a class is capped.
+  if (maxPerUser > 0 && sseUserConnectionCount(userId) >= maxPerUser) {
     return { ok: false, code: "user_full" };
   }
-  if (clients.size >= maxTotal) {
+  if (maxTotal > 0 && clients.size >= maxTotal) {
     return { ok: false, code: "global_full" };
   }
   sseUserCounts.set(userId, sseUserConnectionCount(userId) + 1);
@@ -382,15 +474,130 @@ function formatHello(cursor: number): string {
   })}\n\n`;
 }
 
-function readLastEventId(req: FastifyRequest): number | null {
+export type SseResyncReason =
+  | "malformed_cursor"
+  | "cursor_clamped"
+  | "replay_truncated";
+
+function formatResync(cursor: number, reason: SseResyncReason): string {
+  // Named event like `hello`; the `id:` line makes EventSource adopt the
+  // clamped/current cursor so a poisoned Last-Event-ID self-heals on the next
+  // automatic reconnect instead of being resent forever.
+  return `id: ${cursor}\nevent: resync\ndata: ${JSON.stringify({
+    v: 1,
+    type: "resync",
+    at: nowIso(),
+    cursor,
+    reason,
+  })}\n\n`;
+}
+
+export interface ResolvedSseCursor {
+  /** Effective starting cursor, always within [0, maxSeq]. */
+  cursor: number;
+  /** True when a valid in-range cursor was supplied and replay should run. */
+  replay: boolean;
+  /** Set when the client must refetch bootstrap (gap events will not arrive). */
+  resync?: SseResyncReason;
+}
+
+/**
+ * Resolve a raw `Last-Event-ID` / `?lastEventId=` value against the current
+ * MAX(seq). Pure (no DB) so the clamp rules are unit-testable:
+ * - absent/empty → fresh connect at maxSeq, no replay;
+ * - non-numeric (`parseInt` → NaN) → fresh connect at maxSeq + resync
+ *   (`malformed_cursor`): the client has no trustworthy baseline;
+ * - fractional → truncated toward zero by `parseInt` ("12.9" → 12), as before;
+ * - negative → clamped to 0 and replayed from the start;
+ * - ahead of maxSeq (including > MAX_SAFE_INTEGER, restored-DB reconnects)
+ *   → clamped to maxSeq + resync (`cursor_clamped`): publish dedupe by
+ *   `seq <= lastSeq` would otherwise skip every future row forever.
+ */
+export function resolveSseCursor(
+  raw: string | undefined,
+  maxSeq: number,
+): ResolvedSseCursor {
+  const max = Number.isFinite(maxSeq) && maxSeq > 0 ? Math.trunc(maxSeq) : 0;
+  if (raw === undefined || raw.trim() === "") {
+    return { cursor: max, replay: false };
+  }
+  const value = Number.parseInt(raw, 10);
+  if (Number.isNaN(value)) {
+    return { cursor: max, replay: false, resync: "malformed_cursor" };
+  }
+  if (value > max) {
+    return { cursor: max, replay: false, resync: "cursor_clamped" };
+  }
+  if (value < 0) {
+    return { cursor: 0, replay: true };
+  }
+  return { cursor: value, replay: true };
+}
+
+function readRawLastEventId(req: FastifyRequest): string | undefined {
   const header = req.headers["last-event-id"];
   const rawHeader = Array.isArray(header) ? header[0] : header;
   const query = (req.query as { lastEventId?: unknown } | undefined)
     ?.lastEventId;
   const raw = rawHeader ?? (typeof query === "string" ? query : undefined);
-  if (!raw) return null;
-  const value = Number.parseInt(String(raw), 10);
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  return raw === undefined ? undefined : String(raw);
+}
+
+/** Raw rows scanned by the backlog counter before treating it as exceeded. */
+export const REPLAY_SCAN_CAP = 25_000;
+
+interface ActivityLightRow {
+  seq: number;
+  actor_id: string | null;
+  entity_type: string | null;
+  entity_id: string | null;
+}
+
+function loadActivityRowsLight(
+  since: number,
+  limit: number,
+): ActivityLightRow[] {
+  return getDb()
+    .prepare(
+      `SELECT seq, actor_id, entity_type, entity_id
+       FROM activity WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+    )
+    .all(since, limit) as ActivityLightRow[];
+}
+
+/**
+ * Count visible rows behind `cursor`, stopping as soon as the count exceeds
+ * REPLAY_MAX. Used before replay so an over-long backlog yields one `resync`
+ * frame instead of REPLAY_MAX doomed frames followed by a silent live jump.
+ * Visibility needs no JSON bodies, so the scan selects light columns only.
+ * Scanning more than `scanCap` raw rows (mostly invisible to this user)
+ * also treats the backlog as exceeded - the same resync path - instead of
+ * scanning an unbounded history; exactness below the cap is unchanged.
+ */
+export function visibleBacklogExceedsReplayMax(
+  cursor: number,
+  userId: string | null,
+  options: { scanCap?: number; replayMax?: number } = {},
+): boolean {
+  const scanCap = options.scanCap ?? REPLAY_SCAN_CAP;
+  const replayMax = options.replayMax ?? REPLAY_MAX;
+  let counted = 0;
+  let scanned = 0;
+  let since = cursor;
+  for (;;) {
+    const rows = loadActivityRowsLight(since, 500);
+    if (rows.length === 0) return false;
+    for (const row of rows) {
+      scanned += 1;
+      if (scanned > scanCap) return true;
+      if (!userId || activityVisibleTo(row, userId)) {
+        counted += 1;
+        if (counted > replayMax) return true;
+      }
+      since = row.seq;
+    }
+    if (rows.length < 500) return false;
+  }
 }
 
 function loadActivityRows(
@@ -483,6 +690,8 @@ export async function sseHandler(
   const client: SseClient = {
     lastSeq: 0,
     userId: options.userId ?? null,
+    replaying: false,
+    pending: [],
     send: (row) => {
       if (closed) return;
       try {
@@ -501,6 +710,7 @@ export async function sseHandler(
     if (closed) return;
     closed = true;
     if (heartbeat) clearInterval(heartbeat);
+    client.pending.length = 0;
     clients.delete(client);
     releaseSseSlot(slotUser);
     try {
@@ -523,13 +733,42 @@ export async function sseHandler(
   res.write("retry: 3000\n\n");
 
   // Replay after Last-Event-ID, or start at the current cursor on a fresh
-  // connection (bootstrap already fetched the full snapshot).
-  const requested = readLastEventId(req);
-  lastSeq = requested ?? maxActivitySeq();
+  // connection (bootstrap already fetched the full snapshot). The requested
+  // cursor is clamped into [0, MAX(seq)] (see resolveSseCursor) so a stale or
+  // poisoned cursor — e.g. reconnecting after a restore to an older DB —
+  // heals immediately instead of skipping every future publish forever.
+  const resolved = resolveSseCursor(
+    readRawLastEventId(req),
+    maxActivitySeq(),
+  );
+  lastSeq = resolved.cursor;
   client.lastSeq = lastSeq;
-  writeRaw(res, formatHello(lastSeq));
+  let resyncReason = resolved.resync;
+  let replay = resolved.replay;
+  if (replay && visibleBacklogExceedsReplayMax(lastSeq, client.userId)) {
+    // More visible rows sit behind the cursor than one replay may send.
+    // Sending REPLAY_MAX frames and then jumping live would permanently skip
+    // the middle of the backlog; instead resync from the current MAX(seq)
+    // and let the client's bootstrap refetch fill the gap.
+    resyncReason = "replay_truncated";
+    replay = false;
+    lastSeq = maxActivitySeq();
+    client.lastSeq = lastSeq;
+  }
 
-  if (requested !== null) {
+  // Register BEFORE replay: publishes racing the replay are buffered on the
+  // client (see `replaying`) and flushed in seq order below, so no committed
+  // row can fall between the replay snapshot and the live bus. There must be
+  // no `await` between registering and clearing `replaying` other than via
+  // that buffer — do not add one without keeping the flush.
+  client.replaying = true;
+  clients.add(client);
+  writeRaw(res, formatHello(lastSeq));
+  if (resyncReason) {
+    writeRaw(res, formatResync(lastSeq, resyncReason));
+  }
+
+  if (replay) {
     let replayed = 0;
     try {
       let rows = loadActivityRows(lastSeq);
@@ -555,7 +794,16 @@ export async function sseHandler(
     }
   }
 
-  clients.add(client);
+  client.replaying = false;
+  if (!closed && client.pending.length > 0) {
+    const buffered = client.pending.splice(0).sort((a, b) => a.seq - b.seq);
+    for (const row of buffered) {
+      if (closed) break;
+      if (row.seq <= lastSeq) continue;
+      client.send(row);
+      client.lastSeq = row.seq;
+    }
+  }
 
   heartbeat = setInterval(() => {
     if (closed) return;

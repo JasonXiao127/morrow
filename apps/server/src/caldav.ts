@@ -30,7 +30,9 @@ import { getDb } from "@morrow/db";
 import {
   assertValidRecurrence,
   deriveReminder,
+  generateOccurrences,
   initialSortKey,
+  isUtcIso,
   isValidTimeZone,
   newId,
   nowIso,
@@ -73,6 +75,7 @@ import {
   icsDate,
   icsUtc,
   parseCalDavIcs,
+  parseDateValue,
   parseEntityTagHeader,
   parseDurationMinutes,
   priorityFromIcal,
@@ -87,13 +90,17 @@ import {
 import {
   componentFilters,
   extractHrefs,
+  isWellFormedXml,
   reportKind,
+  scanXmlTags,
   syncLevelFromBody,
   syncTokenFromBody,
+  timeRangeFromBody,
   unsupportedFilterPrecondition,
   xmlEmptyProperty,
   xmlEscape,
   xmlTextProperty,
+  type CalDavTimeRange,
 } from "./caldavXml.js";
 import {
   encodeHrefPath,
@@ -355,14 +362,27 @@ export function caldavEnvFallbackUser(
   }
 }
 
-function requestUser(req: FastifyRequest, queryToken?: string): CalendarUser | null {
+function requestUser(req: FastifyRequest, queryToken?: unknown): CalendarUser | null {
+  // A repeated `?token=` parses to an array and would crash `.trim()`.
+  // Treat it as an invalid credential (no Basic fallback): requireUser
+  // then sends the same 401 challenge as a bad single token, which is
+  // this handler family's existing error shape. DAV routes pass no
+  // query token (undefined), so their Basic-only auth is unchanged.
+  if (queryToken !== undefined && typeof queryToken !== "string") return null;
   const fromQuery = queryToken?.trim() ? queryToken.trim() : null;
   return tokenUser(fromQuery ?? basicToken(req));
 }
 
 function challenge(req: FastifyRequest, reply: FastifyReply): FastifyReply {
+  // `?token=` auth exists only on the .ics subscription feeds. Advertising it
+  // on /caldav/* (where DAV routes are Basic-only) sends real clients down a
+  // dead end, so the hint is only offered outside the DAV space.
+  const pathOnly = (req.url ?? "").split("?")[0] ?? "";
+  const detail = pathOnly.startsWith("/caldav")
+    ? "Use Basic auth with username 'owner' and a CalDAV token."
+    : "Use Basic auth with username 'owner' and a CalDAV token, or ?token=.";
   return sendProblem(req, reply, 401, "Unauthorized", {
-    detail: "Use Basic auth with username 'owner' and a CalDAV token, or ?token=.",
+    detail,
     code: "unauthorized",
   }).header("WWW-Authenticate", 'Basic realm="Morrow CalDAV"');
 }
@@ -370,7 +390,7 @@ function challenge(req: FastifyRequest, reply: FastifyReply): FastifyReply {
 function requireUser(
   req: FastifyRequest,
   reply: FastifyReply,
-  queryToken?: string,
+  queryToken?: unknown,
 ): CalendarUser | null {
   const user = requestUser(req, queryToken);
   if (!user) {
@@ -723,6 +743,20 @@ function virtualExceptionTask(
     const value = patch[key];
     return value === undefined ? fallback : (value as T);
   };
+  // Patched-vs-inherited timing discriminator (see CalDavTask): a bare
+  // EXDATE patch is `{}`; explicit overrides always carry dueAt/dueDate/
+  // allDay keys (exceptionPatchFromParsed fills them from the base when the
+  // client sent no DUE), so key presence alone is meaningless for DUE.
+  // An explicit DTSTART, however, is only stored when the client sent one,
+  // and a DUE/all-day value differing from the base row is a real move.
+  // Anything else inherits the base DTSTART/DUE verbatim.
+  const timingPatched =
+    "dtstartLocal" in patch ||
+    (patch["dueAt"] !== undefined && patch["dueAt"] !== base.due_at) ||
+    (patch["dueDate"] !== undefined && patch["dueDate"] !== base.due_date) ||
+    ("allDay" in patch &&
+      Boolean(patch["allDay"]) !==
+        (base.all_day === 1 || base.all_day === true));
   return {
     ...base,
     caldav_href: exception.caldav_href,
@@ -737,6 +771,7 @@ function virtualExceptionTask(
     completed_at: exception.completed_at,
     recurrence_id: exception.recurrence_id,
     recurrence_range: null,
+    recurrence_timing_patched: timingPatched,
     rrule: null,
     recurrence_until_date: null,
     recurrence_count: null,
@@ -881,21 +916,22 @@ function applyCategories(
   names: string[],
   now: string,
 ): void {
-  if (names.length > 20) {
-    throw new CalDavIcsError(
-      "too_many_categories",
-      "A task can carry at most 20 CATEGORIES.",
-    );
-  }
   const db = getDb();
-  const ids: string[] = [];
+  // Clients may send more categories than a task can carry. Rather than
+  // rejecting the whole PUT, keep the first 20 after the usual trim +
+  // case-insensitive dedupe (output order is sorted by the serializer).
   const seen = new Set<string>();
+  const unique: string[] = [];
   for (const rawName of names) {
     const name = rawName.trim();
     if (name === "") continue;
     const key = name.toLocaleLowerCase("en-US");
     if (seen.has(key)) continue;
     seen.add(key);
+    unique.push(name);
+  }
+  const ids: string[] = [];
+  for (const name of unique.slice(0, 20)) {
     const existing = db
       .prepare(
         `SELECT id FROM tags
@@ -1205,22 +1241,75 @@ function upsertTask(
     }
   }
 
-  const hasAlarm = parsed.alarms.length > 0;
-  const relativeAlarm = parsed.alarms.find(
-    (alarm) => alarm.triggerMinutes !== null,
-  );
-  const absoluteAlarm = parsed.alarms.find((alarm) => alarm.triggerAt !== null);
-  const offset = relativeAlarm?.triggerMinutes ??
-    (hasAlarm ? null : (existing?.remind_offset_minutes ?? null));
-  const explicitRemindAt = absoluteAlarm
-    ? absoluteAlarm.triggerAt
-    : hasAlarm
+  // PUT is a full replacement of the client-owned VALARM set: when the new
+  // VTODO carries no VALARM, any stored reminder is cleared (explicitRemindAt
+  // null below), and when it carries several, the earliest trigger wins —
+  // absolute triggers by instant, relative triggers by due+offset — so a
+  // client cannot leave a later alarm shadowing an earlier one (or vice
+  // versa) merely by reordering VALARM blocks. The other alarms are dropped:
+  // Morrow stores one reminder per task.
+  const alarmBaseMs = dueAt
+    ? Date.parse(dueAt)
+    : dueDate
+      ? Date.parse(`${dueDate}T00:00:00.000Z`)
+      : parsed.dtstart?.instant
+        ? Date.parse(parsed.dtstart.instant)
+        : parsed.dtstart?.date
+          ? Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`)
+          : null;
+  const alarmInstant = (
+    alarm: ParsedVtodo["alarms"][number],
+  ): number | null => {
+    if (alarm.triggerAt !== null) {
+      const ms = Date.parse(alarm.triggerAt);
+      return Number.isNaN(ms) ? null : ms;
+    }
+    if (alarm.triggerMinutes !== null && alarmBaseMs !== null) {
+      return alarmBaseMs + alarm.triggerMinutes * 60_000;
+    }
+    return null;
+  };
+  let chosenAlarm: ParsedVtodo["alarms"][number] | null = null;
+  let chosenInstant: number | null = null;
+  for (const alarm of parsed.alarms) {
+    if (alarm.triggerMinutes === null && alarm.triggerAt === null) continue;
+    const instant = alarmInstant(alarm);
+    if (!chosenAlarm) {
+      chosenAlarm = alarm;
+      chosenInstant = instant;
+      continue;
+    }
+    if (instant !== null && chosenInstant !== null) {
+      if (instant < chosenInstant) {
+        chosenAlarm = alarm;
+        chosenInstant = instant;
+      }
+    } else if (instant === null && chosenInstant === null) {
+      // No due/dtstart anchor to compare instants: relative offsets compare
+      // directly (the smallest, i.e. earliest, offset wins).
+      const candidate = alarm.triggerMinutes;
+      const current = chosenAlarm.triggerMinutes;
+      if (
+        candidate !== null &&
+        (current === null || candidate < current)
+      ) {
+        chosenAlarm = alarm;
+        chosenInstant = instant;
+      }
+    }
+    // Mixed known/unknown instants (a relative trigger with no due anchor vs
+    // an absolute one) cannot be ordered; keep the first alarm.
+  }
+  const absoluteAlarm =
+    chosenAlarm && chosenAlarm.triggerAt !== null ? chosenAlarm : null;
+  const offset = chosenAlarm?.triggerMinutes ?? null;
+  // Relative alarm: leave explicitRemindAt undefined so deriveReminder
+  // computes due+offset. Absolute alarm or no alarm at all: supply the value
+  // explicitly (null clears any stored absolute reminder).
+  const explicitRemindAt =
+    chosenAlarm && chosenAlarm.triggerMinutes !== null
       ? undefined
-      : existing
-        ? existing.remind_offset_minutes !== null
-          ? undefined
-          : (existing.remind_at ?? null)
-        : null;
+      : (chosenAlarm?.triggerAt ?? null);
   const reminderTimeLocal =
     existing?.reminder_time_local ?? (allDay ? "09:00:00" : null);
   const derived = deriveReminder({
@@ -1239,6 +1328,10 @@ function upsertTask(
     ? absoluteAlarm.triggerAt
     : derived.remindAt;
 
+  // Full replacement follows the same status mapping as a create: an omitted
+  // STATUS means NEEDS-ACTION/open, so a PUT that drops STATUS intentionally
+  // reopens a completed task. Clients that manage a completed item must keep
+  // sending STATUS:COMPLETED (DAV clients do).
   let status =
     parsed.status === "COMPLETED"
       ? "done"
@@ -1334,10 +1427,10 @@ function upsertTask(
       }
     }
   }
+  // Full replacement: an omitted PRIORITY resets to the no-priority default
+  // (Morrow 0), it does not resurrect the stored value.
   const priority =
-    parsed.priority !== null
-      ? priorityFromIcal(parsed.priority)
-      : (existing?.priority ?? 0);
+    parsed.priority !== null ? priorityFromIcal(parsed.priority) : 0;
   // `rev` is the server revision (bumped on every write); SEQUENCE belongs to
   // the client and only moves forward. They must not stand in for each other:
   // an in-app edit bumps rev without a client SEQUENCE bump.
@@ -1353,7 +1446,9 @@ function upsertTask(
     list_id: existing?.list_id ??
       (collection.kind === "list" ? collection.listId : null),
     title: parsed.summary?.trim() || existing?.title || "Untitled reminder",
-    notes: parsed.description ?? existing?.notes ?? null,
+    // Full replacement: an omitted DESCRIPTION clears the stored notes
+    // instead of resurrecting them on every subsequent PUT.
+    notes: parsed.description ?? null,
     ical_uid: uid,
     caldav_href: href,
     ical_sequence: nextSequence,
@@ -1456,6 +1551,9 @@ function upsertTask(
           source: "user",
         }
       : null,
+    // persistTask diffs task_tags + live exceptions around this callback and
+    // stores the inverse in the activity `after.__txWork` sidecar, so undoing
+    // this PUT reverts category/EXDATE changes alongside the task row.
     txWork: () => {
       if (reconcileExdates) {
         syncExdates(
@@ -1465,9 +1563,10 @@ function upsertTask(
           href,
         );
       }
-      if (parsed.categories !== null) {
-        applyCategories(user.id, id, parsed.categories, now);
-      }
+      // Full replacement: apply even when CATEGORIES is absent (null) so the
+      // stored set is cleared rather than retained. Only the authenticated
+      // user's own tag links are replaced (see applyCategories).
+      applyCategories(user.id, id, parsed.categories ?? [], now);
     },
   });
   return {
@@ -1747,7 +1846,23 @@ function upsertException(
   );
 
   const db = getDb();
+  // Journal scheme (see domain undo): `task.recurrence_exception.upsert`
+  // carries full exception-row snapshots — before = prior row (null when
+  // this PUT creates the exception), after = the row as written. The delete
+  // path below journals `task.recurrence_exception.delete` with
+  // before = deleted row, after = null. Legacy `task.recurrence_exception`
+  // rows (partial {recurrenceId, status, href} after) remain non-undoable.
   const write = db.transaction(() => {
+    const priorRow = existing
+      ? (db
+          .prepare(
+            "SELECT * FROM task_recurrence_exceptions WHERE id = ?",
+          )
+          .get(existing.exception.id) as CalDavExceptionRow | undefined) ??
+        existing.exception
+      : null;
+    const priorSnapshot = priorRow ? { ...priorRow } : null;
+    let writtenId = existing?.exception.id ?? null;
     if (existing) {
       if (existing.exception.caldav_href !== href) {
         journalExceptionRename(
@@ -1779,6 +1894,7 @@ function upsertException(
       }
     } else {
       const id = newId();
+      writtenId = id;
       db.prepare(
         `INSERT INTO task_recurrence_exceptions
            (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
@@ -1814,15 +1930,22 @@ function upsertException(
       );
     }
 
+    const afterRow = writtenId
+      ? (db
+          .prepare(
+            "SELECT * FROM task_recurrence_exceptions WHERE id = ?",
+          )
+          .get(writtenId) as CalDavExceptionRow | undefined)
+      : undefined;
     writeActivityTx({
       batchId: newId(),
       opId: null,
       actorId: collection.viewerId,
-      action: "task.recurrence_exception",
+      action: "task.recurrence_exception.upsert",
       entityType: "task",
       entityId: base.id,
-      before: null,
-      after: { recurrenceId, status, href },
+      before: priorSnapshot,
+      after: afterRow ? { ...afterRow } : { recurrenceId, status, href },
       summary: `Updated recurrence exception for "${base.title}"`,
     });
   });
@@ -2285,9 +2408,9 @@ function collectionProps(collection: CalDavCollection): string {
   return props.join("");
 }
 
-function principalProps(user: CalendarUser): string {
+function principalProps(user: CalendarUser, displayName?: string): string {
   return [
-    `<d:displayname>${xmlEscape(user.username)}</d:displayname>`,
+    `<d:displayname>${xmlEscape(displayName ?? user.username)}</d:displayname>`,
     "<d:resourcetype><d:collection/><d:principal/></d:resourcetype>",
     "<d:current-user-principal><d:href>/caldav/principal/</d:href></d:current-user-principal>",
     '<cal:calendar-home-set><d:href>/caldav/calendars/</d:href></cal:calendar-home-set>',
@@ -2456,6 +2579,365 @@ function handleSyncCollection(
     .send(multistatus(blocks, syncTokenFor(db, user.id, collection.journalKey)));
 }
 
+/**
+ * The interval a `<time-range>` filter tests for one resource, in epoch ms:
+ * [DTSTART, DUE). DATE values use midnight-UTC date boundaries (the DUE date
+ * is the exclusive boundary), a missing DUE collapses to the point at
+ * DTSTART, and a missing DTSTART falls back to DUE as a point. Returns null
+ * when the resource carries neither DTSTART nor DUE (it can never match).
+ */
+function taskTimeRangeInterval(
+  task: CalTask,
+): { startMs: number; endMs: number } | null {
+  const allDay =
+    task.all_day === 1 ||
+    task.all_day === true ||
+    (task.due_date !== null && task.due_at === null);
+  if (allDay) {
+    const startDate = task.dtstart_local?.slice(0, 10) ?? task.due_date?.slice(0, 10) ?? null;
+    if (!startDate) return null;
+    const startMs = Date.parse(`${startDate}T00:00:00.000Z`);
+    if (Number.isNaN(startMs)) return null;
+    const endMs = task.due_date
+      ? Date.parse(`${task.due_date.slice(0, 10)}T00:00:00.000Z`)
+      : startMs;
+    return { startMs, endMs: Number.isNaN(endMs) ? startMs : endMs };
+  }
+  let startMs: number | null = null;
+  if (task.dtstart_local) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(task.dtstart_local)) {
+      const ms = Date.parse(`${task.dtstart_local}T00:00:00.000Z`);
+      startMs = Number.isNaN(ms) ? null : ms;
+    } else {
+      const wall =
+        task.dtstart_local.length === 16
+          ? `${task.dtstart_local}:00`
+          : task.dtstart_local;
+      const tz =
+        task.timezone && isValidTimeZone(task.timezone) ? task.timezone : "UTC";
+      try {
+        startMs = Date.parse(resolveWallTime(wall, tz).instantIso);
+      } catch {
+        const ms = Date.parse(`${wall}Z`);
+        startMs = Number.isNaN(ms) ? null : ms;
+      }
+    }
+  }
+  const dueMs = task.due_at
+    ? Date.parse(task.due_at)
+    : task.due_date
+      ? Date.parse(`${task.due_date.slice(0, 10)}T00:00:00.000Z`)
+      : null;
+  if (startMs === null) startMs = dueMs;
+  if (startMs === null || Number.isNaN(startMs)) return null;
+  const endMs = dueMs !== null && !Number.isNaN(dueMs) ? dueMs : startMs;
+  return { startMs, endMs };
+}
+
+/**
+ * Overlap of [startMs, endMs) with the query range [start, end): the range
+ * start is inclusive and its end exclusive, so an interval ending exactly at
+ * the range start and one starting exactly at the range end do not match. A
+ * point interval (missing/empty DUE) matches when the point lies in
+ * [start, end).
+ */
+function intervalOverlapsTimeRange(
+  startMs: number,
+  endMs: number,
+  range: CalDavTimeRange,
+): boolean {
+  if (endMs <= startMs) {
+    return (
+      (range.startMs === null || startMs >= range.startMs) &&
+      (range.endMs === null || startMs < range.endMs)
+    );
+  }
+  return (
+    (range.endMs === null || startMs < range.endMs) &&
+    (range.startMs === null || endMs > range.startMs)
+  );
+}
+
+// All-day occurrence instants are reminder times in the task timezone, not
+// UTC midnights, so the generator's after/upTo instant bounds get two days
+// of slack for all-day series (offset + reminder time) and the caller
+// re-tests each occurrence against [date, date+duration) at UTC midnight,
+// matching taskTimeRangeInterval. Timed series need no slack.
+const TIME_RANGE_ALL_DAY_SLACK_MS = 2 * 24 * 60 * 60 * 1000;
+// Bounded expansion work per recurring task per query. The floor covers
+// slack/straddler occurrences before the first overlap; excluded series
+// members in the window raise it up to the cap. A run of more exclusions
+// (or sub-daily all-day slack occurrences) beyond the cap can therefore
+// still be missed — a conscious bound, not unbounded generation.
+const TIME_RANGE_OCCURRENCE_FLOOR = 100;
+const TIME_RANGE_OCCURRENCE_CAP = 1000;
+
+/**
+ * Occurrence keys excluded from a series' expansion: EXDATE-sourced
+ * cancellations already loaded on the base row (`exdates_json`, see
+ * CALDAV_TASK_COLUMNS) plus, when the caller supplies them, the
+ * RECURRENCE-ID override keys collected from the collection's exception
+ * resources. An overridden instance is replaced by its own resource, which
+ * the non-recurring path matches on its patched DTSTART/DUE, so the base
+ * series must not also claim that instance at its original time.
+ */
+function excludedOccurrenceKeys(
+  task: CalTask,
+  overrideKeys: ReadonlySet<string> | undefined,
+): Set<string> {
+  const excluded = new Set<string>(overrideKeys ?? []);
+  if (task.exdates_json) {
+    try {
+      const parsed: unknown = JSON.parse(task.exdates_json);
+      if (Array.isArray(parsed)) {
+        for (const value of parsed) {
+          if (typeof value === "string" && value !== "") excluded.add(value);
+        }
+      }
+    } catch {
+      // Malformed stored JSON: treat as no EXDATE exclusions.
+    }
+  }
+  return excluded;
+}
+
+function recurringTaskMatchesTimeRange(
+  task: CalTask,
+  range: CalDavTimeRange,
+  baseInterval: { startMs: number; endMs: number },
+  overrideKeys: ReadonlySet<string> | undefined,
+): boolean {
+  const allDay =
+    task.all_day === 1 ||
+    task.all_day === true ||
+    (task.due_date !== null && task.due_at === null);
+  // Per-occurrence duration preserves the non-recurring semantics: DUE minus
+  // DTSTART when a distinct DUE exists, otherwise a point. A DATE occurrence
+  // with no distinct DUE spans its day (end = next day), as RFC 5545 gives a
+  // DATE DTSTART a one-day duration.
+  const nominalDurationMs = Math.max(
+    0,
+    baseInterval.endMs - baseInterval.startMs,
+  );
+  const durationMs =
+    allDay && nominalDurationMs === 0 ? 86_400_000 : nominalDurationMs;
+  const excluded = excludedOccurrenceKeys(task, overrideKeys);
+  const timezone =
+    task.timezone && isValidTimeZone(task.timezone) ? task.timezone : "UTC";
+  const storedStart = task.dtstart_local as string;
+  const dtstartLocal = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(storedStart)
+    ? `${storedStart}:00`
+    : storedStart;
+  const slackMs = allDay ? TIME_RANGE_ALL_DAY_SLACK_MS : 0;
+  // `after` is tuned back by the duration (minus 1ms for its strictness) so
+  // an occurrence starting before the window but ending inside it is still
+  // generated; `upTo` is the exclusive range end (timed) or that end plus
+  // slack (all-day). Generation is capped, and the loop stops at the first
+  // non-excluded overlapping occurrence.
+  const occurrences = generateOccurrences(
+    {
+      rrule: task.rrule as string,
+      dtstartLocal,
+      timezone,
+      count: task.recurrence_count,
+      untilUtc:
+        task.recurrence_until_utc && isUtcIso(task.recurrence_until_utc)
+          ? task.recurrence_until_utc
+          : null,
+      untilDate: task.recurrence_until_date,
+      wkst: task.wkst,
+      clampPolicy: task.clamp_policy === "last-day" ? "last-day" : "skip",
+      allDay,
+      reminderTimeLocal: task.reminder_time_local,
+    },
+    {
+      ...(range.startMs !== null
+        ? { after: range.startMs - durationMs - slackMs - 1 }
+        : {}),
+      ...(range.endMs !== null
+        ? { upTo: range.endMs + slackMs - (allDay ? 0 : 1) }
+        : {}),
+      limit: Math.min(
+        TIME_RANGE_OCCURRENCE_CAP,
+        Math.max(
+          TIME_RANGE_OCCURRENCE_FLOOR,
+          excluded.size + TIME_RANGE_OCCURRENCE_FLOOR,
+        ),
+      ),
+    },
+  );
+  for (const occurrence of occurrences) {
+    if (excluded.has(occurrence.occurrenceKey)) continue;
+    const startMs = allDay
+      ? Date.parse(`${occurrence.occurrenceKey}T00:00:00.000Z`)
+      : Date.parse(occurrence.instantIso);
+    if (!Number.isFinite(startMs)) continue;
+    if (intervalOverlapsTimeRange(startMs, startMs + durationMs, range)) {
+      return true;
+    }
+    // Occurrences are chronological; nothing later can overlap either.
+    if (range.endMs !== null && startMs >= range.endMs) break;
+  }
+  return false;
+}
+
+/**
+ * Interval of the original occurrence slot named by a base-inherited
+ * RECURRENCE-ID exception: [RECURRENCE-ID, RECURRENCE-ID + duration), where
+ * the duration is the base DTSTART→DUE span (`baseInterval`, which for an
+ * unpatched exception is exactly its inherited interval), reusing the
+ * expansion conventions — clamped at zero (a point) and, for all-day DATE
+ * occurrences with no distinct DUE, one day. RECURRENCE-ID canonical forms
+ * are a DATE (`YYYY-MM-DD`), a UTC ISO instant, or a local wall datetime
+ * (legacy/restored rows); compact iCalendar forms are normalized the same
+ * way. Wall datetimes resolve in the task timezone like task DTSTARTs.
+ * Returns null when the recurrence-id cannot be parsed at all.
+ */
+function recurrenceIdTimeRangeInterval(
+  task: CalTask,
+  baseInterval: { startMs: number; endMs: number } | null,
+): { startMs: number; endMs: number } | null {
+  const canonical = task.recurrence_id;
+  if (!canonical) return null;
+  const allDay =
+    task.all_day === 1 ||
+    task.all_day === true ||
+    (task.due_date !== null && task.due_at === null);
+  let startMs: number | null = null;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(canonical);
+  const compactDate = /^(\d{4})(\d{2})(\d{2})$/.exec(canonical);
+  const compactDateTime =
+    /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/i.exec(canonical);
+  if (dateOnly || compactDate) {
+    const [, y, mo, d] = (dateOnly ?? compactDate) as RegExpExecArray;
+    const ms = Date.parse(`${y}-${mo}-${d}T00:00:00.000Z`);
+    startMs = Number.isNaN(ms) ? null : ms;
+  } else if (compactDateTime) {
+    const [, y, mo, d, h, mi, s, z] = compactDateTime;
+    startMs = recurrenceWallTimeMs(
+      task,
+      `${y}-${mo}-${d}T${h}:${mi}:${s}`,
+      Boolean(z),
+    );
+  } else if (/Z$/i.test(canonical)) {
+    const ms = Date.parse(canonical);
+    startMs = Number.isNaN(ms) ? null : ms;
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(canonical)) {
+    const wall =
+      canonical.length === 16 ? `${canonical}:00` : canonical;
+    startMs = recurrenceWallTimeMs(task, wall, false);
+  }
+  if (startMs === null || Number.isNaN(startMs)) return null;
+  const nominalDurationMs = baseInterval
+    ? Math.max(0, baseInterval.endMs - baseInterval.startMs)
+    : 0;
+  const durationMs =
+    allDay && nominalDurationMs === 0 ? 86_400_000 : nominalDurationMs;
+  return { startMs, endMs: startMs + durationMs };
+}
+
+/** Resolve a RECURRENCE-ID wall datetime (or a `Z`-suffixed compact one). */
+function recurrenceWallTimeMs(
+  task: CalTask,
+  wall: string,
+  utc: boolean,
+): number | null {
+  if (utc) {
+    const ms = Date.parse(`${wall}Z`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  const tz =
+    task.timezone && isValidTimeZone(task.timezone) ? task.timezone : "UTC";
+  try {
+    const ms = Date.parse(resolveWallTime(wall, tz).instantIso);
+    return Number.isNaN(ms) ? null : ms;
+  } catch {
+    const ms = Date.parse(`${wall}Z`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+}
+
+function taskMatchesTimeRange(
+  task: CalTask,
+  range: CalDavTimeRange,
+  overrideKeys?: ReadonlySet<string>,
+): boolean {
+  const interval = taskTimeRangeInterval(task);
+  // A RECURRENCE-ID exception whose DTSTART/DUE are merely base-inherited
+  // (not timing-patched at virtual construction) must match by its
+  // RECURRENCE-ID occurrence slot, not the base series interval — otherwise
+  // it shadows the base instance in the base window and broad windows.
+  // Timing-patched overrides keep matching on their own DTSTART/DUE below.
+  if (task.recurrence_id && !task.recurrence_timing_patched) {
+    const recurrenceInterval = recurrenceIdTimeRangeInterval(task, interval);
+    if (recurrenceInterval) {
+      return intervalOverlapsTimeRange(
+        recurrenceInterval.startMs,
+        recurrenceInterval.endMs,
+        range,
+      );
+    }
+    // Unparseable recurrence-id: fall through to the DTSTART/DUE interval.
+  }
+  if (!interval) return false;
+  // Non-recurring resources — including timing-patched RECURRENCE-ID
+  // override virtual tasks (rrule null, recurrence_id set) — keep the exact
+  // pre-expansion semantics against their own DTSTART/DUE interval.
+  if (!task.rrule || !task.dtstart_local || task.recurrence_id) {
+    return intervalOverlapsTimeRange(interval.startMs, interval.endMs, range);
+  }
+  try {
+    return recurringTaskMatchesTimeRange(task, range, interval, overrideKeys);
+  } catch {
+    // An un-generatable stored rule (bad timezone/DTSTART shape) falls back
+    // to the base interval rather than failing the whole query.
+    return intervalOverlapsTimeRange(interval.startMs, interval.endMs, range);
+  }
+}
+
+/**
+ * RFC 4791 `valid-calendar-query` validation for a calendar-query
+ * `<time-range>`: a present start/end attribute that does not parse as a
+ * DATE/DATE-TIME (including impossible calendar dates the lenient range
+ * parser would roll over), or an inverted/empty range, is a 400. Absent
+ * attributes remain open bounds. Must run in this file because
+ * timeRangeFromBody folds absent and unparseable attributes to the same
+ * null; the raw attributes are re-read from the same scanner it uses.
+ */
+function invalidTimeRangeDetail(
+  body: string,
+  range: CalDavTimeRange,
+): string | null {
+  const tag = scanXmlTags(body).tags.find(
+    (candidate) => !candidate.closing && candidate.local === "time-range",
+  );
+  if (!tag) return null;
+  const bounds: Array<[string, number | null]> = [
+    ["start", range.startMs],
+    ["end", range.endMs],
+  ];
+  for (const [attr, ms] of bounds) {
+    const raw = tag.attrs[attr];
+    if (raw === undefined) continue;
+    if (ms === null || !Number.isFinite(ms)) {
+      return `time-range ${attr} is not a valid date or date-time.`;
+    }
+    try {
+      parseDateValue(raw, "", `time-range ${attr}`);
+    } catch {
+      return `time-range ${attr} is not a valid date or date-time.`;
+    }
+  }
+  if (
+    range.startMs !== null &&
+    range.endMs !== null &&
+    range.endMs <= range.startMs
+  ) {
+    return "time-range end must be after start.";
+  }
+  return null;
+}
+
 function handleReport(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -2463,6 +2945,12 @@ function handleReport(
   collection: CalDavCollection,
   body: string,
 ): FastifyReply {
+  // A body that is not even well-formed XML is a plain 400; the 403
+  // supported-report/supported-filter preconditions below are reserved for
+  // well-formed requests this server cannot service.
+  if (!isWellFormedXml(body)) {
+    return reply.code(400).send();
+  }
   const kind = reportKind(body);
   if (!kind.multiget && !kind.query && !kind.sync) {
     return caldavError(reply, 403, "supported-report", "Unsupported REPORT.");
@@ -2533,7 +3021,29 @@ function handleReport(
     );
   }
 
-  const tasks = resourcesForCollection(collection, true);
+  let tasks = resourcesForCollection(collection, true);
+  const timeRange = timeRangeFromBody(body);
+  if (timeRange) {
+    const invalidRange = invalidTimeRangeDetail(body, timeRange);
+    if (invalidRange) {
+      return caldavError(reply, 400, "valid-calendar-query", invalidRange);
+    }
+    // RECURRENCE-ID exception resources already in this collection exclude
+    // their instance from the base series' expansion (EXDATE-sourced ones
+    // are also on the base row as exdates_json); the exception resources
+    // themselves match below on their patched DTSTART/DUE, or — when their
+    // timing is base-inherited — on their RECURRENCE-ID occurrence slot.
+    const overridesByTask = new Map<string, Set<string>>();
+    for (const task of tasks) {
+      if (!task.recurrence_id) continue;
+      const keys = overridesByTask.get(task.id) ?? new Set<string>();
+      keys.add(task.recurrence_id);
+      overridesByTask.set(task.id, keys);
+    }
+    tasks = tasks.filter((task) =>
+      taskMatchesTimeRange(task, timeRange, overridesByTask.get(task.id)),
+    );
+  }
   const tags = tagsForUserTasks(user.id);
   return reply
     .code(207)
@@ -2579,6 +3089,11 @@ function handleMkcalendar(
   if (existing) return reply.code(405).send();
 
   const body = String(req.body ?? "");
+  // A present-but-unparseable body is a client error, not an empty
+  // MKCALENDAR: reject it instead of silently creating a slug-named list.
+  if (body.trim() !== "" && !isWellFormedXml(body)) {
+    return reply.code(400).send();
+  }
   const name = (xmlTextProperty(body, "displayname") ?? key)
     .trim()
     .slice(0, 200);
@@ -2907,13 +3422,95 @@ function handleMove(
 export async function registerCalendarRoutes(app: FastifyInstance): Promise<void> {
   // WebDAV methods outside Node's built-in list.
   app.addHttpMethod("MKCALENDAR", { hasBody: true });
-  app.addHttpMethod("PROPPATCH", { hasBody: true });
+  // PROPPATCH was already registered in index.ts; overrideExisting silences
+  // Fastify v5 FSTDEP025 and preserves the identical { hasBody: true }.
+  app.addHttpMethod("PROPPATCH", { hasBody: true, overrideExisting: true });
   app.addHttpMethod("MOVE");
+  // Unsupported DAV methods are registered only so the DAV handler can answer
+  // them itself with a DAV-shaped 501 instead of the framework's default.
+  app.addHttpMethod("COPY");
+  app.addHttpMethod("LOCK", { hasBody: true });
+  app.addHttpMethod("UNLOCK");
+  app.addHttpMethod("MKCOL", { hasBody: true });
+
+  // CalDAV PUT content types. index.ts registers string parsers for
+  // text/calendar + XML media types; add the other calendar media types here
+  // so they reach the DAV handler (which still validates the media type and
+  // 415s anything else). The wildcard string parser is a last-resort fallback
+  // (Fastify only consults it when no specific parser matches) that lets a
+  // PUT with no Content-Type at all reach the handler, where the body is
+  // sniffed for BEGIN:VCALENDAR before being accepted.
+  for (const contentType of ["application/calendar", "application/calendar+xml"]) {
+    try {
+      app.addContentTypeParser(
+        contentType,
+        { parseAs: "string", bodyLimit: 1024 * 1024 },
+        (_req, body, done) => done(null, body),
+      );
+    } catch {
+      // A duplicate registration must not take the routes down.
+    }
+  }
+  // Scope the catch-all string parser to CalDAV (and the raw ICS import
+  // route, whose handler validates the media type itself): every other
+  // route with an unknown media type must fail as 415
+  // FST_ERR_CTP_INVALID_MEDIA_TYPE instead of reaching the handler with a
+  // string body. The unified error handler normalizes this to the standard
+  // problem+json shape.
+  const scopedStringParser: (
+    req: { url?: string; headers: Record<string, unknown> },
+    body: string,
+    done: (error: Error | null, body?: string) => void,
+  ) => void = (req, body, done) => {
+    const rawUrl = String(req.url ?? "");
+    const pathEnd = rawUrl.search(/[?#]/);
+    const urlPath = pathEnd === -1 ? rawUrl : rawUrl.slice(0, pathEnd);
+    const isCalDavPath =
+      urlPath === "/caldav" || urlPath.startsWith("/caldav/");
+    if (isCalDavPath || urlPath === "/api/import/ics") {
+      done(null, body);
+      return;
+    }
+    const error = new Error(
+      `Unsupported Media Type: ${String(req.headers["content-type"] ?? "")}`,
+    ) as Error & { statusCode?: number; code?: string };
+    error.statusCode = 415;
+    error.code = "FST_ERR_CTP_INVALID_MEDIA_TYPE";
+    done(error);
+  };
+  try {
+    app.addContentTypeParser(
+      "*",
+      { parseAs: "string", bodyLimit: 1024 * 1024 },
+      scopedStringParser,
+    );
+  } catch {
+    // See above.
+  }
+  // Fastify ships a default text/plain parser that would otherwise
+  // preempt the wildcard fallback and deliver a string body to REST
+  // handlers (which then answer a misleading 400). Replace it with the
+  // same scoped parser: CalDAV and the ICS import keep their string
+  // bodies; REST text/plain is a 415 like any other unknown media type.
+  try {
+    app.removeContentTypeParser("text/plain");
+  } catch {
+    // No default parser registered in this build; adding below still works.
+  }
+  try {
+    app.addContentTypeParser(
+      "text/plain",
+      { parseAs: "string", bodyLimit: 1024 * 1024 },
+      scopedStringParser,
+    );
+  } catch {
+    // See above.
+  }
 
   // RFC 6764 discovery starts at the well-known URI. Real clients send GET
   // and PROPFIND; both redirect to the calendar context path.
   app.route({
-    method: ["GET", "PROPFIND"],
+    method: ["GET", "PROPFIND", "HEAD"],
     url: "/.well-known/caldav",
     handler: async (_req, reply) =>
       reply.code(301).header("location", "/caldav/").send(),
@@ -2931,7 +3528,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
       const auth = requireAuth(req, reply);
       if (!auth) return reply;
       const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
-      const query = req.query as { listId?: string } | undefined;
+      const query = req.query as { listId?: unknown } | undefined;
       let ics: string;
       let requestedList: string | null = null;
 
@@ -2972,6 +3569,19 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
           );
         }
         ics = req.body;
+        // A repeated `?listId=` parses to an array and would crash
+        // `.trim()`. Reject it as a bad listId param, the same 400
+        // `invalid_import` shape this handler uses for a non-string
+        // body listId above. (The JSON branch never reads the query
+        // listId, so it is untouched.)
+        if (query?.listId !== undefined && typeof query.listId !== "string") {
+          return badRequest(
+            req,
+            reply,
+            "listId must appear at most once.",
+            "invalid_import",
+          );
+        }
         requestedList = query?.listId?.trim() || null;
       } else {
         return sendProblem(req, reply, 415, "Unsupported Media Type", {
@@ -3048,7 +3658,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
   );
 
   app.get("/api/calendar.ics", async (req, reply) => {
-    const query = req.query as { token?: string } | undefined;
+    const query = req.query as { token?: unknown } | undefined;
     const user = requireUser(req, reply, query?.token);
     if (!user) return reply;
     const body = calendarForTasks(tasksOwnedByUser(user.id, false));
@@ -3059,7 +3669,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
   });
 
   app.get("/api/tasks.ics", async (req, reply) => {
-    const query = req.query as { token?: string } | undefined;
+    const query = req.query as { token?: unknown } | undefined;
     const user = requireUser(req, reply, query?.token);
     if (!user) return reply;
     const tags = tagsForUserTasks(user.id);
@@ -3113,11 +3723,18 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
       "PROPFIND",
       "REPORT",
       "GET",
+      "HEAD",
       "PUT",
       "DELETE",
       "MKCALENDAR",
       "PROPPATCH",
       "MOVE",
+      "COPY",
+      "LOCK",
+      "UNLOCK",
+      "MKCOL",
+      "POST",
+      "PATCH",
     ],
     url: "/caldav/*",
     async handler(req, reply) {
@@ -3127,10 +3744,20 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
         return reply
           .header(
             "Allow",
-            "OPTIONS, GET, PROPFIND, REPORT, PUT, DELETE, MKCALENDAR, PROPPATCH, MOVE",
+            "OPTIONS, GET, HEAD, PROPFIND, REPORT, PUT, DELETE, MKCALENDAR, PROPPATCH, MOVE",
           )
           .code(200)
           .send();
+      }
+      // Methods this DAV space does not implement get a DAV-shaped 501 with
+      // an empty body, mirroring OPTIONS above, instead of falling through
+      // to the framework's problem+json 404.
+      if (
+        ["COPY", "LOCK", "UNLOCK", "MKCOL", "POST", "PATCH"].includes(
+          req.method,
+        )
+      ) {
+        return reply.code(501).send();
       }
       const user = requestUser(req);
       if (!user) return challenge(req, reply);
@@ -3142,22 +3769,24 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
         "<d:getcontenttype>text/calendar; component=VTODO</d:getcontenttype>";
 
       if (normalized === "/" || normalized === "") {
-        if (req.method !== "PROPFIND") return reply.code(405).send();
+        if (req.method !== "PROPFIND") {
+          return reply.code(405).header("allow", "OPTIONS, PROPFIND, HEAD").send();
+        }
         return reply
           .code(207)
           .header("content-type", "application/xml; charset=utf-8")
           .send(
             multistatus([
-              responseBlock(
-                "/caldav/",
-                principalProps(user) +
-                  "<d:displayname>Morrow CalDAV</d:displayname>",
-              ),
+              // Exactly one displayname: the root advertises "Morrow CalDAV"
+              // instead of the username principalProps would otherwise emit.
+              responseBlock("/caldav/", principalProps(user, "Morrow CalDAV")),
             ]),
           );
       }
       if (normalized === "/principal/" || normalized === "/principal") {
-        if (req.method !== "PROPFIND") return reply.code(405).send();
+        if (req.method !== "PROPFIND") {
+          return reply.code(405).header("allow", "OPTIONS, PROPFIND, HEAD").send();
+        }
         return reply
           .code(207)
           .header("content-type", "application/xml; charset=utf-8")
@@ -3180,7 +3809,9 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
       }
 
       if (davPath === "home") {
-        if (req.method !== "PROPFIND") return reply.code(405).send();
+        if (req.method !== "PROPFIND") {
+          return reply.code(405).header("allow", "OPTIONS, PROPFIND, HEAD").send();
+        }
         const blocks = [
           responseBlock(
             CALDAV_CALENDARS,
@@ -3238,7 +3869,17 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
             String(req.body ?? ""),
           );
         }
-        if (req.method !== "PROPFIND") return reply.code(405).send();
+        if (req.method !== "PROPFIND") {
+          // Same status as a GET on a collection (405), now with Allow;
+          // this is also the HEAD-on-a-collection answer (empty body).
+          return reply
+            .code(405)
+            .header(
+              "allow",
+              "OPTIONS, PROPFIND, REPORT, PUT, DELETE, MKCALENDAR, PROPPATCH, MOVE, HEAD",
+            )
+            .send();
+        }
         const blocks = [
           responseBlock(
             collection.path,
@@ -3268,7 +3909,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
       if (req.method === "MOVE") {
         return handleMove(req, reply, user, collection, href);
       }
-      if (req.method === "GET") {
+      if (req.method === "GET" || req.method === "HEAD") {
         const resource = resourceForCollectionHref(collection, href);
         const task = resource?.task ?? null;
         if (!task) return reply.code(404).send();
@@ -3278,16 +3919,49 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
         if (ifNoneMatch && entityTagMatches(ifNoneMatch, etag, true)) {
           return reply.code(304).header("etag", etag).send();
         }
+        const representation = calendarObjectForTask(task, tags);
+        if (req.method === "HEAD") {
+          // Mirror GET's headers (including the representation length)
+          // with an empty body.
+          return reply
+            .header("content-type", 'text/calendar; charset="utf-8"')
+            .header("etag", etag)
+            .header(
+              "content-length",
+              String(Buffer.byteLength(representation, "utf8")),
+            )
+            .send();
+        }
         return reply
           .header("content-type", 'text/calendar; charset="utf-8"')
           .header("etag", etag)
-          .send(calendarObjectForTask(task, tags));
+          .send(representation);
       }
 
       if (req.method === "PUT") {
+        const rawBody = String(req.body ?? "");
+        const mediaType = String(req.headers["content-type"] ?? "")
+          .split(";")[0]
+          ?.trim()
+          .toLowerCase();
+        const acceptedMediaTypes = [
+          "text/calendar",
+          "application/calendar",
+          "application/calendar+xml",
+          "text/xml",
+          "application/xml",
+        ];
+        if (!mediaType || !acceptedMediaTypes.includes(mediaType)) {
+          // No Content-Type at all: sniff the body. Anything else is a 415
+          // with an empty body (DAV space), not a problem document.
+          const sniffedCalendar =
+            mediaType === "" &&
+            rawBody.replace(/^\uFEFF/, "").trimStart().startsWith("BEGIN:VCALENDAR");
+          if (!sniffedCalendar) return reply.code(415).send();
+        }
         let parsed: ParsedVtodo;
         try {
-          parsed = parseCalDavIcs(String(req.body ?? ""));
+          parsed = parseCalDavIcs(rawBody);
         } catch (err) {
           if (err instanceof CalDavIcsError) {
             return caldavError(reply, err.status, err.precondition ?? "valid-calendar-data", err.message);
@@ -3384,6 +4058,16 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
               )
             : null;
           if (!checkWritePreconditions(req, reply, existingEtag)) return reply;
+          // SEQUENCE floor, same rule as base resources: a present-but-lower
+          // SEQUENCE is stale (412, no mutation); equal applies; omitted
+          // leaves the stored sequence untouched (see upsertException).
+          if (
+            effective &&
+            parsed.sequence !== null &&
+            parsed.sequence < effective.exception.ical_sequence
+          ) {
+            return preconditionFailed(reply, existingEtag);
+          }
 
           const task = upsertException(
             collection,
@@ -3441,6 +4125,17 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
         const byUid = taskForCollectionUid(collection, uid);
         if (byUid && byUid.id !== existing?.id) {
           return uidConflict(reply, resourceHref(collection, byUid));
+        }
+        // SEQUENCE floor: a present SEQUENCE lower than the stored one is a
+        // stale write (412, no mutation). Equal SEQUENCE always applies
+        // (many clients never increment), greater stores the new maximum,
+        // and an omitted SEQUENCE leaves the stored floor unchanged.
+        if (
+          existing &&
+          parsed.sequence !== null &&
+          parsed.sequence < existing.ical_sequence
+        ) {
+          return preconditionFailed(reply, existingEtag);
         }
 
         let task: CalTask;
@@ -3510,6 +4205,13 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
           const base = resource.task;
           const exception = resource.exception;
           const removeException = db.transaction(() => {
+            const priorRow =
+              (db
+                .prepare(
+                  "SELECT * FROM task_recurrence_exceptions WHERE id = ?",
+                )
+                .get(exception.id) as CalDavExceptionRow | undefined) ??
+              exception;
             db.prepare(
               `UPDATE task_recurrence_exceptions
                   SET deleted_at = ?, rev = rev + 1, updated_at = ?
@@ -3518,16 +4220,20 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
             if (isExdateException(exception)) {
               touchBaseForExdateChange(exception.task_id, now);
             }
+            // Full exception-row journal (see upsertException): undoing this
+            // delete re-inserts/revives `before` exactly. The previous shape
+            // (task.update with before=after=base) recorded no revertible
+            // exception state and stays undo_unavailable for legacy rows.
             writeActivityTx({
               batchId: newId(),
               opId: null,
               actorId: user.id,
               actor: "caldav",
-              action: "task.update",
+              action: "task.recurrence_exception.delete",
               entityType: "task",
               entityId: base.id,
-              before: base,
-              after: base,
+              before: { ...priorRow },
+              after: null,
               summary: `deleted a recurrence override for "${base.title}" via CalDAV`,
             });
           });

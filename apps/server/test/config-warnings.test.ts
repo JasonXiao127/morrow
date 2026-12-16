@@ -9,11 +9,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  canonicalizePathForComparison,
   deploymentUrlWarnings,
   isPublicOrigin,
+  legacyDataPathConflict,
+  legacySecretsDirConflict,
+  loadConfig,
   readSecret,
+  resetConfigCache,
   sessionCookieWarnings,
+  trimmedPathValue,
 } from "../src/config.js";
+import { resolveDatabasePath } from "@morrow/db";
 
 describe("deploymentUrlWarnings", () => {
   it("accepts a coherent plain-HTTP pair", () => {
@@ -59,15 +66,32 @@ describe("deploymentUrlWarnings", () => {
   });
 
   it("accepts a Tailscale or external-proxy deployment with no Caddy site", () => {
-    expect(
-      deploymentUrlWarnings(
-        undefined,
-        "https://morrow.example.ts.net:8443",
-      ),
-    ).toEqual([]);
+    // Informational only: https with no SITE_ADDRESS still boots, but warns
+    // that TLS must terminate in front of the app.
+    const undefinedSite = deploymentUrlWarnings(
+      undefined,
+      "https://morrow.example.ts.net:8443",
+    );
+    expect(undefinedSite.join(" ")).toContain("TLS must terminate in front");
+    expect(undefinedSite.join(" ")).toContain("cookies/CSRF");
     // The compose overlays pass SITE_ADDRESS="" to the app.
     expect(
-      deploymentUrlWarnings("", "https://morrow.example.ts.net:8443"),
+      deploymentUrlWarnings("", "https://morrow.example.ts.net:8443").join(" "),
+    ).toContain("TLS must terminate in front");
+  });
+
+  it("warns on https APP_URL only when SITE_ADDRESS is unset", () => {
+    expect(
+      deploymentUrlWarnings(undefined, "https://morrow.example.com").join(" "),
+    ).toContain("TLS must terminate in front");
+    expect(deploymentUrlWarnings(undefined, "http://localhost:3100")).toEqual(
+      [],
+    );
+    expect(
+      deploymentUrlWarnings(
+        "morrow.example.com",
+        "https://morrow.example.com",
+      ),
     ).toEqual([]);
   });
 });
@@ -129,6 +153,261 @@ describe("sessionCookieWarnings", () => {
   });
 });
 
+
+describe("loadConfig /data defaults", () => {
+  it("defaults DATABASE_PATH and SECRETS_DIR to the /data volume paths", () => {
+    const keys = ["DATABASE_PATH", "SECRETS_DIR", "SETUP_MODE", "SETUP_TOKEN"] as const;
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      delete process.env["DATABASE_PATH"];
+      delete process.env["SECRETS_DIR"];
+      process.env["SETUP_MODE"] = "open";
+      delete process.env["SETUP_TOKEN"];
+      resetConfigCache();
+      const cfg = loadConfig();
+      expect(cfg.databasePath).toBe("/data/morrow.db");
+      expect(cfg.secretsDir).toBe("/data/secrets");
+      expect(cfg.databasePath.startsWith("/data/")).toBe(true);
+      expect(cfg.secretsDir.startsWith("/data/")).toBe(true);
+      expect(cfg.setupTokenFile).toBe("/data/secrets/setup_token");
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetConfigCache();
+    }
+  });
+
+  it("agrees with @morrow/db resolveDatabasePath() (no split-brain)", () => {
+    const keys = ["DATABASE_PATH", "SECRETS_DIR", "SETUP_MODE", "SETUP_TOKEN"] as const;
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      delete process.env["DATABASE_PATH"];
+      delete process.env["SECRETS_DIR"];
+      process.env["SETUP_MODE"] = "open";
+      delete process.env["SETUP_TOKEN"];
+      resetConfigCache();
+      const cfg = loadConfig();
+      expect(cfg.databasePath).toBe("/data/morrow.db");
+      // Resolver string only: never opens /data/morrow.db from a test.
+      expect(resolveDatabasePath()).toBe(cfg.databasePath);
+
+      process.env["DATABASE_PATH"] = "/tmp/morrow-explicit/morrow.db";
+      resetConfigCache();
+      expect(loadConfig().databasePath).toBe("/tmp/morrow-explicit/morrow.db");
+      expect(resolveDatabasePath()).toBe("/tmp/morrow-explicit/morrow.db");
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetConfigCache();
+    }
+  });
+});
+
+describe("legacyDataPathConflict (D1 predicate matrix)", () => {
+  const CWD = "/work";
+  const LEGACY = "/work/data/morrow.db";
+
+  it("fires when DATABASE_PATH is unset/blank, resolved differs, legacy exists", () => {
+    expect(
+      legacyDataPathConflict({}, "/data/morrow.db", CWD, true),
+    ).toBe(true);
+    expect(
+      legacyDataPathConflict({ DATABASE_PATH: "" }, "/data/morrow.db", CWD, true),
+    ).toBe(true);
+    expect(
+      legacyDataPathConflict(
+        { DATABASE_PATH: "   " },
+        "/data/morrow.db",
+        CWD,
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      legacyDataPathConflict(undefined, "/data/morrow.db", CWD, true),
+    ).toBe(true);
+    // Raw-string env form.
+    expect(legacyDataPathConflict("", "/data/morrow.db", CWD, true)).toBe(true);
+  });
+
+  it("stays quiet when DATABASE_PATH is explicitly set (even padded)", () => {
+    expect(
+      legacyDataPathConflict(
+        { DATABASE_PATH: "/data/morrow.db" },
+        "/data/morrow.db",
+        CWD,
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      legacyDataPathConflict("  /x/morrow.db ", "/data/morrow.db", CWD, true),
+    ).toBe(false);
+  });
+
+  it("stays quiet when the resolved path IS the legacy path", () => {
+    expect(legacyDataPathConflict({}, LEGACY, CWD, true)).toBe(false);
+    // Relative spelling of the same file resolves against the given cwd.
+    expect(
+      legacyDataPathConflict({}, "data/morrow.db", CWD, true),
+    ).toBe(false);
+  });
+
+  it("stays quiet when the legacy file does not exist", () => {
+    expect(
+      legacyDataPathConflict({}, "/data/morrow.db", CWD, false),
+    ).toBe(false);
+  });
+
+  it("supports the 3-arg boolean form (env, resolved, legacyExists)", () => {
+    expect(legacyDataPathConflict(undefined, "/data/morrow.db", true)).toBe(
+      true,
+    );
+    expect(legacyDataPathConflict(undefined, "/data/morrow.db", false)).toBe(
+      false,
+    );
+    expect(
+      legacyDataPathConflict({ DATABASE_PATH: "/x.db" }, "/x.db", true),
+    ).toBe(false);
+  });
+});
+
+describe("legacySecretsDirConflict (HM1-3 predicate matrix)", () => {
+  const CWD = "/work";
+
+  it("fires when SECRETS_DIR is unset/blank, resolved differs, legacy exists", () => {
+    expect(
+      legacySecretsDirConflict({}, "/data/secrets", CWD, true),
+    ).toBe(true);
+    expect(
+      legacySecretsDirConflict({ SECRETS_DIR: "" }, "/data/secrets", CWD, true),
+    ).toBe(true);
+    expect(
+      legacySecretsDirConflict(
+        { SECRETS_DIR: "   " },
+        "/data/secrets",
+        CWD,
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      legacySecretsDirConflict(undefined, "/data/secrets", CWD, true),
+    ).toBe(true);
+    // Raw-string env form.
+    expect(legacySecretsDirConflict("", "/data/secrets", CWD, true)).toBe(true);
+  });
+
+  it("stays quiet when SECRETS_DIR is explicitly pinned (even padded)", () => {
+    expect(
+      legacySecretsDirConflict(
+        { SECRETS_DIR: "/data/secrets" },
+        "/data/secrets",
+        CWD,
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      legacySecretsDirConflict("  /x/secrets ", "/data/secrets", CWD, true),
+    ).toBe(false);
+  });
+
+  it("stays quiet when the legacy secrets directory does not exist", () => {
+    expect(
+      legacySecretsDirConflict({}, "/data/secrets", CWD, false),
+    ).toBe(false);
+    expect(legacySecretsDirConflict(undefined, "/data/secrets", false)).toBe(
+      false,
+    );
+  });
+
+  it("stays quiet when the resolved dir IS the legacy dir (spelling variants)", () => {
+    for (const resolved of [
+      "/work/data/secrets",
+      "data/secrets",
+      "./data/secrets",
+      "/work/data/secrets/",
+      "/work//data//secrets",
+      "data/../data/secrets",
+    ]) {
+      expect(
+        legacySecretsDirConflict({}, resolved, CWD, true),
+        `resolved=${resolved}`,
+      ).toBe(false);
+    }
+  });
+
+  it("supports the 3-arg boolean form (env, resolved, legacyExists)", () => {
+    expect(legacySecretsDirConflict(undefined, "/data/secrets", true)).toBe(
+      true,
+    );
+    expect(
+      legacySecretsDirConflict({ SECRETS_DIR: "/x" }, "/x", true),
+    ).toBe(false);
+  });
+});
+
+describe("blank-as-unset path trimming (D7)", () => {
+  it("trimmedPathValue trims ends only and empties to undefined", () => {
+    expect(trimmedPathValue(undefined)).toBeUndefined();
+    expect(trimmedPathValue("")).toBeUndefined();
+    expect(trimmedPathValue("   ")).toBeUndefined();
+    expect(trimmedPathValue("  /tmp/a b/x.db  ")).toBe("/tmp/a b/x.db");
+    expect(trimmedPathValue("  :memory: ")).toBe(":memory:");
+  });
+
+  it("loadConfig treats blank DATABASE_PATH/SECRETS_DIR as unset, padded explicit wins", () => {
+    const keys = [
+      "DATABASE_PATH",
+      "SECRETS_DIR",
+      "SETUP_MODE",
+      "SETUP_TOKEN",
+    ] as const;
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      process.env["SETUP_MODE"] = "open";
+      delete process.env["SETUP_TOKEN"];
+      process.env["DATABASE_PATH"] = "   ";
+      process.env["SECRETS_DIR"] = "";
+      resetConfigCache();
+      let cfg = loadConfig();
+      expect(cfg.databasePath).toBe("/data/morrow.db");
+      expect(cfg.secretsDir).toBe("/data/secrets");
+
+      process.env["DATABASE_PATH"] = "  /tmp/padded dir/morrow.db ";
+      process.env["SECRETS_DIR"] = "  /tmp/padded secrets ";
+      resetConfigCache();
+      cfg = loadConfig();
+      expect(cfg.databasePath).toBe("/tmp/padded dir/morrow.db");
+      expect(cfg.secretsDir).toBe("/tmp/padded secrets");
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetConfigCache();
+    }
+  });
+});
+
+describe("canonicalizePathForComparison (S2)", () => {
+  it("resolves symlinked ancestors and appends non-existent remainder", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-canon-"));
+    try {
+      const real = path.join(dir, "real");
+      fs.mkdirSync(real);
+      const link = path.join(dir, "link");
+      fs.symlinkSync(real, link, "dir");
+      expect(canonicalizePathForComparison(path.join(link, "nested", "x"))).toBe(
+        path.join(fs.realpathSync(real), "nested", "x"),
+      );
+      expect(canonicalizePathForComparison(real)).toBe(fs.realpathSync(real));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("readSecret precedence", () => {
   const dirs: string[] = [];
@@ -197,5 +476,51 @@ describe("readSecret precedence", () => {
         disallowInsideDir: dir,
       }),
     ).toThrow(/inside/);
+  });
+
+  it("treats a blank secretsDir option as unset and falls back to SECRETS_DIR (D7)", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "blank_secret"), "from-env-dir\n", {
+      mode: 0o600,
+    });
+    saved["SECRETS_DIR"] = process.env["SECRETS_DIR"];
+    process.env["SECRETS_DIR"] = dir;
+    expect(
+      readSecret("MORROW_BLANK_SECRET", "blank_secret", {
+        secretsDir: "   ",
+      }),
+    ).toBe("from-env-dir");
+  });
+
+  it("refuses a secret reached through a symlinked backup dir (S2)", () => {
+    const secrets = tempDir();
+    fs.writeFileSync(path.join(secrets, "linked_secret"), "secret", {
+      mode: 0o600,
+    });
+    const link = path.join(tempDir(), "backup-link");
+    fs.symlinkSync(secrets, link, "dir");
+    expect(() =>
+      readSecret("LINKED_SECRET", "linked_secret", {
+        secretsDir: secrets,
+        disallowInsideDir: link,
+      }),
+    ).toThrow(/inside/);
+  });
+
+  it("allows a secret outside a legit sibling backup dir (S2)", () => {
+    const base = tempDir();
+    const secrets = path.join(base, "secrets");
+    const backups = path.join(base, "backups");
+    fs.mkdirSync(secrets);
+    fs.mkdirSync(backups);
+    fs.writeFileSync(path.join(secrets, "sibling_secret"), "ok\n", {
+      mode: 0o600,
+    });
+    expect(
+      readSecret("SIBLING_SECRET", "sibling_secret", {
+        secretsDir: secrets,
+        disallowInsideDir: backups,
+      }),
+    ).toBe("ok");
   });
 });

@@ -32,6 +32,10 @@ import {
 } from "@morrow/agent";
 import { isMaintenanceActive } from "./maintenance.js";
 import { readSecret } from "./config.js";
+import {
+  notifyProposalCreated,
+  type HermesNotifyOptions,
+} from "./hermesNotify.js";
 
 const MCP_ENABLED_KEY = "mcp.enabled";
 const MCP_MAX_BODY_BYTES = 256 * 1024;
@@ -171,6 +175,16 @@ function readTokenFromEnv(): string | null {
 /**
  * Upsert the primary token from REMINDERS_MCP_TOKEN. The plaintext token is
  * never persisted; only its SHA-256 hash reaches SQLite.
+ *
+ * Tombstone rule (deliberate, no env carve-out): a revoked `primary` row —
+ * whether revoked individually, by rotation, or tombstoned at restore (see
+ * `invalidateRestoredCredentials`) — is never re-activated here, even when the
+ * env value has changed since revocation. A changed env secret is not treated
+ * as an implicit reissue because a stale/compromised secret file is exactly
+ * the artifact revocation is meant to defeat. The explicit operator reissue
+ * path is the authenticated Settings flow (`rotateMcpToken`), which mints a
+ * fresh token after login; env bootstrap only provisions a primary that has
+ * never existed.
  */
 export function ensureMcpTokenFromEnv(
   db: BetterDb = getDb(),
@@ -184,7 +198,8 @@ export function ensureMcpTokenFromEnv(
   const now = new Date().toISOString();
   if (existing) {
     if (existing.tokenHash === hash) return existing;
-    // A revoked token must stay revoked even if an old env is still around.
+    // A revoked token must stay revoked even if an old (or a new) env value
+    // is still around. See the tombstone rule above; reissue is via rotation.
     if (existing.revokedAt) return existing;
     db.prepare(
       "UPDATE mcp_tokens SET token_hash = ?, created_at = ? WHERE id = 'primary'",
@@ -431,18 +446,182 @@ function jsonRpcError(
   code: number,
   message: string,
   headers: Record<string, string> = {},
+  id: unknown = null,
 ): void {
   for (const [key, value] of Object.entries(headers)) reply.header(key, value);
   void reply
     .code(status)
     .header("content-type", "application/json")
-    .send({ jsonrpc: "2.0", id: null, error: { code, message } });
+    .send({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate an `initialize` request before the SDK handler sees it. The SDK
+ * surfaces a failed params schema as `-32603` with the raw Zod issue dump in
+ * the message; an initialize with missing/invalid params is a client error,
+ * so map the first failing field onto `-32602` with a sanitized message
+ * (field path only, never the issue array). Valid requests return null and
+ * keep the SDK's protocol-version negotiation untouched.
+ */
+function initializeParamsError(body: unknown): string | null {
+  if (!isPlainRecord(body) || body["method"] !== "initialize") return null;
+  const params = body["params"];
+  if (params === undefined || params === null) {
+    return "Invalid params: params is required.";
+  }
+  if (!isPlainRecord(params)) {
+    return "Invalid params: params must be an object.";
+  }
+  if (typeof params["protocolVersion"] !== "string") {
+    return "Invalid params: protocolVersion is required.";
+  }
+  const capabilities = params["capabilities"];
+  if (capabilities === undefined || capabilities === null) {
+    return "Invalid params: capabilities is required.";
+  }
+  if (!isPlainRecord(capabilities)) {
+    return "Invalid params: capabilities must be an object.";
+  }
+  const clientInfo = params["clientInfo"];
+  if (clientInfo === undefined || clientInfo === null) {
+    return "Invalid params: clientInfo is required.";
+  }
+  if (!isPlainRecord(clientInfo)) {
+    return "Invalid params: clientInfo must be an object.";
+  }
+  if (typeof clientInfo["name"] !== "string") {
+    return "Invalid params: clientInfo.name is required.";
+  }
+  if (typeof clientInfo["version"] !== "string") {
+    return "Invalid params: clientInfo.version is required.";
+  }
+  return null;
+}
+
+type JsonRpcId = string | number | null;
+
+/**
+ * A JSON-RPC id may only be echoed back when it is a string, a number, or
+ * null. Any other type (object, array, boolean) cannot be a valid id, so
+ * the element is rejected with `-32600` and a null id instead of echoing
+ * the untrusted value (or letting the SDK dump a validation error).
+ */
+function isValidJsonRpcId(value: unknown): value is JsonRpcId {
+  return (
+    typeof value === "string" || typeof value === "number" || value === null
+  );
+}
+
+function jsonRpcErrorObject(
+  id: JsonRpcId,
+  code: number,
+  message: string,
+): Record<string, unknown> {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+interface BatchElementPlan {
+  index: number;
+  /** Sanitized error response synthesized locally instead of dispatch. */
+  errorResponse?: Record<string, unknown>;
+  /** Element to forward to the SDK when no error was synthesized. */
+  forward?: Record<string, unknown>;
+  isInitialize: boolean;
+}
+
+/**
+ * Plan one batch element. Elements needing a sanitized error — a malformed
+ * (non-object) message, an id of an invalid type, or an `initialize` whose
+ * params fail the same validation single requests get — are answered
+ * locally with the matching JSON-RPC error; everything else forwards to
+ * the SDK untouched.
+ */
+function planBatchElement(element: unknown, index: number): BatchElementPlan {
+  if (!isPlainRecord(element)) {
+    return {
+      index,
+      isInitialize: false,
+      errorResponse: jsonRpcErrorObject(
+        null,
+        -32600,
+        "Invalid Request: message must be an object.",
+      ),
+    };
+  }
+  if ("id" in element && !isValidJsonRpcId(element["id"])) {
+    return {
+      index,
+      isInitialize: false,
+      errorResponse: jsonRpcErrorObject(
+        null,
+        -32600,
+        "Invalid Request: id must be a string, number, or null.",
+      ),
+    };
+  }
+  const initError = initializeParamsError(element);
+  if (initError) {
+    const id = isValidJsonRpcId(element["id"]) ? element["id"] : null;
+    return {
+      index,
+      isInitialize: true,
+      errorResponse: jsonRpcErrorObject(id, -32602, initError),
+    };
+  }
+  return {
+    index,
+    forward: element,
+    isInitialize: element["method"] === "initialize",
+  };
+}
+
+function parseSdkResponses(text: string, contentType: string): unknown[] {
+  if (!text.trim()) return [];
+  if (contentType.includes("text/event-stream")) {
+    const responses: unknown[] = [];
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const dataLines = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).replace(/^ /, ""));
+      if (dataLines.length === 0) continue;
+      try {
+        const parsed = JSON.parse(dataLines.join("\n")) as unknown;
+        if (Array.isArray(parsed)) responses.push(...parsed);
+        else responses.push(parsed);
+      } catch {
+        // A non-JSON SSE data line carries no JSON-RPC response to merge.
+      }
+    }
+    return responses;
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
+}
+
+function responseIdKey(response: unknown): string {
+  const id = isPlainRecord(response) ? response["id"] : null;
+  return JSON.stringify(isValidJsonRpcId(id) ? id : null);
 }
 
 export interface McpServerOptions {
   db?: BetterDb;
   /** Post-commit SSE hook for the six mutating tools. */
   onWrite?: (entityType: string, entityId: string) => void;
+  /**
+   * Push transport/config/clock overrides for proposal notifications
+   * (tests inject a fake transport here). Production passes nothing and
+   * `notifyProposalCreated` falls back to the env VAPID config.
+   */
+  hermesNotifyOptions?: HermesNotifyOptions;
   logger?: { warn: (value: unknown, message?: string) => void; info?: (value: unknown, message?: string) => void };
   /**
    * False after a restore: the backup deliberately excludes MCP credential
@@ -465,6 +644,58 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
     bodyLimit: MCP_MAX_BODY_BYTES,
   });
 
+  // MCP clients speak JSON-RPC even when the request never reaches the
+  // handler: Fastify rejects malformed or oversized JSON bodies while parsing,
+  // before the hijacked node handler runs. Map those two pre-handler failures
+  // onto the JSON-RPC error envelope (`-32700`, the Parse error code) so
+  // clients see one protocol shape on /mcp. For an oversized body `-32700` is
+  // the nearest parse-error-family code; the HTTP 413 status distinguishes it
+  // from a genuine syntax parse failure (400). This handler is registered on
+  // this MCP app instance only, and only /mcp parse failures are remapped —
+  // auth (onRequest, sent before parsing), handler JSON-RPC errors, and every
+  // other error keep their existing shapes.
+  app.setErrorHandler((error, req, reply) => {
+    if (reply.sent) return;
+    const statusCode =
+      typeof (error as { statusCode?: unknown }).statusCode === "number"
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+    const errorCode =
+      typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : undefined;
+    // Scope check mirrors the main app's path classifier (index.ts):
+    // strip the query/fragment, then decode the single path segment once
+    // per segment — the router still routes /%6dcp to /mcp, so the remap
+    // must recognise it too. Malformed escapes fall back to the raw
+    // segment; decoding the whole path would wrongly promote %2f.
+    const rawPathname = req.url.split("?")[0]?.split("#")[0] ?? "";
+    const rawSegments = rawPathname.split("/");
+    const rawSegment = rawSegments[1] ?? "";
+    let decodedSegment: string;
+    try {
+      decodedSegment = decodeURIComponent(rawSegment);
+    } catch {
+      decodedSegment = rawSegment;
+    }
+    const isMcpPath =
+      rawPathname.startsWith("/") &&
+      rawSegments.length === 2 &&
+      decodedSegment === "mcp";
+    if (isMcpPath && errorCode === "FST_ERR_CTP_INVALID_JSON_BODY") {
+      jsonRpcError(reply, 400, -32700, "Parse error: invalid JSON body.");
+      return;
+    }
+    if (
+      isMcpPath &&
+      (errorCode === "FST_ERR_CTP_BODY_TOO_LARGE" || statusCode === 413)
+    ) {
+      jsonRpcError(reply, 413, -32700, "Parse error: request body too large.");
+      return;
+    }
+    void reply.code(statusCode).send(error);
+  });
+
   const handler = createMcpHandler(
     (ctx) => {
       const auth = authFromInfo(ctx.authInfo);
@@ -474,6 +705,27 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
         auth,
         actorId: auth.tokenId,
         appUrl: process.env["APP_URL"] ?? "http://localhost:3000",
+        // Fire-and-forget push for a just-created pending proposal. `db`
+        // is this app's handle (the `getDb()` singleton unless a caller
+        // injected one); the helper re-checks pending/setting/quiet-hours
+        // and never throws, and a failure here must never fail the tool
+        // call that already committed the proposal.
+        onProposalCreated: (r) => {
+          void notifyProposalCreated(db, r.proposalId, {
+            ...options.hermesNotifyOptions,
+            logger: options.hermesNotifyOptions?.logger ?? {
+              warn: (value: unknown, message?: string) =>
+                options.logger?.warn(value, message),
+              info: (value: unknown, message?: string) =>
+                options.logger?.info?.(value, message),
+            },
+          }).catch((err) =>
+            options.logger?.warn(
+              { err, proposalId: r.proposalId },
+              "hermes proposal notification failed",
+            ),
+          );
+        },
         emit: (event) => {
           const data = event.data ?? {};
           const proposalId =
@@ -560,9 +812,211 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
     reply.header("cache-control", "no-store").send({ status: "ok" }),
   );
 
+  /**
+   * Run one (sub-)batch through the SDK node handler while capturing its
+   * response instead of writing it to the socket, so partitioned batch
+   * responses can be merged back into a single array in element order.
+   * The real response methods are restored before returning.
+   */
+  const dispatchToSdk = async (
+    req: FastifyRequest,
+    reply: import("fastify").FastifyReply,
+    body: unknown,
+  ): Promise<unknown[]> => {
+    const raw = reply.raw as unknown as {
+      statusCode: number;
+      getHeader?: (name: string) => unknown;
+      writeHead: (...args: never[]) => unknown;
+      write: (...args: never[]) => boolean;
+      end: (...args: never[]) => unknown;
+    };
+    const originalWriteHead = raw.writeHead;
+    const originalWrite = raw.write;
+    const originalEnd = raw.end;
+    const chunks: Buffer[] = [];
+    let capturedContentType = "";
+    let resolveEnded: (() => void) | undefined;
+    const ended = new Promise<void>((resolve) => {
+      resolveEnded = resolve;
+    });
+    const pushChunk = (chunk: unknown): void => {
+      if (chunk === undefined || chunk === null) return;
+      chunks.push(
+        Buffer.isBuffer(chunk)
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? Buffer.from(chunk)
+            : typeof chunk === "string"
+              ? Buffer.from(chunk, "utf8")
+              : Buffer.from(String(chunk), "utf8"),
+      );
+    };
+    const callbackOf = (args: unknown[]): (() => void) | undefined =>
+      args.find((arg): arg is () => void => typeof arg === "function");
+    raw.writeHead = ((...args: unknown[]) => {
+      for (const arg of args) {
+        if (arg && typeof arg === "object" && !Array.isArray(arg)) {
+          for (const [key, value] of Object.entries(
+            arg as Record<string, unknown>,
+          )) {
+            if (key.toLowerCase() === "content-type") {
+              capturedContentType = String(value ?? "");
+            }
+          }
+        }
+      }
+      return raw;
+    }) as typeof raw.writeHead;
+    raw.write = ((chunk: unknown, ...rest: unknown[]) => {
+      pushChunk(chunk);
+      callbackOf(rest)?.();
+      return true;
+    }) as typeof raw.write;
+    raw.end = ((chunk?: unknown, ...rest: unknown[]) => {
+      if (typeof chunk !== "function") pushChunk(chunk);
+      callbackOf([chunk, ...rest])?.();
+      resolveEnded?.();
+      return raw;
+    }) as typeof raw.end;
+    try {
+      const sdkDone = nodeHandler(req.raw, reply.raw, body).catch(() => {
+        // The captured body (if any) still describes the outcome; a
+        // handler failure with no captured response merges to nothing.
+      });
+      await Promise.race([ended, sdkDone]);
+      // The handler promise can settle just before its final end() call;
+      // give that call a brief grace period before restoring the socket.
+      await Promise.race([
+        ended,
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 250);
+        }),
+      ]);
+      if (!capturedContentType) {
+        const header =
+          typeof raw.getHeader === "function"
+            ? raw.getHeader("content-type")
+            : undefined;
+        capturedContentType = typeof header === "string" ? header : "";
+      }
+    } finally {
+      raw.writeHead = originalWriteHead;
+      raw.write = originalWrite;
+      raw.end = originalEnd;
+    }
+    return parseSdkResponses(
+      Buffer.concat(chunks).toString("utf8"),
+      capturedContentType,
+    );
+  };
+
+  /**
+   * Handle a JSON-RPC batch locally when it needs sanitization, returning
+   * true once the merged response has been written. Batches with no
+   * sanitized element and no multi-element initialize are left completely
+   * unchanged for the SDK (return false). Otherwise invalid elements get
+   * their synthesized error objects, `initialize` elements are dispatched
+   * singly (the SDK rejects an initialize anywhere in a multi-element
+   * batch), the remaining elements keep their sub-batch, and every
+   * response is merged back into one array in original element order.
+   */
+  const handleBatchIfNeeded = async (
+    req: FastifyRequest,
+    reply: import("fastify").FastifyReply,
+    elements: unknown[],
+  ): Promise<boolean> => {
+    const plans = elements.map((element, index) =>
+      planBatchElement(element, index),
+    );
+    const hasSanitizedErrors = plans.some((plan) => plan.errorResponse);
+    const containsInitialize = plans.some(
+      (plan) =>
+        plan.isInitialize &&
+        (plan.forward !== undefined || plan.errorResponse !== undefined),
+    );
+    if (
+      !hasSanitizedErrors &&
+      !(containsInitialize && elements.length > 1)
+    ) {
+      return false;
+    }
+    const merged: unknown[] = new Array(elements.length);
+    for (const plan of plans) {
+      if (plan.errorResponse) merged[plan.index] = plan.errorResponse;
+    }
+    const forwarded = plans.filter((plan) => plan.forward !== undefined);
+    const groupBodies: unknown[] = [];
+    for (const plan of forwarded.filter((plan) => plan.isInitialize)) {
+      // The SDK rejects an initialize inside a multi-element batch, so
+      // each one is dispatched on its own.
+      groupBodies.push(plan.forward);
+    }
+    const others = forwarded
+      .filter((plan) => !plan.isInitialize)
+      .map((plan) => plan.forward as Record<string, unknown>);
+    if (others.length > 0) groupBodies.push(others);
+
+    const sdkResponses: unknown[] = [];
+    for (const groupBody of groupBodies) {
+      sdkResponses.push(...(await dispatchToSdk(req, reply, groupBody)));
+    }
+
+    const queues = new Map<string, unknown[]>();
+    for (const response of sdkResponses) {
+      const key = responseIdKey(response);
+      const queue = queues.get(key) ?? [];
+      queue.push(response);
+      queues.set(key, queue);
+    }
+    for (const plan of forwarded) {
+      const element = plan.forward as Record<string, unknown>;
+      if (!("id" in element)) continue; // notification: no response slot
+      const key = JSON.stringify(
+        isValidJsonRpcId(element["id"]) ? element["id"] : null,
+      );
+      const next = queues.get(key)?.shift();
+      if (next !== undefined) merged[plan.index] = next;
+    }
+    const finalResponses: unknown[] = merged.filter(
+      (value) => value !== undefined,
+    );
+    for (const queue of queues.values()) finalResponses.push(...queue);
+
+    if (finalResponses.length === 0) {
+      reply.raw.writeHead(202);
+      reply.raw.end();
+    } else {
+      reply.raw.writeHead(200, { "content-type": "application/json" });
+      reply.raw.end(JSON.stringify(finalResponses));
+    }
+    return true;
+  };
+
   app.all("/mcp", async (req, reply) => {
     const auth = (req as AuthenticatedRequest).mcpAuth;
     if (!auth) return;
+    // An id of an invalid type can never be echoed; reject it up front
+    // (single requests included) instead of leaking it into the response
+    // or a validation dump.
+    if (
+      isPlainRecord(req.body) &&
+      "id" in req.body &&
+      !isValidJsonRpcId(req.body["id"])
+    ) {
+      return jsonRpcError(
+        reply,
+        400,
+        -32600,
+        "Invalid Request: id must be a string, number, or null.",
+        {},
+        null,
+      );
+    }
+    const initError = initializeParamsError(req.body);
+    if (initError) {
+      const requestId = isPlainRecord(req.body) ? req.body["id"] ?? null : null;
+      return jsonRpcError(reply, 400, -32602, initError, {}, requestId);
+    }
     reply.hijack();
     // toNodeHandler forwards req.auth into the MCP factory's authInfo.
     (req.raw as unknown as { auth?: unknown }).auth = {
@@ -575,6 +1029,10 @@ export async function buildMcpApp(options: McpServerOptions = {}): Promise<Fasti
         scopes: auth.scopes,
       },
     };
+    if (Array.isArray(req.body)) {
+      const handled = await handleBatchIfNeeded(req, reply, req.body);
+      if (handled) return;
+    }
     await nodeHandler(req.raw, reply.raw, req.body);
   });
 
@@ -721,6 +1179,13 @@ export async function restartMcpServerAfterRestore(): Promise<boolean> {
   const options = lastStartOptions;
   if (!options) return false;
   await stopMcpServer();
-  await startMcpServer({ ...options, db: undefined, bootstrapEnvToken: false });
-  return true;
+  // Propagate the start result: `startMcpServer` returns null without
+  // starting when the kill switch is off, and restore must not report
+  // `mcp` in `maintenance.restarted` for a listener that never restarted.
+  const started = await startMcpServer({
+    ...options,
+    db: undefined,
+    bootstrapEnvToken: false,
+  });
+  return started !== null;
 }

@@ -98,7 +98,7 @@ const quietHoursSchema = z
       normalizeWallTime(value.start) === normalizeWallTime(value.end)
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["end"],
         message: "start and end must differ when quiet hours are enabled",
       });
@@ -121,6 +121,57 @@ function firstIssue(error: z.ZodError): string {
   return path ? `${path}: ${issue.message}` : issue.message;
 }
 
+function isSettingsRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Fill the defaults the digest reader (`readDigestSettings` in digests.ts)
+ * applies to a stored `digest` value, for callers that must produce a
+ * schema-valid value from a partial/legacy stored shape without a DB handle
+ * (backup export from the owner's own DB). Mirrors that reader: a missing
+ * sub-object defaults whole, only literal `true` enables a brief, an
+ * invalid/missing time falls back to "08:00", and the weekly day defaults
+ * to Monday (1) when missing or out of range. A non-object value is returned
+ * unchanged: strict validators reject it, and lenient export callers drop
+ * the key rather than inventing a preference.
+ */
+export function normalizeDigestSetting(value: unknown): unknown {
+  if (!isSettingsRecord(value)) return value;
+  const sub = (entry: unknown): Record<string, unknown> =>
+    isSettingsRecord(entry) ? entry : {};
+  const time = (entry: unknown): string =>
+    typeof entry === "string" && wallTime.safeParse(entry).success
+      ? entry.slice(0, 5)
+      : "08:00";
+  const morning = sub(value["morning"]);
+  const weekly = sub(value["weekly"]);
+  const dayRaw = Number(weekly["day"] ?? 1);
+  return {
+    morning: {
+      enabled: morning["enabled"] === true,
+      time: time(morning["time"]),
+    },
+    weekly: {
+      enabled: weekly["enabled"] === true,
+      day:
+        Number.isSafeInteger(dayRaw) && dayRaw >= 0 && dayRaw <= 6
+          ? dayRaw
+          : 1,
+      time: time(weekly["time"]),
+    },
+  };
+}
+
+/**
+ * Default-filling normalization for one stored preference value, used on
+ * lenient (own-DB export) paths only. Keys without a partial/legacy shape
+ * pass through unchanged; strict import validation never normalizes.
+ */
+export function normalizeSettingValue(key: string, value: unknown): unknown {
+  return key === "digest" ? normalizeDigestSetting(value) : value;
+}
+
 /**
  * Validate one preference value. Returns an error detail, or null when the
  * value is acceptable (or when the key is a free-form preference).
@@ -141,6 +192,11 @@ export function validateSettingValue(
         value === "hermes_gateway"
         ? null
         : "hermesMode must be off|direct_llm|hermes_gateway.";
+    }
+    case "hermesNotifyProposals": {
+      return typeof value === "boolean"
+        ? null
+        : "hermesNotifyProposals must be a boolean.";
     }
     case "hermesApprovalPolicy": {
       return value === "always_review" || value === "auto_apply_simple_adds"

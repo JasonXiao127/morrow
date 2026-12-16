@@ -16,7 +16,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { hash, verify } from "@node-rs/argon2";
-import type { FastifyRequest } from "fastify";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
 import { newId, nowIso } from "@morrow/shared";
 import { loadConfig } from "./config.js";
@@ -238,6 +238,44 @@ export function readSessionToken(req: FastifyRequest): string | null {
     return cookies[SESSION_COOKIE] ?? null;
   }
   return cookies[SESSION_COOKIE] ?? cookies[DEV_SESSION_COOKIE] ?? null;
+}
+
+export interface SessionCookieSpec {
+  name: string;
+  value: string;
+  options: {
+    path: "/";
+    httpOnly: true;
+    secure: boolean;
+    sameSite: "strict";
+    maxAge: number;
+  };
+}
+
+/**
+ * Single builder for the session cookie, shared by login/setup issuance
+ * (routes.ts `setSessionCookie`) and the rolling-expiry re-issue in
+ * `authenticateRequest`. Name and attributes follow the same mode logic as
+ * login: `__Host-` + Secure in secure contexts, plain name without Secure
+ * for http://localhost development.
+ */
+export function buildSessionCookie(
+  token: string,
+  maxAgeSeconds: number,
+): SessionCookieSpec {
+  const cfg = loadConfig();
+  const secure = cfg.isSecureCookies;
+  return {
+    name: secure ? SESSION_COOKIE : DEV_SESSION_COOKIE,
+    value: token,
+    options: {
+      path: "/",
+      httpOnly: true,
+      secure,
+      sameSite: "strict",
+      maxAge: Math.max(0, Math.trunc(maxAgeSeconds)),
+    },
+  };
 }
 
 /** 256-bit session token, base64url. */
@@ -540,14 +578,51 @@ function isExpired(s: SessionRow, nowMs = Date.now()): boolean {
 }
 
 /**
+ * Request-scoped stash for the rolling-expiry cookie. Set by
+ * `authenticateRequest` whenever a slide extends `expires_at`; consumed by
+ * the `onSend` hook in index.ts, which applies the cookie when the handler
+ * (or the explicit reply path) has not already set one. This is what makes
+ * slide re-issue work for the many callers that authenticate without a
+ * reply (authz.requireAuth, Hermes/proposals/push/MCP/search/capture
+ * routes): they extend the DB row and stash, the hook emits Set-Cookie.
+ */
+export interface RequestWithSessionCookieStash {
+  sessionCookieToSet?: SessionCookieSpec;
+}
+
+export interface AuthenticatedRequest {
+  user: UserRow;
+  session: SessionRow;
+  /**
+   * Present only when this call actually extended the idle expiry (a slide).
+   * Callers that hold a reply get the cookie re-issued for them (see below);
+   * non-reply callers can use this to expose/test the roll. `maxAgeSeconds`
+   * is the remaining idle window, already capped by absolute expiry.
+   */
+  cookieMaxAgeSeconds?: number;
+}
+
+/**
  * Validate the request's session cookie. Returns { user, session } or null.
  * Refreshes idle expiry (rolling 7d) when more than half the idle window
  * has elapsed; absolute expiry never extends.
+ *
+ * Rolling-expiry cookie re-issue: when (and only when) the slide actually
+ * extends `expires_at`, the browser cookie must be re-issued or its
+ * login-time Max-Age will still kill the session at the old idle deadline.
+ * Pass `reply` to have the refreshed cookie set on the response immediately,
+ * with the same name/attributes as the login cookie and Max-Age = remaining
+ * idle window (capped by absolute expiry via `expires_at`). Regardless of
+ * `reply`, a slide also stashes the cookie on the request
+ * (`sessionCookieToSet`); the app-level `onSend` hook applies it when no
+ * Set-Cookie header was set by other means. So every authenticated route —
+ * reply-threading or not — re-issues the cookie on slide, and non-HTTP
+ * callers (CLI, internal services, tests) are unaffected.
  */
-export function authenticateRequest(req: FastifyRequest): {
-  user: UserRow;
-  session: SessionRow;
-} | null {
+export function authenticateRequest(
+  req: FastifyRequest,
+  reply?: FastifyReply,
+): AuthenticatedRequest | null {
   const raw = readSessionToken(req);
   if (!raw) return null;
   const session = getSessionByToken(raw);
@@ -567,6 +642,7 @@ export function authenticateRequest(req: FastifyRequest): {
   //  - last_seen_at is an audit timestamp, written at most once per minute.
   // Mixing them made every authenticated GET a write, which is unnecessary
   // write amplification on a polling PWA.
+  let cookieMaxAgeSeconds: number | undefined;
   try {
     const cfg = loadConfig();
     const now = Date.now();
@@ -588,6 +664,9 @@ export function authenticateRequest(req: FastifyRequest): {
           ? session.absolute_expires_at
           : extended;
     }
+    const slid =
+      Date.parse(nextExpires) !== Date.parse(session.expires_at) &&
+      Date.parse(nextExpires) > Date.parse(session.expires_at);
     if (nextLastSeen !== session.last_seen_at && nextExpires !== session.expires_at) {
       getDb()
         .prepare(
@@ -605,10 +684,44 @@ export function authenticateRequest(req: FastifyRequest): {
     }
     session.last_seen_at = nextLastSeen;
     session.expires_at = nextExpires;
+    if (slid) {
+      // Re-issue the cookie with the remaining idle window as Max-Age.
+      // `expires_at` is already capped at absolute expiry, so the absolute
+      // cap is respected here too. No slide → no Set-Cookie (avoid churn).
+      cookieMaxAgeSeconds = Math.max(
+        0,
+        Math.round((Date.parse(nextExpires) - now) / 1000),
+      );
+      if (cookieMaxAgeSeconds > 0) {
+        const spec = buildSessionCookie(raw, cookieMaxAgeSeconds);
+        // Stash for the onSend hook (index.ts): covers every caller that
+        // authenticates without threading a reply through.
+        try {
+          (req as unknown as RequestWithSessionCookieStash).sessionCookieToSet =
+            spec;
+        } catch {
+          // Frozen/mocked request objects: the explicit reply path below
+          // (when present) still applies the cookie.
+        }
+        if (reply) {
+          try {
+            reply.setCookie(spec.name, spec.value, spec.options);
+          } catch {
+            // Reply already sent/hijacked (e.g. SSE): the DB slide stands,
+            // the stash remains for any later onSend, and the next
+            // authenticated request re-issues the cookie.
+          }
+        }
+      }
+    }
   } catch {
     // Non-fatal; session remains valid.
   }
-  return { user, session };
+  const result: AuthenticatedRequest = { user, session };
+  if (cookieMaxAgeSeconds !== undefined) {
+    result.cookieMaxAgeSeconds = cookieMaxAgeSeconds;
+  }
+  return result;
 }
 
 /** Rotate: delete current token row, issue a fresh token (login/reset). */
@@ -691,32 +804,68 @@ const UNSAFE = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 /**
  * Return true when the request passes CSRF checks.
  *
- * Browsers always send Origin and/or Sec-Fetch-Site on fetch. A browser-set
- * `Sec-Fetch-Site: same-origin` is sufficient proof that the request came from
- * this very origin, so it must pass even when APP_URL names another address
- * (LAN IP, alternate hostname, reverse proxy). Origin may also match APP_URL.
- * Non-browser clients (curl) sending neither header are allowed through.
+ * Origin takes precedence: when an Origin header is present it alone
+ * decides (Sec-Fetch-Site never rescues a bad Origin, and a valid Origin
+ * passes regardless of a contradictory Sec-Fetch-Site). The Origin must
+ * be a canonical serialized origin — `origin === new URL(origin).origin`
+ * — which rejects encoded, userinfo/suffix, and trailing-slash spoofs.
+ * It then passes when either:
+ *   1. it exactly equals the canonical APP_URL origin, or
+ *   2. its `host` (hostname:port, brackets preserved for IPv6) exactly
+ *      equals the request's Host header (lowercased/trimmed).
+ * Rule 2 is the intentional LAN/tailscale/alternate-hostname tolerance:
+ * a user may open the PWA at e.g. http://192.168.1.10:3300 while APP_URL
+ * names https://morrow.example.com. It is safe under the browser trust
+ * model — browsers set Origin (initiator) and Host (target authority)
+ * consistently and web content can forge neither — so a genuine
+ * same-origin fetch always has Origin.host === Host, while a cross-site
+ * fetch has Origin.host === the attacker's host ≠ Host. Scheme is not
+ * compared in rule 2 (an http LAN front door vs an https APP_URL is the
+ * tolerated case; rule 1 covers the scheme-exact canonical origin). A
+ * non-browser client could forge both headers, but such clients are
+ * already allowed headerless by design, so this loses nothing.
  *
- * Nothing here may trust a header the attacker controls as a *browser* would:
- * a cross-site page cannot set Sec-Fetch-Site, and a forged Origin is rejected.
+ * Sec-Fetch-Site is consulted only when Origin is absent (preserving the
+ * previous Origin-less rules): `same-origin` passes; cross-site, same-site,
+ * `none`, or any other non-empty value fails. Non-browser clients (curl)
+ * sending neither header are allowed through (documented design; Referer
+ * is deliberately not consulted).
  */
 export function passesCsrf(req: FastifyRequest, appUrl: string): boolean {
   if (!UNSAFE.has(req.method)) return true;
   const origin = req.headers.origin;
   const sfs = req.headers["sec-fetch-site"];
-  if (!origin && !sfs) return true; // curl / service client
 
-  const sameOrigin = typeof sfs === "string" && sfs.toLowerCase() === "same-origin";
-  if (sameOrigin) return true;
-
-  if (typeof origin === "string" && origin !== "") {
+  if (origin !== undefined) {
+    if (typeof origin !== "string" || origin === "") return false;
+    let parsed: URL;
     try {
-      if (origin === new URL(appUrl).origin) return true;
+      parsed = new URL(origin);
     } catch {
       return false;
     }
+    if (origin !== parsed.origin) return false;
+    try {
+      if (origin === new URL(appUrl).origin) return true;
+    } catch {
+      // Unparseable APP_URL: the Host-match allowance below still applies.
+    }
+    const host = req.headers.host;
+    if (typeof host === "string") {
+      const normalizedHost = host.trim().toLowerCase();
+      if (
+        normalizedHost !== "" &&
+        parsed.host.toLowerCase() === normalizedHost
+      ) {
+        return true;
+      }
+    }
     return false;
   }
+
+  if (!sfs) return true; // curl / service client
+  const sameOrigin = typeof sfs === "string" && sfs.toLowerCase() === "same-origin";
+  if (sameOrigin) return true;
 
   // An Origin-less request with a non-same-origin Sec-Fetch-Site (cross-site,
   // same-site, none) is not an allowed browser mutation.

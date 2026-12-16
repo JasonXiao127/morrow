@@ -23,11 +23,53 @@ export interface ReadSecretOptions {
   preferEnv?: boolean;
 }
 
+/**
+ * Trim the ends of a path-shaped env/option value; blank (or whitespace-only)
+ * counts as unset. Internal spaces are preserved, so `" :memory: "` and
+ * `"/tmp/a b/morrow.db"` survive (ends only).
+ */
+export function trimmedPathValue(
+  value: string | undefined | null,
+): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Canonical form for directory-overlap comparisons: resolve the nearest
+ * existing ancestor with `realpathSync` (so symlinks in existing components
+ * are followed), then append the not-yet-existing remainder lexically.
+ * Falls back to `path.resolve` when no ancestor exists.
+ */
+export function canonicalizePathForComparison(input: string): string {
+  const resolved = path.resolve(input);
+  let current = resolved;
+  const remainder: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      if (remainder.length === 0) return real;
+      remainder.reverse();
+      return path.join(real, ...remainder);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      remainder.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 function secretDir(options: ReadSecretOptions = {}): string {
+  // Production image contract: /data (Dockerfile.app ENV is the single
+  // source; this fallback matches compose.yaml even if ENV is stripped).
+  // Bare-metal dev/tests set SECRETS_DIR explicitly (.env.example, e2e, tests).
+  // Blank/whitespace-only values count as unset at every level.
   return (
-    options.secretsDir ??
-    process.env["SECRETS_DIR"] ??
-    path.join(process.cwd(), "data", "secrets")
+    trimmedPathValue(options.secretsDir) ??
+    trimmedPathValue(process.env["SECRETS_DIR"]) ??
+    "/data/secrets"
   );
 }
 
@@ -75,8 +117,12 @@ export function readSecret(
   const envKeys = [envKey, ...(options.extraEnvKeys ?? [])];
   const file = path.join(dir, fileName);
   if (options.disallowInsideDir) {
-    const resolvedFile = path.resolve(file);
-    const resolvedDir = path.resolve(options.disallowInsideDir);
+    // Canonicalize both sides (nearest-existing-ancestor realpath) so a
+    // symlinked secrets or backup directory cannot slip past the check.
+    const resolvedFile = canonicalizePathForComparison(file);
+    const resolvedDir = canonicalizePathForComparison(
+      options.disallowInsideDir,
+    );
     if (
       resolvedFile === resolvedDir ||
       resolvedFile.startsWith(`${resolvedDir}${path.sep}`)
@@ -137,7 +183,7 @@ let cached: ServerConfig | null = null;
 export function loadConfig(): ServerConfig {
   if (cached) return cached;
   const secretsDir =
-    process.env["SECRETS_DIR"] ?? path.join(process.cwd(), "data", "secrets");
+    trimmedPathValue(process.env["SECRETS_DIR"]) ?? "/data/secrets";
   const host = process.env["HOST"] ?? "0.0.0.0";
   const port = parsePort(process.env["PORT"], 3000);
   const nodeEnv = process.env["NODE_ENV"] ?? "development";
@@ -207,9 +253,10 @@ export function loadConfig(): ServerConfig {
   cached = {
     host,
     port,
+    // Matches Dockerfile.app ENV + compose.yaml (/data volume). Bare-metal
+    // dev/tests override DATABASE_PATH explicitly; see .env.example/e2e.sh.
     databasePath:
-      process.env["DATABASE_PATH"] ??
-      path.join(process.cwd(), "data", "morrow.db"),
+      trimmedPathValue(process.env["DATABASE_PATH"]) ?? "/data/morrow.db",
     secretsDir,
     trustProxy,
     appUrl,
@@ -225,6 +272,72 @@ export function loadConfig(): ServerConfig {
     nodeEnv,
   };
   return cached;
+}
+
+/**
+ * D1 boot-warning predicate: `DATABASE_PATH` is unset-or-blank, the resolved
+ * database path is not the legacy `<cwd>/data/morrow.db`, and that legacy
+ * file exists (non-empty, as judged by the caller). Pure and unit-testable;
+ * argument shapes: `(env, resolved, cwd, legacyExists)` is the full form,
+ * `(env, resolved, legacyExists)` uses `process.cwd()` for the legacy path.
+ * `env` may be a process-env-like record or the raw `DATABASE_PATH` string.
+ */
+export function legacyDataPathConflict(
+  env: NodeJS.ProcessEnv | string | undefined,
+  resolvedDatabasePath: string,
+  cwdOrLegacyExists?: string | boolean,
+  legacyExistsFlag?: boolean,
+): boolean {
+  const raw =
+    typeof env === "string" ? env : env?.["DATABASE_PATH"];
+  if (raw !== undefined && raw.trim() !== "") return false;
+  const cwd =
+    typeof cwdOrLegacyExists === "string"
+      ? cwdOrLegacyExists
+      : process.cwd();
+  const legacyExists =
+    typeof cwdOrLegacyExists === "boolean"
+      ? cwdOrLegacyExists
+      : (legacyExistsFlag ?? false);
+  if (!legacyExists) return false;
+  const legacyPath = path.resolve(cwd, "data", "morrow.db");
+  const resolved =
+    resolvedDatabasePath === ":memory:"
+      ? resolvedDatabasePath
+      : path.resolve(cwd, resolvedDatabasePath);
+  return resolved !== legacyPath;
+}
+
+/**
+ * Secrets twin of `legacyDataPathConflict`: `SECRETS_DIR` is unset-or-blank,
+ * the resolved secrets directory is not the legacy `<cwd>/data/secrets`, and
+ * that legacy directory exists (non-empty, as judged by the caller). Pure and
+ * unit-testable; same argument shapes as the database predicate - `(env,
+ * resolved, cwd, legacyExists)` is the full form, `(env, resolved,
+ * legacyExists)` uses `process.cwd()` for the legacy path. `env` may be a
+ * process-env-like record or the raw `SECRETS_DIR` string.
+ */
+export function legacySecretsDirConflict(
+  env: NodeJS.ProcessEnv | string | undefined,
+  resolvedSecretsDir: string,
+  cwdOrLegacyExists?: string | boolean,
+  legacyExistsFlag?: boolean,
+): boolean {
+  const raw =
+    typeof env === "string" ? env : env?.["SECRETS_DIR"];
+  if (raw !== undefined && raw.trim() !== "") return false;
+  const cwd =
+    typeof cwdOrLegacyExists === "string"
+      ? cwdOrLegacyExists
+      : process.cwd();
+  const legacyExists =
+    typeof cwdOrLegacyExists === "boolean"
+      ? cwdOrLegacyExists
+      : (legacyExistsFlag ?? false);
+  if (!legacyExists) return false;
+  const legacyPath = path.resolve(cwd, "data", "secrets");
+  const resolved = path.resolve(cwd, resolvedSecretsDir);
+  return resolved !== legacyPath;
 }
 
 /**
@@ -257,7 +370,17 @@ export function deploymentUrlWarnings(
   }
 
   const site = siteAddress?.trim();
-  if (!site) return warnings;
+  if (!site) {
+    // Informational only: an https APP_URL with no bundled-Caddy site can be
+    // correct (Tailscale Serve / external proxy), but TLS must terminate in
+    // front of this process or browsers will fail on secure cookies/CSRF.
+    if (app.protocol === "https:") {
+      warnings.push(
+        `APP_URL is https (${app.origin}) but SITE_ADDRESS is not set: TLS must terminate in front of the app (proxy) or browsers will fail (cookies/CSRF). Boot proceeds; verify a front proxy terminates TLS in front of this process.`,
+      );
+    }
+    return warnings;
+  }
   if (site.startsWith("/")) {
     warnings.push(
       `SITE_ADDRESS must be ":<port>", "http(s)://…", or a hostname (got ${site}).`,

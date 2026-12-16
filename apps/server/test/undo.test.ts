@@ -477,6 +477,127 @@ describe("shared-list task move undo", () => {
   });
 });
 
+describe("CalDAV recurrence-exception undo over HTTP", () => {
+  function insertExceptionJournal(
+    taskId: string,
+    actorId: string,
+  ): { seq: number; exceptionId: string } {
+    const task = getDb()
+      .prepare("SELECT user_id, ical_uid FROM tasks WHERE id = ?")
+      .get(taskId) as { user_id: string; ical_uid: string | null };
+    const now = new Date().toISOString();
+    const exceptionId = newId();
+    const exception: Record<string, unknown> = {
+      id: exceptionId,
+      task_id: taskId,
+      user_id: task.user_id,
+      recurrence_id: `2026-12-03T09:00:00.000Z-${exceptionId}`,
+      caldav_href: `exception-http-${exceptionId}.ics`,
+      ical_sequence: 0,
+      patch_json: JSON.stringify({ title: "HTTP exception" }),
+      status: "open",
+      completed_at: null,
+      ical_extra_json: null,
+      rev: 1,
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    };
+    getDb()
+      .prepare(
+        `INSERT INTO task_recurrence_exceptions
+           (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+            patch_json, status, completed_at, ical_extra_json, rev,
+            created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        exception["id"],
+        exception["task_id"],
+        exception["user_id"],
+        exception["recurrence_id"],
+        exception["caldav_href"],
+        exception["ical_sequence"],
+        exception["patch_json"],
+        exception["status"],
+        exception["completed_at"],
+        exception["ical_extra_json"],
+        exception["rev"],
+        exception["created_at"],
+        exception["updated_at"],
+      );
+    const inserted = getDb()
+      .prepare(
+        `INSERT INTO activity
+           (batch_id, op_id, actor, actor_id, user_id, action, entity_type,
+            entity_id, before_json, after_json, summary, created_at)
+         VALUES (?, NULL, 'caldav', ?, ?, 'task.recurrence_exception.upsert',
+           'task', ?, NULL, ?, 'exception journal', ?)`,
+      )
+      .run(
+        newId(),
+        actorId,
+        actorId,
+        taskId,
+        JSON.stringify(exception),
+        now,
+      );
+    return { seq: Number(inserted.lastInsertRowid), exceptionId };
+  }
+
+  it("member undoes their own exception change on a shared list; foreign undo is 404", async () => {
+    const listId = newId();
+    const createdList = await api("POST", "/api/lists", {
+      payload: { id: listId, name: "Exception undo shared list" },
+    });
+    expect(createdList.statusCode).toBe(201);
+    await stepUp();
+    const shared = await api("POST", `/api/lists/${listId}/share`, {
+      payload: { username: "undo-partner" },
+    });
+    expect(shared.statusCode).toBe(201);
+
+    const taskId = newId();
+    const created = await api("POST", "/api/tasks", {
+      cookie: partnerCookie,
+      payload: { id: taskId, title: "Shared exception series", listId },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const own = insertExceptionJournal(taskId, partnerId);
+    const foreign = insertExceptionJournal(taskId, ownerId);
+
+    // Foreign = another actor's journal row: route hides it as 404.
+    const denied = await api("POST", `/api/activity/${foreign.seq}/undo`, {
+      cookie: partnerCookie,
+    });
+    expect(denied.statusCode).toBe(404);
+    const foreignRow = getDb()
+      .prepare(
+        "SELECT deleted_at FROM task_recurrence_exceptions WHERE id = ?",
+      )
+      .get(foreign.exceptionId) as { deleted_at: string | null };
+    expect(foreignRow.deleted_at).toBeNull();
+
+    // Own row: member undo succeeds and removes only that exception.
+    const allowed = await api("POST", `/api/activity/${own.seq}/undo`, {
+      cookie: partnerCookie,
+    });
+    expect(allowed.statusCode, allowed.body).toBe(200);
+    const ownRow = getDb()
+      .prepare(
+        "SELECT deleted_at FROM task_recurrence_exceptions WHERE id = ?",
+      )
+      .get(own.exceptionId) as { deleted_at: string | null };
+    expect(ownRow.deleted_at).not.toBeNull();
+    const task = getDb()
+      .prepare("SELECT deleted_at, list_id FROM tasks WHERE id = ?")
+      .get(taskId) as { deleted_at: string | null; list_id: string | null };
+    expect(task.deleted_at).toBeNull();
+    expect(task.list_id).toBe(listId);
+  });
+});
+
 describe("list sharing undo step-up", () => {
   it("requires a fresh step-up to undo an unshare", async () => {
     const listId = newId();
@@ -748,10 +869,11 @@ describe("assistant write undo", () => {
         `INSERT INTO activity
            (batch_id, op_id, actor, actor_id, action, entity_type, entity_id,
             before_json, after_json, summary, created_at)
-         VALUES (?, NULL, 'assistant', NULL, 'task.update', 'task', ?, ?, ?, ?, ?)`,
+         VALUES (?, NULL, 'assistant', ?, 'task.update', 'task', ?, ?, ?, ?, ?)`,
       )
       .run(
         newId(),
+        ownerId,
         id,
         JSON.stringify({ task: before, completion: null }),
         JSON.stringify({ task: after, completion: null }),

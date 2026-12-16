@@ -14,13 +14,20 @@ import { TaskStore, createProposal } from "@morrow/agent";
 import { buildApp } from "../src/index.js";
 import { resetConfigCache } from "../src/config.js";
 
-// urlGuard resolves every gateway host at send time. Keep the manual gateway
-// test hermetic and public-classified without touching the network.
+// urlGuard resolves every gateway host at send time. Keep the gateway tests
+// hermetic without touching the network: gateway.example resolves (via this
+// mock) to the loopback stub server below, and the pinned gateway transport
+// connects to that validated address under the fake hostname. rebind.example
+// also resolves to loopback, so the send-time guard blocks it when the
+// per-test allow-private env (see enableGateway below) is off.
 vi.mock("node:dns/promises", () => ({
   default: {
     lookup: vi.fn(async (host: string) => [
       {
-        address: host === "rebind.example" ? "127.0.0.1" : "93.184.216.34",
+        address:
+          host === "rebind.example" || host === "gateway.example"
+            ? "127.0.0.1"
+            : "93.184.216.34",
         family: 4,
       },
     ]),
@@ -57,6 +64,22 @@ async function api(
     headers: { cookie, ...extraHeaders },
     payload,
   });
+}
+
+let stepUpAt = 0;
+
+/**
+ * Establish a fresh step-up for the Hermes settings PATCHes below. The stamp
+ * lasts 10 minutes and POST /api/auth/password allows only 10 attempts per
+ * 10 minutes, so re-confirm only once ours has aged out.
+ */
+async function stepUp(): Promise<void> {
+  if (Date.now() - stepUpAt < 5 * 60 * 1000) return;
+  const res = await api("POST", "/api/auth/password", {
+    password: PASSWORD,
+  });
+  expect(res.statusCode).toBe(200);
+  stepUpAt = Date.now();
 }
 
 async function createTask(title: string, listId: string | null = null) {
@@ -150,6 +173,117 @@ function postSseStream(payload: unknown) {
   };
 }
 
+// --- Local stub gateway -------------------------------------------------
+// The gateway transport no longer goes through global fetch (it pins the
+// validated address into an http/https socket lookup), so stubbing fetch
+// cannot intercept it. Instead a real loopback HTTP server plays the
+// gateway; the mocked DNS above maps gateway.example to 127.0.0.1. Adapted
+// from hermes-gateway-fallback.test.ts, except the allow-http/private env
+// is toggled per test (enableGateway/disableGateway) rather than globally:
+// the guard-stage tests below (rebinding, private URL) must run with those
+// opt-ins off so the guard still blocks them.
+
+let gatewayServer: http.Server;
+let gatewayPort = 0;
+let gatewayRequests: Array<{
+  method: string;
+  url: string;
+  host: string;
+  body: string;
+}> = [];
+let gatewayResponder: (
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+) => void = (_req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ reply: "ok" }));
+};
+
+function startGatewayStub(): Promise<void> {
+  gatewayServer = http.createServer((req, res) => {
+    // Client aborts (timeout, byte cap) can reset the socket mid-write;
+    // that expected teardown must not surface as an unhandled error.
+    res.on("error", () => {});
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      gatewayRequests.push({
+        method: req.method ?? "",
+        url: req.url ?? "",
+        host: String(req.headers.host ?? ""),
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      gatewayResponder(req, res);
+    });
+  });
+  return new Promise((resolve) => {
+    gatewayServer.listen(0, "127.0.0.1", () => {
+      const address = gatewayServer.address();
+      gatewayPort =
+        address && typeof address === "object" ? address.port : 0;
+      resolve();
+    });
+  });
+}
+
+async function enableGateway(): Promise<void> {
+  process.env["HERMES_GATEWAY_ALLOW_HTTP"] = "1";
+  process.env["HERMES_GATEWAY_ALLOW_PRIVATE"] = "1";
+  gatewayRequests = [];
+  await stepUp();
+  const saved = await api("PATCH", "/api/settings", {
+    hermesMode: "hermes_gateway",
+    hermesGatewayUrl: `http://gateway.example:${gatewayPort}/ask`,
+    hermesApprovalPolicy: "always_review",
+  });
+  expect(saved.statusCode).toBe(200);
+}
+
+async function disableGateway(): Promise<void> {
+  delete process.env["HERMES_GATEWAY_ALLOW_HTTP"];
+  delete process.env["HERMES_GATEWAY_ALLOW_PRIVATE"];
+  await stepUp();
+  await api("PATCH", "/api/settings", {
+    hermesMode: "off",
+    hermesGatewayUrl: "",
+  });
+}
+
+function stubGatewayPayload(payload: unknown): void {
+  gatewayResponder = (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(payload));
+  };
+}
+
+function stubGatewayStatus(status: number, body: string): void {
+  gatewayResponder = (_req, res) => {
+    res.writeHead(status, { "content-type": "text/plain" });
+    res.end(body);
+  };
+}
+
+/** Headers arrive immediately; the body trickles one partial chunk and would
+ * only complete 5s later, long past the 100ms upstream timeout. Mirrors the
+ * old fetch-stream stub: the late write is cancelled when the client abort
+ * (timeout) closes the response. */
+function stubGatewaySlowDrip(): void {
+  gatewayResponder = (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write('{"reply":"');
+    const late = setTimeout(() => {
+      try {
+        res.write('Late gateway reply."}');
+        res.end();
+      } catch {
+        // Aborted/closed by the timeout before the late chunk landed.
+      }
+    }, 5_000);
+    late.unref?.();
+    res.once("close", () => clearTimeout(late));
+  };
+}
+
 beforeAll(async () => {
   for (const key of [
     "DATABASE_PATH",
@@ -160,6 +294,9 @@ beforeAll(async () => {
     "MCP_ENABLED",
     "HERMES_LLM_API_KEY",
     "OPENAI_API_KEY",
+    "HERMES_UPSTREAM_TIMEOUT_MS",
+    "HERMES_GATEWAY_ALLOW_HTTP",
+    "HERMES_GATEWAY_ALLOW_PRIVATE",
   ]) {
     savedEnv[key] = process.env[key];
   }
@@ -172,6 +309,12 @@ beforeAll(async () => {
   delete process.env["MCP_ENABLED"];
   delete process.env["HERMES_LLM_API_KEY"];
   delete process.env["OPENAI_API_KEY"];
+  delete process.env["HERMES_UPSTREAM_TIMEOUT_MS"];
+  // Off by default for the guard-stage tests; enableGateway() opts in
+  // per migrated gateway test and disableGateway() opts back out.
+  delete process.env["HERMES_GATEWAY_ALLOW_HTTP"];
+  delete process.env["HERMES_GATEWAY_ALLOW_PRIVATE"];
+  await startGatewayStub();
   fs.mkdirSync(process.env["SECRETS_DIR"]!, { recursive: true });
   resetConfigCache();
   closeDb();
@@ -189,6 +332,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await app.close();
+  gatewayServer.closeAllConnections?.();
+  await new Promise<void>((resolve) => gatewayServer.close(() => resolve()));
   closeDb();
   fs.rmSync(dir, { recursive: true, force: true });
   for (const [key, value] of Object.entries(savedEnv)) {
@@ -541,6 +686,7 @@ describe("v1.1 inbox", () => {
 
 describe("v1.1 settings and Hermes", () => {
   it("saves non-secret Hermes preferences without exposing credentials", async () => {
+    await stepUp();
     const res = await api("PATCH", "/api/settings", {
       hermesMode: "direct_llm",
       hermesApprovalPolicy: "auto_apply_simple_adds",
@@ -572,6 +718,7 @@ describe("v1.1 settings and Hermes", () => {
   });
 
   it("returns 409 when Hermes is off", async () => {
+    await stepUp();
     await api("PATCH", "/api/settings", { hermesMode: "off" });
     const res = await api("POST", "/api/hermes/ask", {
       prompt: "Plan my day",
@@ -607,6 +754,7 @@ describe("v1.1 settings and Hermes", () => {
   });
 
   it("fails cleanly when direct_llm has no key", async () => {
+    await stepUp();
     await api("PATCH", "/api/settings", { hermesMode: "direct_llm" });
     const res = await api("POST", "/api/hermes/ask", {
       prompt: "What is next?",
@@ -618,6 +766,7 @@ describe("v1.1 settings and Hermes", () => {
 
   it("calls an OpenAI-compatible endpoint and normalizes a proposal", async () => {
     process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    await stepUp();
     await api("PATCH", "/api/settings", {
       hermesMode: "direct_llm",
       hermesApprovalPolicy: "always_review",
@@ -789,12 +938,14 @@ describe("v1.1 settings and Hermes", () => {
       stream.destroy();
       vi.unstubAllGlobals();
       delete process.env["HERMES_LLM_API_KEY"];
+      await stepUp();
       await api("PATCH", "/api/settings", { hermesMode: "off" });
     }
   });
 
   it("aborts the upstream call when the client disconnects mid-stream", async () => {
     process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    await stepUp();
     await api("PATCH", "/api/settings", {
       hermesMode: "direct_llm",
       hermesApprovalPolicy: "always_review",
@@ -847,28 +998,18 @@ describe("v1.1 settings and Hermes", () => {
       stream.destroy();
       vi.unstubAllGlobals();
       delete process.env["HERMES_LLM_API_KEY"];
+      await stepUp();
       await api("PATCH", "/api/settings", { hermesMode: "off" });
     }
   });
 
   it("streams hermes_gateway progress and reports upstream failures as SSE errors", async () => {
-    const saved = await api("PATCH", "/api/settings", {
-      hermesMode: "hermes_gateway",
-      hermesGatewayUrl: "https://gateway.example/ask",
-      hermesApprovalPolicy: "always_review",
+    await enableGateway();
+    stubGatewayPayload({
+      reply: "Gateway here.",
+      proposalSummary: "One gateway item",
+      operations: [{ kind: "create_item", title: "From gateway" }],
     });
-    expect(saved.statusCode).toBe(200);
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          reply: "Gateway here.",
-          proposalSummary: "One gateway item",
-          operations: [{ kind: "create_item", title: "From gateway" }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
     try {
       const res = await api("POST", "/api/hermes/ask/stream", {
         prompt: "Add one",
@@ -894,10 +1035,7 @@ describe("v1.1 settings and Hermes", () => {
         persisted: false,
       });
 
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => new Response("upstream down", { status: 500 })),
-      );
+      stubGatewayStatus(500, "upstream down");
       const failed = await api("POST", "/api/hermes/ask/stream", {
         prompt: "Add two",
         context: { activeView: "today" },
@@ -912,37 +1050,17 @@ describe("v1.1 settings and Hermes", () => {
       });
       expect(typeof error?.data["detail"]).toBe("string");
     } finally {
-      vi.unstubAllGlobals();
-      await api("PATCH", "/api/settings", {
-        hermesMode: "off",
-        hermesGatewayUrl: "",
-      });
+      await disableGateway();
     }
   });
 
   it("forwards hermes_gateway with the workspace snapshot", async () => {
-    const saved = await api("PATCH", "/api/settings", {
-      hermesMode: "hermes_gateway",
-      hermesGatewayUrl: "https://gateway.example/ask",
-      hermesApprovalPolicy: "always_review",
+    await enableGateway();
+    stubGatewayPayload({
+      reply: "Gateway here.",
+      proposalSummary: "One gateway item",
+      operations: [{ kind: "create_item", title: "From gateway" }],
     });
-    expect(saved.statusCode).toBe(200);
-    let forwarded: Record<string, unknown> | null = null;
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      forwarded = JSON.parse(String(init?.body ?? "{}")) as Record<
-        string,
-        unknown
-      >;
-      return new Response(
-        JSON.stringify({
-          reply: "Gateway here.",
-          proposalSummary: "One gateway item",
-          operations: [{ kind: "create_item", title: "From gateway" }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    });
-    vi.stubGlobal("fetch", fetchMock);
     try {
       const res = await api("POST", "/api/hermes/ask", {
         prompt: "Add one",
@@ -950,14 +1068,323 @@ describe("v1.1 settings and Hermes", () => {
       });
       expect(res.statusCode).toBe(200);
       expect((res.json() as { reply: string }).reply).toBe("Gateway here.");
-      expect(forwarded?.["prompt"]).toBe("Add one");
-      expect(forwarded?.["workspaceSnapshot"]).toBeTruthy();
+      expect(gatewayRequests).toHaveLength(1);
+      const forwarded = JSON.parse(
+        gatewayRequests[0]?.body ?? "{}",
+      ) as Record<string, unknown>;
+      expect(forwarded["prompt"]).toBe("Add one");
+      expect(forwarded["workspaceSnapshot"]).toBeTruthy();
+    } finally {
+      await disableGateway();
+    }
+  });
+
+  it("rejects a gateway response over the byte cap without relaying or proposing", async () => {
+    await enableGateway();
+    stubGatewayPayload({
+      reply: "x".repeat(1_200_000),
+      proposalSummary: "Huge gateway proposal",
+      operations: [{ kind: "create_item", title: "Huge gateway task" }],
+    });
+    try {
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Huge reply please",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(502);
+      expect((res.json() as { code?: string }).code).toBe(
+        "hermes_upstream_error",
+      );
+      expect(res.body.length).toBeLessThan(10_000);
+      const count = getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM proposals WHERE summary = 'Huge gateway proposal' AND deleted_at IS NULL",
+        )
+        .get() as { n: number };
+      expect(count.n).toBe(0);
+    } finally {
+      await disableGateway();
+    }
+  });
+
+  it("rejects an 8001-char gateway reply in the fallback path without proposing", async () => {
+    await enableGateway();
+    stubGatewayPayload({
+      reply: "x".repeat(8001),
+      proposalSummary: "Too-long reply proposal",
+      operations: [{ kind: "create_item", title: "Too-long reply task" }],
+    });
+    try {
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Slightly too long",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toMatchObject({
+        code: "hermes_bad_response",
+        detail: "reply exceeds maximum length",
+      });
+      expect(res.body).not.toContain("x".repeat(100));
+      const count = getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM proposals WHERE summary = 'Too-long reply proposal' AND deleted_at IS NULL",
+        )
+        .get() as { n: number };
+      expect(count.n).toBe(0);
+    } finally {
+      await disableGateway();
+    }
+  });
+
+  it("accepts a gateway reply of exactly 8000 chars", async () => {
+    await enableGateway();
+    stubGatewayPayload({ reply: "x".repeat(8000) });
+    try {
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Exactly at the cap",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { reply: string; proposal: unknown };
+      expect(body.reply).toBe("x".repeat(8000));
+      expect(body.proposal).toBeNull();
+    } finally {
+      await disableGateway();
+    }
+  });
+
+  it("rejects oversized gateway proposalSummary and operations in the fallback", async () => {
+    await enableGateway();
+    stubGatewayPayload({
+      reply: "Short reply.",
+      proposalSummary: "s".repeat(501),
+      operations: [{ kind: "create_item", title: "Summary overflow task" }],
+    });
+    try {
+      const summaryRes = await api("POST", "/api/hermes/ask", {
+        prompt: "Summary too long",
+        context: { activeView: "today" },
+      });
+      expect(summaryRes.statusCode).toBe(502);
+      expect(summaryRes.json()).toMatchObject({
+        code: "hermes_bad_response",
+        detail: "proposalSummary exceeds maximum length",
+      });
+
+      stubGatewayPayload({
+        reply: "Short reply.",
+        proposalSummary: "Too many ops",
+        operations: Array.from({ length: 21 }, (_, index) => ({
+          kind: "create_item",
+          title: `Overflow ${index}`,
+        })),
+      });
+      const opsRes = await api("POST", "/api/hermes/ask", {
+        prompt: "Too many operations",
+        context: { activeView: "today" },
+      });
+      expect(opsRes.statusCode).toBe(502);
+      expect(opsRes.json()).toMatchObject({
+        code: "hermes_bad_response",
+        detail: "operations exceeds maximum count",
+      });
+      const counts = getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM proposals WHERE summary IN ('Too many ops', ?) AND deleted_at IS NULL",
+        )
+        .get("s".repeat(501)) as { n: number };
+      expect(counts.n).toBe(0);
+    } finally {
+      await disableGateway();
+    }
+  });
+
+  it("reports an oversized gateway reply as an SSE error frame", async () => {
+    await enableGateway();
+    stubGatewayPayload({
+      reply: "x".repeat(8001),
+      proposalSummary: "Stream overflow proposal",
+      operations: [{ kind: "create_item", title: "Stream overflow" }],
+    });
+    try {
+      const res = await api("POST", "/api/hermes/ask/stream", {
+        prompt: "Stream too long",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(200);
+      const frames = sseFrames(res.body);
+      expect(frames.some((frame) => frame.event === "done")).toBe(false);
+      const error = frames.find((frame) => frame.event === "error");
+      expect(error?.data).toMatchObject({
+        status: 502,
+        code: "hermes_bad_response",
+        detail: "reply exceeds maximum length",
+      });
+      expect(res.body).not.toContain("x".repeat(100));
+      const count = getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM proposals WHERE summary = 'Stream overflow proposal' AND deleted_at IS NULL",
+        )
+        .get() as { n: number };
+      expect(count.n).toBe(0);
+    } finally {
+      await disableGateway();
+    }
+  });
+
+  it("caps direct_llm response bytes before parsing", async () => {
+    process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    await stepUp();
+    await api("PATCH", "/api/settings", {
+      hermesMode: "direct_llm",
+      hermesApprovalPolicy: "always_review",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    reply: "y".repeat(1_200_000),
+                    proposalSummary: "Direct huge proposal",
+                    operations: [
+                      { kind: "create_item", title: "Direct huge task" },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    try {
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Huge model reply",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(502);
+      expect((res.json() as { code?: string }).code).toBe(
+        "hermes_upstream_error",
+      );
+      expect(res.body.length).toBeLessThan(10_000);
+      const count = getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM proposals WHERE summary = 'Direct huge proposal' AND deleted_at IS NULL",
+        )
+        .get() as { n: number };
+      expect(count.n).toBe(0);
     } finally {
       vi.unstubAllGlobals();
+      delete process.env["HERMES_LLM_API_KEY"];
+      await stepUp();
+      await api("PATCH", "/api/settings", { hermesMode: "off" });
+    }
+  });
+
+  it("times out a slow-drip direct_llm body instead of hanging after headers", async () => {
+    process.env["HERMES_LLM_API_KEY"] = "sk-test-key";
+    // Shorten the 20s production budget for this stub only; restored below.
+    process.env["HERMES_UPSTREAM_TIMEOUT_MS"] = "100";
+    await stepUp();
+    await api("PATCH", "/api/settings", {
+      hermesMode: "direct_llm",
+      hermesApprovalPolicy: "always_review",
+    });
+    // Headers arrive immediately; the body trickles one partial chunk and
+    // would only complete 5s later, long past the 100ms upstream timeout.
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const signal = init?.signal ?? undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('{"choices":[{"message":{"content":"'),
+          );
+          const late = setTimeout(() => {
+            try {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  '{\\"reply\\":\\"Late reply.\\"}"}}]}',
+                ),
+              );
+              controller.close();
+            } catch {
+              // Aborted/closed by the timeout before the late chunk landed.
+            }
+          }, 5_000);
+          late.unref?.();
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(late);
+              try {
+                controller.error(new Error("upstream aborted"));
+              } catch {
+                // Already closed.
+              }
+            },
+            { once: true },
+          );
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const started = Date.now();
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Drip slowly",
+        context: { activeView: "today" },
+      });
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toMatchObject({
+        code: "hermes_upstream_error",
+        detail:
+          "The configured model endpoint timed out waiting for a response.",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env["HERMES_LLM_API_KEY"];
+      delete process.env["HERMES_UPSTREAM_TIMEOUT_MS"];
+      await stepUp();
+      await api("PATCH", "/api/settings", { hermesMode: "off" });
+    }
+  });
+
+  it("times out a slow-drip gateway body instead of hanging after headers", async () => {
+    process.env["HERMES_UPSTREAM_TIMEOUT_MS"] = "100";
+    await enableGateway();
+    stubGatewaySlowDrip();
+    try {
+      const started = Date.now();
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Drip slowly",
+        context: { activeView: "today" },
+      });
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(gatewayRequests).toHaveLength(1);
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toMatchObject({
+        code: "hermes_upstream_error",
+        detail: "The Hermes gateway timed out waiting for a response.",
+      });
+    } finally {
+      delete process.env["HERMES_UPSTREAM_TIMEOUT_MS"];
+      await disableGateway();
     }
   });
 
   it("re-checks DNS at send time and blocks a rebinding gateway", async () => {
+    await stepUp();
     const saved = await api("PATCH", "/api/settings", {
       hermesMode: "hermes_gateway",
       hermesGatewayUrl: "https://rebind.example/ask",
@@ -971,12 +1398,15 @@ describe("v1.1 settings and Hermes", () => {
         context: { activeView: "today" },
       });
       expect(res.statusCode).toBe(400);
-      expect((res.json() as { code?: string }).code).toBe(
-        "hermes_gateway_blocked",
-      );
+      const blockedBody = res.json() as { code?: string; detail?: string };
+      expect(blockedBody.code).toBe("hermes_gateway_blocked");
+      // S4: fixed generic detail per guard class — never the hostname.
+      expect(blockedBody.detail ?? "").not.toContain("rebind.example");
+      expect(blockedBody.detail ?? "").toMatch(/^The Hermes gateway (URL|host)/);
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
+      await stepUp();
       await api("PATCH", "/api/settings", {
         hermesMode: "off",
         hermesGatewayUrl: "",
@@ -1060,6 +1490,35 @@ describe("v1.1 proposal review", () => {
     expect(
       getDb()
         .prepare("SELECT COUNT(*) AS n FROM tasks WHERE title = 'Not selected'")
+        .get(),
+    ).toEqual({ n: 0 });
+  });
+
+  it("rejects more than 20 overrides on apply", async () => {
+    const store = new TaskStore(getDb(), userId);
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Capped overrides",
+      operations: [
+        {
+          kind: "create_task",
+          operationId: "only",
+          input: { title: "Must not be created" },
+        },
+      ],
+    });
+    const overrides: Record<string, Record<string, never>> = {};
+    for (let i = 0; i < 21; i += 1) overrides[String(i)] = {};
+    const res = await api(
+      "POST",
+      `/api/proposals/${proposal.id}/apply`,
+      { baseRev: proposal.baseRev, payloadHash: proposal.payloadHash, overrides },
+    );
+    expect(res.statusCode).toBe(400);
+    expect((res.json() as { code?: string }).code).toBe("invalid_request");
+    expect(
+      getDb()
+        .prepare("SELECT COUNT(*) AS n FROM tasks WHERE title = 'Must not be created'")
         .get(),
     ).toEqual({ n: 0 });
   });

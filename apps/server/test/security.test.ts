@@ -10,6 +10,7 @@
  * reset (closeDb + resetConfigCache) before every fresh app.
  */
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -218,7 +219,11 @@ describe("CSRF", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/logout",
-      headers: { cookie, "sec-fetch-site": "cross-site" },
+      headers: {
+        cookie,
+        host: "127.0.0.1:4577",
+        "sec-fetch-site": "cross-site",
+      },
     });
     expect(res.statusCode).toBe(403);
     expect(res.json().code).toBe("csrf");
@@ -232,11 +237,119 @@ describe("CSRF", () => {
       url: "/api/logout",
       headers: {
         cookie,
+        host: "127.0.0.1:4577",
         origin: "https://evil.example",
         "sec-fetch-site": "cross-site",
       },
     });
     expect(res.statusCode).toBe(403);
+  });
+
+  it("403 on a forged Origin even with same-origin Sec-Fetch-Site (Origin takes precedence)", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    for (const sfs of ["same-origin", "same-site"] as const) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: {
+          cookie,
+          host: "127.0.0.1:4577",
+          origin: "https://evil.example",
+          "sec-fetch-site": sfs,
+        },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().code).toBe("csrf");
+    }
+  });
+
+  it("allows a valid Origin regardless of a contradictory Sec-Fetch-Site", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/logout",
+      headers: {
+        cookie,
+        host: "127.0.0.1:4577",
+        origin: "http://127.0.0.1:4577",
+        "sec-fetch-site": "cross-site",
+      },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it("403 on wrong-port and encoded/spoofed Origins even with same-origin Sec-Fetch-Site", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const spoofedOrigins = [
+      "http://127.0.0.1:9999", // wrong port
+      "http://127.0.0.1:4577@evil.example", // userinfo
+      "http://127.0.0.1:4577%3a@evil.example", // encoded separator + userinfo
+      "http://127.0.0.1:4577.evil.example", // suffix host
+      "http://127.0.0.1:4577%00@evil.example", // encoded NUL + userinfo
+      "http://127.0.0.1:4577/", // trailing slash
+      "127.0.0.1:4577", // absent scheme
+    ];
+    for (const origin of spoofedOrigins) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: {
+          cookie,
+          host: "127.0.0.1:4577",
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      expect(res.statusCode, origin).toBe(403);
+      expect(res.json().code).toBe("csrf");
+    }
+  });
+
+  it("SFS-only requests keep the prior rules: same-site 403, same-origin passes", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const sameSite = await app.inject({
+      method: "POST",
+      url: "/api/logout",
+      headers: {
+        cookie,
+        host: "127.0.0.1:4577",
+        "sec-fetch-site": "same-site",
+      },
+    });
+    expect(sameSite.statusCode).toBe(403);
+    expect(sameSite.json().code).toBe("csrf");
+
+    const sameOrigin = await app.inject({
+      method: "POST",
+      url: "/api/logout",
+      headers: {
+        cookie,
+        host: "127.0.0.1:4577",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    expect(sameOrigin.statusCode).toBe(200);
+  });
+
+  it("good Origin reaches an encoded /%61pi/tasks route", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const res = await app.inject({
+      method: "POST",
+      url: "/%61pi/tasks",
+      headers: {
+        cookie,
+        host: "127.0.0.1:4577",
+        origin: "http://127.0.0.1:4577",
+        "sec-fetch-site": "cross-site",
+      },
+      payload: { title: "encoded path good origin" },
+    });
+    expect(res.statusCode).toBe(201);
   });
 
   it("same-origin fetch headers pass", async () => {
@@ -247,6 +360,7 @@ describe("CSRF", () => {
       url: "/api/logout",
       headers: {
         cookie,
+        host: "127.0.0.1:4577",
         origin: "http://127.0.0.1:4577",
         "sec-fetch-site": "same-origin",
       },
@@ -254,15 +368,18 @@ describe("CSRF", () => {
     expect(res.statusCode).toBe(200);
   });
 
-  it("accepts setup from a LAN origin that differs from APP_URL", async () => {
-    // The reported regression: APP_URL=http://localhost:3100 but the browser
-    // opened http://192.168.1.10:3100. Same-origin must still pass.
+  it("accepts LAN origin differing from APP_URL when SFS says same-origin", async () => {
+    // The reported regression: APP_URL=http://127.0.0.1:4577 but the browser
+    // opened http://192.168.1.52:3300. Origin.host matches the Host header
+    // the browser sent to that front door, so the request passes even
+    // though the Origin differs from APP_URL (scheme is not compared).
     const { app } = await freshApp();
     const res = await app.inject({
       method: "POST",
       url: "/api/setup",
       headers: {
-        origin: "http://192.168.1.10:3100",
+        host: "192.168.1.52:3300",
+        origin: "http://192.168.1.52:3300",
         "sec-fetch-site": "same-origin",
       },
       payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
@@ -270,12 +387,27 @@ describe("CSRF", () => {
     expect(res.statusCode).toBe(201);
   });
 
-  it("rejects a cross-site request carrying a LAN Origin", async () => {
+  it("accepts a LAN origin matching Host without Sec-Fetch-Site", async () => {
     const { app } = await freshApp();
     const res = await app.inject({
       method: "POST",
       url: "/api/setup",
       headers: {
+        host: "192.168.1.52:3300",
+        origin: "http://192.168.1.52:3300",
+      },
+      payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it("rejects a cross-site request carrying a LAN Origin that matches neither Host nor APP_URL", async () => {
+    const { app } = await freshApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: {
+        host: "127.0.0.1:4577",
         origin: "http://192.168.1.10:3100",
         "sec-fetch-site": "cross-site",
       },
@@ -290,11 +422,135 @@ describe("CSRF", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/setup",
-      headers: { origin: "http://192.168.1.10:3100" },
+      headers: {
+        host: "127.0.0.1:4577",
+        origin: "http://192.168.1.10:3100",
+      },
       payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
     });
     expect(res.statusCode).toBe(403);
     expect(res.json().code).toBe("csrf");
+  });
+
+  it("403 on a forged Origin for an encoded /%61pi path that routes to /api", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const evil = {
+      cookie,
+      host: "127.0.0.1:4577",
+      origin: "https://evil.example",
+      "sec-fetch-site": "cross-site",
+    };
+
+    // %61 is "a": the router decodes this segment and reaches /api/logout,
+    // so the CSRF hook must classify it as /api too (previously a bypass).
+    const encoded = await app.inject({
+      method: "POST",
+      url: "/%61pi/logout",
+      headers: evil,
+    });
+    expect(encoded.statusCode).toBe(403);
+    expect(encoded.json().code).toBe("csrf");
+
+    // Query is stripped before decoding, so a malformed escape in the query
+    // neither hides the /api prefix nor throws.
+    const encodedWithQuery = await app.inject({
+      method: "POST",
+      url: "/%61pi/logout?next=%zz",
+      headers: evil,
+    });
+    expect(encodedWithQuery.statusCode).toBe(403);
+    expect(encodedWithQuery.json().code).toBe("csrf");
+
+    // Plain /api is gated too, not only /api/... paths.
+    const plain = await app.inject({
+      method: "POST",
+      url: "/api",
+      headers: evil,
+    });
+    expect(plain.statusCode).toBe(403);
+    expect(plain.json().code).toBe("csrf");
+  });
+
+  it("does not route /api%2f... as /api (404 semantics preserved)", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    // %2f stays inside its segment ("api/tasks"), so this matches no /api
+    // route: even a forged Origin gets the plain 404, not a CSRF 403.
+    const res = await app.inject({
+      method: "POST",
+      url: "/api%2ftasks",
+      headers: {
+        cookie,
+        host: "127.0.0.1:4577",
+        origin: "https://evil.example",
+        "sec-fetch-site": "cross-site",
+      },
+      payload: { title: "must not be created" },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().code).toBe("not_found");
+  });
+
+  it("malformed %zz escapes do not 500", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const evil = {
+      cookie,
+      host: "127.0.0.1:4577",
+      origin: "https://evil.example",
+      "sec-fetch-site": "cross-site",
+    };
+
+    const badSegment = await app.inject({
+      method: "POST",
+      url: "/%zz/tasks",
+      headers: evil,
+      payload: { title: "must not be created" },
+    });
+    // The router rejects the malformed escape itself (400); the classifier
+    // must fall back to the raw segment instead of throwing a 500.
+    expect(badSegment.statusCode).toBe(400);
+
+    const badTail = await app.inject({
+      method: "POST",
+      url: "/api/%zz",
+      headers: evil,
+    });
+    expect(badTail.statusCode).toBe(400);
+
+    // A malformed escape confined to the query is stripped before decoding,
+    // so the /api classifier still applies and CSRF still rejects it.
+    const badQuery = await app.inject({
+      method: "POST",
+      url: "/api/logout?next=%zz",
+      headers: evil,
+    });
+    expect(badQuery.statusCode).toBe(403);
+    expect(badQuery.json().code).toBe("csrf");
+  });
+
+  it("leaves /caldav/%2F and /documentation unaffected", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+
+    // CalDAV hrefs keep %2F semantics: the request still reaches the CalDAV
+    // handler (which challenges for Basic auth), never the /api classifier.
+    const caldav = await app.inject({ method: "GET", url: "/caldav/%2F" });
+    expect(caldav.statusCode).toBe(401);
+    expect(String(caldav.headers["dav"] ?? "")).toContain("calendar-access");
+
+    // The dev documentation route is not /api and is not decoded/normalised.
+    const documentation = await app.inject({
+      method: "GET",
+      url: "/documentation",
+      headers: { cookie, accept: "application/json" },
+    });
+    expect(documentation.statusCode).not.toBe(500);
+    expect(documentation.statusCode).not.toBe(403);
+    expect(
+      (documentation.json() as { code?: string }).code,
+    ).not.toBe("csrf");
   });
 });
 
@@ -399,10 +655,18 @@ describe("auth gating", () => {
 describe("If-Match / ETag contract", () => {
   async function guardedApp(): Promise<FastifyInstance> {
     const Fastify = (await import("fastify")).default;
-    const { requireIfMatch } = await import("../src/routes.js");
+    const { requireIfMatch } = await import("../src/httpSupport.js");
     const app = Fastify();
     app.patch("/guarded", (req, reply) => {
-      if (!requireIfMatch(req, reply, 3)) return;
+      if (
+        !requireIfMatch(req, reply, {
+          id: "guarded",
+          rev: 3,
+          updatedAt: "2026-11-02T12:00:00.000Z",
+          title: "Guarded",
+        })
+      )
+        return;
       return reply.send({ ok: true });
     });
     apps.push(app);
@@ -428,6 +692,12 @@ describe("If-Match / ETag contract", () => {
     expect(res.statusCode).toBe(412);
     expect(res.json().code).toBe("stale_revision");
     expect(res.headers["etag"]).toBe('"rev-3"');
+    expect(res.json().current).toEqual({
+      id: "guarded",
+      rev: 3,
+      updatedAt: "2026-11-02T12:00:00.000Z",
+      title: "Guarded",
+    });
   });
 
   it("fresh rev passes", async () => {
@@ -535,6 +805,8 @@ describe("backup integrity", () => {
       exportedAt: "2026-11-02T12:00:00.000Z",
       appVersion: BACKUP_APP_VERSION,
       schemaVersion: BACKUP_SCHEMA_VERSION,
+      activityTotalAtExport: 0,
+      activityOldestSeq: null,
       data: {
         lists: [],
         tasks: [
@@ -887,25 +1159,116 @@ describe("SSE connection caps", () => {
       releaseSseSlot("u1");
       releaseSseSlot("u1");
 
+      // Cap 1: the second acquire blocks until the first slot is released.
+      const cap1Env = {
+        SSE_MAX_CONNECTIONS: "100",
+        SSE_MAX_CONNECTIONS_PER_USER: "1",
+      } as NodeJS.ProcessEnv;
+      expect(tryAcquireSseSlot("solo", cap1Env)).toMatchObject({ ok: true });
+      expect(tryAcquireSseSlot("solo", cap1Env)).toMatchObject({
+        ok: false,
+        code: "user_full",
+      });
+      releaseSseSlot("solo");
+      expect(tryAcquireSseSlot("solo", cap1Env)).toMatchObject({ ok: true });
+      releaseSseSlot("solo");
+
+      // Cap 0 (global) is unlimited, not block-all: many distinct accounts
+      // acquire without tripping a global ceiling.
       const globalEnv = {
         SSE_MAX_CONNECTIONS: "0",
         SSE_MAX_CONNECTIONS_PER_USER: "10",
       } as NodeJS.ProcessEnv;
-      expect(tryAcquireSseSlot("anyone", globalEnv)).toMatchObject({
-        ok: false,
-        code: "global_full",
-      });
+      for (let i = 0; i < 15; i++) {
+        expect(tryAcquireSseSlot(`anyone-${i}`, globalEnv)).toMatchObject({
+          ok: true,
+        });
+      }
+
+      // Cap 0 (per-user) is unlimited: one account acquires far past the
+      // default per-user ceiling without releasing in between.
+      const perUserEnv = {
+        SSE_MAX_CONNECTIONS: "100",
+        SSE_MAX_CONNECTIONS_PER_USER: "0",
+      } as NodeJS.ProcessEnv;
+      for (let i = 0; i < 25; i++) {
+        expect(tryAcquireSseSlot("greedy", perUserEnv)).toMatchObject({
+          ok: true,
+        });
+      }
+
+      // Negative parsed caps are unlimited in both classes too.
+      const negativeEnv = {
+        SSE_MAX_CONNECTIONS: "-5",
+        SSE_MAX_CONNECTIONS_PER_USER: "-1",
+      } as NodeJS.ProcessEnv;
+      for (let i = 0; i < 15; i++) {
+        expect(tryAcquireSseSlot("negative", negativeEnv)).toMatchObject({
+          ok: true,
+        });
+      }
     } finally {
       resetSseSlots();
     }
+  });
+
+  it("parses caps: <=0 stays unlimited, invalid/missing fall back to defaults", async () => {
+    const { sseConnectionLimits } = await import("../src/sse.js");
+    const defaults = { maxTotal: 100, maxPerUser: 10 };
+    expect(sseConnectionLimits({} as NodeJS.ProcessEnv)).toEqual(defaults);
+    expect(
+      sseConnectionLimits({
+        SSE_MAX_CONNECTIONS: "",
+        SSE_MAX_CONNECTIONS_PER_USER: "   ",
+      } as NodeJS.ProcessEnv),
+    ).toEqual(defaults);
+    // Unparseable values are NOT unlimited — distinct from a parsed 0.
+    expect(
+      sseConnectionLimits({
+        SSE_MAX_CONNECTIONS: "abc",
+        SSE_MAX_CONNECTIONS_PER_USER: "nope",
+      } as NodeJS.ProcessEnv),
+    ).toEqual(defaults);
+    expect(
+      sseConnectionLimits({
+        SSE_MAX_CONNECTIONS: "0",
+        SSE_MAX_CONNECTIONS_PER_USER: "0",
+      } as NodeJS.ProcessEnv),
+    ).toEqual({ maxTotal: 0, maxPerUser: 0 });
+    expect(
+      sseConnectionLimits({
+        SSE_MAX_CONNECTIONS: "-5",
+        SSE_MAX_CONNECTIONS_PER_USER: "-1",
+      } as NodeJS.ProcessEnv),
+    ).toEqual({ maxTotal: -5, maxPerUser: -1 });
+    expect(
+      sseConnectionLimits({
+        SSE_MAX_CONNECTIONS: "7",
+        SSE_MAX_CONNECTIONS_PER_USER: "3",
+      } as NodeJS.ProcessEnv),
+    ).toEqual({ maxTotal: 7, maxPerUser: 3 });
   });
 
   it("returns 429 when the account holds its fair share of streams", async () => {
     const { app } = await freshApp();
     const cookie = await setupAndLogin(app);
     const previous = process.env["SSE_MAX_CONNECTIONS_PER_USER"];
-    process.env["SSE_MAX_CONNECTIONS_PER_USER"] = "0";
+    const previousGlobal = process.env["SSE_MAX_CONNECTIONS"];
+    const { tryAcquireSseSlot, releaseSseSlot, resetSseSlots } = await import(
+      "../src/sse.js"
+    );
+    const { getDb } = await import("@morrow/db");
+    const user = getDb()
+      .prepare("SELECT id FROM users ORDER BY created_at LIMIT 1")
+      .get() as { id: string } | undefined;
+    expect(user).toBeTruthy();
+    resetSseSlots();
+    // Positive cap 1 (0 would now mean unlimited): occupy the sole slot for
+    // this account, so the handler's own acquire must refuse with user_full.
+    process.env["SSE_MAX_CONNECTIONS"] = "100";
+    process.env["SSE_MAX_CONNECTIONS_PER_USER"] = "1";
     try {
+      expect(tryAcquireSseSlot(user!.id)).toMatchObject({ ok: true });
       const res = await app.inject({
         method: "GET",
         url: "/api/events",
@@ -917,8 +1280,12 @@ describe("SSE connection caps", () => {
       );
       expect(res.json().code).toBe("rate_limited");
     } finally {
+      releaseSseSlot(user!.id);
+      resetSseSlots();
       if (previous === undefined) delete process.env["SSE_MAX_CONNECTIONS_PER_USER"];
       else process.env["SSE_MAX_CONNECTIONS_PER_USER"] = previous;
+      if (previousGlobal === undefined) delete process.env["SSE_MAX_CONNECTIONS"];
+      else process.env["SSE_MAX_CONNECTIONS"] = previousGlobal;
     }
   });
 
@@ -926,22 +1293,81 @@ describe("SSE connection caps", () => {
     const { app } = await freshApp();
     const cookie = await setupAndLogin(app);
     const previous = process.env["SSE_MAX_CONNECTIONS"];
-    process.env["SSE_MAX_CONNECTIONS"] = "0";
+    const previousPerUser = process.env["SSE_MAX_CONNECTIONS_PER_USER"];
+    const { connectedSseClients, resetSseSlots } = await import(
+      "../src/sse.js"
+    );
+    resetSseSlots();
+    // Positive global cap 1 (0 would now mean unlimited): one real open
+    // stream saturates the server, so the next connect gets 503. A real
+    // socket is required because the global ceiling counts live clients.
+    process.env["SSE_MAX_CONNECTIONS"] = "1";
+    process.env["SSE_MAX_CONNECTIONS_PER_USER"] = "10";
+    let firstReq: http.ClientRequest | null = null;
     try {
-      const res = await app.inject({
-        method: "GET",
-        url: "/api/events",
-        headers: { cookie },
+      const baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("first SSE stream did not open")),
+          3_000,
+        );
+        firstReq = http.get(
+          `${baseUrl}/api/events`,
+          { headers: { cookie, accept: "text/event-stream" } },
+          (res) => {
+            res.setEncoding("utf8");
+            res.on("data", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          },
+        );
+        firstReq.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
       });
-      expect(res.statusCode).toBe(503);
-      expect(res.headers["content-type"]).toContain(
+      for (let i = 0; i < 100 && connectedSseClients() < 1; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(connectedSseClients()).toBe(1);
+      const second = await new Promise<{
+        status: number;
+        headers: http.IncomingHttpHeaders;
+        body: string;
+      }>((resolve, reject) => {
+        http
+          .get(
+            `${baseUrl}/api/events`,
+            { headers: { cookie, accept: "text/event-stream" } },
+            (res) => {
+              let body = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk: string) => {
+                body += chunk;
+              });
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, headers: res.headers, body }),
+              );
+            },
+          )
+          .on("error", reject);
+      });
+      expect(second.status).toBe(503);
+      expect(second.headers["content-type"]).toContain(
         "application/problem+json",
       );
-      expect(res.json().code).toBe("server_busy");
-      expect(res.headers["retry-after"]).toBe("30");
+      expect(JSON.parse(second.body).code).toBe("server_busy");
+      expect(second.headers["retry-after"]).toBe("30");
     } finally {
+      firstReq?.destroy();
+      await new Promise((r) => setTimeout(r, 25));
+      resetSseSlots();
       if (previous === undefined) delete process.env["SSE_MAX_CONNECTIONS"];
       else process.env["SSE_MAX_CONNECTIONS"] = previous;
+      if (previousPerUser === undefined)
+        delete process.env["SSE_MAX_CONNECTIONS_PER_USER"];
+      else process.env["SSE_MAX_CONNECTIONS_PER_USER"] = previousPerUser;
     }
   });
 });
@@ -1020,6 +1446,214 @@ describe("step-up gates", () => {
     });
     expect(stillDenied.statusCode).toBe(403);
     expect(stillDenied.json().code).toBe("protected_setting");
+  });
+
+  it("requires step-up to change hermes* settings, but not for a same-value write", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const { getDb } = await import("@morrow/db");
+    const clearStepUp = () =>
+      getDb().prepare("UPDATE sessions SET step_up_at = NULL").run();
+    const patch = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: "PATCH",
+        url: "/api/settings",
+        headers: { cookie },
+        payload,
+      });
+
+    // Changing hermesMode (here bundled with a plain preference) without a
+    // fresh step-up writes nothing at all.
+    const denied = await patch({ hermesMode: "direct_llm", theme: "dark" });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().code).toBe("step_up_required");
+    const afterDenied = (
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/settings",
+          headers: { cookie },
+        })
+      ).json() as { settings: Record<string, unknown> }
+    ).settings;
+    expect(afterDenied["hermesMode"]).toBeUndefined();
+    expect(afterDenied["theme"]).toBeUndefined();
+
+    // With a fresh step-up the same change succeeds.
+    await stepUp(app, cookie);
+    const allowed = await patch({ hermesMode: "direct_llm" });
+    expect(allowed.statusCode).toBe(200);
+    expect(
+      (allowed.json() as { settings: Record<string, unknown> }).settings[
+        "hermesMode"
+      ],
+    ).toBe("direct_llm");
+
+    // A same-value write is a no-op and needs no step-up.
+    clearStepUp();
+    const noop = await patch({ hermesMode: "direct_llm" });
+    expect(noop.statusCode).toBe(200);
+
+    // A different value needs a step-up again and is not written without one.
+    const deniedAgain = await patch({ hermesMode: "off" });
+    expect(deniedAgain.statusCode).toBe(403);
+    expect(deniedAgain.json().code).toBe("step_up_required");
+
+    // The other hermes* keys are gated the same way.
+    await stepUp(app, cookie);
+    expect(
+      (await patch({ hermesApprovalPolicy: "auto_apply_simple_adds" }))
+        .statusCode,
+    ).toBe(200);
+    clearStepUp();
+    const deniedPolicy = await patch({
+      hermesApprovalPolicy: "always_review",
+    });
+    expect(deniedPolicy.statusCode).toBe(403);
+    expect(deniedPolicy.json().code).toBe("step_up_required");
+
+    await stepUp(app, cookie);
+    expect(
+      (await patch({ hermesGatewayUrl: "https://gateway.example/ask" }))
+        .statusCode,
+    ).toBe(200);
+    clearStepUp();
+    const deniedUrl = await patch({ hermesGatewayUrl: "" });
+    expect(deniedUrl.statusCode).toBe(403);
+    expect(deniedUrl.json().code).toBe("step_up_required");
+  });
+
+  it("treats absent hermes rows at their defaults as a same-value no-op", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    const { getDb } = await import("@morrow/db");
+    const clearStepUp = () =>
+      getDb().prepare("UPDATE sessions SET step_up_at = NULL").run();
+    const patch = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: "PATCH",
+        url: "/api/settings",
+        headers: { cookie },
+        payload,
+      });
+    const getSettings = async () =>
+      (
+        (
+          await app.inject({
+            method: "GET",
+            url: "/api/settings",
+            headers: { cookie },
+          })
+        ).json() as { settings: Record<string, unknown> }
+      ).settings;
+    const hermesRowCount = () =>
+      (
+        getDb()
+          .prepare(
+            "SELECT COUNT(*) AS n FROM settings WHERE key IN ('hermesMode', 'hermesApprovalPolicy', 'hermesGatewayUrl') AND deleted_at IS NULL",
+          )
+          .get() as { n: number }
+      ).n;
+
+    // Fresh install: no hermes rows exist, so the effective values are the
+    // documented defaults. Submitting exactly those needs no step-up.
+    expect(hermesRowCount()).toBe(0);
+    clearStepUp();
+    const defaults = await patch({
+      hermesMode: "off",
+      hermesApprovalPolicy: "always_review",
+      hermesGatewayUrl: "",
+    });
+    expect(defaults.statusCode).toBe(200);
+
+    // Back to the absent-row state: a non-default value is a real change,
+    // so without a step-up nothing in the body is persisted (not even the
+    // bundled plain preference).
+    getDb()
+      .prepare(
+        "DELETE FROM settings WHERE key IN ('hermesMode', 'hermesApprovalPolicy', 'hermesGatewayUrl')",
+      )
+      .run();
+    clearStepUp();
+    const denied = await patch({ hermesMode: "direct_llm", theme: "dark" });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().code).toBe("step_up_required");
+    const afterDenied = await getSettings();
+    expect(afterDenied["hermesMode"]).toBeUndefined();
+    expect(afterDenied["theme"]).toBeUndefined();
+    expect(hermesRowCount()).toBe(0);
+
+    // With a fresh step-up the absent-row change succeeds.
+    await stepUp(app, cookie);
+    const allowed = await patch({ hermesMode: "direct_llm" });
+    expect(allowed.statusCode).toBe(200);
+    expect((await getSettings())["hermesMode"]).toBe("direct_llm");
+
+    // The existing-row same-value exemption still applies afterwards.
+    clearStepUp();
+    const noop = await patch({ hermesMode: "direct_llm" });
+    expect(noop.statusCode).toBe(200);
+  });
+
+  it("keeps hermes* settings owner_only for per-user members", async () => {
+    const { app } = await freshApp();
+    const ownerCookie = await setupAndLogin(app);
+    const previousTenancy = process.env["MCP_TENANCY"];
+    process.env["MCP_TENANCY"] = "per_user";
+    try {
+      const MEMBER_PASSWORD = "member-password-01";
+      await stepUp(app, ownerCookie);
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/users",
+        headers: { cookie: ownerCookie },
+        payload: {
+          username: "member",
+          password: MEMBER_PASSWORD,
+          timezone: "UTC",
+        },
+      });
+      expect(created.statusCode).toBe(201);
+
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        payload: { username: "member", password: MEMBER_PASSWORD },
+      });
+      expect(login.statusCode).toBe(200);
+      const memberCookie = cookieFrom(
+        login as unknown as { headers: Record<string, unknown> },
+      );
+
+      const patchHermes = (cookie: string) =>
+        app.inject({
+          method: "PATCH",
+          url: "/api/settings",
+          headers: { cookie },
+          payload: { hermesMode: "direct_llm" },
+        });
+
+      // Member authorization is unchanged: owner_only, with or without a
+      // fresh member step-up (never a successful write, never step_up_required
+      // masking the owner check).
+      const denied = await patchHermes(memberCookie);
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json().code).toBe("owner_only");
+
+      const memberStepUp = await app.inject({
+        method: "POST",
+        url: "/api/auth/password",
+        headers: { cookie: memberCookie },
+        payload: { password: MEMBER_PASSWORD },
+      });
+      expect(memberStepUp.statusCode).toBe(200);
+      const stillDenied = await patchHermes(memberCookie);
+      expect(stillDenied.statusCode).toBe(403);
+      expect(stillDenied.json().code).toBe("owner_only");
+    } finally {
+      if (previousTenancy === undefined) delete process.env["MCP_TENANCY"];
+      else process.env["MCP_TENANCY"] = previousTenancy;
+    }
   });
 
   it("rejects assistant and internal state keys from PATCH /api/settings", async () => {

@@ -279,6 +279,26 @@ describe("delivery cancellation on access changes", () => {
     });
     expect(share.statusCode).toBe(201);
 
+    // Re-sharing re-queues the first test's still-due member delivery (the
+    // lost-access skip is reset to pending on the next tick). Flush that
+    // leftover with a throwaway transport so the assertions below isolate
+    // this test's task.
+    await runSchedulerTick(getDb(), {
+      now: NOW,
+      skipLease: true,
+      send: true,
+      digests: false,
+      pushOptions: {
+        now: NOW,
+        config: PUSH_CONFIG,
+        transport: {
+          async send() {
+            return { statusCode: 201 };
+          },
+        },
+      },
+    });
+
     const taskId = await createDueTask("Move delivery task");
     enqueueDueWork(getDb(), { now: NOW });
     expect(deliveryRows(taskId)).toHaveLength(2);

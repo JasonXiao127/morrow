@@ -11,8 +11,8 @@ import { describe, expect, it } from "vitest";
 import {
   UrlGuardError,
   classifyHost,
-  guardResolvedUrl,
   guardUrl,
+  resolveGuardedUrl,
 } from "../src/urlGuard.js";
 
 function code(fn: () => unknown): string | null {
@@ -134,11 +134,11 @@ describe("guardUrl", () => {
   });
 });
 
-describe("guardResolvedUrl", () => {
+describe("resolveGuardedUrl", () => {
   it("rejects a public name that resolves to loopback", async () => {
     expect(
       await asyncCode(() =>
-        guardResolvedUrl("https://evil.example", {
+        resolveGuardedUrl("https://evil.example", {
           resolveHost: async () => ["127.0.0.1"],
         }),
       ),
@@ -148,7 +148,7 @@ describe("guardResolvedUrl", () => {
   it("rejects a name resolving to a metadata address even with private on", async () => {
     expect(
       await asyncCode(() =>
-        guardResolvedUrl("https://evil.example", {
+        resolveGuardedUrl("https://evil.example", {
           allowPrivate: true,
           resolveHost: async () => ["169.254.169.254"],
         }),
@@ -156,10 +156,25 @@ describe("guardResolvedUrl", () => {
     ).toBe("blocked_metadata_url");
   });
 
+  it("rejects a name resolving to link-local unless private is allowed", async () => {
+    expect(
+      await asyncCode(() =>
+        resolveGuardedUrl("https://evil.example", {
+          resolveHost: async () => ["169.254.1.1"],
+        }),
+      ),
+    ).toBe("private_address");
+    const target = await resolveGuardedUrl("https://evil.example", {
+      allowPrivate: true,
+      resolveHost: async () => ["169.254.1.1"],
+    });
+    expect(target.address).toBe("169.254.1.1");
+  });
+
   it("rejects when any answer is private", async () => {
     expect(
       await asyncCode(() =>
-        guardResolvedUrl("https://mixed.example", {
+        resolveGuardedUrl("https://mixed.example", {
           resolveHost: async () => ["93.184.216.34", "10.0.0.5"],
         }),
       ),
@@ -167,14 +182,16 @@ describe("guardResolvedUrl", () => {
   });
 
   it("accepts a fully public answer", async () => {
-    await expect(
-      guardResolvedUrl("https://example.com", {
-        resolveHost: async () => ["93.184.216.34"],
-      }),
-    ).resolves.toBeInstanceOf(URL);
+    const target = await resolveGuardedUrl("https://example.com", {
+      resolveHost: async () => ["93.184.216.34"],
+    });
+    expect(target.url).toBeInstanceOf(URL);
+    expect(target.url.href).toBe("https://example.com/");
+    expect(target.address).toBe("93.184.216.34");
+    expect(target.family).toBe(4);
   });
 
-  it("enforces the 443-only port policy when requested", () => {
+  it("enforces the 443-only port policy when requested", async () => {
     expect(
       code(() =>
         guardUrl("https://fcm.googleapis.com:8443/fcm/send/x", {
@@ -189,12 +206,20 @@ describe("guardResolvedUrl", () => {
         }),
       ),
     ).toBeNull();
+    expect(
+      await asyncCode(() =>
+        resolveGuardedUrl("https://fcm.googleapis.com:8443/fcm/send/x", {
+          allowPort443Only: true,
+          resolveHost: async () => ["142.250.80.46"],
+        }),
+      ),
+    ).toBe("blocked_url");
   });
 
   it("fails closed when DNS does not answer", async () => {
     expect(
       await asyncCode(() =>
-        guardResolvedUrl("https://nx.example", {
+        resolveGuardedUrl("https://nx.example", {
           resolveHost: async () => {
             throw new Error("ENOTFOUND");
           },

@@ -5,7 +5,14 @@
  *   1. Verify the upload (exact-byte SHA-256 + optional HMAC, 25MB cap,
  *      JSON depth/node/string caps) — backup.ts `verifyUploadBackup`.
  *   2. `dryRun` preview: diff backup vs live ({added, updated, deleted,
- *      conflicts}) without touching the DB.
+ *      conflicts}) without touching the DB. The shared verification layer
+ *      (backup.ts `validateBackupData`) already rejects invalid settings
+ *      values, non-integer/non-boolean integer columns, and unparseable
+ *      RRULEs in both dry-run and live paths. FK/CHECK-grade temp-apply is
+ *      enforced by `importBackup`'s scratch-DB dry-run, by the HTTP dry-run
+ *      route (which scratch-applies after diffing — see backup.ts
+ *      `assertDocumentAppliesToScratchDb`), and by the live temp-DB apply
+ *      below.
  *   3. Typed confirm (`confirm === "RESTORE"`) + fresh step-up (route layer).
  *   4. Always write a pre-restore backup first (status `pre-restore`).
  *   5. Copy the live DB file to a temp DB, apply + migrate there,
@@ -13,6 +20,10 @@
  *      clear leases/`sending` deliveries, revoke sessions.
  *   6. Atomically swap the temp file over live, drop `-wal`/`-shm`,
  *      reopen, and re-verify integrity on the live handle.
+ *
+ * Attachment files orphaned by the swap are quarantined (moved to
+ * `<ATTACHMENTS_DIR>/.quarantine/<timestamp>/`), never deleted: the
+ * pre-restore snapshot is JSON-only and cannot restore the bytes.
  *
  * Password hashes and push keys are deliberately absent from backups, so a
  * live restore sets `login_reset_required` + `push_resubscribe_required`
@@ -32,6 +43,8 @@ import {
 import { newId, nowIso } from "@morrow/shared";
 import {
   applyBackupDocument,
+  backupActivityTruncation,
+  backupActivityWarnings,
   exportBackup,
   readBackupDataSnapshot,
   resolveBackupDir,
@@ -39,12 +52,13 @@ import {
   type BackupData,
   type BackupDb,
   type BackupDocument,
+  type BackupLogger,
   type BackupTableKey,
 } from "./backup.js";
 import { recordActivity } from "./activity.js";
 import {
-  sweepOrphanAttachmentFiles,
-  type AttachmentSweepDb,
+  ATTACHMENT_UPLOAD_GRACE_MS,
+  resolveAttachmentsDir,
 } from "./attachments.js";
 import { invalidateCalDavSync } from "./caldavSync.js";
 import { clearCalDavEtagCache } from "./caldav.js";
@@ -116,6 +130,36 @@ export interface RestoreDiff {
   settings: SettingsDiff;
   totals: { added: number; updated: number; deleted: number };
   conflicts: RestoreConflict[];
+  /**
+   * Attachment-file exposure for a live restore (dry-run preview). Present
+   * only when the caller supplies it (see `readLiveBackupData`, which
+   * annotates the live snapshot for the dry-run route; pure diff callers
+   * simply omit it).
+   */
+  attachments?: AttachmentSweepPreview;
+}
+
+/**
+ * How many live attachment rows/files a restore would sweep. JSON backups
+ * exclude attachments by design and the apply step cascades the live rows
+ * away, so after a swap every top-level file in the attachments directory
+ * is unreferenced and gets quarantined (never deleted) by the restore.
+ */
+export interface AttachmentSweepPreview {
+  /** Rows in the live `attachments` table (all of them are dropped by a restore). */
+  rows: number;
+  /** Regular files directly inside the attachments directory. */
+  files: number;
+  /** On-disk files referenced by a live attachment row. */
+  referencedFiles: number;
+  /** Live rows whose storage file is already missing from disk. */
+  missingFiles: number;
+  /**
+   * Files the post-restore sweep would quarantine: every regular top-level
+   * file except a still-recent `.upload-*` temp (the restored DB holds no
+   * attachment rows by design).
+   */
+  wouldSweep: number;
 }
 
 function rowKey(table: BackupTableKey, row: Record<string, unknown>): string {
@@ -158,7 +202,12 @@ function updatedAtOf(row: Record<string, unknown>): string | null {
 export function computeRestoreDiff(
   live: BackupData,
   incoming: BackupData,
+  options: { attachments?: AttachmentSweepPreview } = {},
 ): RestoreDiff {
+  const attachments =
+    options.attachments ??
+    (live as BackupData & { attachments?: AttachmentSweepPreview })
+      .attachments;
   const tables = {} as Record<BackupTableKey, TableDiff>;
   const conflicts: RestoreConflict[] = [];
   let added = 0;
@@ -241,7 +290,312 @@ export function computeRestoreDiff(
   conflicts.sort((a, b) =>
     a.table < b.table ? -1 : a.table > b.table ? 1 : a.id < b.id ? -1 : 1,
   );
-  return { tables, settings, totals: { added, updated, deleted }, conflicts };
+  return {
+    tables,
+    settings,
+    totals: { added, updated, deleted },
+    conflicts,
+    ...(attachments ? { attachments } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Attachment sweep preview + quarantine (restore never deletes files)
+// ---------------------------------------------------------------------------
+
+/** Minimal DB surface so callers can pass a live handle or a test double. */
+export interface AttachmentSweepDb {
+  prepare(sql: string): { all(...params: unknown[]): unknown[] };
+}
+
+export interface AttachmentSweepOptions {
+  /** Defaults to `resolveAttachmentsDir()`. */
+  dir?: string;
+  /** Clock for the upload grace window; defaults to now. */
+  now?: Date;
+  /** How long a `.upload-*` temp file counts as in-flight. Defaults to 1 hour. */
+  uploadGraceMs?: number;
+}
+
+function listTopLevelAttachmentFiles(dir: string): string[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    throw err;
+  }
+  const names: string[] = [];
+  for (const entry of entries) {
+    // Dirent `isFile()` is lstat-based: symlinks and directories (including
+    // a `.quarantine` subtree) are excluded, never followed.
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    names.push(entry.name);
+  }
+  names.sort();
+  return names;
+}
+
+function referencedAttachmentPaths(
+  db: AttachmentSweepDb,
+  dir: string,
+): { rows: number; referenced: Set<string>; targets: Set<string> } {
+  // Every row, including soft-deleted ones: their bytes must never be swept
+  // while the row still points at them.
+  const rows = db
+    .prepare("SELECT storage_path FROM attachments")
+    .all() as Array<{ storage_path?: unknown }>;
+  const referenced = new Set<string>();
+  // One canonical target per row for missing-file counting: an absolute
+  // storage path as-is, a relative one inside the attachments directory.
+  const targets = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.storage_path !== "string" || row.storage_path === "") continue;
+    referenced.add(path.resolve(row.storage_path));
+    if (!path.isAbsolute(row.storage_path)) {
+      const joined = path.resolve(dir, row.storage_path);
+      referenced.add(joined);
+      targets.add(joined);
+    } else {
+      targets.add(path.resolve(row.storage_path));
+    }
+  }
+  return { rows: rows.length, referenced, targets };
+}
+
+/**
+ * Dry-run exposure count for the CURRENT live DB: how many attachment
+ * rows exist, how many of their files are on disk, and how many files a
+ * restore's post-swap sweep would quarantine. A database read failure
+ * throws (mirroring the sweeper) so a broken handle never reads as "zero
+ * exposure"; filesystem absence reads as zero files.
+ */
+export function previewAttachmentSweep(
+  db: AttachmentSweepDb,
+  options: AttachmentSweepOptions = {},
+): AttachmentSweepPreview {
+  const dir = path.resolve(options.dir ?? resolveAttachmentsDir());
+  const nowMs = (options.now ?? new Date()).getTime();
+  const uploadGraceMs = options.uploadGraceMs ?? ATTACHMENT_UPLOAD_GRACE_MS;
+  const { rows, referenced, targets } = referencedAttachmentPaths(db, dir);
+
+  let files: string[] = [];
+  try {
+    files = listTopLevelAttachmentFiles(dir);
+  } catch {
+    files = [];
+  }
+  const onDisk = new Set(files.map((name) => path.resolve(dir, name)));
+  let referencedFiles = 0;
+  for (const name of files) {
+    if (referenced.has(path.resolve(dir, name))) referencedFiles += 1;
+  }
+  let referencedOnDisk = 0;
+  for (const target of targets) {
+    if (onDisk.has(target)) referencedOnDisk += 1;
+  }
+  let wouldSweep = 0;
+  for (const name of files) {
+    if (name.startsWith(".upload-")) {
+      try {
+        const stat = fs.lstatSync(path.join(dir, name));
+        if (nowMs - stat.mtimeMs < uploadGraceMs) continue;
+      } catch {
+        continue;
+      }
+    }
+    wouldSweep += 1;
+  }
+  return {
+    rows,
+    files: files.length,
+    referencedFiles,
+    missingFiles: Math.max(0, targets.size - referencedOnDisk),
+    wouldSweep,
+  };
+}
+
+export interface QuarantineOrphanAttachmentFilesOptions
+  extends AttachmentSweepOptions {
+  /**
+   * Destination directory. Defaults to
+   * `<dir>/.quarantine/<ISO timestamp>` (created lazily on the first move).
+   */
+  quarantineDir?: string;
+  /** Count what would be moved without moving or creating anything. */
+  dryRun?: boolean;
+}
+
+export interface QuarantineOrphanAttachmentFilesResult {
+  /** Files moved into quarantine (or that would be, on a dry run). */
+  quarantined: number;
+  /** Files kept because a restored-DB `attachments` row references them. */
+  kept: number;
+  /** Recent `.upload-*` temp files kept as possibly in-flight. */
+  skippedRecent: number;
+  /** Per-file move/mkdir failures; the file stays in place. Never thrown. */
+  errors: number;
+  /** Directory the files were moved to; null when nothing was created. */
+  quarantineDir: string | null;
+  dryRun: boolean;
+}
+
+function quarantineStamp(when: Date): string {
+  // ISO timestamp with the characters that are awkward in path names
+  // (colons, dots) folded to `-`.
+  return when.toISOString().replace(/[:.]/g, "-");
+}
+
+/**
+ * Move attachment files no `attachments` row references into
+ * `<attachments>/.quarantine/<timestamp>/` instead of deleting them.
+ *
+ * A live restore swaps in a DB that holds no attachment rows (JSON backups
+ * exclude them), so every live file becomes an orphan at that point. The
+ * pre-restore snapshot is JSON-only and cannot bring the bytes back, so the
+ * bytes are quarantined — recoverable by moving them back — rather than
+ * unlinked. Bytes are identical (same-filesystem rename; copy+unlink only
+ * as an EXDEV fallback). A failure to create the quarantine directory or to
+ * move one file leaves that file exactly where it was and is counted in
+ * `errors`; this function never deletes a file it could not move.
+ *
+ * A database read failure throws before anything is moved, so a broken
+ * handle can never look like "every file is an orphan".
+ */
+export function quarantineOrphanAttachmentFiles(
+  db: AttachmentSweepDb,
+  options: QuarantineOrphanAttachmentFilesOptions = {},
+): QuarantineOrphanAttachmentFilesResult {
+  const dir = path.resolve(options.dir ?? resolveAttachmentsDir());
+  const dryRun = options.dryRun === true;
+  const now = options.now ?? new Date();
+  const nowMs = now.getTime();
+  const uploadGraceMs = options.uploadGraceMs ?? ATTACHMENT_UPLOAD_GRACE_MS;
+  const result: QuarantineOrphanAttachmentFilesResult = {
+    quarantined: 0,
+    kept: 0,
+    skippedRecent: 0,
+    errors: 0,
+    quarantineDir: null,
+    dryRun,
+  };
+
+  const { referenced } = referencedAttachmentPaths(db, dir);
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return result;
+    result.errors += 1;
+    return result;
+  }
+  let dirReal: string;
+  try {
+    dirReal = fs.realpathSync(dir);
+  } catch {
+    // Cannot prove containment; do not move anything.
+    result.errors += 1;
+    return result;
+  }
+
+  let quarantineDir = options.quarantineDir
+    ? path.resolve(options.quarantineDir)
+    : null;
+  let quarantineReady = false;
+  const ensureQuarantineDir = (): boolean => {
+    if (quarantineReady) return true;
+    try {
+      quarantineDir ??= path.join(
+        dir,
+        ".quarantine",
+        quarantineStamp(now),
+      );
+      fs.mkdirSync(quarantineDir, { recursive: true, mode: 0o700 });
+      quarantineReady = true;
+      result.quarantineDir = quarantineDir;
+      return true;
+    } catch {
+      result.errors += 1;
+      return false;
+    }
+  };
+
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    const fullPath = path.join(dir, entry.name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(fullPath);
+    } catch {
+      result.errors += 1;
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+
+    if (referenced.has(path.resolve(fullPath))) {
+      result.kept += 1;
+      continue;
+    }
+    if (
+      entry.name.startsWith(".upload-") &&
+      nowMs - stat.mtimeMs < uploadGraceMs
+    ) {
+      result.skippedRecent += 1;
+      continue;
+    }
+
+    let real: string;
+    try {
+      real = fs.realpathSync(fullPath);
+    } catch {
+      result.errors += 1;
+      continue;
+    }
+    if (real !== dirReal && !real.startsWith(dirReal + path.sep)) {
+      result.kept += 1;
+      continue;
+    }
+    if (dryRun) {
+      result.quarantined += 1;
+      continue;
+    }
+    if (!ensureQuarantineDir()) {
+      // Quarantine unavailable: keep the file in place, never delete it.
+      return result;
+    }
+    const destination = path.join(quarantineDir as string, entry.name);
+    try {
+      fs.renameSync(fullPath, destination);
+      result.quarantined += 1;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EXDEV") {
+        try {
+          fs.copyFileSync(fullPath, destination);
+          fs.unlinkSync(fullPath);
+          result.quarantined += 1;
+          continue;
+        } catch {
+          // The copy may have created/truncated the destination before
+          // failing (or the source unlink failed after a complete copy):
+          // remove the destination partial/duplicate best-effort so
+          // quarantine never shows a truncated orphan, while the source
+          // file stays untouched in place. A cleanup failure here (e.g.
+          // the destination is a directory) is ignored beyond the error
+          // already being counted.
+          try {
+            fs.unlinkSync(destination);
+          } catch {
+            // best-effort partial cleanup
+          }
+          result.errors += 1;
+          continue;
+        }
+      }
+      result.errors += 1;
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -281,11 +635,22 @@ export function revokeAllSessions(db: BackupDb): number {
  * backup payload. Capture and CalDAV tokens are bearer credentials; MCP tokens
  * live in a secret setting; proposals/operations can point at rows the restore
  * replaced. All of them must not survive a database rollback/snapshot swap.
+ *
+ * MCP env-token tombstone: the `primary` row is the one token a later boot can
+ * resurrect from `REMINDERS_MCP_TOKEN` (see `ensureMcpTokenFromEnv` in mcp.ts).
+ * Deleting it would erase a prior revocation, so the next process restart
+ * would silently re-insert the env token as active. Instead the primary row
+ * is converted to a revoked tombstone (`revoked_at` set, hash retained only so
+ * the revocation is remembered) and every non-primary token is deleted as
+ * before — those random `tok_…` bearers have no env bootstrap path that could
+ * recreate them. Auth already rejects revoked rows, and `ensureMcpTokenFromEnv`
+ * deliberately refuses to clear a tombstone even for a changed env value:
+ * the explicit operator reissue path is rotating/minting a fresh token in
+ * Settings after login (`rotateMcpToken`), never an env restart.
  */
 export function invalidateRestoredCredentials(db: BackupDb): void {
   for (const sql of [
     "DELETE FROM capture_tokens",
-    "DELETE FROM mcp_tokens",
     "DELETE FROM proposals",
     "DELETE FROM operations",
     "DELETE FROM settings WHERE key = 'mcp.tokens.v1'",
@@ -295,6 +660,21 @@ export function invalidateRestoredCredentials(db: BackupDb): void {
     } catch {
       // Older handles may lack a table; the rest of the invalidation continues.
     }
+  }
+  try {
+    // Tombstone (do not delete) the env-bootstrap primary so a revoked env
+    // token cannot resurrect on the next boot; an already-revoked row keeps
+    // its original revocation time.
+    db.prepare(
+      "UPDATE mcp_tokens SET revoked_at = ? WHERE id = 'primary' AND revoked_at IS NULL",
+    ).run(nowIso());
+  } catch {
+    // Older handles may lack mcp_tokens; nothing to tombstone.
+  }
+  try {
+    db.prepare("DELETE FROM mcp_tokens WHERE id <> 'primary'").run();
+  } catch {
+    // Older handles may lack mcp_tokens; the rest of the invalidation continues.
   }
   // Sync tokens must not survive a rollback/snapshot swap: the restored DB
   // may contain older task state, and a client that reused a token would miss
@@ -331,6 +711,10 @@ export interface RestoreIntoDbResult {
   sessionsRevoked: number;
   /** `restored-…` member usernames created with unusable passwords. */
   stubbedUsers: string[];
+  /** Signed metadata proves the export cap cut older activity rows. */
+  activityTruncated: boolean;
+  /** Operator-facing warnings (empty unless `activityTruncated`). */
+  warnings: string[];
 }
 
 /**
@@ -338,6 +722,24 @@ export interface RestoreIntoDbResult {
  * live flow, `:memory:`/temp file in tests): replace allowlisted tables
  * with integrity checks, clear leases, revoke sessions, write the audit row.
  */
+/**
+ * Apply counts derived from the document's own tables (R12 parity): the
+ * exact key set and values the dry-run route reports for the same document
+ * (`Object.entries(document.data)` in routes.ts) — optional tables appear
+ * only when present in the document, `conversations` included.
+ */
+function backupCountsForDocument(data: BackupData): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const [key, value] of Object.entries(data)) {
+    counts[key] = Array.isArray(value)
+      ? value.length
+      : value && typeof value === "object"
+        ? Object.keys(value).length
+        : 0;
+  }
+  return counts;
+}
+
 export function restoreIntoDb(
   db: BackupDb,
   document: BackupDocument,
@@ -379,20 +781,11 @@ export function restoreIntoDb(
   });
   const sessionsRevoked = tx();
   return {
-    counts: {
-      lists: document.data.lists.length,
-      listMembers: (document.data.listMembers ?? []).length,
-      tags: (document.data.tags ?? []).length,
-      tasks: document.data.tasks.length,
-      taskTags: (document.data.taskTags ?? []).length,
-      subtasks: (document.data.subtasks ?? []).length,
-      taskCompletions: document.data.taskCompletions.length,
-      settings: Object.keys(document.data.settings).length,
-      conversations: (document.data.conversations ?? []).length,
-      activity: document.data.activity.length,
-    },
+    counts: backupCountsForDocument(document.data),
     sessionsRevoked,
     stubbedUsers: applied.stubbedUsers,
+    activityTruncated: backupActivityTruncation(document).truncated,
+    warnings: backupActivityWarnings(document),
   };
 }
 
@@ -401,7 +794,16 @@ export function restoreIntoDb(
 // ---------------------------------------------------------------------------
 
 export interface LiveRestoreOptions {
+  /**
+   * Logger for the pre-restore snapshot export diagnostics (same shape as
+   * `ExportBackupOptions.logger`, e.g. `backup_not_restorable` when the
+   * snapshot would fail the restore gates). Optional: when omitted, the
+   * export falls back to `console.error` as before.
+   */
+  logger?: BackupLogger;
   backupDir?: string;
+  /** Attachment bytes directory. Defaults to `resolveAttachmentsDir()`. */
+  attachmentsDir?: string;
   actor?: string;
   actorId?: string | null;
   hmacKey?: string | Uint8Array;
@@ -421,14 +823,40 @@ export interface LiveRestoreOptions {
 export interface LiveRestoreResult {
   preRestore: { path: string; sha256: string; bytes: number };
   counts: Record<string, number>;
+  /** Signed metadata proves the export cap cut older activity rows. */
+  activityTruncated: boolean;
+  /** Operator-facing warnings (empty unless `activityTruncated`). */
+  warnings: string[];
   sessionsRevoked: number;
   passwordResetRequired: boolean;
   pushResubscribeRequired: boolean;
   maintenance: { active: false; restarted: string[] };
   /** `restored-…` member usernames that need a CLI password reset. */
   stubbedUsers: string[];
-  /** Unreferenced attachment files (including stale uploads) removed. */
+  /**
+   * Compatibility alias: attachment files quarantined after the swap
+   * (formerly deleted). Kept so existing clients/logs keep working.
+   */
   attachmentsRemoved: number;
+  /** Attachment files moved to quarantine instead of being deleted. */
+  attachmentsQuarantined: number;
+  /**
+   * Quarantine directory (`<attachments>/.quarantine/<timestamp>/`) holding
+   * the swept files, or null when no directory was created (no attachments
+   * directory, or creation failed — see `attachmentsQuarantineErrors`).
+   */
+  attachmentsQuarantinePath: string | null;
+  /**
+   * Quarantine failures (directory creation or per-file moves). A failure
+   * always leaves the file in place; it never fails the restore.
+   */
+  attachmentsQuarantineErrors: number;
+  /** Grouped view of the three fields above for API consumers. */
+  attachmentsQuarantine: {
+    count: number;
+    path: string | null;
+    errors: number;
+  };
 }
 
 function fsyncFile(filePath: string): void {
@@ -455,6 +883,79 @@ function fsyncDirectory(dirPath: string): void {
   } catch {
     // Some platforms/filesystems cannot fsync a directory; ignore.
   }
+}
+
+/**
+ * Delete stale `.restore-*.db` temp copies left in the data directory by
+ * a crashed/killed restore (the live flow renames its temp over the live
+ * file and unlinks it on failure paths, but a process kill between the
+ * copy and the rename strands the copy forever). Only regular files
+ * older than `maxAgeMs` (default 1h, conservative against a restore
+ * still in flight in another process) are removed, the live database
+ * path itself is never touched even if it matches the pattern, and
+ * `-wal`/`-shm`/`-journal` sidecars of a removed copy go with it.
+ * Advisory cleanup: a missing directory or a per-file failure is
+ * skipped silently. Returns the removed `.db` paths (resolved).
+ *
+ * Called at the start of every live restore (before the new temp file
+ * is created); boot wiring can call it the same way with the live
+ * database path.
+ */
+export function sweepStaleRestoreTempFiles(
+  options: {
+    dir?: string;
+    liveDbPath?: string;
+    nowMs?: number;
+    maxAgeMs?: number;
+  } = {},
+): string[] {
+  const maxAgeMs = options.maxAgeMs ?? 60 * 60 * 1000;
+  const nowMs = options.nowMs ?? Date.now();
+  const livePath = options.liveDbPath
+    ? path.resolve(options.liveDbPath)
+    : null;
+  const dir = path.resolve(
+    options.dir ??
+      (livePath ? path.dirname(livePath) : path.join(process.cwd(), "data")),
+  );
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const entry of entries) {
+    if (!entry.name.startsWith(".restore-") || !entry.name.endsWith(".db")) {
+      continue;
+    }
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    const fullPath = path.resolve(path.join(dir, entry.name));
+    if (livePath && fullPath === livePath) continue;
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    if (nowMs - stat.mtimeMs <= maxAgeMs) continue;
+    try {
+      fs.unlinkSync(fullPath);
+    } catch {
+      continue;
+    }
+    removed.push(fullPath);
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      try {
+        fs.unlinkSync(`${fullPath}${suffix}`);
+      } catch {
+        // Sidecar cleanup is best-effort.
+      }
+    }
+  }
+  removed.sort();
+  return removed;
 }
 
 function unlinkIfPresent(filePath: string): void {
@@ -499,8 +1000,20 @@ export async function restoreDatabaseFromBackup(
       hmacKey: options.hmacKey,
     }));
   const backupDir = path.resolve(options.backupDir ?? resolveBackupDir());
+  const attachmentsDir = path.resolve(
+    options.attachmentsDir ?? resolveAttachmentsDir(),
+  );
   const livePath = path.resolve(liveDbPath);
   const liveDir = path.dirname(livePath);
+  // Sweep temp copies stranded by a crashed earlier restore BEFORE
+  // creating this restore's temp file. Advisory only: never fail a
+  // restore over cleanup, and the 1h floor keeps any in-flight temp
+  // from another process safe.
+  try {
+    sweepStaleRestoreTempFiles({ dir: liveDir, liveDbPath: livePath });
+  } catch {
+    // Cleanup is best-effort; the restore below is authoritative.
+  }
   const tempPath = path.join(
     liveDir,
     `.restore-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}.db`,
@@ -520,7 +1033,14 @@ export async function restoreDatabaseFromBackup(
   let pre: Awaited<ReturnType<typeof exportBackup>> | null = null;
   let sessionsRevoked = 0;
   let stubbedUsers: string[] = [];
-  let attachmentsRemoved = 0;
+  let appliedCounts: Record<string, number> | null = null;
+  let appliedActivityTruncated = false;
+  let appliedWarnings: string[] = [];
+  let attachmentsQuarantined = 0;
+  let attachmentsQuarantinePath: string | null = null;
+  let attachmentsQuarantineErrors = 0;
+  let quarantineDir: string | null = null;
+  let quarantineUnavailable = false;
   let thrown: unknown = null;
   const restarted: string[] = [];
 
@@ -558,6 +1078,7 @@ export async function restoreDatabaseFromBackup(
     pre = await exportBackup(getDb() as unknown as BackupDb, {
       backupDir,
       status: "pre-restore",
+      logger: options.logger,
     });
 
     // 4. Checkpoint and close the live handle, then copy to the temp DB. The
@@ -596,11 +1117,39 @@ export async function restoreDatabaseFromBackup(
     }
     sessionsRevoked = applied.sessionsRevoked;
     stubbedUsers = applied.stubbedUsers;
+    appliedCounts = applied.counts;
+    appliedActivityTruncated = applied.activityTruncated;
+    appliedWarnings = applied.warnings;
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       unlinkIfPresent(`${tempPath}${suffix}`);
     }
     fs.chmodSync(tempPath, liveMode);
     fsyncFile(tempPath);
+
+    // 5b. Prepare the attachment quarantine directory BEFORE the swap so a
+    //     creation failure is known while the files are still in place: it
+    //     downgrades to "keep every file" (counted in the result) instead of
+    //     aborting a restore whose temp DB already applied cleanly. The
+    //     moves themselves happen after the swap (step 6d, in `finally`),
+    //     gated on `swapped`, so a failed restore never touches the files
+    //     the still-live DB references. A missing attachments directory
+    //     needs no quarantine at all.
+    try {
+      if (fs.existsSync(attachmentsDir)) {
+        quarantineDir = path.join(
+          attachmentsDir,
+          ".quarantine",
+          quarantineStamp(new Date()),
+        );
+        fs.mkdirSync(quarantineDir, { recursive: true, mode: 0o700 });
+        attachmentsQuarantinePath = quarantineDir;
+      }
+    } catch {
+      quarantineUnavailable = true;
+      quarantineDir = null;
+      attachmentsQuarantinePath = null;
+      attachmentsQuarantineErrors += 1;
+    }
 
     // 6. Drop old sidecars, then rename the fsynced temp over live in one
     //    atomic same-directory operation. A stale `-wal` must never survive.
@@ -664,15 +1213,29 @@ export async function restoreDatabaseFromBackup(
         );
       } else {
         // The swap replaced task rows, cascading attachment metadata while the
-        // bytes stayed on disk. Sweep unreferenced files (and stale `.upload-*`
-        // temp files) now that the restored DB passed integrity checks, before
-        // the maintenance gate opens to new uploads. A sweep failure never
-        // fails the restore.
+        // bytes stayed on disk. Quarantine unreferenced files (and stale
+        // `.upload-*` temp files) now that the restored DB passed integrity
+        // checks, before the maintenance gate opens to new uploads. Files are
+        // MOVED to `<attachments>/.quarantine/<timestamp>/`, never deleted:
+        // the pre-restore snapshot is JSON-only, so a quarantined file is the
+        // only recoverable copy of its bytes. Gated on `swapped` — a failed
+        // restore leaves both the live DB and its files untouched. Any
+        // quarantine failure keeps the file in place and is reported in the
+        // result; it never fails the (already committed) restore.
         try {
-          attachmentsRemoved = sweepOrphanAttachmentFiles(
-            getDb() as unknown as AttachmentSweepDb,
-          ).removed;
+          if (swapped && quarantineDir) {
+            const quarantined = quarantineOrphanAttachmentFiles(
+              getDb() as unknown as AttachmentSweepDb,
+              { dir: attachmentsDir, quarantineDir },
+            );
+            attachmentsQuarantined = quarantined.quarantined;
+            attachmentsQuarantineErrors += quarantined.errors;
+          } else if (swapped && quarantineUnavailable) {
+            // Directory creation failed before the swap (already counted):
+            // every file stays in place rather than being deleted.
+          }
         } catch {
+          attachmentsQuarantineErrors += 1;
           // Cleanup is advisory; the restored database is already committed.
         }
         try {
@@ -712,18 +1275,9 @@ export async function restoreDatabaseFromBackup(
     throw thrown;
   }
 
-  const counts = {
-    lists: document.data.lists.length,
-    listMembers: (document.data.listMembers ?? []).length,
-    tags: (document.data.tags ?? []).length,
-    tasks: document.data.tasks.length,
-    taskTags: (document.data.taskTags ?? []).length,
-    subtasks: (document.data.subtasks ?? []).length,
-    taskCompletions: document.data.taskCompletions.length,
-    settings: Object.keys(document.data.settings).length,
-    conversations: (document.data.conversations ?? []).length,
-    activity: document.data.activity.length,
-  };
+  // Same counts restoreIntoDb derived from the document (R12 parity with
+  // dry-run); fall back to the document derivation if no apply ran.
+  const counts = appliedCounts ?? backupCountsForDocument(document.data);
   return {
     preRestore: {
       path: pre?.path ?? "",
@@ -731,16 +1285,48 @@ export async function restoreDatabaseFromBackup(
       bytes: pre?.bytesWritten ?? 0,
     },
     counts,
+    activityTruncated: appliedActivityTruncated,
+    warnings: appliedWarnings,
     sessionsRevoked,
     passwordResetRequired: true,
     pushResubscribeRequired: true,
     maintenance: { active: false, restarted },
     stubbedUsers,
-    attachmentsRemoved,
+    // Compat name: this count used to be files deleted by the sweep; the
+    // files are now quarantined (moved, recoverable) instead.
+    attachmentsRemoved: attachmentsQuarantined,
+    attachmentsQuarantined,
+    attachmentsQuarantinePath,
+    attachmentsQuarantineErrors,
+    attachmentsQuarantine: {
+      count: attachmentsQuarantined,
+      path: attachmentsQuarantinePath,
+      errors: attachmentsQuarantineErrors,
+    },
   };
 }
 
-/** Live-DB snapshot of allowlisted data (used for dryRun diffs). */
+/**
+ * Live-DB snapshot of allowlisted data (used for dryRun diffs).
+ *
+ * Also annotates the snapshot with the attachment sweep preview so
+ * `computeRestoreDiff` can surface `diff.attachments` in the dry-run
+ * response without the route opening the DB a second time. The annotation
+ * is never serialized into a backup document (`sanitizeBackupData` picks
+ * allowlisted tables only). A preview failure (e.g. an older DB without an
+ * `attachments` table) leaves the diff without the field rather than
+ * failing the dry run.
+ */
 export function readLiveBackupData(): BackupData {
-  return readBackupDataSnapshot(getDb() as unknown as BackupDb);
+  const data = readBackupDataSnapshot(getDb() as unknown as BackupDb);
+  try {
+    const preview = previewAttachmentSweep(
+      getDb() as unknown as AttachmentSweepDb,
+    );
+    (data as BackupData & { attachments?: AttachmentSweepPreview }).attachments =
+      preview;
+  } catch {
+    // Preview is advisory; the table/settings diff above is authoritative.
+  }
+  return data;
 }

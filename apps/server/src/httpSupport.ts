@@ -17,7 +17,13 @@ import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
 import { writeActivityTx as writeDomainActivityTx } from "@morrow/domain";
-import { etagForRev, nowIso, parseIfMatch, problem } from "@morrow/shared";
+import {
+  etagForRev,
+  ifMatchAllows,
+  nowIso,
+  parseIfMatch,
+  problem,
+} from "@morrow/shared";
 import { preconditionRequired, sendProblem } from "./errors.js";
 import { publishLatestActivity } from "./sse.js";
 
@@ -68,7 +74,7 @@ export function checkIfMatch(
     return false;
   }
   const want = parseIfMatch(raw);
-  if (want === null || want !== current.rev) {
+  if (!ifMatchAllows(want, current.rev)) {
     sendCurrentProblem(
       req,
       reply,

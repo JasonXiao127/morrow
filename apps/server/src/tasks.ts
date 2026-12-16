@@ -48,9 +48,12 @@ import {
   recurrenceModeSchema,
   resolveWallTime,
   taskCreateSchema,
+  taskNotesSchema,
+  taskTitleSchema,
   taskStatusSchema,
   TASK_SORT_TS_MAX,
   timezoneSchema,
+  todayKeyInTz,
   utcIsoSchema,
   uuidSchema,
   wallDateOrDateTimeSchema,
@@ -322,6 +325,40 @@ function liveList(userId: string, listId: string): boolean {
 }
 
 /**
+ * The user's `defaultRemindTime` setting ("HH:mm") normalized to
+ * "HH:mm:ss", or null when unset/invalid. The value is validated on write
+ * (settingsGuards), but re-validated here defensively: a malformed stored
+ * row (legacy import) must fall back to the 09:00 derivation default, never
+ * break task creation. Stored string values are raw (not JSON-quoted);
+ * tolerate the quoted form too, mirroring readSettings() decoding. Settings
+ * live in the single workspace-global `settings` table (key PK, no per-user
+ * row), so this one source serves direct creation and capture alike.
+ * Exported for captureTokens.ts, which applies the same creation-time
+ * default to parser-produced all-day tasks.
+ */
+export function defaultRemindTimeSetting(): string | null {
+  try {
+    const row = getDb()
+      .prepare(
+        "SELECT value FROM settings WHERE key = 'defaultRemindTime' AND deleted_at IS NULL",
+      )
+      .get() as { value: string } | undefined;
+    if (!row) return null;
+    let raw = row.value.trim();
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "string") raw = parsed.trim();
+    } catch {
+      // Raw stored form — keep `raw` as-is.
+    }
+    if (!wallTimeSchema.safeParse(raw).success) return null;
+    return normalizeWallTime(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The inbox is virtual. A client may name its row (the bootstrap seed, a CalDAV
  * collection), but a task in the inbox is stored with `list_id = NULL` so views,
  * backups and CalDAV all see one representation.
@@ -424,40 +461,6 @@ function targetIdentityConflict(
 // ---------------------------------------------------------------------------
 // Day keys / views (§9) — same rule as the PWA grouping, server side.
 // ---------------------------------------------------------------------------
-
-const tzFormatters = new Map<string, Intl.DateTimeFormat>();
-
-function dayFormatter(tz: string): Intl.DateTimeFormat {
-  let f = tzFormatters.get(tz);
-  if (!f) {
-    f = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    });
-    tzFormatters.set(tz, f);
-  }
-  return f;
-}
-
-export function dayKeyInTz(instantIso: string, tz: string): string | null {
-  const ms = Date.parse(instantIso);
-  if (Number.isNaN(ms)) return null;
-  try {
-    return dayFormatter(tz).format(new Date(ms));
-  } catch {
-    return dayFormatter("UTC").format(new Date(ms));
-  }
-}
-
-export function todayKeyInTz(tz: string, now: Date = new Date()): string {
-  try {
-    return dayFormatter(tz).format(now);
-  } catch {
-    return dayFormatter("UTC").format(now);
-  }
-}
 
 function isAllDay(t: { all_day: number | boolean }): boolean {
   return t.all_day === 1 || t.all_day === true;
@@ -609,8 +612,11 @@ function advanceSeries(
 // ---------------------------------------------------------------------------
 
 const taskPatchSchema = z.object({
-  title: z.string().trim().min(1).max(1000).optional(),
-  notes: z.string().max(100_000).nullable().optional(),
+  // Shared title/notes schemas reject control characters (title: all C0
+  // incl. interior newlines, plus DEL/C1; notes: NUL only) and lone
+  // surrogates.
+  title: taskTitleSchema.optional(),
+  notes: taskNotesSchema.nullable().optional(),
   status: taskStatusSchema.optional(),
   priority: z.number().int().min(0).max(4).nullable().optional(),
   listId: listIdSchema.nullable().optional(),
@@ -697,6 +703,16 @@ function mergedFromPatch(row: TaskRow, patch: TaskPatch): MergedTask {
         : {}),
     },
   );
+  // D6: clearing dueDate alone unschedules an all-day task, so it also
+  // clears allDay instead of leaving the orphan all_day=1 / due_date=NULL
+  // (inbox-surfacing but still flagged all-day). The web client already
+  // sends allDay:false explicitly on unschedule; this aligns API clients
+  // that send only {dueDate:null}. An explicit allDay in the same patch
+  // wins (allDay:true + dueDate:null stays subject to the merged-schedule
+  // invariant), and timed tasks (allDay already false) are unaffected.
+  if (patch.dueDate === null && patch.allDay === undefined) {
+    merged.allDay = false;
+  }
   return {
     recurrence_count: merged.recurrenceCount,
     recurrence_until_utc: merged.recurrenceUntilUtc,
@@ -726,12 +742,22 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/tasks", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
+    // Format first: a present-but-invalid Idempotency-Key is a 400 before
+    // any replay, status, or body logic (R12).
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     if (req.body === null || typeof req.body !== "object" || Array.isArray(req.body)) {
       return badRequest(req, reply, "Invalid task payload.");
     }
     const parsed = taskCreateSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid task payload.", "invalid_task");
+      // Surface the schema's first issue message as the problem detail.
+      // Schema messages are static strings (they never interpolate the
+      // received value), so this cannot echo user input back.
+      const detail =
+        parsed.error.issues[0]?.message ?? "Invalid task payload.";
+      return badRequest(req, reply, detail, "invalid_task");
     }
     const data = parsed.data;
     if (data.listId !== undefined && data.listId !== null && !liveList(auth.user.id, data.listId)) {
@@ -741,7 +767,17 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       // zod already validated the IANA zone.
     }
 
-    // Client-UUID replay first: same id, live row → identical result.
+    const opId = key ? `task:create:${auth.user.id}:${key}` : null;
+    const payloadHash = key ? payloadHashFor(data) : null;
+    // Key-store gate before the client-UUID replay (R12): same key with a
+    // different payload hash is a 409 even when the client id also matches.
+    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    if (replay) return replay;
+
+    // Client-UUID replay: same id, live row → identical result. With a
+    // valid key that has no store record yet, record the key against this
+    // payload (same shape as the gate-on-insert store below) so later
+    // reuse of the key with a different payload conflicts.
     if (data.id !== undefined) {
       const existing = getTask(auth.user.id, data.id);
       if (existing) {
@@ -755,6 +791,16 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
             conflictCurrent(existing),
           );
         }
+        if (opId && payloadHash) {
+          storeOperationTx({
+            opId,
+            kind: "task-create",
+            entityId: existing.id,
+            baseRev: null,
+            payloadHash,
+            result: existing,
+          });
+        }
         return reply
           .code(200)
           .header("ETag", etagForRev(existing.rev))
@@ -762,14 +808,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           .send(existing);
       }
     }
-
-    const checkedKey = checkIdempotencyKey(req, reply);
-    if (!checkedKey.ok) return reply;
-    const key = checkedKey.key;
-    const opId = key ? `task:create:${auth.user.id}:${key}` : null;
-    const payloadHash = key ? payloadHashFor(data) : null;
-    const replay = replayOrConflict(req, reply, opId, payloadHash);
-    if (replay) return replay;
 
     const userTz = auth.user.timezone ?? "UTC";
     const now = nowIso();
@@ -779,13 +817,30 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     // remindAt (including null) always wins; otherwise due instant + offset.
     // Recurring series also compute the first occurrence when the client did
     // not supply one.
+    //
+    // Creation-time default only: an all-day request that specifies neither
+    // `reminderTimeLocal` nor an explicit `remindAt` (including null) falls
+    // back to the user's `defaultRemindTime` setting instead of the shared
+    // 09:00 derivation default. The effective value is persisted as the
+    // task's `reminder_time_local` so later re-arms (recurrence advance,
+    // PATCH recompute, scheduler fallback) keep the time chosen at creation;
+    // existing tasks are never rewritten. An explicit `reminderTimeLocal`
+    // wins over the setting, an offset still applies on top of the
+    // setting-derived instant, and timed tasks are unaffected (the setting
+    // is an all-day wall-clock default). No shared-layer change is needed:
+    // the effective value rides the existing `reminderTimeLocal` field.
+    const effectiveReminderTimeLocal =
+      data.reminderTimeLocal ??
+      (allDay && data.remindAt === undefined
+        ? defaultRemindTimeSetting()
+        : null);
     const derived = deriveReminder({
       dueAt: data.dueAt ?? null,
       dueDate: data.dueDate ?? null,
       allDay,
       timezone: data.timezone ?? null,
       fallbackTimezone: userTz,
-      reminderTimeLocal: data.reminderTimeLocal ?? null,
+      reminderTimeLocal: effectiveReminderTimeLocal,
       remindOffsetMinutes: data.remindOffsetMinutes ?? null,
       explicitRemindAt:
         data.remindAt !== undefined ? data.remindAt : undefined,
@@ -823,7 +878,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       timezone: data.timezone ?? null,
       remind_at:
         data.remindAt !== undefined ? data.remindAt : derived.remindAt,
-      reminder_time_local: data.reminderTimeLocal ?? null,
+      reminder_time_local: effectiveReminderTimeLocal,
       remind_offset_minutes: data.remindOffsetMinutes ?? null,
       snoozed_until: data.snoozedUntil ?? null,
       dtstart_local: data.dtstartLocal ?? null,
@@ -912,12 +967,22 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/tasks", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
-    const q = (req.query ?? {}) as Record<string, string | undefined>;
-    const view = (q["view"] ?? "all").toLowerCase();
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    // Repeated scalar keys parse to arrays. Reject them (400) rather than
+    // coercing: ambiguity between e.g. view=today&view=inbox has no safe
+    // deterministic meaning, and arrays crash `.toLowerCase()` / SQL binds.
+    for (const key of ["view", "status", "limit", "cursor", "listId", "tagId"]) {
+      const value = q[key];
+      if (value !== undefined && typeof value !== "string") {
+        return badRequest(req, reply, `${key} must appear at most once.`, "invalid_request");
+      }
+    }
+    const qs = q as Record<string, string | undefined>;
+    const view = (qs["view"] ?? "all").toLowerCase();
     if (view !== "all" && view !== "today" && view !== "upcoming" && view !== "inbox") {
       return badRequest(req, reply, "view must be today|upcoming|inbox|all.");
     }
-    const statusFilter = q["status"];
+    const statusFilter = qs["status"];
     if (
       statusFilter !== undefined &&
       statusFilter !== "open" &&
@@ -926,13 +991,13 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     ) {
       return badRequest(req, reply, "status must be open|done|cancelled.");
     }
-    let limit = Number.parseInt(q["limit"] ?? "50", 10);
+    let limit = Number.parseInt(qs["limit"] ?? "50", 10);
     if (!Number.isSafeInteger(limit)) limit = 50;
     limit = Math.min(200, Math.max(1, limit));
     let offset = 0;
     let keyset: TaskKeysetCursor | null = null;
-    if (q["cursor"] !== undefined && q["cursor"] !== "") {
-      const rawCursor = q["cursor"] as string;
+    if (qs["cursor"] !== undefined && qs["cursor"] !== "") {
+      const rawCursor = qs["cursor"] as string;
       if (/^\d{1,12}$/.test(rawCursor)) {
         // Legacy numeric cursors are offsets. Keep them working indefinitely;
         // new pages return the opaque keyset token.
@@ -950,21 +1015,21 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     // the view filter is a plain indexed range instead of an O(n) expression.
     const params: unknown[] = [auth.user.id, auth.user.id, auth.user.id];
     let where = `(${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL`;
-    if (q["listId"] !== undefined && q["listId"] !== "") {
+    if (qs["listId"] !== undefined && qs["listId"] !== "") {
       where += " AND list_id = ?";
-      params.push(q["listId"]);
+      params.push(qs["listId"]);
     }
     if (statusFilter !== undefined) {
       where += " AND status = ?";
       params.push(statusFilter);
     }
-    if (q["tagId"] !== undefined && q["tagId"] !== "") {
+    if (qs["tagId"] !== undefined && qs["tagId"] !== "") {
       // Only the caller's own live tags may filter their view. Without the
       // ownership join a shared-list member could probe which shared tasks
       // carry another account's private tag id.
       where +=
         " AND t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.tag_id = ? AND tg.user_id = ? AND tg.deleted_at IS NULL)";
-      params.push(q["tagId"], auth.user.id);
+      params.push(qs["tagId"], auth.user.id);
     }
 
     const tz = auth.user.timezone ?? "UTC";
@@ -1039,13 +1104,34 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const row = getTask(auth.user.id, id);
     if (!row) return notFound(req, reply);
     if (row.deleted_at !== null) return gone(req, reply, "Task");
-    return reply.header("ETag", etagForRev(row.rev)).send(row);
+    const etag = etagForRev(row.rev);
+    // Conditional GET: If-None-Match uses weak comparison (RFC 9110
+    // §13.1.2), so `*`, an exact `"rev-N"`, a matching list element, and a
+    // weak `W/"rev-N"` all short-circuit to a bodiless 304.
+    const ifNoneMatch = req.headers["if-none-match"];
+    if (ifNoneMatch !== undefined) {
+      const raw = Array.isArray(ifNoneMatch)
+        ? ifNoneMatch.join(",")
+        : ifNoneMatch;
+      const matched = raw.split(",").some((token) => {
+        const value = token.trim();
+        if (value === "*") return true;
+        const weak = /^W\/(.*)$/.exec(value);
+        return (weak ? weak[1]!.trim() : value) === etag;
+      });
+      if (matched) return reply.code(304).header("ETag", etag).send();
+    }
+    return reply.header("ETag", etag).send(row);
   });
 
   // ---- PATCH /api/tasks/:id ---------------------------------------------------------
   app.patch("/api/tasks/:id", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
+    // Format first, as on create (R12 audit): invalid key -> 400 up front.
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
@@ -1056,9 +1142,25 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     }
     const parsed = taskPatchSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid task patch.", "invalid_task");
+      // Surface the schema's first issue message as the problem detail
+      // (static schema string only; never echoes the received value).
+      const detail =
+        parsed.error.issues[0]?.message ?? "Invalid task patch.";
+      return badRequest(req, reply, detail, "invalid_task");
     }
     const patch = parsed.data;
+    // Zero recognized fields ({} / unknown-only / baseRev-only) is a client
+    // error, matching lists/tags/subtasks — not a 200 that bumps rev and
+    // writes a phantom activity row. `baseRev` is a concurrency hint parsed
+    // for compatibility (the live precondition is the If-Match header), so
+    // it does not count as a field to update. No web client sends an empty
+    // patch (update callers always carry a real edit; verified by grep).
+    const hasRecognizedField = Object.entries(patch).some(
+      ([key, value]) => key !== "baseRev" && value !== undefined,
+    );
+    if (!hasRecognizedField) {
+      return badRequest(req, reply, "Empty task patch.", "invalid_task");
+    }
     const targetListId =
       patch.listId !== undefined ? canonicalListId(patch.listId) : undefined;
     if (targetListId !== undefined && targetListId !== null && !liveList(auth.user.id, targetListId)) {
@@ -1066,9 +1168,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // Idempotent retry first (hash-gated): same key + same payload replays.
-    const checkedKey = checkIdempotencyKey(req, reply);
-    if (!checkedKey.ok) return reply;
-    const key = checkedKey.key;
     const opId = key ? `task:patch:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key ? payloadHashFor(patch) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
@@ -1130,6 +1229,18 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const reopening =
       patch.status === "open" &&
       (existing.status === "done" || existing.completed_at !== null);
+    // A skip-cancelled one-off has completed_at=null, so it misses the
+    // `reopening` check above and its skipped completion row would block
+    // the occurrence forever (complete/skip replaying it as a no-op).
+    // Reopening from cancelled therefore also retires the current
+    // occurrence's live completion when one exists. A cancelled task with
+    // no completion (e.g. created directly as cancelled) is unchanged.
+    const retireCompletionOnReopen =
+      reopening ||
+      (patch.status === "open" &&
+        existing.status === "cancelled" &&
+        getCompletion(id, defaultTaskOccurrenceKey(existing, userTz)) !==
+          null);
     const reopenSchedule =
       reopening && existing.completed_at !== null
         ? reopenScheduleSnapshot(id, existing.completed_at)
@@ -1323,7 +1434,14 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       title: patch.title ?? existing.title,
       notes: patch.notes !== undefined ? patch.notes : existing.notes,
       status: nextStatus,
-      priority: patch.priority ?? existing.priority,
+      // D1: an explicit null clears priority to 0 ("no priority"), matching
+      // POST (`priority: data.priority ?? 0`). `?? existing` would treat
+      // null as absent and silently retain the old priority while bumping
+      // rev. Absent (undefined) still retains.
+      priority:
+        patch.priority !== undefined
+          ? (patch.priority ?? 0)
+          : existing.priority,
       list_id:
         targetListId !== undefined ? targetListId : existing.list_id,
       due_at: patch.dueAt !== undefined ? patch.dueAt : existing.due_at,
@@ -1401,7 +1519,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
           : null,
       opId: key,
       txWork: (persisted) => {
-        if (reopening) {
+        if (retireCompletionOnReopen) {
           retireCompletionForReopen(
             id,
             defaultTaskOccurrenceKey(after, userTz),
@@ -1538,9 +1656,14 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         .send(existing);
     }
 
-    // Natural idempotency: the same occurrence completes exactly once.
+    // Natural idempotency: the same occurrence completes exactly once. A
+    // skipped row for this occurrence is not a completion replay — it falls
+    // through to the cancelled check below (409 task_not_open) instead of
+    // masquerading as a completed replay. `getCompletion` excludes `missed`
+    // rows, so a scheduler-missed occurrence still proceeds and is upgraded
+    // by the domain completion insert.
     const priorCompletion = getCompletion(id, occurrenceKey);
-    if (priorCompletion) {
+    if (priorCompletion?.status === "completed") {
       return reply
         .code(200)
         .header("ETag", etagForRev(existing.rev))
@@ -1643,6 +1766,11 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/tasks/:id/snooze", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
+    // Format first (R12): a done task snoozed with a 129-char key is a 400
+    // invalid_idempotency_key, not a 409 task_not_open.
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
@@ -1670,9 +1798,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       return badRequest(req, reply, "snooze until must be in the future.", "invalid_until");
     }
 
-    const checkedKey = checkIdempotencyKey(req, reply);
-    if (!checkedKey.ok) return reply;
-    const key = checkedKey.key;
     const opId = key ? `task:snooze:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key ? payloadHashFor({ until }) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
@@ -1725,6 +1850,10 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/tasks/:id/skip", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
+    // Format first, as on create (R12 audit).
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
@@ -1738,9 +1867,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (rawOcc !== undefined && (typeof rawOcc !== "string" || !isOccurrenceKey(rawOcc))) {
       return badRequest(req, reply, "Invalid occurrenceKey.", "invalid_task");
     }
-    const checkedKey = checkIdempotencyKey(req, reply);
-    if (!checkedKey.ok) return reply;
-    const key = checkedKey.key;
     const opId = key ? `task:skip:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key
       ? payloadHashFor({
@@ -1756,8 +1882,15 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const occurrenceKey =
       typeof rawOcc === "string" ? rawOcc : defaultTaskOccurrenceKey(existing, userTz);
 
+    // A skipped completion only replays a re-skip while the task is still
+    // cancelled (the one-shot double-skip no-op). Any other prior completion
+    // — or a skipped one on a done/open task — falls through: open proceeds
+    // normally, done/cancelled hit the 409 below.
     const priorCompletion = getCompletion(id, occurrenceKey);
-    if (priorCompletion) {
+    if (
+      priorCompletion?.status === "skipped" &&
+      existing.status === "cancelled"
+    ) {
       return reply
         .code(200)
         .header("ETag", etagForRev(existing.rev))

@@ -1,13 +1,15 @@
 /**
- * Morrow JSON backup format — v0.3.
+ * Morrow JSON backup format — v0.3 (document version 2).
  *
  * Format:
  * {
  *   "format": "morrow.backup",
- *   "version": 1,
+ *   "version": 2,
  *   "exportedAt": "2026-11-02T12:00:00.000Z",
- *   "appVersion": "0.3.0",
+ *   "appVersion": "1.1.0",
  *   "schemaVersion": 3,
+ *   "activityTotalAtExport": 5005,   // required in v2; optional in v1
+ *   "activityOldestSeq": 6,          // required in v2; optional in v1; null when no activity
  *   "sha256": "…",
  *   "hmac": "…",              // optional
  *   "data": {
@@ -17,6 +19,12 @@
  *     "settings": {}, "activity": []
  *   }
  * }
+ *
+ * Versioning: new exports write version 2, which always carries the signed
+ * activity metadata below. Import accepts version 1 (metadata absent-or-
+ * present) and version 2 (both metadata keys required); anything else is
+ * rejected. Older apps reject v2 documents, so a downgrade must restore
+ * from a pre-upgrade backup or re-export with the older app (RUNBOOK).
  *
  * Legacy `conversations` rows are import-only: new exports omit the key, but
  * older documents that still carry it verify and restore normally.
@@ -56,17 +64,45 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Decrypter, Encrypter } from "age-encryption";
+import {
+  assertValidRecurrence,
+  isUtcIso,
+  isValidTimeZone,
+  isWallDate,
+  isWallDateTime,
+  isWallTime,
+} from "@morrow/shared";
+import {
+  normalizeSettingValue,
+  validateSettingValue,
+} from "./settingsGuards.js";
 
 export const BACKUP_FORMAT = "morrow.backup" as const;
-export const BACKUP_VERSION = 1 as const;
+/**
+ * Document version written by new exports. v2 requires the signed activity
+ * metadata (`activityTotalAtExport` + `activityOldestSeq`); a v2 document
+ * missing either key is malformed and rejected on import. Import also
+ * accepts v1, where the metadata is optional (absent-or-present, validated
+ * when present). Older apps reject v2 documents outright.
+ */
+export const BACKUP_VERSION = 2 as const;
+/** Oldest document version this build can import (v1: metadata optional). */
+export const BACKUP_MIN_SUPPORTED_VERSION = 1 as const;
 export const BACKUP_SCHEMA_VERSION = 3 as const;
 export const BACKUP_APP_VERSION = "1.1.0" as const;
-export const BACKUP_MAX_BYTES = 25 * 1024 * 1024;
-export const BACKUP_MAX_MB_DEFAULT = 25;
+export const BACKUP_MAX_BYTES = 128 * 1024 * 1024;
+export const BACKUP_MAX_MB_DEFAULT = 128;
+/** Largest `BACKUP_MAX_MB` value honored; larger/invalid values fall back to the default. */
+export const BACKUP_MAX_MB_CEILING = 512;
 /**
- * The upload/restore cap is configurable for long-lived workspaces whose core
- * data legitimately exceeds the 25 MB default. Keep a sane ceiling so a typo
- * cannot ask Fastify to buffer an unbounded upload.
+ * The upload/restore byte cap is configurable for long-lived workspaces whose
+ * core data legitimately exceeds the default. The default was raised from
+ * 25 MiB to 128 MiB so a stock install can restore a backup of ~50k mixed
+ * tasks (~60 MB measured); restore is owner-only + step-up authenticated on a
+ * single instance, and the cap remains a guardrail against accidents/runaway
+ * uploads rather than the scale limit. The ceiling is raised in step so the
+ * documented 100k-task minimums (docs/SECURITY.md) stay settable; the boot
+ * memory warning below still fires loudly on small containers.
  */
 export function resolveBackupMaxBytes(
   env: NodeJS.ProcessEnv = process.env,
@@ -74,15 +110,55 @@ export function resolveBackupMaxBytes(
   const raw = env["BACKUP_MAX_MB"];
   if (raw === undefined || raw.trim() === "") return BACKUP_MAX_BYTES;
   const mb = Number(raw);
-  if (!Number.isFinite(mb) || mb < 1 || mb > 128) return BACKUP_MAX_BYTES;
+  if (!Number.isFinite(mb) || mb < 1 || mb > BACKUP_MAX_MB_CEILING) {
+    return BACKUP_MAX_BYTES;
+  }
   return Math.floor(mb * 1024 * 1024);
+}
+
+/**
+ * Default JSON node cap for backup upload/restore parsing. Raised from a
+ * fixed 500,000 so a stock install can restore ~50k mixed tasks (measured
+ * 2,247,899 nodes at 50k; one bare task is ~40 nodes and the capped activity
+ * table adds a fixed ~70,001). Like the byte cap, this is a DoS/accident
+ * guardrail sized to the documented scale, not a scale limit: restore is
+ * owner-only + step-up authenticated on a single instance.
+ */
+export const BACKUP_MAX_NODES_DEFAULT = 2_500_000;
+/** Smallest honored `BACKUP_MAX_NODES`; smaller/invalid values fall back to the default. */
+export const BACKUP_MAX_NODES_MIN = 1_000;
+/** Largest honored `BACKUP_MAX_NODES`; larger/invalid values fall back to the default. */
+export const BACKUP_MAX_NODES_MAX = 50_000_000;
+/**
+ * Resolve the effective JSON node cap from `BACKUP_MAX_NODES`, following the
+ * `BACKUP_MAX_MB` precedent exactly: unset/blank/invalid/out-of-range values
+ * fall back to the default instead of failing boot. The value must be a
+ * positive safe integer within [MIN, MAX].
+ */
+export function resolveBackupMaxNodes(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env["BACKUP_MAX_NODES"];
+  if (raw === undefined || raw.trim() === "") {
+    return BACKUP_MAX_NODES_DEFAULT;
+  }
+  const nodes = Number(raw);
+  if (
+    !Number.isSafeInteger(nodes) ||
+    nodes < BACKUP_MAX_NODES_MIN ||
+    nodes > BACKUP_MAX_NODES_MAX
+  ) {
+    return BACKUP_MAX_NODES_DEFAULT;
+  }
+  return nodes;
 }
 
 /**
  * A verified import peaks at roughly 12–20x the backup size in RSS (Phase 0
  * measured a 128 MiB import at ~1.5–1.7 GiB), so even a 64 MiB backup can
- * exhaust a 1 GiB container. Warn above 4%: the 25 MiB default stays quiet on
- * 1 GiB while 64 MiB and above warn instead of only very large caps.
+ * exhaust a 1 GiB container. Warn above 4%: the raised 128 MiB default now
+ * warns on a 1 GiB container at boot (it stayed quiet at the old 25 MiB
+ * default) — that warning is the guardrail for undersized containers.
  */
 export const BACKUP_MAX_MEMORY_RATIO = 0.04;
 
@@ -140,6 +216,13 @@ export function backupMemoryWarning(
  * Activity is audit/undo history, not core reminder data. Keep the JSON
  * backup bounded so a long-lived workspace cannot grow past the restore cap
  * just because of old activity snapshots.
+ *
+ * The cap truncates the OLDEST rows, so the payload also carries signed
+ * export-time metadata (`activityTotalAtExport`, `activityOldestSeq` — see
+ * `BackupPayload`): without it a restore preview cannot tell a complete
+ * 5,000-row log from a truncated one. New exports always carry both fields
+ * (even when untruncated, where total == retained); older documents without
+ * them import with unknown completeness and no truncation warning.
  */
 export const BACKUP_ACTIVITY_LIMIT = 5_000;
 
@@ -370,6 +453,7 @@ export const BACKUP_SETTINGS_ALLOWLIST = [
   "hermesMode",
   "hermesApprovalPolicy",
   "hermesGatewayUrl",
+  "hermesNotifyProposals",
   "backup",
   "agent",
   "digest",
@@ -440,10 +524,26 @@ export interface BackupData {
 
 export interface BackupPayload {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION;
+  /** 2 for new exports; 1 for pre-metadata documents still accepted on import. */
+  version: 1 | 2;
   exportedAt: string;
   appVersion: string;
   schemaVersion: number;
+  /**
+   * Activity rows in the SOURCE database at export time (before the
+   * `BACKUP_ACTIVITY_LIMIT` cap). Always written by new (v2) exports —
+   * including untruncated ones, where it equals the retained row count —
+   * so presence proves completeness and absence means a v1 document whose
+   * history may have been silently capped. Covered by sha256/hmac like
+   * every other payload field. Optional in the type only so v1 documents
+   * verify; verification rejects a v2 document missing either key.
+   */
+  activityTotalAtExport?: number;
+  /**
+   * `seq` of the oldest retained activity row, or null when the source had
+   * no activity rows. Same presence contract as `activityTotalAtExport`.
+   */
+  activityOldestSeq?: number | null;
   data: BackupData;
 }
 
@@ -456,6 +556,17 @@ export interface CreateBackupOptions {
   exportedAt?: string;
   appVersion?: string;
   schemaVersion?: number;
+  /**
+   * Source activity total before the export cap. DB-backed exports pass the
+   * value counted inside the snapshot transaction; when omitted it is
+   * derived from `data.activity` (the rows actually handed in).
+   */
+  activityTotalAtExport?: number;
+  /**
+   * Oldest retained activity `seq` (null when the source had no activity).
+   * Derived from the retained rows when omitted.
+   */
+  activityOldestSeq?: number | null;
   /** Stored outside BACKUP_DIR by the deployment. */
   hmacKey?: string | Uint8Array;
 }
@@ -477,6 +588,65 @@ export class BackupVerificationError extends Error {
     this.name = "BackupVerificationError";
     this.errors = errors;
   }
+}
+
+/**
+ * Backup encryption is configured (`BACKUP_AGE_RECIPIENT` set) but cannot
+ * be performed — the recipient does not parse. Export/run surface this as
+ * a typed 503 (`backup_encryption_unavailable`), never a generic 500 and
+ * never a plaintext fallback: while a recipient is configured, silently
+ * writing plaintext would defeat the operator's encryption requirement.
+ * Boot never fails on this (warn-only); only backup export/run refuse.
+ */
+export class BackupEncryptionUnavailableError extends Error {
+  readonly code = "backup_encryption_unavailable";
+  readonly statusCode = 503;
+
+  constructor(recipient: string, cause?: string) {
+    super(
+      `BACKUP_AGE_RECIPIENT is not a valid age recipient (starts with "${recipient.slice(0, 12)}…"); ` +
+        `backup encryption is unavailable — fix BACKUP_AGE_RECIPIENT or unset it` +
+        (cause ? ` (${cause})` : ""),
+    );
+    this.name = "BackupEncryptionUnavailableError";
+  }
+}
+
+/** Log-safe recipient hint: at most the first 12 chars (recipients are public keys, but keep logs terse). */
+export function ageRecipientLogHint(recipient: string): string {
+  return recipient.slice(0, 12);
+}
+
+/**
+ * Parseability check for an age recipient via the same library path
+ * `Encrypter.addRecipient` uses at encrypt time (bech32/checksum/plugin
+ * parsing), without encrypting anything. Never throws.
+ */
+export function isValidAgeRecipient(recipient: string | null | undefined): boolean {
+  if (!recipient || recipient.trim() === "") return false;
+  try {
+    new Encrypter().addRecipient(recipient);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Boot-warning text when `BACKUP_AGE_RECIPIENT` is set but invalid.
+ * Returns null when unset or valid. Boot must never fail fast on this —
+ * the app warns here and export/run return the typed 503 above.
+ */
+export function ageRecipientBootWarning(
+  recipient: string | null = resolveAgeRecipient(),
+): string | null {
+  if (!recipient) return null;
+  if (isValidAgeRecipient(recipient)) return null;
+  return (
+    `BACKUP_AGE_RECIPIENT is invalid (starts with "${ageRecipientLogHint(recipient)}…"); ` +
+    `age-encrypted backups are unavailable until it is fixed — ` +
+    `fix the recipient or unset BACKUP_AGE_RECIPIENT (backups are never written in plaintext while it is set)`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +680,15 @@ function orderedPayload(payload: BackupPayload): BackupPayload {
     exportedAt: payload.exportedAt,
     appVersion: payload.appVersion,
     schemaVersion: payload.schemaVersion,
+    // Optional metadata sits after schemaVersion in the canonical order.
+    // Omitting it when absent keeps pre-metadata documents byte-identical
+    // to their own canonical form, so the exact-byte check still passes.
+    ...(payload.activityTotalAtExport !== undefined
+      ? { activityTotalAtExport: payload.activityTotalAtExport }
+      : {}),
+    ...(payload.activityOldestSeq !== undefined
+      ? { activityOldestSeq: payload.activityOldestSeq }
+      : {}),
     data: payload.data,
   };
 }
@@ -530,6 +709,99 @@ export function serializeBackupDocument(document: BackupDocument): Uint8Array {
     `,"sha256":"${document.sha256}"` +
     (document.hmac ? `,"hmac":"${document.hmac}"` : "");
   return new TextEncoder().encode(`${text.slice(0, -1)}${footer}}`);
+}
+
+// ---------------------------------------------------------------------------
+// Activity-truncation metadata (signed payload fields)
+// ---------------------------------------------------------------------------
+
+export interface BackupActivityTruncation {
+  /** True only when metadata proves rows were cut: total > retained. */
+  truncated: boolean;
+  /** Source row total at export, or null for pre-metadata documents. */
+  activityTotalAtExport: number | null;
+  /** Oldest retained `seq`, or null (empty source, or unknown). */
+  activityOldestSeq: number | null;
+  /** Activity rows actually present in the document. */
+  retained: number;
+}
+
+/**
+ * Judge truncation from the signed metadata. Absent metadata (older
+ * documents) reads as NOT truncated with `activityTotalAtExport: null`:
+ * completeness is unknown — the document might be a capped export — but
+ * nothing in it proves rows were cut. `backupActivityWarnings` surfaces
+ * that unknown-completeness case separately. New exports always carry the
+ * fields, which is what makes that case distinguishable.
+ */
+export function backupActivityTruncation(
+  document: Pick<BackupPayload, "data" | "activityTotalAtExport" | "activityOldestSeq">,
+): BackupActivityTruncation {
+  const retained = document.data.activity?.length ?? 0;
+  const total = document.activityTotalAtExport;
+  const oldest = document.activityOldestSeq ?? null;
+  if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
+    return {
+      truncated: false,
+      activityTotalAtExport: null,
+      activityOldestSeq: oldest,
+      retained,
+    };
+  }
+  return {
+    truncated: total > retained,
+    activityTotalAtExport: total,
+    activityOldestSeq: oldest,
+    retained,
+  };
+}
+
+/**
+ * Operator-facing warning strings: a proven truncation (signed metadata),
+ * or — for pre-metadata documents with retained rows — an
+ * unknown-completeness warning (stronger when the retained rows sit exactly
+ * at the export cap). Empty when complete or when there is no activity.
+ * `activityTruncated` itself stays false for the unknown case.
+ */
+export function backupActivityWarnings(
+  document: Pick<BackupPayload, "data" | "activityTotalAtExport" | "activityOldestSeq">,
+): string[] {
+  const info = backupActivityTruncation(document);
+  if (info.truncated) {
+    const oldest =
+      info.activityOldestSeq !== null
+        ? ` (oldest retained seq ${info.activityOldestSeq})`
+        : "";
+    return [
+      `activity_truncated: this backup contains ${info.retained} of ${info.activityTotalAtExport} activity rows${oldest}; older activity history is not in the backup, and undoing a batch that straddles the cut may restore only part of it`,
+    ];
+  }
+  if (info.activityTotalAtExport === null && info.retained > 0) {
+    const capNote =
+      info.retained >= BACKUP_ACTIVITY_LIMIT
+        ? " (retained rows are at the export cap)"
+        : "";
+    return [
+      `Activity completeness unknown: this pre-metadata backup may contain truncated activity history.${capNote}`,
+    ];
+  }
+  return [];
+}
+
+/** Oldest numeric `seq` among retained rows, or null when none carry one. */
+function oldestRetainedActivitySeq(rows: BackupRow[]): number | null {
+  let oldest: number | null = null;
+  for (const row of rows) {
+    const seq = row["seq"];
+    if (
+      typeof seq === "number" &&
+      Number.isSafeInteger(seq) &&
+      (oldest === null || seq < oldest)
+    ) {
+      oldest = seq;
+    }
+  }
+  return oldest;
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +864,654 @@ function validateTableRows(
   }
 }
 
-function validateBackupData(data: unknown, errors: string[]): void {
+/**
+ * Semantic (value-level) validation, shared by every verify/import path.
+ *
+ * Format checks above only prove the document is well-shaped JSON with
+ * scalar cells. A crafted-but-correctly-signed backup could still smuggle
+ * values that SQLite happily stores but the app cannot use:
+ *
+ *  - Settings persisted raw, bypassing PATCH /api/settings validation
+ *    (`timezone: 12345`, `hermesMode: 123`, a metadata-service gateway URL).
+ *  - TEXT in INTEGER columns. SQLite type affinity keeps TEXT in an INTEGER
+ *    column, and its type ordering makes `"x" >= 1` true, so CHECK (rev >= 1)
+ *    passes while every later ETag edit fails 412 against the correct tag;
+ *    out-of-domain booleans (`all_day: 2`, `lists.pinned: 9`) leak the same way.
+ *  - An unparseable `rrule`: accepted, then the scheduler logs
+ *    `scheduler.error` for the series on every tick and it never fires.
+ *
+ * Compatibility: backups this app writes carry only values that already
+ * passed these same validators on the write path (PATCH settings guards,
+ * recurrence-checked task writes, DB-typed integer columns), so legit old
+ * backups still verify. Absent columns stay absent (legacy partial rows rely
+ * on DB defaults on insert); `null` is allowed exactly where the schema
+ * column is nullable.
+ */
+interface BackupIntegerColumnSpec {
+  /** Inclusive bounds, mirroring the schema CHECK constraints. */
+  min?: number;
+  max?: number;
+  /** Null allowed only for nullable schema columns. */
+  nullable: boolean;
+  /** Integer-boolean column (`mode: "boolean"`): only 0 or 1, never true/false. */
+  booleanFlag?: boolean;
+}
+
+const BACKUP_INTEGER_COLUMNS: Partial<
+  Record<BackupTableKey, Record<string, BackupIntegerColumnSpec>>
+> = {
+  lists: {
+    is_inbox: { nullable: false, booleanFlag: true },
+    pinned: { nullable: false, booleanFlag: true },
+    pinned_order: { nullable: true },
+    header_note_collapsed: { nullable: false, booleanFlag: true },
+    rev: { nullable: false, min: 1 },
+  },
+  tags: {
+    rev: { nullable: false, min: 1 },
+  },
+  dailyNotes: {
+    rev: { nullable: false, min: 1 },
+  },
+  tasks: {
+    // iCalendar SEQUENCE is non-negative; a negative value would later be
+    // emitted verbatim as a CalDAV `SEQUENCE:-5` (invalid on the wire).
+    ical_sequence: { nullable: false, min: 0 },
+    priority: { nullable: false, min: 0, max: 4 },
+    all_day: { nullable: false, booleanFlag: true },
+    remind_offset_minutes: { nullable: true },
+    occurrence_seq: { nullable: false, min: 0 },
+    recurrence_count: { nullable: true, min: 1 },
+    missed_count: { nullable: false, min: 0 },
+    rev: { nullable: false, min: 1 },
+  },
+  taskRecurrenceExceptions: {
+    ical_sequence: { nullable: false, min: 0 },
+    rev: { nullable: false, min: 1 },
+  },
+  subtasks: {
+    done: { nullable: false, booleanFlag: true },
+    rev: { nullable: false, min: 1 },
+  },
+  taskCompletions: {
+    rev: { nullable: false, min: 1 },
+  },
+  conversations: {
+    rev: { nullable: false, min: 1 },
+  },
+  // `seq` is an AUTOINCREMENT primary key: SQLite assigns one when NULL is
+  // inserted, and legit exports always carry the real integer. Type-poisoned
+  // seq values are still rejected below.
+  activity: {
+    seq: { nullable: true },
+  },
+};
+
+function describeScalar(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+function validateBackupIntegerColumns(
+  table: BackupTableKey,
+  value: unknown,
+  errors: string[],
+): void {
+  const specs = BACKUP_INTEGER_COLUMNS[table];
+  if (!specs || !Array.isArray(value)) return;
+  for (let i = 0; i < value.length; i += 1) {
+    const row = value[i];
+    if (!isRecord(row)) continue;
+    for (const [column, spec] of Object.entries(specs)) {
+      if (!Object.prototype.hasOwnProperty.call(row, column)) continue;
+      const entry = row[column];
+      const label = `data.${table}[${i}].${column} (${table}.${column})`;
+      if (entry === null) {
+        if (!spec.nullable) {
+          errors.push(`${label} must be an integer, got null`);
+        }
+        continue;
+      }
+      if (typeof entry !== "number" || !Number.isInteger(entry)) {
+        errors.push(
+          `${label} must be an integer, got ${describeScalar(entry)}`,
+        );
+        continue;
+      }
+      // `Number.isInteger(1e19)` is true, but JSON numbers beyond
+      // Number.MAX_SAFE_INTEGER no longer round-trip and exceed what
+      // SQLite can store in an INTEGER column: better-sqlite3 silently
+      // binds them as REAL (1e19 landed as `typeof = 'real'`), poisoning
+      // rev/seq arithmetic. Require a safe integer on every integer spec
+      // column (dry-run and apply share this gate via verifyParsedBackup).
+      if (!Number.isSafeInteger(entry)) {
+        errors.push(
+          `${label} must be a safe integer within the SQLite int64 range, got ${entry}`,
+        );
+        continue;
+      }
+      if (spec.booleanFlag && entry !== 0 && entry !== 1) {
+        errors.push(`${label} must be 0 or 1, got ${entry}`);
+        continue;
+      }
+      if (spec.min !== undefined && entry < spec.min) {
+        errors.push(`${label} must be an integer >= ${spec.min}, got ${entry}`);
+      }
+      if (spec.max !== undefined && entry > spec.max) {
+        errors.push(`${label} must be an integer <= ${spec.max}, got ${entry}`);
+      }
+    }
+  }
+}
+
+/**
+ * The web client's theme preference is a closed string enum
+ * (`ThemePreference` in apps/web/src/lib/theme.ts); `validateSettingValue`
+ * treats `theme` as a free-form preference, so the backup layer adds this
+ * one check rather than rejecting legit free-form settings wholesale.
+ */
+const BACKUP_THEME_VALUES = new Set(["light", "dark", "system"]);
+
+function validateBackupSettings(
+  settings: Record<string, unknown>,
+  errors: string[],
+): void {
+  // Only allowlisted keys are checked: sanitizeBackupData() drops unknown
+  // keys before import (pre-upgrade backups with retired keys keep working),
+  // and secret-like keys are already rejected above. Each allowlisted key is
+  // validated under its own name with the same guard PATCH /api/settings
+  // uses. Note the gateway check re-reads the HERMES_*_ALLOW_* env opt-ins,
+  // exactly as PATCH does today: restoring a backup that carries a private
+  // gateway URL requires the same opt-in on the target instance.
+  for (const key of BACKUP_SETTINGS_ALLOWLIST) {
+    if (!Object.prototype.hasOwnProperty.call(settings, key)) continue;
+    const value = settings[key];
+    const invalid = validateSettingValue(key, value);
+    if (invalid) {
+      errors.push(`data.settings.${key} is invalid: ${invalid}`);
+      continue;
+    }
+    if (
+      key === "theme" &&
+      !(typeof value === "string" && BACKUP_THEME_VALUES.has(value))
+    ) {
+      errors.push(
+        "data.settings.theme is invalid: theme must be light|dark|system.",
+      );
+    }
+  }
+}
+
+/**
+ * Shared recurrence-validator input for one task row — used by the strict
+ * semantic check below and by the lenient export sanitizer, so both judge a
+ * rule with exactly the same fallbacks. Empty-string satellites are treated
+ * as null (both modes): `""` for an until/reminder column is the legacy
+ * "unset" shape some writers stored instead of NULL, and rejecting it made
+ * an otherwise-valid series unrestorable (the `dtstart_local`/`timezone`
+ * fallbacks and the shared parser's empty-`wkst` ignore already had this
+ * asymmetry in the other direction).
+ */
+function recurrenceInputForRow(row: Record<string, unknown>) {
+  const dtstartRaw = row["dtstart_local"];
+  const tzRaw = row["timezone"];
+  return {
+    rrule: row["rrule"] as string,
+    dtstartLocal:
+      typeof dtstartRaw === "string" && dtstartRaw !== ""
+        ? dtstartRaw
+        : "1970-01-01T00:00:00",
+    timezone:
+      typeof tzRaw === "string" && tzRaw !== "" && isValidTimeZone(tzRaw)
+        ? tzRaw
+        : "UTC",
+    count:
+      typeof row["recurrence_count"] === "number"
+        ? (row["recurrence_count"] as number)
+        : null,
+    untilUtc:
+      typeof row["recurrence_until_utc"] === "string" &&
+      row["recurrence_until_utc"] !== ""
+        ? (row["recurrence_until_utc"] as string)
+        : null,
+    untilDate:
+      typeof row["recurrence_until_date"] === "string" &&
+      row["recurrence_until_date"] !== ""
+        ? (row["recurrence_until_date"] as string)
+        : null,
+    wkst:
+      typeof row["wkst"] === "string" && row["wkst"] !== ""
+        ? (row["wkst"] as string)
+        : null,
+    clampPolicy: (row["clamp_policy"] === "last-day" ? "last-day" : "skip") as
+      | "last-day"
+      | "skip",
+    allDay: row["all_day"] === 1,
+    reminderTimeLocal:
+      typeof row["reminder_time_local"] === "string" &&
+      row["reminder_time_local"] !== ""
+        ? (row["reminder_time_local"] as string)
+        : null,
+  };
+}
+
+function validateBackupTaskRecurrences(value: unknown, errors: string[]): void {
+  if (!Array.isArray(value)) return;
+  for (let i = 0; i < value.length; i += 1) {
+    const row = value[i];
+    if (!isRecord(row)) continue;
+    if (!Object.prototype.hasOwnProperty.call(row, "rrule")) continue;
+    const rrule = row["rrule"];
+    if (rrule === null) continue;
+    const idLabel =
+      typeof row["id"] === "string" ? ` (task ${row["id"]})` : "";
+    const label = `data.tasks[${i}]${idLabel} tasks.rrule`;
+    if (typeof rrule !== "string") {
+      errors.push(
+        `${label} must be a string, got ${describeScalar(rrule)}`,
+      );
+      continue;
+    }
+    // Reuse the shared recurrence parser the task write paths validate with
+    // (`assertValidRecurrence`), rather than re-deriving RRULE rules here.
+    // A missing dtstart_local falls back to a distant-past synthetic start so
+    // legacy armless series are judged on the rule text alone (the scheduler
+    // already handles the no-dtstart shape once); a present-but-malformed
+    // dtstart, timezone-independent UNTIL, COUNT, BYDAY, etc. still reject.
+    try {
+      assertValidRecurrence(recurrenceInputForRow(row));
+    } catch (err) {
+      errors.push(
+        `${label} is invalid: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+}
+
+/**
+ * Semantic layer only: integer/boolean affinity, settings values, and RRULE
+ * parseability. `verifyParsedBackup` runs this AFTER sha/HMAC/canonical
+ * checks pass, so unauthenticated (tampered) payloads are rejected for
+ * integrity reasons rather than being interpreted value-by-value; correctly
+ * signed poisoned backups — the actual threat — are rejected here.
+ * `validateBackupData` includes it by default for the sanitize/apply path.
+ */
+function validateBackupSemanticData(data: unknown, errors: string[]): void {
+  if (!isRecord(data)) return;
+  for (const table of Object.keys(BACKUP_INTEGER_COLUMNS) as BackupTableKey[]) {
+    validateBackupIntegerColumns(table, data[table], errors);
+  }
+  validateBackupTaskRecurrences(data["tasks"], errors);
+  const settings = data["settings"];
+  if (isRecord(settings)) validateBackupSettings(settings, errors);
+}
+
+/**
+ * Lenient export sanitizers (export mode only; see `sanitizeBackupData`).
+ *
+ * The strict semantic layer above is the import gate: a crafted backup must
+ * be rejected. The export path reads the owner's own DB, where SQLite type
+ * affinity can hold values the strict layer rejects (`rev: "x"`,
+ * `all_day: 2`, `lists.pinned: 9`, `rrule: "not-a-rule"`,
+ * `FREQ=MINUTELY`, garbage `dtstart_local`). Throwing there makes the data
+ * unexportable (500) and — worse — makes a live restore abort at its
+ * pre-restore snapshot step, so such a DB cannot be restored away either.
+ *
+ * Export therefore mirrors the same `BACKUP_INTEGER_COLUMNS` spec plus the
+ * recurrence check, but sanitizes per field instead of throwing:
+ *
+ * | Field kind                                  | Export result |
+ * |---------------------------------------------|---------------|
+ * | integer-boolean (`all_day`, `pinned`,       | nonzero numeric/true -> 1, otherwise 0 |
+ * |  `header_note_collapsed`, `is_inbox`,       |               |
+ * |  `subtasks.done`)                            |               |
+ * | `rev` (and any `min >= 1` non-null column)  | `max(min, floor(numeric))`, non-numeric -> min (rev: 1) |
+ * | `priority` (0..4)                           | clamp `floor(numeric)` to 0..4, non-numeric -> 0 |
+ * | `occurrence_seq` / `missed_count` /         | `max(0, floor(numeric))`, non-numeric -> 0 |
+ * |  `ical_sequence` (min 0, both tables)       |               |
+ * | nullable integers (`recurrence_count`       | valid integer kept (floored); invalid/<min -> null |
+ * |  min 1, `pinned_order`,                     |               |
+ * |  `remind_offset_minutes`, `activity.seq`)   |               |
+ * | any integer beyond the safe-int range       | clamped to ±Number.MAX_SAFE_INTEGER |
+ * | closed-enum text columns (CHECK lists)     | valid value kept byte-identical;     |
+ * |  (`tasks.status`, `recurrence_mode`,        | invalid/null -> schema default        |
+ * |   `clamp_policy`, `lists.mode`, ...)        | (nullable exception status -> null)   |
+ * | `tasks.timezone`                            | valid IANA name kept, otherwise null  |
+ * | `due_at`/`remind_at`/... UTC instants,      | valid UTC/wall shape kept,            |
+ * |  `due_date`                                 | otherwise null                        |
+ * | any string longer than the import cap       | truncated to `BACKUP_JSON_LIMITS.     |
+ * |  (`BACKUP_JSON_LIMITS.maxStringChars`)      |  maxStringChars` (documented lossy)   |
+ * | `dtstart_local`                             | valid wall datetime/date kept, otherwise null |
+ * | recurrence satellites (until/wkst/reminder) | `""`/malformed shape -> null (rule itself kept if it then validates) |
+ * | `rrule` still invalid after satellite       | degraded: `rrule=null` and count/until/wkst cleared to null |
+ * |  cleanup                                    |               |
+ *
+ * Data-loss tradeoff (deliberate): a task whose rule cannot be re-validated
+ * loses its series definition in the exported backup (the task row itself —
+ * title, dates, list — survives as a single non-recurring task). That is
+ * strictly better than no export at all: the backup succeeds, strict-imports
+ * cleanly, and the pre-restore snapshot step can no longer trap a poisoned
+ * DB in place. Sanitizing only ever runs on the export path; import/verify
+ * stay strict, so a hand-crafted poisoned backup is still rejected.
+ */
+function exportIntegerNumeric(value: BackupScalar): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string" && value.trim() !== "") {
+    const numeric = Number(value.trim());
+    return Number.isFinite(numeric) ? numeric : undefined;
+  }
+  return undefined;
+}
+
+function sanitizeExportIntegerValue(
+  value: BackupScalar,
+  spec: BackupIntegerColumnSpec,
+): BackupScalar {
+  const numeric = exportIntegerNumeric(value);
+  if (spec.booleanFlag) {
+    return numeric !== undefined && numeric !== 0 ? 1 : 0;
+  }
+  if (numeric === undefined) {
+    // Covers null and non-numeric text ("x"): nullable columns keep null;
+    // non-null columns take their floor (rev -> 1, priority -> 0, ...).
+    return spec.nullable ? null : (spec.min ?? 0);
+  }
+  const floored = Math.floor(numeric);
+  // SQLite type affinity can hold REALs beyond the int64 range in an
+  // INTEGER column (1e19). The strict import gate rejects unsafe integers,
+  // so clamp to the safe range here: lenient export must still produce a
+  // strict-importable document instead of throwing on the owner's own DB.
+  const clamped = Math.min(
+    Math.max(floored, Number.MIN_SAFE_INTEGER),
+    Number.MAX_SAFE_INTEGER,
+  );
+  if (spec.nullable && spec.min !== undefined && clamped < spec.min) {
+    return null;
+  }
+  if (spec.min !== undefined && clamped < spec.min) return spec.min;
+  if (spec.max !== undefined && clamped > spec.max) return spec.max;
+  return clamped;
+}
+
+function sanitizeExportIntegerColumns(cleaned: BackupData): void {
+  for (const [table, specs] of Object.entries(BACKUP_INTEGER_COLUMNS) as Array<
+    [BackupTableKey, Record<string, BackupIntegerColumnSpec>]
+  >) {
+    const rows = cleaned[table] ?? [];
+    for (const row of rows) {
+      for (const [column, spec] of Object.entries(specs)) {
+        if (!Object.prototype.hasOwnProperty.call(row, column)) continue;
+        row[column] = sanitizeExportIntegerValue(
+          row[column] as BackupScalar,
+          spec,
+        );
+      }
+    }
+  }
+}
+
+const BACKUP_WKST_VALUES = new Set(["MO", "TU", "WE", "TH", "FR", "SA", "SU"]);
+
+function isValidExportDtstartLocal(value: BackupScalar): boolean {
+  return (
+    typeof value === "string" &&
+    (isWallDateTime(value) || isWallDate(value))
+  );
+}
+
+/**
+ * Per-task recurrence cleanup for export. Satellite shapes are nulled first
+ * (malformed `dtstart_local`, until, wkst, or reminder time), then the rule
+ * is re-judged with the strict validator's own fallbacks — a rule that was
+ * only poisoned by a satellite survives. A rule that still fails (garbage
+ * text, `FREQ=MINUTELY`, conflicting COUNT/UNTIL, ...) is degraded to a
+ * single task: `rrule` and its count/until/wkst satellites are nulled so
+ * the exported row strict-imports cleanly, while a valid `dtstart_local`
+ * is kept. See the tradeoff note on `sanitizeExportIntegerValue`'s block.
+ */
+function sanitizeExportTaskRecurrence(row: BackupRow): void {
+  if (
+    Object.prototype.hasOwnProperty.call(row, "dtstart_local") &&
+    !isValidExportDtstartLocal(row["dtstart_local"] as BackupScalar)
+  ) {
+    row["dtstart_local"] = null;
+  }
+  if (
+    row["recurrence_until_utc"] != null &&
+    !(typeof row["recurrence_until_utc"] === "string" &&
+      isUtcIso(row["recurrence_until_utc"]))
+  ) {
+    row["recurrence_until_utc"] = null;
+  }
+  if (
+    row["recurrence_until_date"] != null &&
+    !(typeof row["recurrence_until_date"] === "string" &&
+      isWallDate(row["recurrence_until_date"]))
+  ) {
+    row["recurrence_until_date"] = null;
+  }
+  if (
+    row["reminder_time_local"] != null &&
+    !(typeof row["reminder_time_local"] === "string" &&
+      isWallTime(row["reminder_time_local"]))
+  ) {
+    row["reminder_time_local"] = null;
+  }
+  if (row["wkst"] != null) {
+    const wkst = row["wkst"];
+    if (
+      typeof wkst !== "string" ||
+      !BACKUP_WKST_VALUES.has(wkst.trim().toUpperCase())
+    ) {
+      row["wkst"] = null;
+    }
+  }
+  if (!Object.prototype.hasOwnProperty.call(row, "rrule")) return;
+  const rrule = row["rrule"];
+  if (rrule === null) return;
+  let valid = typeof rrule === "string";
+  if (valid) {
+    try {
+      assertValidRecurrence(recurrenceInputForRow(row));
+    } catch {
+      valid = false;
+    }
+  }
+  if (!valid) {
+    row["rrule"] = null;
+    row["recurrence_count"] = null;
+    row["recurrence_until_utc"] = null;
+    row["recurrence_until_date"] = null;
+    row["wkst"] = null;
+  }
+}
+
+/**
+ * Closed-enum text columns with schema CHECK constraints (see
+ * `packages/db/src/schema.ts`). Export canonicalization: a valid value is
+ * kept byte-identical; anything else (bogus text, wrong type, null into a
+ * NOT NULL column) maps to the schema/default canonical value so the
+ * exported document strict-imports instead of dying on the CHECK at apply
+ * time. `taskRecurrenceExceptions.status` is nullable with no default, so
+ * its canonical fallback is null.
+ */
+const BACKUP_EXPORT_ENUM_COLUMNS: Partial<
+  Record<
+    BackupTableKey,
+    Record<string, { allowed: readonly string[]; fallback: string | null }>
+  >
+> = {
+  lists: {
+    mode: { allowed: ["tasks", "checklist"], fallback: "tasks" },
+  },
+  tasks: {
+    status: { allowed: ["open", "done", "cancelled"], fallback: "open" },
+    recurrence_mode: {
+      allowed: ["schedule", "completion"],
+      fallback: "schedule",
+    },
+    clamp_policy: { allowed: ["skip", "last-day"], fallback: "skip" },
+  },
+  taskRecurrenceExceptions: {
+    status: { allowed: ["open", "done", "cancelled"], fallback: null },
+  },
+  taskCompletions: {
+    status: {
+      allowed: ["completed", "missed", "skipped"],
+      fallback: "completed",
+    },
+    source: { allowed: ["user", "scheduler", "import"], fallback: "user" },
+  },
+  conversations: {
+    status: { allowed: ["active", "archived"], fallback: "active" },
+  },
+};
+
+function sanitizeExportEnumColumns(cleaned: BackupData): void {
+  for (const [table, columns] of Object.entries(
+    BACKUP_EXPORT_ENUM_COLUMNS,
+  ) as Array<
+    [
+      BackupTableKey,
+      Record<string, { allowed: readonly string[]; fallback: string | null }>,
+    ]
+  >) {
+    for (const row of cleaned[table] ?? []) {
+      for (const [column, spec] of Object.entries(columns)) {
+        if (!Object.prototype.hasOwnProperty.call(row, column)) continue;
+        const value = row[column];
+        if (
+          value === null ||
+          (typeof value === "string" && spec.allowed.includes(value))
+        ) {
+          // Valid values (including null on the nullable exception status)
+          // stay byte-identical — except null into a NOT NULL enum column,
+          // which takes the schema default so re-import cannot fail.
+          row[column] = value === null ? spec.fallback : value;
+        } else {
+          row[column] = spec.fallback;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Task temporal-field cleanup for export. `timezone` must be a valid IANA
+ * name (else null — the nullable schema shape every reader already falls
+ * back from: UTC in recurrence/reminder derivation). `due_at` and the other
+ * nullable UTC-instant columns must be strict UTC ISO with fixed
+ * milliseconds (`isUtcIso`, the app's canonical instant shape); `due_date`
+ * must be a wall date. Anything unparseable becomes null rather than being
+ * exported verbatim to poison the restored DB's scheduler/views. Valid
+ * values are untouched. (Recurrence satellites are handled separately by
+ * `sanitizeExportTaskRecurrence`.)
+ */
+const BACKUP_EXPORT_TASK_UTC_COLUMNS = [
+  "due_at",
+  "remind_at",
+  "snoozed_until",
+  "next_occurrence_at",
+  "completed_at",
+  "series_ended_at",
+] as const;
+
+function sanitizeExportTaskTemporalFields(row: BackupRow): void {
+  if (
+    Object.prototype.hasOwnProperty.call(row, "timezone") &&
+    row["timezone"] !== null &&
+    !(
+      typeof row["timezone"] === "string" &&
+      isValidTimeZone(row["timezone"])
+    )
+  ) {
+    row["timezone"] = null;
+  }
+  if (
+    row["due_date"] != null &&
+    !(typeof row["due_date"] === "string" && isWallDate(row["due_date"]))
+  ) {
+    row["due_date"] = null;
+  }
+  for (const column of BACKUP_EXPORT_TASK_UTC_COLUMNS) {
+    if (
+      row[column] != null &&
+      !(typeof row[column] === "string" && isUtcIso(row[column] as string))
+    ) {
+      row[column] = null;
+    }
+  }
+  if (
+    row["next_occurrence_local"] != null &&
+    !(
+      typeof row["next_occurrence_local"] === "string" &&
+      (isWallDateTime(row["next_occurrence_local"]) ||
+        isWallDate(row["next_occurrence_local"]))
+    )
+  ) {
+    row["next_occurrence_local"] = null;
+  }
+}
+
+/**
+ * Truncate one string to the import per-string cap
+ * (`BACKUP_JSON_LIMITS.maxStringChars`, enforced by `parseJsonWithLimits`
+ * on every import path). Exporting a longer string verbatim produces a
+ * backup that can never be re-imported (413), so truncation is the
+ * documented lossy choice — a >1M-char title/notes field cannot be
+ * meaningfully rebuilt anyway. A trailing lone high surrogate left by the
+ * cut is dropped so the exported text stays well-formed.
+ */
+function truncateExportString(value: string): string {
+  const limit = BACKUP_JSON_LIMITS.maxStringChars;
+  if (value.length <= limit) return value;
+  let truncated = value.slice(0, limit);
+  const lastCode = truncated.charCodeAt(truncated.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    truncated = truncated.slice(0, -1);
+  }
+  return truncated;
+}
+
+/** Generic export-mode string bound over every allowlisted table column. */
+function sanitizeExportStringLengths(cleaned: BackupData): void {
+  for (const table of Object.keys(BACKUP_TABLE_ALLOWLIST) as BackupTableKey[]) {
+    for (const row of cleaned[table] ?? []) {
+      for (const column of Object.keys(row)) {
+        const value = row[column];
+        if (typeof value === "string") {
+          row[column] = truncateExportString(value);
+        }
+      }
+    }
+  }
+}
+
+/** Same bound for string leaves inside (nested) settings values. */
+function truncateExportSettingStrings(value: unknown): unknown {
+  if (typeof value === "string") return truncateExportString(value);
+  if (Array.isArray(value)) {
+    return value.map((entry) => truncateExportSettingStrings(entry));
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = truncateExportSettingStrings(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function validateBackupData(
+  data: unknown,
+  errors: string[],
+  options: { semantic?: boolean } = {},
+): void {
   if (!isRecord(data)) {
     errors.push("data must be an object");
     return;
@@ -636,6 +1555,14 @@ function validateBackupData(data: unknown, errors: string[]): void {
     }
   }
 
+  // Semantic layer: integer/boolean affinity, settings values, and RRULE
+  // parseability. Runs here so dry-run and live restore share one gate
+  // (both enter through verifyParsedBackup/verifyUploadBackup); the verify
+  // path defers it until after integrity checks (see above).
+  if (options.semantic !== false) {
+    validateBackupSemanticData(data, errors);
+  }
+
   const settings = data["settings"];
   if (!isRecord(settings)) {
     errors.push("data.settings must be an object");
@@ -668,6 +1595,45 @@ function validateBackupData(data: unknown, errors: string[]): void {
  */
 export interface SanitizeBackupDataOptions {
   includeConversations?: boolean;
+  /**
+   * Settings hygiene mode.
+   *
+   * `"export"` (default): the data comes from the owner's own DB (export /
+   * `createBackupDocument` path). A live DB can hold partial or legacy
+   * preference shapes the strict import validator rejects — e.g. a `digest`
+   * written before `weekly` existed — and wrong-typed values for other
+   * keys. Export is the safety net, so it must never fail for own-DB
+   * settings state: values are first normalized through the reader's
+   * default-filling (`normalizeSettingValue`, currently `digest`), and any
+   * allowlisted key that still fails strict validation (including the
+   * backup-only theme enum) is omitted, so the exported document
+   * re-imports cleanly. This applies uniformly to every allowlisted key
+   * (`hermesMode`, gateway URL, timezone, …), not just `digest`.
+   *
+   * `"strict"`: used by the import apply path (`applyBackupDocument`).
+   * Invalid settings throw via the semantic validation below, exactly as
+   * `verifyParsedBackup` rejects them before apply. Import-side strictness
+   * is unchanged; the asymmetry is deliberate — a crafted backup must be
+   * rejected, but a user's own partial settings must never make their data
+   * unexportable.
+   *
+   * The same mode also drives table-row hygiene (added for poisoned live
+   * rows): in `"export"` mode integer/boolean columns are coerced per the
+   * `BACKUP_INTEGER_COLUMNS` spec (see `sanitizeExportIntegerValue`) and an
+   * unparseable `rrule` is degraded to a single task instead of throwing —
+   * for the same safety-net reason: one poisoned row (`rev: "x"`,
+   * `all_day: 2`, garbage `dtstart_local`, `FREQ=MINUTELY`) must not make
+   * the owner's own DB unexportable, nor trap it behind a restore whose
+   * pre-restore snapshot step throws the same error. In `"strict"` mode no
+   * table value is rewritten and the semantic validation below throws
+   * exactly as before.
+   */
+  settingsMode?: "export" | "strict";
+  /**
+   * Alias for `settingsMode` covering both settings and table-row hygiene.
+   * When set it takes precedence over `settingsMode`.
+   */
+  mode?: "export" | "strict";
 }
 
 export function sanitizeBackupData(
@@ -691,11 +1657,29 @@ export function sanitizeBackupData(
   // omitted rather than making a nightly backup fail. Unknown row columns are
   // still rejected below: those indicate a schema mismatch, not a secret.
   const settings: Record<string, unknown> = {};
+  const settingsMode = options.mode ?? options.settingsMode ?? "export";
   for (const key of BACKUP_SETTINGS_ALLOWLIST) {
-    if (!SECRET_KEY_PATTERN.test(key) &&
-        Object.prototype.hasOwnProperty.call(data.settings, key)) {
-      settings[key] = data.settings[key];
+    if (SECRET_KEY_PATTERN.test(key) ||
+        !Object.prototype.hasOwnProperty.call(data.settings, key)) {
+      continue;
     }
+    let value: unknown = data.settings[key];
+    if (settingsMode === "export") {
+      // Lenient own-DB export (see SanitizeBackupDataOptions): fill reader
+      // defaults for partial shapes (digest without `weekly`), then omit
+      // any key that still fails the strict guards — including the
+      // backup-only theme enum `validateSettingValue` does not impose —
+      // instead of failing the whole export with a 500.
+      value = normalizeSettingValue(key, value);
+      if (validateSettingValue(key, value)) continue;
+      if (
+        key === "theme" &&
+        !(typeof value === "string" && BACKUP_THEME_VALUES.has(value))
+      ) {
+        continue;
+      }
+    }
+    settings[key] = value;
   }
 
   const cleaned: BackupData = {
@@ -713,6 +1697,46 @@ export function sanitizeBackupData(
   };
   if (options.includeConversations && data.conversations !== undefined) {
     cleaned.conversations = pick("conversations");
+  }
+
+  // Empty-string recurrence satellites mean "unset" (see
+  // `recurrenceInputForRow`): canonicalize `""` to null in BOTH modes so a
+  // strict import stores null rather than re-poisoning the DB with the
+  // legacy empty shape. No other value is rewritten in strict mode.
+  for (const row of cleaned.tasks) {
+    for (const column of [
+      "recurrence_until_utc",
+      "recurrence_until_date",
+      "reminder_time_local",
+      "wkst",
+    ] as const) {
+      if (row[column] === "") row[column] = null;
+    }
+  }
+
+  if (settingsMode === "export") {
+    // Lenient own-DB export for table rows (see the sanitizer block above
+    // `validateBackupData`): coerce integer/boolean affinity per the strict
+    // spec table, then clean/degrade recurrence fields, so the semantic
+    // validation below passes on the exported document. Strict mode skips
+    // this entirely and throws on the same poisoned values.
+    sanitizeExportIntegerColumns(cleaned);
+    // Bound every exported string to the import cap first (generic over
+    // all allowlisted columns + settings leaves), then canonicalize the
+    // closed-enum and temporal fields, then clean/degrade recurrence.
+    // Order matters only for oversized rrules: truncated first, they are
+    // judged (and usually degraded) by the recurrence sanitizer below.
+    sanitizeExportStringLengths(cleaned);
+    for (const key of Object.keys(cleaned.settings)) {
+      cleaned.settings[key] = truncateExportSettingStrings(
+        cleaned.settings[key],
+      );
+    }
+    sanitizeExportEnumColumns(cleaned);
+    for (const row of cleaned.tasks) {
+      sanitizeExportTaskTemporalFields(row);
+      sanitizeExportTaskRecurrence(row);
+    }
   }
 
   const errors: string[] = [];
@@ -739,12 +1763,41 @@ export function createBackupDocument(
   }
 
   const cleanup = sanitizeBackupData(data);
+  // Signed activity-truncation metadata: DB-backed exports pass the source
+  // total counted in the snapshot; direct callers get the derivation from
+  // the rows they handed in. Always emitted (see BackupPayload) so a
+  // present field proves completeness rather than merely hinting at a cut.
+  const activityTotalAtExport =
+    options.activityTotalAtExport ?? cleanup.activity.length;
+  if (
+    !Number.isSafeInteger(activityTotalAtExport) ||
+    activityTotalAtExport < 0 ||
+    activityTotalAtExport < cleanup.activity.length
+  ) {
+    throw new RangeError(
+      "activityTotalAtExport must be a non-negative safe integer >= the retained activity row count",
+    );
+  }
+  const activityOldestSeq =
+    options.activityOldestSeq !== undefined
+      ? options.activityOldestSeq
+      : oldestRetainedActivitySeq(cleanup.activity);
+  if (
+    activityOldestSeq !== null &&
+    (!Number.isSafeInteger(activityOldestSeq) || activityOldestSeq < 0)
+  ) {
+    throw new RangeError(
+      "activityOldestSeq must be null or a non-negative safe integer",
+    );
+  }
   const payload: BackupPayload = {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     exportedAt,
     appVersion: options.appVersion ?? BACKUP_APP_VERSION,
     schemaVersion: options.schemaVersion ?? BACKUP_SCHEMA_VERSION,
+    activityTotalAtExport,
+    activityOldestSeq,
     data: cleanup,
   };
 
@@ -765,6 +1818,12 @@ export function createBackupDocument(
 export interface VerifyBackupOptions {
   hmacKey?: string | Uint8Array;
   maxBytes?: number;
+  /**
+   * JSON node cap override. When omitted, `parseJsonWithLimits` resolves the
+   * effective cap from `BACKUP_MAX_NODES` (see `resolveBackupMaxNodes`), so
+   * every verify/import path judges against the same configured cap.
+   */
+  maxNodes?: number;
 }
 
 export function verifyBackupBytes(
@@ -799,8 +1858,10 @@ export function verifyBackupBytes(
   let parsed: unknown;
   try {
     // Same depth/node/string caps as the HTTP upload path; the exported
-    // helper must not be a stack-overflow bypass for direct callers.
-    parsed = parseJsonWithLimits(text);
+    // helper must not be a stack-overflow bypass for direct callers. The
+    // node cap resolves from BACKUP_MAX_NODES when the caller did not inject
+    // one, so this path cannot silently re-impose the old fixed cap.
+    parsed = parseJsonWithLimits(text, { maxNodes: options.maxNodes });
   } catch (err) {
     return {
       ok: false,
@@ -844,6 +1905,8 @@ export function verifyParsedBackup(
     "exportedAt",
     "appVersion",
     "schemaVersion",
+    "activityTotalAtExport",
+    "activityOldestSeq",
     "sha256",
     "hmac",
     "data",
@@ -855,8 +1918,11 @@ export function verifyParsedBackup(
   if (parsed["format"] !== BACKUP_FORMAT) {
     errors.push(`format must be "${BACKUP_FORMAT}"`);
   }
-  if (parsed["version"] !== BACKUP_VERSION) {
-    errors.push(`unsupported backup version (expected ${BACKUP_VERSION})`);
+  const version = parsed["version"];
+  if (version !== BACKUP_MIN_SUPPORTED_VERSION && version !== BACKUP_VERSION) {
+    errors.push(
+      `unsupported backup version (expected ${BACKUP_MIN_SUPPORTED_VERSION} or ${BACKUP_VERSION})`,
+    );
   }
   if (typeof parsed["exportedAt"] !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(parsed["exportedAt"])) {
     errors.push("exportedAt must be UTC ISO with fixed milliseconds");
@@ -874,6 +1940,73 @@ export function verifyParsedBackup(
       `schemaVersion ${parsed["schemaVersion"]} is newer than this app (${BACKUP_SCHEMA_VERSION})`,
     );
   }
+  // Signed activity-truncation metadata is required in v2 documents and
+  // optional in v1 (older documents omit it entirely and import with
+  // unknown completeness); when present it must be well-typed: the
+  // dry-run/apply warning logic trusts these values.
+  if (version === BACKUP_VERSION) {
+    if (!("activityTotalAtExport" in parsed)) {
+      errors.push("activityTotalAtExport is required in backup version 2");
+    }
+    if (!("activityOldestSeq" in parsed)) {
+      errors.push("activityOldestSeq is required in backup version 2");
+    }
+  }
+  if ("activityTotalAtExport" in parsed) {
+    const total = parsed["activityTotalAtExport"];
+    if (
+      typeof total !== "number" ||
+      !Number.isSafeInteger(total) ||
+      total < 0
+    ) {
+      errors.push("activityTotalAtExport must be a non-negative safe integer");
+    } else {
+      const retained = isRecord(parsed["data"])
+        ? parsed["data"]["activity"]
+        : undefined;
+      if (Array.isArray(retained) && total < retained.length) {
+        errors.push(
+          "activityTotalAtExport is less than the number of activity rows in the document",
+        );
+      }
+    }
+  }
+  if ("activityOldestSeq" in parsed) {
+    const oldest = parsed["activityOldestSeq"];
+    if (
+      oldest !== null &&
+      (typeof oldest !== "number" || !Number.isSafeInteger(oldest) || oldest < 0)
+    ) {
+      errors.push("activityOldestSeq must be null or a non-negative safe integer");
+    } else {
+      // Cross-check the signed metadata against the retained rows: a
+      // correctly-signed but forged oldestSeq (e.g. claiming a much older
+      // retained window than the rows carry) must not pass as a valid
+      // truncation proof. No activity rows -> oldest must be null; rows
+      // present -> oldest must equal the minimum retained seq.
+      const retainedActivity = isRecord(parsed["data"])
+        ? parsed["data"]["activity"]
+        : undefined;
+      if (Array.isArray(retainedActivity)) {
+        if (retainedActivity.length === 0) {
+          if (oldest !== null) {
+            errors.push(
+              "activityOldestSeq must be null when the backup contains no activity rows",
+            );
+          }
+        } else {
+          const minSeq = oldestRetainedActivitySeq(
+            retainedActivity as BackupRow[],
+          );
+          if (minSeq !== null && oldest !== minSeq) {
+            errors.push(
+              `activityOldestSeq must equal the oldest retained activity seq (${minSeq})`,
+            );
+          }
+        }
+      }
+    }
+  }
   if (typeof parsed["sha256"] !== "string" || !/^[0-9a-f]{64}$/.test(parsed["sha256"])) {
     errors.push("sha256 must be 64 lowercase hex characters");
   }
@@ -881,7 +2014,7 @@ export function verifyParsedBackup(
     errors.push("hmac must be 64 lowercase hex characters");
   }
 
-  validateBackupData(parsed["data"], errors);
+  validateBackupData(parsed["data"], errors, { semantic: false });
 
   if (errors.length > 0) {
     return {
@@ -926,6 +2059,12 @@ export function verifyParsedBackup(
     errors.push("backup is not in canonical byte form");
   }
 
+  // Integrity passed: now judge the values themselves (settings, integer
+  // affinity, RRULE parseability) before the document is handed to apply.
+  if (errors.length === 0) {
+    validateBackupSemanticData(parsed["data"], errors);
+  }
+
   if (errors.length > 0) {
     return {
       ok: false,
@@ -963,9 +2102,13 @@ export function decodeAndVerifyBackup(
 // ---------------------------------------------------------------------------
 
 import { randomBytes } from "node:crypto";
-import { getDb } from "@morrow/db";
+import { getDb, openDatabase, resolveDatabasePath } from "@morrow/db";
 import { newId } from "@morrow/shared";
-import { readSecret } from "./config.js";
+import {
+  canonicalizePathForComparison,
+  readSecret,
+  trimmedPathValue,
+} from "./config.js";
 
 /**
  * Structural better-sqlite3 surface. Tests pass isolated `openDatabase()`
@@ -1017,15 +2160,22 @@ const BACKUP_ROW_ORDER: Record<BackupTableKey, string> = {
 
 /** Where JSON exports + pre-restore copies live (plan §10 BACKUP_DIR). */
 export function resolveBackupDir(): string {
-  const dir =
-    process.env["BACKUP_DIR"] ?? path.join(process.cwd(), "data", "backups");
-  return path.resolve(dir);
+  // Blank/whitespace-only BACKUP_DIR counts as unset (ends trimmed only).
+  const explicit = trimmedPathValue(process.env["BACKUP_DIR"]);
+  if (explicit) {
+    return path.resolve(explicit);
+  }
+  // Next to the effective database (shared @morrow/db resolver, so this
+  // cannot split from loadConfig/boot): /data/backups when DATABASE_PATH is
+  // unset (the resolver defaults to /data/morrow.db).
+  return path.resolve(path.dirname(resolveDatabasePath()), "backups");
 }
 
 function resolveSecretsDir(): string {
-  return (
-    process.env["SECRETS_DIR"] ?? path.join(process.cwd(), "data", "secrets")
-  );
+  // Matches config.ts secretDir()/loadConfig() (/data/secrets), so the
+  // overlap check below compares against the directory readSecret uses.
+  // Blank/whitespace-only SECRETS_DIR counts as unset.
+  return trimmedPathValue(process.env["SECRETS_DIR"]) ?? "/data/secrets";
 }
 
 /**
@@ -1037,8 +2187,11 @@ export function assertBackupDirOutsideSecrets(
   backupDir: string = resolveBackupDir(),
   secretsDir: string = resolveSecretsDir(),
 ): void {
-  const backup = path.resolve(backupDir);
-  const secrets = path.resolve(secretsDir);
+  // Canonicalize both sides (nearest-existing-ancestor realpath) so a
+  // symlinked BACKUP_DIR pointing into SECRETS_DIR is caught, as is a
+  // not-yet-created nested path under an existing secrets ancestor.
+  const backup = canonicalizePathForComparison(backupDir);
+  const secrets = canonicalizePathForComparison(secretsDir);
   const overlaps =
     backup === secrets ||
     backup.startsWith(secrets + path.sep) ||
@@ -1140,7 +2293,14 @@ export async function decryptAgeBackup(
   }
   try {
     const decrypter = new Decrypter();
-    decrypter.addIdentity(identity);
+    // A standard age identity file may carry several keys (one per line)
+    // plus blank lines and `#` comments. Add each key line individually;
+    // a single-line secret behaves exactly as before.
+    for (const rawLine of identity.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "" || line.startsWith("#")) continue;
+      decrypter.addIdentity(line);
+    }
     return await decrypter.decrypt(bytes);
   } catch (err) {
     throw new BackupVerificationError([
@@ -1234,8 +2394,56 @@ export function readBackupDataSnapshot(db: BackupDb): BackupData {
   return run();
 }
 
+/**
+ * Source activity total + oldest retained `seq` for the export cap, read
+ * from the same tables `readBackupDataFromDb` caps. Call inside the export
+ * snapshot transaction so the metadata describes the same rows the
+ * document contains.
+ */
+export function readBackupActivityMetadata(
+  db: BackupDb,
+): Pick<Required<BackupPayload>, "activityTotalAtExport" | "activityOldestSeq"> {
+  const totalRow = db.prepare("SELECT COUNT(*) AS n FROM activity").get() as
+    | { n?: unknown }
+    | undefined;
+  const total =
+    typeof totalRow?.n === "number" && Number.isSafeInteger(totalRow.n)
+      ? totalRow.n
+      : Number(totalRow?.n ?? 0);
+  const oldestRow = db
+    .prepare(
+      `SELECT MIN(seq) AS s FROM (SELECT seq FROM activity ORDER BY seq DESC LIMIT ?)`,
+    )
+    .get(BACKUP_ACTIVITY_LIMIT) as { s?: unknown } | undefined;
+  const oldest =
+    typeof oldestRow?.s === "number" && Number.isSafeInteger(oldestRow.s)
+      ? oldestRow.s
+      : null;
+  return {
+    activityTotalAtExport: total,
+    activityOldestSeq: total === 0 ? null : oldest,
+  };
+}
+
+/**
+ * Export snapshot + truncation metadata in ONE read transaction (WAL pins a
+ * single snapshot), so a concurrent writer cannot make the counted total
+ * disagree with the exported rows.
+ */
+export function readBackupSnapshotWithActivityMetadata(db: BackupDb): {
+  data: BackupData;
+  activityTotalAtExport: number;
+  activityOldestSeq: number | null;
+} {
+  const run = db.transaction(() => ({
+    data: readBackupDataFromDb(db),
+    ...readBackupActivityMetadata(db),
+  }));
+  return run();
+}
+
 // ---------------------------------------------------------------------------
-// Upload parsing with JSON caps (§8: 25MB cap, depth/node/string caps)
+// Upload parsing with JSON caps (§8: byte cap, depth/node/string caps)
 // ---------------------------------------------------------------------------
 
 export interface BackupJsonLimits {
@@ -1244,25 +2452,34 @@ export interface BackupJsonLimits {
   maxStringChars?: number;
 }
 
+/**
+ * Structural caps' built-in values. `maxNodes` here is only the DEFAULT
+ * (2,500,000); the effective cap is resolved from `BACKUP_MAX_NODES` at
+ * parse time (see `resolveBackupMaxNodes`) unless a caller injects an
+ * explicit `maxNodes` for tests. Depth/string caps stay fixed.
+ */
 export const BACKUP_JSON_LIMITS: Required<BackupJsonLimits> = {
   maxDepth: 64,
-  maxNodes: 500_000,
+  maxNodes: BACKUP_MAX_NODES_DEFAULT,
   maxStringChars: 1_000_000,
 };
 
 /**
  * JSON.parse + structural caps. Depth covers nesting (a 10k-deep payload
  * must not blow the stack); node count covers object/array breadth; string
- * length covers a single giant notes/blob field.
+ * length covers a single giant notes/blob field. An explicit
+ * `limits.maxNodes` wins; otherwise the node cap comes from
+ * `BACKUP_MAX_NODES` (default {@link BACKUP_MAX_NODES_DEFAULT}).
  */
 export function parseJsonWithLimits(
   text: string,
   limits: BackupJsonLimits = {},
 ): unknown {
-  const { maxDepth, maxNodes, maxStringChars } = {
+  const { maxDepth, maxStringChars } = {
     ...BACKUP_JSON_LIMITS,
     ...limits,
   };
+  const maxNodes = limits.maxNodes ?? resolveBackupMaxNodes();
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -1365,12 +2582,104 @@ export async function verifyUploadBackupAsync(
 // Export: DB → canonical JSON file + backup_runs ledger
 // ---------------------------------------------------------------------------
 
+/**
+ * Logger seam for export diagnostics (same shape as SchedulerLogger and
+ * Fastify's req.log/app.log): structured object first, message second.
+ * When omitted, `buildBackupBytes` falls back to `console.error` so direct
+ * callers and tests are unchanged.
+ */
+export interface BackupLogger {
+  error: (obj: Record<string, unknown>, msg?: string) => void;
+  warn?: (obj: Record<string, unknown>, msg?: string) => void;
+}
+
 export interface ExportBackupOptions extends CreateBackupOptions {
+  /** Export-diagnostics logger; defaults to console.error when absent. */
+  logger?: BackupLogger;
   backupDir?: string;
   /** backup_runs.status: 'manual' | 'nightly' | 'pre-restore'. */
   status?: string;
   /** age1… recipient; exports become `.json.age`. */
   ageRecipient?: string | null;
+  /**
+   * Effective restore byte cap used for the restorability check (defaults to
+   * `BACKUP_MAX_MB` via `resolveBackupMaxBytes()`). Injectable for tests.
+   */
+  restoreMaxBytes?: number;
+  /**
+   * Effective restore JSON node cap used for the restorability check
+   * (defaults to `BACKUP_MAX_NODES` via `resolveBackupMaxNodes()`).
+   * Injectable for tests.
+   */
+  restoreMaxNodes?: number;
+}
+
+/**
+ * Whether a freshly built backup would still pass the restore gates
+ * (`verifyUploadBackup`): plaintext byte cap plus the effective JSON node
+ * cap (`BACKUP_MAX_NODES` via `resolveBackupMaxNodes()`, unless injected).
+ * String-length overflow is not reported here because export sanitization
+ * already truncates strings to that cap.
+ */
+export interface BackupRestorability {
+  restorable: boolean;
+  /** Plaintext (pre-age-encryption) byte length of the canonical document. */
+  bytes: number;
+  /** JSON node count of the document (same counting as `parseJsonWithLimits`). */
+  jsonNodes: number;
+  maxBytes: number;
+  maxNodes: number;
+  reasons: string[];
+}
+
+/**
+ * Count JSON nodes exactly as `parseJsonWithLimits` does (every value,
+ * root included; object keys are not nodes), stopping as soon as the count
+ * exceeds `cap` so an oversized export stays cheap to judge.
+ */
+export function countBackupJsonNodes(value: unknown, cap: number): number {
+  let nodes = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    nodes += 1;
+    if (nodes > cap) return nodes;
+    if (Array.isArray(current)) {
+      for (const entry of current) stack.push(entry);
+    } else if (current !== null && typeof current === "object") {
+      for (const entry of Object.values(current)) stack.push(entry);
+    }
+  }
+  return nodes;
+}
+
+export function backupRestorability(
+  value: unknown,
+  byteLength: number,
+  limits: { maxBytes?: number; maxNodes?: number } = {},
+): BackupRestorability {
+  const maxBytes = limits.maxBytes ?? resolveBackupMaxBytes();
+  const maxNodes = limits.maxNodes ?? resolveBackupMaxNodes();
+  const jsonNodes = countBackupJsonNodes(value, maxNodes);
+  const reasons: string[] = [];
+  if (byteLength > maxBytes) {
+    reasons.push(
+      `backup is ${byteLength} bytes, exceeding the restore byte cap of ${maxBytes} bytes`,
+    );
+  }
+  if (jsonNodes > maxNodes) {
+    reasons.push(
+      `backup has more than ${maxNodes} JSON nodes, exceeding the restore node cap of ${maxNodes}`,
+    );
+  }
+  return {
+    restorable: reasons.length === 0,
+    bytes: byteLength,
+    jsonNodes,
+    maxBytes,
+    maxNodes,
+    reasons,
+  };
 }
 
 export interface BackupBytesResult {
@@ -1381,6 +2690,13 @@ export interface BackupBytesResult {
   sha256: string;
   encrypted: boolean;
   age: { enabled: boolean; recipient: string | null } | null;
+  /**
+   * Would this backup still pass the restore size/node gates? Additive:
+   * exports over a cap are still returned (with a loud error log in
+   * `buildBackupBytes` - `opts.logger` or `console.error`), but callers can
+   * surface `restorable: false`.
+   */
+  restorability: BackupRestorability;
 }
 
 export interface BackupExportResult extends BackupBytesResult {
@@ -1443,24 +2759,97 @@ export async function buildBackupBytes(
   const { handle, opts } = normalizeDbArg(db, options);
   const sqlite = handle ?? getSingletonDb();
   // One read transaction pins a consistent WAL snapshot; a concurrent write
-  // can no longer make the exported tables disagree with each other.
-  const data = readBackupDataSnapshot(sqlite);
+  // can no longer make the exported tables disagree with each other (or the
+  // counted activity total disagree with the retained rows).
+  const { data, activityTotalAtExport, activityOldestSeq } =
+    readBackupSnapshotWithActivityMetadata(sqlite);
   const hmacKey = opts.hmacKey ?? resolveHmacKey() ?? undefined;
   const ageRecipient = resolveAgeRecipient(opts.ageRecipient);
   const { document, bytes: plaintext } = createBackupDocument(data, {
     exportedAt: opts.exportedAt,
     appVersion: opts.appVersion,
     schemaVersion: opts.schemaVersion,
+    activityTotalAtExport,
+    activityOldestSeq,
     hmacKey,
   });
   let bytes = plaintext;
   if (ageRecipient) {
-    const encrypter = new Encrypter();
-    encrypter.addRecipient(ageRecipient);
-    bytes = await encrypter.encrypt(plaintext);
+    // Configured-but-invalid recipient: typed 503, never a generic 500
+    // from the age library and never a plaintext fallback.
+    if (!isValidAgeRecipient(ageRecipient)) {
+      throw new BackupEncryptionUnavailableError(ageRecipient);
+    }
+    try {
+      const encrypter = new Encrypter();
+      encrypter.addRecipient(ageRecipient);
+      bytes = await encrypter.encrypt(plaintext);
+    } catch (err) {
+      if (err instanceof BackupEncryptionUnavailableError) throw err;
+      throw new BackupEncryptionUnavailableError(
+        ageRecipient,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
   const fileSha256 = sha256Hex(bytes);
   const name = backupFileName(document.exportedAt, Boolean(ageRecipient));
+  // Restorability is judged on the plaintext document: the restore gates
+  // (byte cap, JSON node cap) apply after age decryption, so the ciphertext
+  // length is irrelevant. An over-cap export is still returned, but loudly:
+  // every path through here (HTTP export, nightly run, pre-restore snapshot)
+  // logs it, and the HTTP handler mirrors it as a response header.
+  const restorability = backupRestorability(document, plaintext.byteLength, {
+    maxBytes: opts.restoreMaxBytes,
+    maxNodes: opts.restoreMaxNodes,
+  });
+  if (!restorability.restorable) {
+    const message =
+      `backup_not_restorable: name=${name} sha256=${fileSha256} ` +
+      `documentSha256=${document.sha256} bytes=${restorability.bytes} ` +
+      `restoreMaxBytes=${restorability.maxBytes} ` +
+      `jsonNodes=${restorability.jsonNodes} restoreMaxNodes=${restorability.maxNodes} ` +
+      `reasons=${restorability.reasons.join("; ")}`;
+    if (opts.logger?.error) {
+      opts.logger.error(
+        {
+          name,
+          sha256: fileSha256,
+          documentSha256: document.sha256,
+        },
+        message,
+      );
+    } else {
+      console.error(message);
+    }
+  }
+  // A truncated backup is still restorable (the restore path warns about the
+  // cut), so this never flips the HTTP handler's restorable header — it only
+  // makes the export-side cut loud in the operator log, like the caps above.
+  const truncation = backupActivityTruncation(document);
+  if (truncation.truncated) {
+    const message =
+      `backup_activity_truncated: name=${name} sha256=${fileSha256} ` +
+      `documentSha256=${document.sha256} ` +
+      `retainedActivity=${truncation.retained} ` +
+      `activityTotalAtExport=${truncation.activityTotalAtExport} ` +
+      `activityOldestSeq=${truncation.activityOldestSeq}`;
+    if (opts.logger?.error) {
+      opts.logger.error(
+        {
+          name,
+          sha256: fileSha256,
+          documentSha256: document.sha256,
+          retainedActivity: truncation.retained,
+          activityTotalAtExport: truncation.activityTotalAtExport,
+          activityOldestSeq: truncation.activityOldestSeq,
+        },
+        message,
+      );
+    } else {
+      console.error(message);
+    }
+  }
   return {
     document,
     bytes,
@@ -1470,6 +2859,7 @@ export async function buildBackupBytes(
     age: ageRecipient
       ? { enabled: true, recipient: ageRecipient }
       : null,
+    restorability,
   };
 }
 
@@ -1663,6 +3053,12 @@ export function readBackupRunFile(
 export interface RetentionEntry {
   id: string;
   createdAt: string;
+  /**
+   * File mtime (ms epoch) used only as the effective timestamp when
+   * `createdAt` is unparseable. `pruneBackups` supplies it from disk;
+   * pure selector callers may omit it.
+   */
+  mtimeMs?: number;
 }
 
 export const RETENTION_DAILY_DAYS = 14;
@@ -1686,6 +3082,12 @@ function isoWeekKey(when: Date): string {
  * Pure retention selector (14 daily + 8 weekly + 6 monthly): newest backup
  * per day inside 14d, per ISO week inside the next 8w, per month inside the
  * next 6mo; everything older or redundant is pruned.
+ *
+ * Floor: the newest backup overall is never pruned, even when it is
+ * unparseable-dated or past every window. Its effective timestamp is
+ * `createdAt` where parseable, otherwise the file mtime (`mtimeMs`).
+ * Without any parseable timestamp the first entry in newest-first order
+ * is kept, so a simultaneous all-garbage prune cannot delete everything.
  */
 export function selectBackupsToRetain(
   entries: RetentionEntry[],
@@ -1694,6 +3096,23 @@ export function selectBackupsToRetain(
   const sorted = [...entries].sort((a, b) =>
     a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
   );
+  const effectiveMs = (entry: RetentionEntry): number => {
+    const parsedMs = Date.parse(entry.createdAt);
+    if (Number.isFinite(parsedMs)) return parsedMs;
+    return entry.mtimeMs !== undefined && Number.isFinite(entry.mtimeMs)
+      ? entry.mtimeMs
+      : Number.NaN;
+  };
+  let newestId: string | null = null;
+  let newestMs = Number.NEGATIVE_INFINITY;
+  for (const entry of sorted) {
+    const ms = effectiveMs(entry);
+    if (Number.isFinite(ms) && ms > newestMs) {
+      newestMs = ms;
+      newestId = entry.id;
+    }
+  }
+  newestId ??= sorted[0]?.id ?? null;
   const dailyWindowMs = RETENTION_DAILY_DAYS * DAY_MS;
   const weeklyWindowMs = dailyWindowMs + RETENTION_WEEKLY_WEEKS * 7 * DAY_MS;
   const monthlyWindowMs = weeklyWindowMs + RETENTION_MONTHLY_MONTHS * 30 * DAY_MS;
@@ -1704,6 +3123,23 @@ export function selectBackupsToRetain(
   const prune: string[] = [];
   for (const entry of sorted) {
     const ms = Date.parse(entry.createdAt);
+    if (entry.id === newestId) {
+      keep.push(entry.id);
+      // The floor entry still occupies its retention bucket so a
+      // same-day/week/month older backup prunes normally instead of
+      // being kept as that bucket's newest.
+      if (Number.isFinite(ms)) {
+        const age = nowMs - ms;
+        if (age >= 0 && age <= dailyWindowMs) {
+          seenDaily.add(`d:${entry.createdAt.slice(0, 10)}`);
+        } else if (age > dailyWindowMs && age <= weeklyWindowMs) {
+          seenWeekly.add(`w:${isoWeekKey(new Date(ms))}`);
+        } else if (age > weeklyWindowMs && age <= monthlyWindowMs) {
+          seenMonthly.add(`m:${entry.createdAt.slice(0, 7)}`);
+        }
+      }
+      continue;
+    }
     if (!Number.isFinite(ms)) {
       prune.push(entry.id);
       continue;
@@ -1779,11 +3215,33 @@ export function pruneBackups(
       .filter((r) => r.status === "pre-restore" && nowMs - Date.parse(r.created_at) < 7 * DAY_MS)
       .map((r) => r.id),
   );
-  const { keep, prune } = selectBackupsToRetain(rows.map((r) => ({ id: r.id, createdAt: r.created_at })), nowMs);
+  const { keep, prune } = selectBackupsToRetain(
+    rows.map((r) => {
+      // File mtime is the retention floor's fallback timestamp for rows
+      // whose created_at does not parse.
+      let mtimeMs: number | undefined;
+      try {
+        mtimeMs = fs.statSync(r.path).mtimeMs;
+      } catch {
+        try {
+          mtimeMs = fs.lstatSync(r.path).mtimeMs;
+        } catch {
+          mtimeMs = undefined;
+        }
+      }
+      return { id: r.id, createdAt: r.created_at, mtimeMs };
+    }),
+    nowMs,
+  );
   const kept = [...keep, ...[...protectedIds].filter((id) => !keep.includes(id))];
   const pruneFinal = prune.filter((id) => !protectedIds.has(id));
   const byId = new Map(rows.map((r) => [r.id, r]));
   const pruned: Array<{ id: string; path: string }> = [];
+  // Files are only COLLECTED inside the transaction; they are unlinked
+  // after a successful commit. A rollback (e.g. a failing DELETE) then
+  // leaves every file — and its ledger row — untouched instead of
+  // orphaning rows whose bytes are already gone.
+  const filesToUnlink: string[] = [];
   const tx = sqlite.transaction(() => {
     for (const id of pruneFinal) {
       const row = byId.get(id);
@@ -1812,7 +3270,7 @@ export function pruneBackups(
           kept.push(id);
           continue;
         }
-        fs.unlinkSync(resolved);
+        filesToUnlink.push(resolved);
       } catch (error) {
         // A genuinely missing file inside a contained directory still drops
         // its ledger row. Any other error is a containment/IO failure.
@@ -1826,14 +3284,57 @@ export function pruneBackups(
     }
   });
   tx();
+  for (const file of filesToUnlink) {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      // Best-effort after commit: the ledger row is already gone, so a
+      // failed unlink leaves an untracked orphan file rather than a
+      // dangling row pointing at a missing backup.
+    }
+  }
   return { kept, pruned };
+}
+
+/**
+ * Restorability of a stored backup file's bytes, judged exactly like a fresh
+ * export (plaintext byte/node caps; age envelopes are decrypted first when
+ * an identity is configured). Returns null when the bytes cannot be judged
+ * (undecryptable age file without BACKUP_AGE_IDENTITY, or not JSON) - the
+ * download route then sends `x-morrow-backup-restorable: unknown` rather
+ * than guessing.
+ */
+export async function backupRestorabilityForBytes(
+  bytes: Uint8Array,
+): Promise<BackupRestorability | null> {
+  let plaintext: Uint8Array = bytes;
+  if (isAgeCiphertext(bytes)) {
+    try {
+      plaintext = await decryptAgeBackup(bytes);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const document: unknown = JSON.parse(
+      new TextDecoder().decode(plaintext),
+    );
+    return backupRestorability(document, plaintext.byteLength);
+  } catch {
+    return null;
+  }
 }
 
 /** Manual/nightly snapshot: export + enforce retention. */
 export async function runBackupNow(
   db?: BackupDb,
   options: ExportBackupOptions = {},
-): Promise<{ run: BackupRunEntry; pruned: Array<{ id: string; path: string }> }> {
+): Promise<{
+  run: BackupRunEntry;
+  pruned: Array<{ id: string; path: string }>;
+  /** Whether the just-written snapshot would still pass the restore gates. */
+  restorability: BackupRestorability;
+}> {
   const sqlite = (db as BackupDb | undefined) ?? getSingletonDb();
   const exported = await exportBackup(sqlite, {
     ...options,
@@ -1850,6 +3351,7 @@ export async function runBackupNow(
       id: entry.id,
       path: path.basename(entry.path),
     })),
+    restorability: exported.restorability,
   };
 }
 
@@ -1868,12 +3370,43 @@ export interface ImportBackupResult {
   dryRun: boolean;
   verification: BackupVerification;
   counts: Record<BackupTableKey | "settings", number>;
+  /** Signed metadata proves the export cap cut older activity rows. */
+  activityTruncated: boolean;
+  /** Operator-facing warnings (truncation, or unknown completeness). */
+  warnings: string[];
   applied?: { tables: BackupTableKey[]; settingsKeys: number };
 }
 
 /**
- * Verify an upload. `dryRun` (default true) returns counts only — the live
- * DB is never touched. `dryRun: false` requires `options.db` and replaces
+ * Scratch-DB apply used by dry-run paths (`importBackup` and the HTTP
+ * `POST /api/backup/import?dryRun=1` route): applying the verified document
+ * to a throwaway migrated `:memory:` database exercises the same FK / CHECK
+ * / UNIQUE / NOT NULL constraints (and the same integrity + foreign-key
+ * checks inside `applyBackupDocument`) that the live restore would hit,
+ * without touching any real handle. Constraint failures surface as
+ * BackupVerificationError, which callers map to 400 `invalid_backup` — so a
+ * dry-run no longer gives false assurance for constraint-doomed backups.
+ *
+ * The scratch database starts empty, so `applyBackupDocument` stubs the
+ * referenced users there instead of remapping to a live owner; the route
+ * passes the document after its own owner remap (the same shape it diffs),
+ * matching what the live apply would insert. Cost is a full apply: seconds
+ * on multi-thousand-task backups, with no dedicated timeout — callers gate
+ * this behind auth/step-up and rate limits first.
+ */
+export function assertDocumentAppliesToScratchDb(document: BackupDocument): void {
+  const scratch = openDatabase({ path: ":memory:" });
+  try {
+    applyBackupDocument(scratch.sqlite as unknown as BackupDb, document);
+  } finally {
+    scratch.close();
+  }
+}
+
+/**
+ * Verify an upload. `dryRun` (default true) returns counts only after a
+ * scratch-DB apply check — the caller's DB is never touched.
+ * `dryRun: false` requires `options.db` and replaces
  * that handle's allowlisted tables in one transaction (with
  * integrity_check + foreign_key_check inside the transaction, so a corrupt
  * payload rolls back instead of landing). Live-file swap, pre-restore
@@ -1905,8 +3438,11 @@ export async function importBackup(
     conversations: (document.data.conversations ?? []).length,
     activity: document.data.activity.length,
   };
+  const activityTruncated = backupActivityTruncation(document).truncated;
+  const warnings = backupActivityWarnings(document);
   if (options.dryRun ?? true) {
-    return { dryRun: true, verification, counts };
+    assertDocumentAppliesToScratchDb(document);
+    return { dryRun: true, verification, counts, activityTruncated, warnings };
   }
   if (!options.db) {
     throw new Error(
@@ -1918,6 +3454,8 @@ export async function importBackup(
     dryRun: false,
     verification,
     counts,
+    activityTruncated,
+    warnings,
     applied: {
       tables: [
         "lists",
@@ -2023,7 +3561,12 @@ export function remapBackupPrimaryOwner(
     ) ??
     earliest(data.lists) ??
     earliest(data.dailyNotes ?? []) ??
-    earliest(data.conversations ?? []);
+    earliest(data.conversations ?? []) ??
+    // Tasks-only backups (no lists/daily notes/conversations to identify
+    // the source owner from) still carry user_id on every task row: fall
+    // back to the earliest task's owner so they remap onto the live owner
+    // instead of stubbing her out.
+    earliest(data.tasks);
   if (!sourceOwnerId || !referenced.has(sourceOwnerId)) return data;
 
   const remapRow = (row: BackupRow): BackupRow => {
@@ -2126,30 +3669,90 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
   let ownerAssigned = ownerRoleTaken;
   const stubbedUsers: string[] = [];
   for (const id of orderedIds) {
-    const existing = db.prepare("SELECT id FROM users WHERE id = ?").get(id);
-    if (existing) continue;
+    const existing = db
+      .prepare("SELECT id, deleted_at FROM users WHERE id = ?")
+      .get(id) as { id: string; deleted_at: string | null } | undefined;
+    if (existing && !existing.deleted_at) continue;
+    // An existing-but-soft-deleted user is treated as absent: the rows she
+    // owned would otherwise stay attached to an invisible account. She is
+    // revived through the same stub path below (UPDATE instead of INSERT,
+    // since the primary key already exists), becoming a `restored-…`
+    // member with an unusable password that `stubbedUsers` reports.
+    const reviving = Boolean(existing);
     const shouldOwn = !ownerAssigned && (preferred ? id === preferred : true);
     if (shouldOwn) ownerAssigned = true;
-    const ownerNameTaken = db
-      .prepare("SELECT id FROM users WHERE username = 'owner'")
-      .get();
-    const username =
+    const usernameTaken = (name: string): boolean =>
+      Boolean(
+        reviving
+          ? db
+              .prepare(
+                "SELECT 1 AS found FROM users WHERE username = ? AND id <> ?",
+              )
+              .get(name, id)
+          : db
+              .prepare("SELECT 1 AS found FROM users WHERE username = ?")
+              .get(name),
+      );
+    const ownerNameTaken = usernameTaken("owner");
+    const dashlessId = id.replaceAll("-", "");
+    let username =
       shouldOwn && !ownerNameTaken
         ? "owner"
-        : `restored-${id.replaceAll("-", "").slice(0, 8)}`;
-    db.prepare(
-      `INSERT INTO users
-         (id, username, password_hash, role, timezone, rev, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
-    ).run(
-      id,
-      username,
-      `UNUSABLE-RESTORED-${randomBytes(16).toString("hex")}`,
-      shouldOwn ? "owner" : "member",
-      timezone,
-      now,
-      now,
-    );
+        : `restored-${dashlessId.slice(0, 8)}`;
+    if (username !== "owner") {
+      // `newId()` is UUIDv7: ids minted within the same ~65s timestamp
+      // bucket share their first 8 hex chars, so two stubbed members can
+      // derive the same `restored-<8 hex>` name and collide on
+      // users.username (this made some multi-account backups unrestorable).
+      // Keep the short form when it is free; extend it deterministically
+      // until unique so the common single-stub name is unchanged. When
+      // even the full-length name is taken, append a random 8-hex suffix
+      // (bounded retries) instead of breaking with a taken name and
+      // leaking a raw UNIQUE violation from the INSERT.
+      let prefix = 8;
+      let suffixAttempts = 0;
+      while (usernameTaken(username)) {
+        if (prefix < dashlessId.length) {
+          prefix += 4;
+          username = `restored-${dashlessId.slice(0, Math.min(prefix, dashlessId.length))}`;
+        } else if (suffixAttempts < 16) {
+          suffixAttempts += 1;
+          username = `restored-${dashlessId}-${randomBytes(4).toString("hex")}`;
+        } else {
+          break;
+        }
+      }
+    }
+    const passwordHash = `UNUSABLE-RESTORED-${randomBytes(16).toString("hex")}`;
+    if (reviving) {
+      db.prepare(
+        `UPDATE users
+         SET username = ?, password_hash = ?, role = ?, timezone = ?,
+             deleted_at = NULL, updated_at = ?, rev = rev + 1
+         WHERE id = ?`,
+      ).run(
+        username,
+        passwordHash,
+        shouldOwn ? "owner" : "member",
+        timezone,
+        now,
+        id,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO users
+           (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        id,
+        username,
+        passwordHash,
+        shouldOwn ? "owner" : "member",
+        timezone,
+        now,
+        now,
+      );
+    }
     if (username.startsWith("restored-")) stubbedUsers.push(username);
   }
   return stubbedUsers;
@@ -2225,14 +3828,81 @@ export function dedupeInboxLists(
   const lists = data.lists.map((row) => {
     const id = typeof row["id"] === "string" ? row["id"] : "";
     if (!remap.has(id)) return row;
+    const rev = row["rev"];
     return {
       ...row,
       is_inbox: 0,
       deleted_at: deletedAt,
-      rev: typeof row["rev"] === "number" ? row["rev"] + 1 : row["rev"],
+      ...(typeof rev === "number" ? { rev: rev + 1 } : {}),
     };
   });
   return { ...data, lists, tasks, listMembers };
+}
+
+/**
+ * Map a SQLite constraint failure during backup apply to an operator-facing
+ * detail string, or return null when the error is not a constraint failure
+ * (genuinely unexpected errors must keep surfacing as 500s).
+ *
+ * A signed backup can still violate schema constraints the format layer does
+ * not check (a subtask pointing at a missing task, an out-of-enum task
+ * status, a NULL into a NOT NULL column). better-sqlite3 reports these with
+ * `code: "SQLITE_CONSTRAINT_*"`; matching the prefix broadly catches the
+ * UNIQUE / PRIMARYKEY / FOREIGNKEY / CHECK / NOTNULL family (and any future
+ * member) in one place. The detail names only the constraint kind (plus a
+ * sanitized check/constraint name when SQLite provides one) — never the raw
+ * SQL statement or a stack trace.
+ */
+function sqliteConstraintDetail(err: unknown): string | null {
+  if (!(err instanceof Error)) return null;
+  const codeValue = (err as unknown as { code?: unknown }).code;
+  const rawCode = typeof codeValue === "string" ? codeValue : "";
+  const suffix = rawCode.startsWith("SQLITE_CONSTRAINT")
+    ? rawCode.slice("SQLITE_CONSTRAINT".length).replace(/^_/, "")
+    : "";
+  const message = err.message;
+  const checkName =
+    /CHECK constraint failed:\s*([A-Za-z0-9_]+)/.exec(message)?.[1] ?? null;
+  const notNullTarget =
+    /NOT NULL constraint failed:\s*([A-Za-z0-9_.]+)/.exec(message)?.[1] ?? null;
+
+  const isUnique =
+    suffix === "UNIQUE" ||
+    suffix === "PRIMARYKEY" ||
+    /UNIQUE constraint failed/.test(message) ||
+    /PRIMARY KEY/.test(message);
+  if (isUnique) {
+    const collectionIdentity =
+      /UNIQUE constraint failed: .*(tasks\.(ical_uid|caldav_href)|tasks_collection_(ical_uid|caldav_href)_unique|task_recurrence_exceptions)/.test(
+        message,
+      );
+    return collectionIdentity
+      ? `backup contains a duplicate collection identity: ${message}`
+      : `backup contains conflicting unique values: ${message}`;
+  }
+  if (
+    suffix === "FOREIGNKEY" ||
+    /FOREIGN KEY constraint failed/.test(message)
+  ) {
+    return "backup violates a foreign key constraint (a referenced row is missing)";
+  }
+  if (suffix === "CHECK" || /CHECK constraint failed/.test(message)) {
+    return checkName
+      ? `backup violates a check constraint (${checkName})`
+      : "backup violates a check constraint";
+  }
+  if (suffix === "NOTNULL" || notNullTarget) {
+    return notNullTarget
+      ? `backup violates a not-null constraint (${notNullTarget})`
+      : "backup violates a not-null constraint";
+  }
+  if (rawCode.startsWith("SQLITE_CONSTRAINT")) {
+    // An unrecognised SQLITE_CONSTRAINT_* member is still a property of the
+    // backup payload, not a server fault. Report the kind word only.
+    const kind = /^[A-Z]+$/.test(suffix) ? ` (${suffix.toLowerCase()})` : "";
+    return `backup violates a sqlite constraint${kind}`;
+  }
+  return null;
 }
 
 export function applyBackupDocument(
@@ -2242,7 +3912,13 @@ export function applyBackupDocument(
   const data = dedupeInboxLists(
     remapBackupPrimaryOwner(
       db,
-      sanitizeBackupData(document.data, { includeConversations: true }),
+      // Import apply stays strict for settings: `verifyParsedBackup` is the
+      // primary gate, and this is defense in depth for direct callers. The
+      // lenient normalize/drop hygiene is export-only.
+      sanitizeBackupData(document.data, {
+        includeConversations: true,
+        settingsMode: "strict",
+      }),
     ),
     document.exportedAt,
   );
@@ -2346,16 +4022,9 @@ export function applyBackupDocument(
     tx();
   } catch (err) {
     if (err instanceof BackupVerificationError) throw err;
-    if (err instanceof Error && /UNIQUE constraint failed/.test(err.message)) {
-      const collectionIdentity =
-        /UNIQUE constraint failed: .*(tasks\.(ical_uid|caldav_href)|tasks_collection_(ical_uid|caldav_href)_unique|task_recurrence_exceptions)/.test(
-          err.message,
-        );
-      throw new BackupVerificationError([
-        collectionIdentity
-          ? `backup contains a duplicate collection identity: ${err.message}`
-          : `backup contains conflicting unique values: ${err.message}`,
-      ]);
+    const constraint = sqliteConstraintDetail(err);
+    if (constraint) {
+      throw new BackupVerificationError([constraint]);
     }
     throw err;
   }

@@ -1,8 +1,9 @@
 /**
  * Attachments (v0.2): files attached to a task.
  *
- * Files are stored outside SQLite under ATTACHMENTS_DIR (default
- * `data/attachments`) with generated names and mode 0600. The database keeps
+ * Files are stored outside SQLite under ATTACHMENTS_DIR (default: next to
+ * the effective database, `dirname(resolveDatabasePath())/attachments`)
+ * with generated names and mode 0600. The database keeps
  * only metadata + SHA-256. Downloads always require the session cookie and
  * ownership is re-checked before the file is streamed, so a guessed id cannot
  * cross accounts. JSON backups intentionally exclude attachment bytes.
@@ -13,16 +14,23 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { getDb } from "@morrow/db";
+import { getDb, resolveDatabasePath } from "@morrow/db";
 import { recordActivity } from "@morrow/domain";
 import { newId, nowIso } from "@morrow/shared";
 import { canAccessTask } from "./access.js";
 import { requireAuth } from "./authz.js";
+import { trimmedPathValue } from "./config.js";
 import {
   badRequest,
   notFound,
   sendProblem,
 } from "./errors.js";
+import {
+  checkIdempotencyKey,
+  payloadHashFor,
+  replayOrConflict,
+  storeOperationTx,
+} from "./httpSupport.js";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_TASK = 20;
@@ -50,14 +58,17 @@ export interface AttachmentRow {
 }
 
 export function resolveAttachmentsDir(): string {
-  if (process.env["ATTACHMENTS_DIR"]) {
-    return path.resolve(process.env["ATTACHMENTS_DIR"]);
+  // Blank/whitespace-only ATTACHMENTS_DIR counts as unset (ends trimmed
+  // only, internal spaces preserved) — same semantics as BACKUP_DIR.
+  const explicit = trimmedPathValue(process.env["ATTACHMENTS_DIR"]);
+  if (explicit) {
+    return path.resolve(explicit);
   }
   // Keep attachment bytes on the same persistent volume as the database.
-  const databasePath =
-    process.env["DATABASE_PATH"] ??
-    path.join(process.cwd(), "data", "morrow.db");
-  return path.resolve(path.dirname(databasePath), "attachments");
+  // Derive from the shared @morrow/db resolver (not DATABASE_PATH/cwd
+  // re-derived here) so an unset DATABASE_PATH lands next to the effective
+  // /data/morrow.db instead of ./data/attachments.
+  return path.resolve(path.dirname(resolveDatabasePath()), "attachments");
 }
 
 function authed(req: FastifyRequest, reply: FastifyReply) {
@@ -100,6 +111,27 @@ function publicAttachment(row: AttachmentRow): Record<string, unknown> {
     createdAt: row.created_at,
     url: `/api/attachments/${row.id}/download`,
   };
+}
+
+/**
+ * `If-None-Match` test for a GET download: `*` matches any existing
+ * representation, and each list token compares weakly (RFC 9110 §13.1.2
+ * uses weak comparison for If-None-Match), so `W/"<sha256>"` also matches.
+ */
+function ifNoneMatchMatches(
+  header: string | string[] | undefined,
+  sha256: string,
+): boolean {
+  if (header === undefined) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  for (const token of raw.split(",")) {
+    const value = token.trim();
+    if (value === "*") return true;
+    const weak = /^W\/(.*)$/.exec(value);
+    const candidate = weak ? weak[1]!.trim() : value;
+    if (candidate === `"${sha256}"`) return true;
+  }
+  return false;
 }
 
 function safeFilename(raw: string): string {
@@ -331,6 +363,11 @@ export async function registerAttachmentRoutes(
     async (req, reply) => {
       const auth = authed(req, reply);
       if (!auth) return reply;
+      // Format first: a present-but-invalid Idempotency-Key is a 400 before
+      // any bytes are streamed or stored.
+      const checkedKey = checkIdempotencyKey(req, reply);
+      if (!checkedKey.ok) return reply;
+      const key = checkedKey.key;
       const taskId = (req.params as { id?: string }).id ?? "";
       if (!liveTask(auth.user.id, taskId)) return notFound(req, reply);
       if (!req.isMultipart()) {
@@ -347,7 +384,10 @@ export async function registerAttachmentRoutes(
             WHERE task_id = ? AND deleted_at IS NULL`,
         )
         .get(taskId) as { n: number };
-      if (count.n >= MAX_ATTACHMENTS_PER_TASK) {
+      // With a key the fast-fail is skipped: a retry of the upload that
+      // filled the last slot must still replay (the conditional insert
+      // below keeps the cap exact for genuinely new uploads).
+      if (!key && count.n >= MAX_ATTACHMENTS_PER_TASK) {
         return badRequest(
           req,
           reply,
@@ -469,6 +509,32 @@ export async function registerAttachmentRoutes(
         return badRequest(req, reply, "No file was uploaded.", "missing_file");
       }
 
+      // Idempotency replay: the payload hash covers the streamed bytes
+      // (SHA-256), the task, and the sanitized filename/mime. Same key +
+      // same payload replays the stored public attachment; same key +
+      // different payload is a 409. Either way the temp upload is dropped.
+      const opId = key
+        ? `attachment:create:${auth.user.id}:${taskId}:${key}`
+        : null;
+      const payloadHash = key
+        ? payloadHashFor({
+            taskId,
+            filename: filePart.filename,
+            mimeType: filePart.mimeType,
+            bytes: filePart.bytes,
+            sha256: filePart.sha256,
+          })
+        : null;
+      const replay = replayOrConflict(req, reply, opId, payloadHash);
+      if (replay) {
+        try {
+          fs.unlinkSync(filePart.tempPath);
+        } catch {
+          // best-effort cleanup
+        }
+        return replay;
+      }
+
       const id = path.basename(filePart.storagePath);
       try {
         // Atomic publish: the final name never exists with partial bytes.
@@ -486,30 +552,57 @@ export async function registerAttachmentRoutes(
       try {
         // Count and insert in one statement: the pre-stream check above is only
         // a fast fail. Two uploads can both pass that check; the conditional
-        // insert keeps the 20-file cap exact.
-        const info = getDb()
-          .prepare(
-            `INSERT INTO attachments
-               (id, task_id, user_id, filename, mime_type, bytes, sha256,
-                storage_path, rev, created_at)
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?
-              WHERE (SELECT COUNT(*) FROM attachments
-                      WHERE task_id = ? AND deleted_at IS NULL) < ?`,
-          )
-          .run(
-            id,
-            taskId,
-            auth.user.id,
-            filePart.filename,
-            filePart.mimeType,
-            filePart.bytes,
-            filePart.sha256,
-            filePart.storagePath,
-            now,
-            taskId,
-            MAX_ATTACHMENTS_PER_TASK,
-          );
-        inserted = info.changes === 1;
+        // insert keeps the 20-file cap exact. The idempotency record rides
+        // the same transaction so a stored key always has its row.
+        const createdRow: AttachmentRow = {
+          id,
+          task_id: taskId,
+          user_id: auth.user.id,
+          filename: filePart.filename,
+          mime_type: filePart.mimeType,
+          bytes: filePart.bytes,
+          sha256: filePart.sha256,
+          storage_path: filePart.storagePath,
+          rev: 1,
+          created_at: now,
+          deleted_at: null,
+        };
+        const tx = getDb().transaction(() => {
+          const info = getDb()
+            .prepare(
+              `INSERT INTO attachments
+                 (id, task_id, user_id, filename, mime_type, bytes, sha256,
+                  storage_path, rev, created_at)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?
+                WHERE (SELECT COUNT(*) FROM attachments
+                        WHERE task_id = ? AND deleted_at IS NULL) < ?`,
+            )
+            .run(
+              id,
+              taskId,
+              auth.user.id,
+              filePart.filename,
+              filePart.mimeType,
+              filePart.bytes,
+              filePart.sha256,
+              filePart.storagePath,
+              now,
+              taskId,
+              MAX_ATTACHMENTS_PER_TASK,
+            );
+          inserted = info.changes === 1;
+          if (inserted && opId && payloadHash) {
+            storeOperationTx({
+              opId,
+              kind: "attachment-create",
+              entityId: id,
+              baseRev: null,
+              payloadHash,
+              result: publicAttachment(createdRow),
+            });
+          }
+        });
+        tx();
       } catch (err) {
         try {
           fs.unlinkSync(filePart.storagePath);
@@ -558,11 +651,18 @@ export async function registerAttachmentRoutes(
     } catch {
       return notFound(req, reply);
     }
+    // Strong ETag from the stored SHA-256 of the bytes: a matching
+    // If-None-Match short-circuits to a bodiless 304.
+    const etag = `"${row.sha256}"`;
+    if (ifNoneMatchMatches(req.headers["if-none-match"], row.sha256)) {
+      return reply.code(304).header("ETag", etag).send();
+    }
     return reply
       .header("content-type", row.mime_type || "application/octet-stream")
       .header("content-length", String(row.bytes))
       .header("content-disposition", contentDispositionFilename(row.filename))
       .header("x-content-type-options", "nosniff")
+      .header("ETag", etag)
       .send(fs.createReadStream(filePath));
   });
 

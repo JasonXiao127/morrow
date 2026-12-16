@@ -297,6 +297,41 @@ async function deliver(
   return { webpush: push.sent };
 }
 
+export interface DigestDueWindows {
+  morning: boolean;
+  weekly: boolean;
+}
+
+/**
+ * Pure due-window check for the tick: a brief is due only once its local
+ * time has passed, its marker has not yet recorded this period, and (weekly)
+ * today is the configured weekday. `maybeSendDigests` evaluates this BEFORE
+ * loading the open-task summary, so ticks outside every window never pay for
+ * the full task scan. Marker strings are the persisted `digest.lastMorning`
+ * (local date) / `digest.lastWeekly` (ISO week key) values, or null.
+ */
+export function digestDueWindows(input: {
+  settings: DigestSettings;
+  localDate: string;
+  localTime: string;
+  weekday: number;
+  weekKey: string;
+  lastMorning: string | null;
+  lastWeekly: string | null;
+}): DigestDueWindows {
+  return {
+    morning:
+      input.settings.morning.enabled &&
+      input.localTime >= input.settings.morning.time &&
+      input.lastMorning !== input.localDate,
+    weekly:
+      input.settings.weekly.enabled &&
+      input.weekday === input.settings.weekly.day &&
+      input.localTime >= input.settings.weekly.time &&
+      input.lastWeekly !== input.weekKey,
+  };
+}
+
 /** Called from the scheduler tick (under its lease). */
 export async function maybeSendDigests(
   db: BetterDb,
@@ -324,13 +359,23 @@ export async function maybeSendDigests(
   const localDate = wall.slice(0, 10);
   const localTime = wall.slice(11, 16);
   const weekday = new Date(`${localDate}T12:00:00Z`).getUTCDay();
+  // Time/marker gate first: taskSummary loads every open task, which is
+  // wasted work on the frequent ticks where no brief can be due. Markers are
+  // read exactly once here; the sends below re-check nothing, preserving the
+  // previous semantics (a marker set by this tick blocks only later ticks).
+  const due = digestDueWindows({
+    settings,
+    localDate,
+    localTime,
+    weekday,
+    weekKey: isoWeekKey(localDate),
+    lastMorning: setting(db, "digest.lastMorning"),
+    lastWeekly: setting(db, "digest.lastWeekly"),
+  });
+  if (!due.morning && !due.weekly) return result;
   const summary = taskSummary(db, now, tz, user.id);
 
-  if (
-    settings.morning.enabled &&
-    localTime >= settings.morning.time &&
-    setting(db, "digest.lastMorning") !== localDate
-  ) {
+  if (due.morning) {
     const brief = briefText("morning", summary);
     const channels = await deliver(db, user.id, brief, options);
     setSetting(db, "digest.lastMorning", localDate);
@@ -340,12 +385,7 @@ export async function maybeSendDigests(
   }
 
   const weekKey = isoWeekKey(localDate);
-  if (
-    settings.weekly.enabled &&
-    weekday === settings.weekly.day &&
-    localTime >= settings.weekly.time &&
-    setting(db, "digest.lastWeekly") !== weekKey
-  ) {
+  if (due.weekly) {
     const brief = briefText("weekly", summary);
     const channels = await deliver(db, user.id, brief, options);
     setSetting(db, "digest.lastWeekly", weekKey);

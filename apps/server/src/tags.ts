@@ -22,8 +22,12 @@ import {
   notFound,
 } from "./errors.js";
 import {
+  checkIdempotencyKey,
   checkIfMatch,
+  payloadHashFor,
   publishAfterCommit,
+  replayOrConflict,
+  storeOperationTx,
   writeActivityTx,
 } from "./httpSupport.js";
 
@@ -31,13 +35,30 @@ const MAX_TAGS_PER_TASK = 20;
 
 const tagCreateSchema = z.object({
   id: uuidSchema.optional(),
-  name: z.string().trim().min(1).max(80),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(80)
+    .refine(
+      (value) => !/[\u007f-\u009f]/.test(value),
+      "tag name must not contain DEL or C1 control characters",
+    ),
   color: z.string().trim().max(32).nullable().optional(),
 });
 
 const tagPatchSchema = z
   .object({
-    name: z.string().trim().min(1).max(80).optional(),
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .refine(
+        (value) => !/[\u007f-\u009f]/.test(value),
+        "tag name must not contain DEL or C1 control characters",
+      )
+      .optional(),
     color: z.string().trim().max(32).nullable().optional(),
   })
   .refine((value) => value.name !== undefined || value.color !== undefined, {
@@ -125,16 +146,48 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/tags", async (req, reply) => {
     const auth = authed(req, reply);
     if (!auth) return reply;
+    // Format first: a present-but-invalid Idempotency-Key is a 400 before
+    // any replay or body logic (mirrors task create).
+    const checkedKey = checkIdempotencyKey(req, reply);
+    if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const parsed = tagCreateSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid tag.", "invalid_tag");
+      // Schema messages are static strings; surface the first issue as the
+      // detail (same pattern as task create), generic fallback otherwise.
+      const detail = parsed.error.issues[0]?.message ?? "Invalid tag.";
+      return badRequest(req, reply, detail, "invalid_tag");
     }
     const data = parsed.data;
+    const opId = key ? `tag:create:${auth.user.id}:${key}` : null;
+    const payloadHash = key
+      ? payloadHashFor({
+          id: data.id ?? null,
+          name: data.name,
+          color: data.color ?? null,
+        })
+      : null;
+    // Key-store gate before the client-UUID replay: same key with a
+    // different payload hash is a 409 even when the client id also matches.
+    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    if (replay) return replay;
     if (data.id) {
       const existing = getTag(auth.user.id, data.id);
       if (existing) {
         if (existing.deleted_at !== null) {
           return conflict(req, reply, "tombstoned", "That tag was deleted.");
+        }
+        // Record the key against this payload so later reuse of the key
+        // with a different payload conflicts (same shape as task create).
+        if (opId && payloadHash) {
+          storeOperationTx({
+            opId,
+            kind: "tag-create",
+            entityId: existing.id,
+            baseRev: null,
+            payloadHash,
+            result: existing,
+          });
         }
         return reply
           .code(200)
@@ -155,9 +208,19 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
           )
           .run(id, auth.user.id, data.name, data.color ?? null, now, now);
         const created = getTag(auth.user.id, id) as TagRow;
+        if (opId && payloadHash) {
+          storeOperationTx({
+            opId,
+            kind: "tag-create",
+            entityId: id,
+            baseRev: null,
+            payloadHash,
+            result: created,
+          });
+        }
         writeActivityTx({
           batchId: newId(),
-          opId: null,
+          opId: key,
           actorId: auth.user.id,
           action: "tag.create",
           entityType: "tag",
@@ -190,7 +253,9 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
     if (existing.deleted_at !== null) return notFound(req, reply);
     const parsed = tagPatchSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid tag patch.", "invalid_tag");
+      const detail =
+        parsed.error.issues[0]?.message ?? "Invalid tag patch.";
+      return badRequest(req, reply, detail, "invalid_tag");
     }
     if (!requireTagIfMatch(req, reply, existing)) return reply;
     const now = nowIso();
@@ -274,7 +339,9 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
       entityId: id,
       rev: existing.rev + 1,
     });
-    return reply.send({ ok: true, id, rev: existing.rev + 1 });
+    return reply
+      .header("ETag", etagForRev(existing.rev + 1))
+      .send({ ok: true, id, rev: existing.rev + 1 });
   });
 
   app.get("/api/tasks/:id/tags", async (req, reply) => {
@@ -292,7 +359,9 @@ export async function registerTagRoutes(app: FastifyInstance): Promise<void> {
     if (!getTaskRow(auth.user.id, id)) return notFound(req, reply);
     const parsed = taskTagsSchema.safeParse(req.body);
     if (!parsed.success) {
-      return badRequest(req, reply, "Invalid tag selection.", "invalid_tag");
+      const detail =
+        parsed.error.issues[0]?.message ?? "Invalid tag selection.";
+      return badRequest(req, reply, detail, "invalid_tag");
     }
     const tagIds = [...new Set(parsed.data.tagIds)];
     if (tagIds.length > 0) {
