@@ -17,8 +17,12 @@ import {
   type ProposalPreview,
   type TaskUpdateInput,
 } from "./types.js";
-import { isStructuralTaskUpdate } from "./util.js";
-import { isWallDate, wallDateInZone, wallTimeInZone } from "@morrow/shared";
+import {
+  assertValidRecurrence,
+  isWallDate,
+  wallDateInZone,
+  wallTimeInZone,
+} from "@morrow/shared";
 
 export const MAX_PROPOSAL_OPERATIONS = 20;
 
@@ -41,70 +45,6 @@ export interface PolicyDecision {
   immediate: boolean;
   requiresProposal: boolean;
   reason?: string;
-}
-
-export function decidePolicy(
-  kind: ProposalOperationKind,
-  payload: {
-    patch?: TaskUpdateInput;
-    batchSize?: number;
-  } = {},
-): PolicyDecision {
-  const batchSize = payload.batchSize ?? 1;
-  if (batchSize > 1) {
-    return {
-      immediate: false,
-      requiresProposal: true,
-      reason: "More than one item changes at once.",
-    };
-  }
-  if (kind === "delete_task" || kind === "delete_item") {
-    return {
-      immediate: false,
-      requiresProposal: true,
-      reason: "Deletes always require approval.",
-    };
-  }
-  if (kind === "create_list") {
-    return {
-      immediate: false,
-      requiresProposal: true,
-      reason: "Creating a list is a structural change.",
-    };
-  }
-  if (kind === "update_task") {
-    const patch = payload.patch ?? {};
-    if (patch.status === "cancelled") {
-      return {
-        immediate: false,
-        requiresProposal: true,
-        reason: "Cancelling a task is a delete-like change.",
-      };
-    }
-    if (isStructuralTaskUpdate(patch as Record<string, unknown>)) {
-      return {
-        immediate: false,
-        requiresProposal: true,
-        reason: "Recurrence changes and list moves require approval.",
-      };
-    }
-  }
-  return { immediate: true, requiresProposal: false };
-}
-
-/** Throws with `proposal_required` when an immediate tool would overreach. */
-export function assertImmediateAllowed(
-  kind: ProposalOperationKind,
-  payload: { patch?: TaskUpdateInput; batchSize?: number } = {},
-): void {
-  const decision = decidePolicy(kind, payload);
-  if (!decision.immediate) {
-    throw new AgentError(
-      "proposal_required",
-      `${decision.reason ?? "This change is too broad."} Use morrow_propose_changes; nothing has been changed.`,
-      409,
-    );
-  }
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -134,6 +74,98 @@ function assertNoteFields(
     throw new AgentError(
       "invalid_proposal",
       `Operation ${resolvedId} cannot append an empty note.`,
+    );
+  }
+}
+
+/**
+ * Internal bookkeeping columns a proposal patch must never carry. They are
+ * absent from `TaskUpdateInput`/`UPDATE_COLUMN_MAP`; this runtime check
+ * also rejects them in untyped (stored/LLM-shaped) proposal payloads
+ * before they can reach the store.
+ */
+export const INTERNAL_PATCH_FIELDS = [
+  "sortKey",
+  "occurrenceSeq",
+  "seriesEndedAt",
+  "snoozedUntil",
+  "missedCount",
+  "nextOccurrenceAt",
+  "nextOccurrenceLocal",
+] as const;
+
+/**
+ * Validate an RRULE-bearing field set with the shared recurrence parser.
+ * No-op when `rrule` is absent/null (clearing recurrence is legitimate).
+ * With `requireDtstart`, a rule without `dtstartLocal` is invalid (the
+ * create-task shape); without it, a patch that only changes the rule is
+ * validated by the caller against the target's merged DTSTART.
+ */
+export function assertValidRecurrenceFields(
+  operationId: string,
+  fields: Record<string, unknown>,
+  options: { requireDtstart: boolean; timezone?: string } = {
+    requireDtstart: false,
+  },
+): void {
+  const rrule = fields["rrule"];
+  if (rrule === undefined || rrule === null) return;
+  if (typeof rrule !== "string" || !rrule.trim()) {
+    throw new AgentError(
+      "invalid_recurrence",
+      `Operation ${operationId} has an invalid recurrence rule.`,
+      400,
+    );
+  }
+  const dtstartLocal = fields["dtstartLocal"];
+  if (typeof dtstartLocal !== "string" || !dtstartLocal.trim()) {
+    if (options.requireDtstart) {
+      throw new AgentError(
+        "invalid_recurrence",
+        `Operation ${operationId} has a recurrence rule without dtstartLocal.`,
+        400,
+      );
+    }
+    return;
+  }
+  const timezone =
+    typeof fields["timezone"] === "string" && fields["timezone"].trim()
+      ? fields["timezone"]
+      : (options.timezone ?? "UTC");
+  try {
+    assertValidRecurrence({
+      rrule: rrule as never,
+      dtstartLocal: dtstartLocal as never,
+      timezone,
+      count:
+        typeof fields["recurrenceCount"] === "number"
+          ? fields["recurrenceCount"]
+          : null,
+      untilUtc:
+        typeof fields["recurrenceUntilUtc"] === "string"
+          ? (fields["recurrenceUntilUtc"] as never)
+          : null,
+      untilDate:
+        typeof fields["recurrenceUntilDate"] === "string"
+          ? (fields["recurrenceUntilDate"] as never)
+          : null,
+      wkst:
+        typeof fields["wkst"] === "string" ? fields["wkst"] : null,
+      clampPolicy:
+        fields["clampPolicy"] === "last-day" ? "last-day" : undefined,
+      allDay: fields["allDay"] === true,
+      reminderTimeLocal:
+        typeof fields["reminderTimeLocal"] === "string"
+          ? fields["reminderTimeLocal"]
+          : null,
+    });
+  } catch (error) {
+    throw new AgentError(
+      "invalid_recurrence",
+      `Operation ${operationId} has an invalid recurrence rule: ${
+        error instanceof Error ? error.message : "could not be parsed"
+      }`,
+      400,
     );
   }
 }
@@ -179,6 +211,13 @@ export function validateOperations(
       if (!nonEmptyString((input as Record<string, unknown>)["title"])) {
         throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs a title.`);
       }
+      // An invalid RRULE must fail proposal creation, never sit pending
+      // until apply time.
+      assertValidRecurrenceFields(
+        resolvedId,
+        input as Record<string, unknown>,
+        { requireDtstart: true },
+      );
       continue;
     }
     if (kind === "delete_item") {
@@ -234,6 +273,22 @@ export function validateOperations(
       if (!patch || typeof patch !== "object" || Object.keys(patch).length === 0) {
         throw new AgentError("invalid_proposal", `Operation ${resolvedId} has an empty patch.`);
       }
+      const patchRecord = patch as Record<string, unknown>;
+      for (const field of INTERNAL_PATCH_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(patchRecord, field)) {
+          throw new AgentError(
+            "invalid_proposal",
+            `Operation ${resolvedId} must not patch internal field ${field}.`,
+            400,
+          );
+        }
+      }
+      // Rule-only patches (no dtstartLocal in the patch) are validated
+      // against the merged target row in createProposal; when the patch
+      // carries both, validate right here.
+      assertValidRecurrenceFields(resolvedId, patchRecord, {
+        requireDtstart: false,
+      });
     }
     if (kind === "snooze_task" && !nonEmptyString(op["until"])) {
       throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs an until timestamp.`);

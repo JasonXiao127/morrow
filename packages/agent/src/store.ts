@@ -135,6 +135,12 @@ const TASK_COLUMNS: Record<keyof TaskCreateInput, string> = {
   clampPolicy: "clamp_policy",
 };
 
+// Only user/model-patchable columns belong here. Internal bookkeeping
+// columns (sort_key, occurrence_seq, series_ended_at, snoozed_until,
+// missed_count, next_occurrence_*) are intentionally absent: they are
+// written only by dedicated store paths (create/complete/skip/snooze and
+// the schedule recomputation in updateTask), so a proposal patch carrying
+// them — at any layer below normalize — cannot persist them.
 const UPDATE_COLUMN_MAP: Record<keyof TaskUpdateInput, string> = {
   title: "title",
   notes: "notes",
@@ -148,22 +154,15 @@ const UPDATE_COLUMN_MAP: Record<keyof TaskUpdateInput, string> = {
   remindAt: "remind_at",
   reminderTimeLocal: "reminder_time_local",
   remindOffsetMinutes: "remind_offset_minutes",
-  snoozedUntil: "snoozed_until",
   rrule: "rrule",
   dtstartLocal: "dtstart_local",
-  nextOccurrenceAt: "next_occurrence_at",
-  nextOccurrenceLocal: "next_occurrence_local",
-  occurrenceSeq: "occurrence_seq",
   recurrenceUntilUtc: "recurrence_until_utc",
   recurrenceUntilDate: "recurrence_until_date",
   recurrenceCount: "recurrence_count",
   wkst: "wkst",
   recurrenceMode: "recurrence_mode",
   clampPolicy: "clamp_policy",
-  seriesEndedAt: "series_ended_at",
-  missedCount: "missed_count",
   completedAt: "completed_at",
-  sortKey: "sort_key",
 };
 
 /**
@@ -365,13 +364,26 @@ export class TaskStore {
       : "UTC";
   }
 
+  /**
+   * Revision watermark for proposals created/applied through this store.
+   * Scoped to the store's user (the same principal `getProposal` scopes
+   * by): a global scan would leak another account's max rev into this
+   * user's proposal `baseRev`/`appliedRev`. The value is only an echo
+   * token compared against the stored proposal row, so per-user scoping
+   * keeps create/apply consistent without exposing cross-user revisions.
+   */
   currentMaxRev(): number {
+    const userId = this.getUser().id;
     const lists = this.db
-      .prepare("SELECT MAX(rev) AS m FROM lists WHERE deleted_at IS NULL")
-      .get() as { m: number | null };
+      .prepare(
+        "SELECT MAX(rev) AS m FROM lists WHERE deleted_at IS NULL AND user_id = ?",
+      )
+      .get(userId) as { m: number | null };
     const tasks = this.db
-      .prepare("SELECT MAX(rev) AS m FROM tasks WHERE deleted_at IS NULL")
-      .get() as { m: number | null };
+      .prepare(
+        "SELECT MAX(rev) AS m FROM tasks WHERE deleted_at IS NULL AND user_id = ?",
+      )
+      .get(userId) as { m: number | null };
     return Math.max(lists.m ?? 0, tasks.m ?? 0, 0);
   }
 
@@ -680,14 +692,18 @@ export class TaskStore {
         409,
       );
     }
-    const userId = this.getUser().id;
+    // getList above already enforced owner-or-member access (a private list
+    // of another account returns null -> 404 before we get here). Scope the
+    // UPDATE by the owner's id taken from that row, not the acting user, so
+    // a shared-list member can write the header note.
+    const ownerId = String(before["user_id"]);
     const now = nowIso();
     const result = this.db
       .prepare(
         `UPDATE lists SET header_note = ?, rev = rev + 1, updated_at = ?,
            updated_by = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
-      .run(headerNote, now, this.actor, listId, userId);
+      .run(headerNote, now, this.actor, listId, ownerId);
     if (result.changes === 0) {
       throw new AgentError("not_found", "List was not found.", 404);
     }
@@ -719,14 +735,22 @@ export class TaskStore {
         400,
       );
     }
-    const userId = this.getUser().id;
+    // Same access rule as writeListHeaderNote: require owner-or-member
+    // access via getList, then scope the UPDATE by the list owner from that
+    // row so a member's undo on a shared list works without opening private
+    // lists to non-members.
+    const existing = this.getList(listId);
+    if (!existing) {
+      throw new AgentError("not_found", "List was not found.", 404);
+    }
+    const ownerId = String(existing["user_id"]);
     const now = nowIso();
     const result = this.db
       .prepare(
         `UPDATE lists SET header_note = ?, rev = rev + 1, updated_at = ?,
            updated_by = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
-      .run(headerNote, now, this.actor, listId, userId);
+      .run(headerNote, now, this.actor, listId, ownerId);
     if (result.changes === 0) {
       throw new AgentError("not_found", "List was not found.", 404);
     }
@@ -1228,13 +1252,10 @@ export class TaskStore {
       [keyof TaskUpdateInput, string]
     >) {
       if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
-      // Reminder + occurrence fields are recomputed below; skip them here so
-      // a stale explicit value cannot survive a reschedule.
-      if (
-        key === "remindAt" ||
-        key === "nextOccurrenceAt" ||
-        key === "nextOccurrenceLocal"
-      ) {
+      // remindAt is recomputed below; skip it here so a stale explicit
+      // value cannot survive a reschedule. (Occurrence bookkeeping keys
+      // are not in this map at all — see UPDATE_COLUMN_MAP.)
+      if (key === "remindAt") {
         continue;
       }
       const value = patch[key];
@@ -1267,9 +1288,7 @@ export class TaskStore {
       patch.wkst !== undefined ||
       patch.recurrenceMode !== undefined ||
       patch.clampPolicy !== undefined ||
-      patch.remindAt !== undefined ||
-      patch.nextOccurrenceAt !== undefined ||
-      patch.nextOccurrenceLocal !== undefined;
+      patch.remindAt !== undefined;
     if (scheduleTouched) {
       const current = this.getTaskRow(id);
       if (current) {
@@ -1336,9 +1355,6 @@ export class TaskStore {
               ? patch.clampPolicy
               : (current["clamp_policy"] as string | null),
         });
-        const hasExplicitNext =
-          Object.prototype.hasOwnProperty.call(patch, "nextOccurrenceAt") ||
-          Object.prototype.hasOwnProperty.call(patch, "nextOccurrenceLocal");
         const mergedRrule =
           patch.rrule !== undefined
             ? patch.rrule
@@ -1365,22 +1381,14 @@ export class TaskStore {
         let finalNextAt = derived.nextOccurrenceAt;
         let finalNextLocal = derived.nextOccurrenceLocal;
         let finalSeq = derived.occurrenceSeq;
-        if (hasExplicitNext) {
-          finalNextAt =
-            patch.nextOccurrenceAt !== undefined
-              ? patch.nextOccurrenceAt
-              : (current["next_occurrence_at"] as string | null);
-          finalNextLocal =
-            patch.nextOccurrenceLocal !== undefined
-              ? patch.nextOccurrenceLocal
-              : (current["next_occurrence_local"] as string | null);
-          finalSeq = Number(current["occurrence_seq"] ?? 0);
-        } else if (!mergedRrule) {
+        // Occurrence arming is always derived here; a patch-supplied
+        // nextOccurrence*/occurrenceSeq value is never honored.
+        if (!mergedRrule) {
           finalNextAt = null;
           finalNextLocal = null;
           finalSeq = 0;
         }
-        if (!hasExplicitNext && mergedRrule && !seriesAnchorChanged) {
+        if (mergedRrule && !seriesAnchorChanged) {
           finalNextAt = current["next_occurrence_at"] as string | null;
           finalNextLocal = current["next_occurrence_local"] as string | null;
           finalSeq = Number(current["occurrence_seq"] ?? 0);
@@ -1556,9 +1564,21 @@ export class TaskStore {
         400,
       );
     }
-    const result = this.updateTask(id, { snoozedUntil: until }, expectedRev);
+    // snoozed_until is internal bookkeeping, not a patchable field: write
+    // it directly here (the dedicated snooze path) instead of routing it
+    // through updateTask's patch map. assertWritable above already applied
+    // the optimistic-rev check updateTask would have performed.
+    updateTaskRow(
+      this.db,
+      id,
+      { snoozed_until: until },
+      { bumpRev: true, updatedAt: nowIso(), updatedBy: this.actor },
+    );
     this.cancelPendingDeliveries(id);
-    return result;
+    const after = this.getTaskRow(id);
+    if (!after)
+      throw new AgentError("write_failed", "Task was not persisted.", 500);
+    return { before: toTaskView(row!), after: toTaskView(after) };
   }
 
   skipTask(
@@ -1911,8 +1931,26 @@ export class TaskStore {
    * row id is only a validated WHERE key and rev/updated_at are bumped by
    * undo itself. Unknown keys are rejected with a typed error rather than
    * interpolated into SQL.
+   *
+   * Two undo uses share this helper and must not be conflated:
+   * - Update undo (default): the target must still be live. Writing a prior
+   *   snapshot into a trashed row would silently resurrect it, so a trashed
+   *   target fails with `already_deleted` (409) — the task must be restored
+   *   from trash first.
+   * - Delete undo (`options.allowDeleted`): the activity row being undone
+   *   soft-deleted the task, so the trashed row IS the expected after state.
+   *   Resurrect it (`deleted_at = NULL`) with the pre-delete snapshot fields.
+   *   This path requires the current rev to still match the delete's after
+   *   snapshot (`expectedAfterRev`, the assertAfterRevision equivalent the
+   *   domain undo delete path uses): an intervening restore/edit/re-delete
+   *   bumps rev past it and must not be clobbered. Only the delete-undo
+   *   call sites in proposals.ts may pass `allowDeleted`.
    */
-  restoreTaskRow(row: Record<string, unknown>, expectedId?: string): void {
+  restoreTaskRow(
+    row: Record<string, unknown>,
+    expectedId?: string,
+    options: { allowDeleted?: boolean; expectedAfterRev?: number } = {},
+  ): void {
     const id = row["id"];
     if (typeof id !== "string" || id.length === 0 || id.length > 64) {
       throw new AgentError(
@@ -1930,13 +1968,41 @@ export class TaskStore {
     }
     const access = this.accessClause("t");
     const accessible = this.db
-      .prepare(`SELECT 1 AS ok FROM tasks t WHERE t.id = ? AND ${access.sql}`)
-      .get(id, ...access.args) as { ok: number } | undefined;
+      .prepare(
+        `SELECT t.deleted_at AS deleted_at, t.rev AS rev FROM tasks t WHERE t.id = ? AND ${access.sql}`,
+      )
+      .get(id, ...access.args) as
+      | { deleted_at: string | null; rev: number }
+      | undefined;
     if (!accessible) {
       throw new AgentError(
         "not_found",
         `Task ${id} was not found.`,
         404,
+      );
+    }
+    // Parity with domain undo: an update/completion undo must not write a
+    // snapshot into a trashed row (the snapshot's deleted_at would silently
+    // resurrect it). Restore the task from trash first. Delete undo is the
+    // one exception: there the trashed row is the row being undone, so the
+    // caller opts in explicitly and the resurrection is rev-guarded below.
+    if (accessible.deleted_at != null && !options.allowDeleted) {
+      throw new AgentError(
+        "already_deleted",
+        "Row is deleted; restore it from trash before undoing the update.",
+        409,
+      );
+    }
+    if (
+      options.allowDeleted &&
+      options.expectedAfterRev !== undefined &&
+      Number.isFinite(options.expectedAfterRev) &&
+      Number(accessible.rev) !== options.expectedAfterRev
+    ) {
+      throw new AgentError(
+        "undo_conflict",
+        "That item changed after the agent write; nothing was undone.",
+        409,
       );
     }
     // Do not restore a snapshot into a list the actor can no longer access.
@@ -1981,6 +2047,11 @@ export class TaskStore {
     }
     const restorable: Record<string, unknown> = {};
     for (const column of columns) restorable[column] = row[column] ?? null;
+    if (options.allowDeleted) {
+      // Delete undo resurrects: the pre-delete snapshot is a live row, so
+      // clear deleted_at explicitly even when a minimal snapshot omits it.
+      restorable["deleted_at"] = null;
+    }
     restoreTaskRowFields(this.db, id, restorable, nowIso());
   }
 
@@ -2051,11 +2122,20 @@ export class TaskStore {
     >;
   }
 
-  activitySeq(seq: number): Record<string, unknown> | null {
+  /**
+   * One activity row by seq, scoped to the store's user by default (the
+   * sole production caller, `undoProposal`, reads the anchor row of a
+   * proposal already fetched through this user-scoped store). A foreign
+   * seq returns null instead of leaking another account's batch id.
+   */
+  activitySeq(
+    seq: number,
+    userId: string = this.getUser().id,
+  ): Record<string, unknown> | null {
     return (
-      (this.db.prepare("SELECT * FROM activity WHERE seq = ?").get(seq) as
-        | Record<string, unknown>
-        | undefined) ?? null
+      (this.db
+        .prepare("SELECT * FROM activity WHERE seq = ? AND user_id = ?")
+        .get(seq, userId) as Record<string, unknown> | undefined) ?? null
     );
   }
 

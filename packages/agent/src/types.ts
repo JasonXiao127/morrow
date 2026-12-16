@@ -75,6 +75,14 @@ export interface TaskCreateInput {
   clampPolicy?: "skip" | "last-day";
 }
 
+/**
+ * Patchable task fields. Internal bookkeeping columns are deliberately not
+ * patchable here: `sortKey`, `occurrenceSeq`, `seriesEndedAt`,
+ * `snoozedUntil`, `missedCount`, and `nextOccurrenceAt`/`nextOccurrenceLocal`
+ * are owned by the store/scheduler derivation paths (snooze writes go
+ * through `TaskStore.snoozeTask`, occurrence arming is recomputed in
+ * `updateTask`), never by a model-supplied proposal patch.
+ */
 export interface TaskUpdateInput {
   title?: string;
   notes?: string | null;
@@ -88,22 +96,15 @@ export interface TaskUpdateInput {
   remindAt?: string | null;
   reminderTimeLocal?: string | null;
   remindOffsetMinutes?: number | null;
-  snoozedUntil?: string | null;
   rrule?: string | null;
   dtstartLocal?: string | null;
-  nextOccurrenceAt?: string | null;
-  nextOccurrenceLocal?: string | null;
-  occurrenceSeq?: number;
   recurrenceUntilUtc?: string | null;
   recurrenceUntilDate?: string | null;
   recurrenceCount?: number | null;
   wkst?: string | null;
   recurrenceMode?: "schedule" | "completion";
   clampPolicy?: "skip" | "last-day";
-  seriesEndedAt?: string | null;
-  missedCount?: number;
   completedAt?: string | null;
-  sortKey?: string;
 }
 
 export type ProposalOperation =
@@ -177,6 +178,14 @@ export type ProposalOperation =
       date: string;
       content: string;
       mode: "append" | "replace";
+      /**
+       * Internal server-stamped optimistic-concurrency revision of the
+       * daily-note row at proposal creation (0 when no row exists yet).
+       * Never client/LLM-supplied: `createProposal` strips any incoming
+       * value and overwrites it. Absent on append ops and on legacy
+       * proposals created before this stamp existed.
+       */
+      expectedRev?: number;
       title?: string;
     }
   | {
@@ -186,6 +195,14 @@ export type ProposalOperation =
       listId: string;
       content: string;
       mode: "append" | "replace";
+      /**
+       * Internal server-stamped optimistic-concurrency revision of the list
+       * row at proposal creation. Never client/LLM-supplied (see
+       * `update_daily_note.expectedRev`). Absent on append ops, on legacy
+       * proposals, and when the list was not readable at creation (e.g. it
+       * is created earlier in the same proposal).
+       */
+      expectedRev?: number;
       title?: string;
     }
   | {
@@ -215,6 +232,15 @@ export interface ProposalPreview {
   taskId: string | null;
   title: string | null;
   detail: string;
+  /**
+   * Diff before-state. For pending note-touching operations
+   * (`update_task_note`, `update_daily_note`, `update_list_note`, and
+   * `update_task` patches carrying `notes`) this is the live current note
+   * text — `{ note }`/`{ notes }` for task notes (mirroring each preview's
+   * `after` shape), `{ content }` for daily/list notes —
+   * so approvers see exactly what a replace would overwrite. Null for other
+   * operations and for non-pending proposals.
+   */
   before: Record<string, unknown> | null;
   after: Record<string, unknown> | null;
 }
@@ -266,6 +292,16 @@ export interface McpToolContext {
    * review link built from it; the model-facing text carries the link.
    */
   appUrl?: string;
+  /**
+   * Post-commit notification hook for a freshly created proposal. Invoked by
+   * `proposeOperations` after its transaction returns, only when the result
+   * is still `pending` (auto-applied batches and idempotent replays never
+   * reach it). Transports (the MCP server's push notifier) hang off this;
+   * the agent package itself stays notification-agnostic.
+   */
+  onProposalCreated?: (
+    result: import("./tools.js").ProposalToolResult,
+  ) => void;
   emit?: (event: {
     type: string;
     conversationId: string | null;

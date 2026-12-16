@@ -11,6 +11,7 @@ import {
   applyProposal,
   callTool,
   createProposal,
+  getProposalWithPreview,
   normalizeItemOperations,
   previewOperations,
   undoProposal,
@@ -22,6 +23,8 @@ const INBOX_ID = "01900000-0000-7000-8000-000000000002";
 const LIST_ID = "01900000-0000-7000-8000-000000000003";
 const TASK_ID = "01900000-0000-7000-8000-000000000004";
 const OTHER_TASK_ID = "01900000-0000-7000-8000-000000000005";
+const MEMBER_ID = "01900000-0000-7000-8000-000000000006";
+const PRIVATE_LIST_ID = "01900000-0000-7000-8000-000000000007";
 const NOW = "2026-11-02T12:00:00.000Z";
 const NOTE_DATE = "2026-11-02";
 
@@ -327,6 +330,365 @@ describe("contextual note proposals", () => {
       database.close();
     }
   });
+
+  it("shows the current note being replaced in pending proposal previews", () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "replace every note",
+        operations: [
+          {
+            kind: "update_task_note",
+            operationId: "task-note",
+            taskId: TASK_ID,
+            note: "only line",
+            mode: "replace",
+          },
+          {
+            kind: "update_daily_note",
+            operationId: "daily-note",
+            date: NOTE_DATE,
+            content: "shiny new plan",
+            mode: "replace",
+          },
+          {
+            kind: "update_list_note",
+            operationId: "list-note",
+            listId: LIST_ID,
+            content: "new header",
+            mode: "replace",
+          },
+        ],
+      });
+      expect(proposal.status).toBe("pending");
+      expect(proposal.preview[0]?.before).toEqual({ note: "first line" });
+      expect(proposal.preview[0]?.detail).toContain("Replaces note: first line");
+      expect(proposal.preview[1]?.before).toEqual({ content: "Morning plan" });
+      expect(proposal.preview[1]?.detail).toContain(
+        "Replaces scratchpad: Morning plan",
+      );
+      expect(proposal.preview[2]?.before).toEqual({ content: "Pack" });
+      expect(proposal.preview[2]?.detail).toContain("Replaces list note: Pack");
+
+      // Generic update_item notes (normalized to update_task) are covered too.
+      const viaUpdateItem = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "update item notes",
+        operations: normalizeItemOperations(ctx.store, [
+          { kind: "update_item", itemId: TASK_ID, notes: "replacement notes" },
+        ]),
+      });
+      expect(viaUpdateItem.preview[0]?.before).toEqual({ notes: "first line" });
+      expect(viaUpdateItem.preview[0]?.detail).toContain(
+        "Replaces note: first line",
+      );
+
+      // Once applied, the proposal is no longer pending and the enriched
+      // before-state is dropped again.
+      const applied = applyProposal(ctx.store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      expect(applied.proposal.status).toBe("applied");
+      expect(applied.proposal.preview.map((item) => item.before)).toEqual([
+        null,
+        null,
+        null,
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("re-reads the before-note at review time, not proposal time", () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "daily replace",
+        operations: [
+          {
+            kind: "update_daily_note",
+            operationId: "daily-note",
+            date: NOTE_DATE,
+            content: "overwritten plan",
+            mode: "replace",
+          },
+        ],
+      });
+      expect(proposal.preview[0]?.before).toEqual({ content: "Morning plan" });
+      // The note changed after the proposal was created; a reviewer opening
+      // it now must see the text apply would actually overwrite.
+      ctx.store.writeDailyNote(NOTE_DATE, "Edited after proposal");
+      const reviewed = getProposalWithPreview(ctx.store, proposal.id);
+      expect(reviewed?.preview[0]?.before).toEqual({
+        content: "Edited after proposal",
+      });
+      expect(reviewed?.preview[0]?.detail).toContain(
+        "Replaces scratchpad: Edited after proposal",
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it("stamps the server-side expectedRev and strips client-supplied values", () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      // Seed: daily note rev 2, list rev 1.
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "stamped replace",
+        operations: [
+          {
+            kind: "update_daily_note",
+            operationId: "daily",
+            date: NOTE_DATE,
+            content: "new plan",
+            mode: "replace",
+            expectedRev: 999,
+          },
+          {
+            kind: "update_list_note",
+            operationId: "list",
+            listId: LIST_ID,
+            content: "new header",
+            mode: "replace",
+            expectedRev: 42,
+          },
+          {
+            kind: "update_daily_note",
+            operationId: "daily-append",
+            date: NOTE_DATE,
+            content: "more",
+            mode: "append",
+            expectedRev: 7,
+          },
+        ],
+      });
+      const stored = ctx.store.getProposal(proposal.id);
+      expect(stored?.operations[0]).toMatchObject({ expectedRev: 2 });
+      expect(stored?.operations[1]).toMatchObject({ expectedRev: 1 });
+      // Append carries no stamp (it joins live content at apply time).
+      expect(stored?.operations[2]).not.toHaveProperty("expectedRev");
+
+      // The normalize path likewise never takes expectedRev from the client;
+      // createProposal then stamps the real rev.
+      const normalized = normalizeItemOperations(ctx.store, [
+        {
+          kind: "update_daily_note",
+          date: NOTE_DATE,
+          content: "normalized",
+          mode: "replace",
+          expectedRev: 999,
+        },
+      ]);
+      expect(normalized[0]).not.toHaveProperty("expectedRev");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects a daily-note replace applied after an intervening edit", () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "daily replace",
+        operations: [
+          {
+            kind: "update_daily_note",
+            operationId: "daily",
+            date: NOTE_DATE,
+            content: "proposal overwrite",
+            mode: "replace",
+          },
+        ],
+      });
+      ctx.store.writeDailyNote(NOTE_DATE, "Intervening edit");
+      expect(() =>
+        applyProposal(ctx.store, proposal.id, {
+          actorId: USER_ID,
+          baseRev: proposal.baseRev ?? undefined,
+        }),
+      ).toThrow(expect.objectContaining({ code: "stale_revision", status: 412 }));
+      // Content untouched and the proposal stays pending for re-review.
+      expect(dailyNoteRow(database)?.content).toBe("Intervening edit");
+      expect(ctx.store.getProposal(proposal.id)?.status).toBe("pending");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects a list-note replace applied after an intervening edit", () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "list replace",
+        operations: [
+          {
+            kind: "update_list_note",
+            operationId: "list",
+            listId: LIST_ID,
+            content: "proposal header",
+            mode: "replace",
+          },
+        ],
+      });
+      ctx.store.writeListHeaderNote(LIST_ID, "Intervening header");
+      expect(() =>
+        applyProposal(ctx.store, proposal.id, {
+          actorId: USER_ID,
+          baseRev: proposal.baseRev ?? undefined,
+        }),
+      ).toThrow(expect.objectContaining({ code: "stale_revision", status: 412 }));
+      expect(listRow(database)["header_note"]).toBe("Intervening header");
+      expect(ctx.store.getProposal(proposal.id)?.status).toBe("pending");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("leaves append proposals unaffected by intervening edits", async () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const proposed = await callTool(ctx, "morrow_propose_changes", {
+        summary: "append after edit",
+        operations: [
+          {
+            kind: "update_daily_note",
+            date: NOTE_DATE,
+            content: "Second thought",
+            mode: "append",
+          },
+        ],
+      });
+      if (!proposed.ok) throw new Error(JSON.stringify(proposed.error));
+      const proposalId = (proposed.data as { proposalId: string }).proposalId;
+      const proposal = ctx.store.getProposal(proposalId);
+      if (!proposal) throw new Error("proposal missing");
+      ctx.store.writeDailyNote(NOTE_DATE, "Intervening edit");
+      applyProposal(ctx.store, proposalId, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      expect(dailyNoteRow(database)?.content).toBe(
+        "Intervening edit\nSecond thought",
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it("applies legacy replace proposals that carry no recorded expectedRev", () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      // Simulate a pre-fix stored proposal by writing through the low-level
+      // store (bypassing createProposal's stamp).
+      const legacy = ctx.store.createProposal({
+        conversationId: null,
+        summary: "legacy daily replace",
+        operations: [
+          {
+            kind: "update_daily_note",
+            operationId: "legacy",
+            date: NOTE_DATE,
+            content: "Legacy overwrite",
+            mode: "replace",
+          },
+        ],
+        baseRev: ctx.store.currentMaxRev(),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      });
+      ctx.store.writeDailyNote(NOTE_DATE, "Intervening edit");
+      applyProposal(ctx.store, legacy.id, {
+        actorId: USER_ID,
+        baseRev: legacy.baseRev ?? undefined,
+      });
+      expect(dailyNoteRow(database)?.content).toBe("Legacy overwrite");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("lets a shared-list member apply a list-note proposal; private lists stay not_found", () => {
+    const database = seed();
+    try {
+      const db = database.sqlite;
+      db.prepare(
+        `INSERT INTO users (id, username, password_hash, timezone, rev, created_at, updated_at)
+         VALUES (?, 'member', 'not-used', 'UTC', 1, ?, ?)`,
+      ).run(MEMBER_ID, NOW, NOW);
+      db.prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      ).run(LIST_ID, MEMBER_ID, NOW);
+      db.prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, header_note, rev, created_at, updated_at)
+         VALUES (?, ?, 'Owner private', 'V00000000000009', 0, 'secret', 1, ?, ?)`,
+      ).run(PRIVATE_LIST_ID, USER_ID, NOW, NOW);
+
+      const memberStore = new TaskStore(db, MEMBER_ID);
+      const proposal = createProposal(memberStore, {
+        conversationId: null,
+        summary: "member list note",
+        operations: [
+          {
+            kind: "update_list_note",
+            operationId: "member-note",
+            listId: LIST_ID,
+            content: "Member update",
+            mode: "replace",
+          },
+        ],
+      });
+      applyProposal(memberStore, proposal.id, {
+        actorId: MEMBER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      expect(listRow(database)["header_note"]).toBe("Member update");
+
+      // The member can also undo their own apply on the shared list.
+      undoProposal(memberStore, proposal.id, MEMBER_ID);
+      expect(listRow(database)["header_note"]).toBe("Pack");
+
+      const privateProposal = createProposal(memberStore, {
+        conversationId: null,
+        summary: "member private note",
+        operations: [
+          {
+            kind: "update_list_note",
+            operationId: "private-note",
+            listId: PRIVATE_LIST_ID,
+            content: "should not land",
+            mode: "replace",
+          },
+        ],
+      });
+      expect(() =>
+        applyProposal(memberStore, privateProposal.id, {
+          actorId: MEMBER_ID,
+          baseRev: privateProposal.baseRev ?? undefined,
+        }),
+      ).toThrow(expect.objectContaining({ code: "not_found", status: 404 }));
+      const privateRow = db
+        .prepare("SELECT header_note FROM lists WHERE id = ?")
+        .get(PRIVATE_LIST_ID) as { header_note: string };
+      expect(privateRow.header_note).toBe("secret");
+    } finally {
+      database.close();
+    }
+  });
 });
 
 describe("contextual operation normalization and previews", () => {
@@ -398,6 +760,85 @@ describe("contextual operation normalization and previews", () => {
           { kind: "update_list_note", listName: "Inbox", content: "x" },
         ]),
       ).toThrow(expect.objectContaining({ code: "protected_list" }));
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects an explicit bogus listId at propose time and creates no proposal", async () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      expect(() =>
+        normalizeItemOperations(ctx.store, [
+          { kind: "create_item", title: "Nowhere", listId: "bogus-list-id" },
+        ]),
+      ).toThrow(
+        expect.objectContaining({ code: "invalid_list_name", status: 400 }),
+      );
+      // The update path resolves listId through the same helper.
+      expect(() =>
+        normalizeItemOperations(ctx.store, [
+          { kind: "update_item", itemId: TASK_ID, listId: "bogus-list-id" },
+        ]),
+      ).toThrow(
+        expect.objectContaining({ code: "invalid_list_name", status: 400 }),
+      );
+      const proposed = await callTool(ctx, "morrow_propose_changes", {
+        summary: "Bogus list",
+        operations: [
+          { kind: "create_item", title: "Nowhere", listId: "bogus-list-id" },
+        ],
+      });
+      expect(proposed.ok).toBe(false);
+      if (!proposed.ok) {
+        expect(proposed.error?.code).toBe("invalid_list_name");
+        expect(proposed.error?.status).toBe(400);
+      }
+      const count = database.sqlite
+        .prepare(
+          "SELECT COUNT(*) AS n FROM proposals WHERE summary = 'Bogus list' AND deleted_at IS NULL",
+        )
+        .get() as { n: number };
+      expect(count.n).toBe(0);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("accepts a valid explicit listId", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const operations = normalizeItemOperations(store, [
+        { kind: "create_item", title: "Groceries", listId: LIST_ID },
+      ]);
+      expect(operations[0]).toMatchObject({
+        kind: "create_task",
+        input: { title: "Groceries", listId: LIST_ID },
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("accepts an in-batch create_list reference by explicit id and by name", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const operations = normalizeItemOperations(store, [
+        { kind: "create_list", name: "New List", listId: "pending-list-1" },
+        { kind: "create_item", title: "By id", listId: "pending-list-1" },
+        { kind: "create_item", title: "By name", listName: "new list" },
+      ]);
+      expect(operations[1]).toMatchObject({
+        kind: "create_task",
+        input: { title: "By id", listId: "pending-list-1" },
+      });
+      expect(operations[2]).toMatchObject({
+        kind: "create_task",
+        input: { title: "By name", listId: "pending-list-1" },
+      });
     } finally {
       database.close();
     }

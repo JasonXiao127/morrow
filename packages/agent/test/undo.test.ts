@@ -12,7 +12,9 @@ import {
   activitySnapshot,
   applyProposal,
   callTool,
+  createProposal,
   undoActivityBatch,
+  undoProposal,
   type McpToolContext,
 } from "../src/index.js";
 
@@ -456,6 +458,129 @@ describe("agent batch completion undo", () => {
         )
         .get(TASK_ID) as { n: number };
       expect(liveAfter.n).toBe(1);
+    } finally {
+      database.close();
+    }
+  });
+});
+
+describe("agent delete-undo resurrection", () => {
+  it("refuses a delete-proposal undo after an intervening write to the trashed row, unless forced", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const proposal = createProposal(store, {
+        conversationId: null,
+        summary: "Delete the task",
+        operations: [
+          {
+            kind: "delete_task",
+            operationId: "del-task",
+            taskId: TASK_ID,
+            baseRev: 1,
+            title: "Task",
+          },
+        ],
+      });
+      applyProposal(store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      const deleted = taskRow(database);
+      expect(deleted["deleted_at"]).not.toBeNull();
+      expect(deleted["rev"]).toBe(2);
+
+      // Intervening write to the trashed row bumps rev past the delete's
+      // after snapshot; undo must not clobber it (assertAfterRevision).
+      database.sqlite
+        .prepare(
+          "UPDATE tasks SET title = 'Edited in trash', rev = rev + 1 WHERE id = ?",
+        )
+        .run(TASK_ID);
+      expect(() => undoProposal(store, proposal.id, USER_ID)).toThrow(
+        expect.objectContaining({ code: "undo_conflict", status: 409 }),
+      );
+      const untouched = taskRow(database);
+      expect(untouched["title"]).toBe("Edited in trash");
+      expect(untouched["rev"]).toBe(3);
+      expect(untouched["deleted_at"]).not.toBeNull();
+      expect(store.getProposal(proposal.id)?.status).toBe("applied");
+
+      // Force is the explicit escape hatch: resurrect the snapshot fields.
+      undoProposal(store, proposal.id, USER_ID, { force: true });
+      const restored = taskRow(database);
+      expect(restored["deleted_at"]).toBeNull();
+      expect(restored["title"]).toBe("Milk");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("still refuses an update-proposal undo onto a trashed task with already_deleted", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const proposal = createProposal(store, {
+        conversationId: null,
+        summary: "Rename the task",
+        operations: [
+          {
+            kind: "update_task",
+            operationId: "rename-task",
+            taskId: TASK_ID,
+            baseRev: 1,
+            patch: { title: "Renamed" },
+          },
+        ],
+      });
+      applyProposal(store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      expect(taskRow(database)["title"]).toBe("Renamed");
+
+      // Trash the task afterwards without a rev bump; the update undo must
+      // not silently resurrect it — only a delete undo may do that.
+      database.sqlite
+        .prepare("UPDATE tasks SET deleted_at = ? WHERE id = ?")
+        .run(NOW, TASK_ID);
+      expect(() => undoProposal(store, proposal.id, USER_ID)).toThrow(
+        expect.objectContaining({ code: "already_deleted", status: 409 }),
+      );
+      const row = taskRow(database);
+      expect(row["title"]).toBe("Renamed");
+      expect(row["deleted_at"]).toBe(NOW);
+      expect(row["rev"]).toBe(2);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("resurrects via restoreTaskRow only when allowDeleted and the rev still matches", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      database.sqlite
+        .prepare("UPDATE tasks SET deleted_at = ? WHERE id = ?")
+        .run(NOW, TASK_ID);
+      expect(() =>
+        store.restoreTaskRow({ id: TASK_ID, title: "Nope" }, TASK_ID, {
+          allowDeleted: true,
+          expectedAfterRev: 99,
+        }),
+      ).toThrow(expect.objectContaining({ code: "undo_conflict", status: 409 }));
+      expect(taskRow(database)["deleted_at"]).toBe(NOW);
+      expect(taskRow(database)["title"]).toBe("Milk");
+
+      // A minimal snapshot (no deleted_at key) still resurrects explicitly.
+      store.restoreTaskRow({ id: TASK_ID, title: "Back" }, TASK_ID, {
+        allowDeleted: true,
+        expectedAfterRev: 1,
+      });
+      const restored = taskRow(database);
+      expect(restored["deleted_at"]).toBeNull();
+      expect(restored["title"]).toBe("Back");
+      expect(restored["rev"]).toBe(2);
     } finally {
       database.close();
     }

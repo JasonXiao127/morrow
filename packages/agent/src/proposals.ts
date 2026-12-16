@@ -4,7 +4,10 @@
  * Applying is one SQLite immediate transaction. Any stale per-task revision,
  * expired proposal, bad payload hash, or invalid operation rolls the whole
  * batch back. The applied batch ID is derived from the first activity row so
- * undo can replay the before/after snapshots in reverse.
+ * undo can replay the before/after snapshots in reverse. Expiry is the one
+ * deliberate exception to rollback-only failure: after the apply transaction
+ * rolls back, `applyProposal` settles the row to `expired` in its own guarded
+ * update so the status does not stay `pending` forever.
  */
 import {
   newId,
@@ -15,10 +18,14 @@ import {
 import {
   AgentError,
   type ProposalOperation,
+  type ProposalPreview,
   type ProposalRecord,
+  type TaskUpdateInput,
   type TaskView,
 } from "./types.js";
 import {
+  INTERNAL_PATCH_FIELDS,
+  assertValidRecurrenceFields,
   previewOperations,
   validateOperations,
 } from "./policy.js";
@@ -75,6 +82,22 @@ function hasTaskTarget(
   return TASK_TARGET_KINDS.has(operation.kind);
 }
 
+/**
+ * Strip internal bookkeeping fields from a stored proposal patch before
+ * apply. Creation-time validation already rejects these; this covers
+ * legacy rows persisted before that check existed, so apply can never
+ * write them through the store patch path.
+ */
+function patchWithoutInternalFields(
+  patch: TaskUpdateInput,
+): TaskUpdateInput {
+  const out: Record<string, unknown> = { ...(patch as Record<string, unknown>) };
+  for (const field of INTERNAL_PATCH_FIELDS) {
+    delete out[field];
+  }
+  return out as TaskUpdateInput;
+}
+
 export interface ProposalOverride {
   listId?: string | null;
   dueDate?: string | null;
@@ -112,13 +135,106 @@ function joinNotes(
   return `${existing}\n${addition}`;
 }
 
+/**
+ * Current note text a pending operation would replace/extend, captured at
+ * review time (not proposal time) so the approver sees exactly what apply
+ * would overwrite. Daily/list note ops carry no baseRev, so this diff
+ * before-state is the safeguard against a blind replace; task note updates
+ * (including generic `update_item` notes via `update_task`) get the same
+ * treatment even though they also snapshot a baseRev. Returns null when the
+ * operation carries no note or its target can no longer be read — preview
+ * generation must never fail because an old pending target vanished.
+ */
+function noteBeforeForOperation(
+  store: TaskStore,
+  operation: ProposalOperation,
+): Record<string, unknown> | null {
+  try {
+    if (operation.kind === "update_task_note") {
+      const task = store.getTask(operation.taskId);
+      // Mirror the `after: { note }` preview shape for this operation kind.
+      return task ? { note: task.notes } : null;
+    }
+    if (operation.kind === "update_task") {
+      if (operation.patch.notes === undefined) return null;
+      const task = store.getTask(operation.taskId);
+      return task ? { notes: task.notes } : null;
+    }
+    if (operation.kind === "update_daily_note") {
+      const row = store.getDailyNoteRow(operation.date);
+      const content = row?.["content"];
+      return { content: typeof content === "string" ? content : null };
+    }
+    if (operation.kind === "update_list_note") {
+      const list = store.getList(operation.listId);
+      if (!list) return null;
+      const headerNote = list["header_note"];
+      return { content: typeof headerNote === "string" ? headerNote : null };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Display-only clip for `detail`; the structured `before` keeps full text. */
+function clipNoteForDetail(value: string): string {
+  const flat = value.trim().replace(/\s+/g, " ");
+  return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
+}
+
+function enrichNotePreview(
+  store: TaskStore,
+  operation: ProposalOperation,
+  preview: ProposalPreview,
+): ProposalPreview {
+  const before = noteBeforeForOperation(store, operation);
+  if (!before) return preview;
+  const rawCurrent = before["notes"] ?? before["content"] ?? before["note"];
+  const current = typeof rawCurrent === "string" ? rawCurrent : null;
+  const noun =
+    operation.kind === "update_daily_note"
+      ? "scratchpad"
+      : operation.kind === "update_list_note"
+        ? "list note"
+        : "note";
+  const mode =
+    operation.kind === "update_task_note" ||
+    operation.kind === "update_daily_note" ||
+    operation.kind === "update_list_note"
+      ? operation.mode
+      : "replace";
+  const isReplace = mode === "replace";
+  const label = isReplace ? `Replaces ${noun}` : `Current ${noun}`;
+  const shown = current?.trim() ? clipNoteForDetail(current) : "(empty)";
+  return {
+    ...preview,
+    detail: `${preview.detail} · ${label}: ${shown}`,
+    before,
+  };
+}
+
+/**
+ * Attach previews, enriching pending note proposals with the current
+ * before-note text. Enrichment lives here rather than in the pure
+ * `previewOperations` (policy.ts) because only the store can read live note
+ * state; `previewOperations` stays stateless and cycle-free. Applied /
+ * dismissed / expired proposals keep their original preview shape.
+ */
 function attachPreview(
+  store: TaskStore,
   proposal: ProposalRecord,
-  timezone: string,
 ): ProposalRecord {
+  const previews = previewOperations(proposal.operations, store.timezone());
+  if (proposal.status !== "pending") {
+    return { ...proposal, preview: previews };
+  }
   return {
     ...proposal,
-    preview: previewOperations(proposal.operations, timezone),
+    preview: previews.map((preview, index) => {
+      const operation = proposal.operations[index];
+      return operation ? enrichNotePreview(store, operation, preview) : preview;
+    }),
   };
 }
 
@@ -142,7 +258,88 @@ export function createProposal(
     ),
   );
   const operations = input.operations.map((operation) => {
+    if (
+      operation.kind === "update_daily_note" ||
+      operation.kind === "update_list_note"
+    ) {
+      // Server-stamped optimistic concurrency for replace ops: record the
+      // target row's current rev so an intervening edit (after the reviewer
+      // saw the preview) fails apply instead of being silently overwritten.
+      // Any client/LLM-supplied expectedRev is stripped here — this is the
+      // single creation path every proposal flows through. Append ops join
+      // live content at apply time, so they carry no stamp.
+      const { expectedRev: _clientExpectedRev, ...rest } = operation;
+      void _clientExpectedRev;
+      if (operation.mode !== "replace") return rest;
+      if (operation.kind === "update_daily_note") {
+        const row = store.getDailyNoteRow(operation.date);
+        const rawRev = row ? Number(row["rev"]) : 0;
+        return { ...rest, expectedRev: Number.isFinite(rawRev) ? rawRev : 0 };
+      }
+      const list = store.getList(operation.listId);
+      if (!list) {
+        // Created later in this same proposal (or already gone): no rev to
+        // stamp. Apply re-checks existence, matching pre-fix behavior.
+        return rest;
+      }
+      const rawRev = Number(list["rev"]);
+      return Number.isFinite(rawRev) ? { ...rest, expectedRev: rawRev } : rest;
+    }
     if (!hasTaskTarget(operation)) return operation;
+    // A rule-only update_task patch carries no dtstartLocal of its own:
+    // validate the rule against the target's merged schedule now, so an
+    // invalid RRULE fails creation instead of sitting pending. Tasks
+    // created earlier in this same proposal merge against that create.
+    if (
+      operation.kind === "update_task" &&
+      operation.patch.rrule != null
+    ) {
+      const targetId = taskTargetId(operation);
+      const existingTask = targetId ? store.getTask(targetId) : null;
+      if (existingTask) {
+        assertValidRecurrenceFields(
+          operation.operationId,
+          {
+            ...(existingTask as unknown as Record<string, unknown>),
+            ...(operation.patch as Record<string, unknown>),
+          },
+          {
+            requireDtstart: true,
+            timezone: store.timezone(),
+          },
+        );
+      } else if (targetId && createdIds.has(targetId)) {
+        const created = input.operations.find(
+          (candidate) =>
+            candidate.kind === "create_task" &&
+            candidate.input.id === targetId,
+        );
+        if (created && created.kind === "create_task") {
+          assertValidRecurrenceFields(
+            operation.operationId,
+            {
+              ...(created.input as unknown as Record<string, unknown>),
+              ...(operation.patch as Record<string, unknown>),
+            },
+            { requireDtstart: true, timezone: store.timezone() },
+          );
+        }
+      }
+      if (
+        !existingTask &&
+        !(targetId && createdIds.has(targetId))
+      ) {
+        // No merged target to validate against (missing task, or a target
+        // only reachable via the supplied baseRev below): validate the
+        // patch alone so a rule-only or malformed-dtstart patch still
+        // fails creation instead of sitting pending.
+        assertValidRecurrenceFields(
+          operation.operationId,
+          operation.patch as Record<string, unknown>,
+          { requireDtstart: true, timezone: store.timezone() },
+        );
+      }
+    }
     if (operation.baseRev !== undefined) return operation;
     const targetId = taskTargetId(operation);
     if (targetId === null) return operation;
@@ -168,7 +365,7 @@ export function createProposal(
     baseRev: store.currentMaxRev(),
     expiresAt: proposalExpiry(),
   });
-  return attachPreview(proposal, store.timezone());
+  return attachPreview(store, proposal);
 }
 
 export function getProposalWithPreview(
@@ -176,7 +373,7 @@ export function getProposalWithPreview(
   id: string,
 ): ProposalRecord | null {
   const proposal = store.getProposal(id);
-  return proposal ? attachPreview(proposal, store.timezone()) : null;
+  return proposal ? attachPreview(store, proposal) : null;
 }
 
 export function listProposalsWithPreview(
@@ -185,7 +382,7 @@ export function listProposalsWithPreview(
 ): ProposalRecord[] {
   return store
     .listProposals(opts)
-    .map((proposal) => attachPreview(proposal, store.timezone()));
+    .map((proposal) => attachPreview(store, proposal));
 }
 
 function selectOperations(
@@ -323,7 +520,7 @@ function withOverride(
   return operation;
 }
 
-export function applyProposal(
+function applyProposalOnce(
   store: TaskStore,
   proposalId: string,
   options: ApplyProposalOptions,
@@ -341,7 +538,10 @@ export function applyProposal(
       );
     }
     if (existing.expiresAt && Date.parse(existing.expiresAt) <= Date.now()) {
-      store.markProposal(existing.id, "expired");
+      // Do NOT mark expired here: this throw rolls the apply transaction
+      // back, which would undo the mark and leave the row `pending` forever.
+      // The catch in `applyProposal` persists the transition outside the
+      // rolled-back transaction, then rethrows this same error.
       throw new AgentError("proposal_expired", "Proposal expired. Ask again for a fresh one.", 409);
     }
     if (existing.baseRev !== null && options.baseRev === undefined) {
@@ -392,6 +592,9 @@ export function applyProposal(
     // operations in the same proposal must use the revision produced by the
     // earlier one, otherwise the batch races itself with a false 412.
     const touchedTargets = new Set<string>();
+    // Daily/list note targets already written by this batch: a second replace
+    // on the same target in one proposal must not race the first op's rev bump.
+    const touchedNoteTargets = new Set<string>();
     const revisionFor = (taskId: string, baseRev?: number): number | undefined => {
       if (!touchedTargets.has(taskId)) return baseRev;
       return store.getTaskRow(taskId)?.rev;
@@ -483,6 +686,28 @@ export function applyProposal(
 
       if (operation.kind === "update_daily_note") {
         const beforeNote = store.getDailyNoteRow(operation.date);
+        // Optimistic check for replace ops (mirrors the task-note
+        // `stale_revision`/412 shape). Legacy proposals created before the
+        // server-stamped expectedRev existed carry no recorded rev and
+        // proceed as before. Append joins live content below. Throwing here
+        // aborts the transaction, leaving content untouched and the proposal
+        // pending for re-review.
+        if (
+          operation.mode === "replace" &&
+          typeof operation.expectedRev === "number" &&
+          Number.isFinite(operation.expectedRev) &&
+          !touchedNoteTargets.has(`daily:${operation.date}`)
+        ) {
+          const rawRev = beforeNote ? Number(beforeNote["rev"]) : 0;
+          const currentRev = Number.isFinite(rawRev) ? rawRev : 0;
+          if (currentRev !== operation.expectedRev) {
+            throw new AgentError(
+              "stale_revision",
+              `Daily note ${operation.date} changed (rev ${currentRev}, expected ${operation.expectedRev}). Re-read it and try again.`,
+              412,
+            );
+          }
+        }
         const current =
           typeof beforeNote?.["content"] === "string"
             ? String(beforeNote["content"])
@@ -491,6 +716,7 @@ export function applyProposal(
           operation.mode === "append"
             ? joinNotes(current, operation.content)
             : operation.content;
+        touchedNoteTargets.add(`daily:${operation.date}`);
         const written = store.writeDailyNote(operation.date, next);
         const seq = store.insertActivity({
           actor: "user",
@@ -518,6 +744,26 @@ export function applyProposal(
             404,
           );
         }
+        // Same replace-only optimistic check as update_daily_note above,
+        // mirrored against the list row rev (legacy proposals without a
+        // recorded expectedRev proceed as before; append is unaffected).
+        if (
+          operation.mode === "replace" &&
+          typeof operation.expectedRev === "number" &&
+          Number.isFinite(operation.expectedRev) &&
+          !touchedNoteTargets.has(`list:${operation.listId}`)
+        ) {
+          const rawRev = Number(beforeList["rev"]);
+          const currentRev = Number.isFinite(rawRev) ? rawRev : 0;
+          if (currentRev !== operation.expectedRev) {
+            throw new AgentError(
+              "stale_revision",
+              `List ${operation.listId} changed (rev ${currentRev}, expected ${operation.expectedRev}). Re-read it and try again.`,
+              412,
+            );
+          }
+        }
+        touchedNoteTargets.add(`list:${operation.listId}`);
         const current =
           typeof beforeList["header_note"] === "string"
             ? String(beforeList["header_note"])
@@ -550,6 +796,7 @@ export function applyProposal(
 
       const taskId = operation.taskId;
       if (operation.kind === "update_task") {
+        const patch = patchWithoutInternalFields(operation.patch);
         const beforeRow = store.getTaskRow(taskId);
         const expectedRev = revisionFor(taskId, operation.baseRev);
         touchedTargets.add(taskId);
@@ -558,8 +805,8 @@ export function applyProposal(
         // and delivery cancellation, so normalize it to the real completion
         // path at apply time. Keep `cancelled` as the existing delete-like
         // status proposal.
-        if (operation.patch.status === "done") {
-          const { status: _status, ...rest } = operation.patch;
+        if (patch.status === "done") {
+          const { status: _status, ...rest } = patch;
           void _status;
           const result = store.completeTask(taskId, undefined, expectedRev);
           if (Object.keys(rest).length > 0) {
@@ -583,21 +830,17 @@ export function applyProposal(
           continue;
         }
         let restoredCompletion: Record<string, unknown> | null = null;
-        if (
-          operation.patch.status === "open" &&
-          operation.patch.completedAt === null
-        ) {
+        if (patch.status === "open" && patch.completedAt === null) {
           const reopened = store.reopenTask(taskId, expectedRev);
           restoredCompletion = reopened.completions[0] ?? null;
-          const { status: _status, completedAt: _completedAt, ...rest } =
-            operation.patch;
+          const { status: _status, completedAt: _completedAt, ...rest } = patch;
           void _status;
           void _completedAt;
           if (Object.keys(rest).length > 0) {
             store.updateTask(taskId, rest, store.getTaskRow(taskId)?.rev);
           }
         } else {
-          store.updateTask(taskId, operation.patch, expectedRev);
+          store.updateTask(taskId, patch, expectedRev);
         }
         const afterRow = store.getTaskRow(taskId);
         const seq = store.insertActivity({
@@ -789,13 +1032,46 @@ export function applyProposal(
       throw new AgentError("write_failed", "Proposal disappeared after apply.", 500);
     }
     return {
-      proposal: attachPreview(updated, store.timezone()),
+      proposal: attachPreview(store, updated),
       applied,
       batchId,
       activityIds,
       appliedRev,
     };
   });
+}
+
+export function applyProposal(
+  store: TaskStore,
+  proposalId: string,
+  options: ApplyProposalOptions,
+): ApplyProposalResult {
+  try {
+    return applyProposalOnce(store, proposalId, options);
+  } catch (error) {
+    if (error instanceof AgentError && error.code === "proposal_expired") {
+      // The apply transaction has rolled back, so no task mutation survives.
+      // Settle the row durably in its own small transaction, OUTSIDE that
+      // rolled-back transaction. The `status = 'pending'` guard makes the
+      // transition exactly-once: a concurrent winner (applied / dismissed /
+      // already expired) changes zero rows here, and its `rev` bump is never
+      // repeated. The original 409 `proposal_expired` is then rethrown
+      // unchanged, so this attempt's error contract is preserved; a later
+      // attempt instead hits the pre-expiry `status !== 'pending'` check in
+      // `applyProposalOnce` and returns 409 `proposal_not_pending`.
+      store.transaction(() => {
+        store.db
+          .prepare(
+            `UPDATE proposals
+             SET status = 'expired', rev = rev + 1, updated_at = ?
+             WHERE id = ? AND user_id = ? AND status = 'pending'
+               AND deleted_at IS NULL`,
+          )
+          .run(nowIso(), proposalId, store.getUser().id);
+      });
+    }
+    throw error;
+  }
 }
 
 export function dismissProposal(
@@ -828,7 +1104,7 @@ export function dismissProposal(
     store.markProposal(proposalId, "dismissed");
     const updated = store.getProposal(proposalId);
     if (!updated) throw new AgentError("write_failed", "Proposal was not persisted.", 500);
-    return attachPreview(updated, store.timezone());
+    return attachPreview(store, updated);
   });
 }
 
@@ -931,6 +1207,38 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
     completion: envelopeRow(completion, "completion"),
     dailyNote: null,
     list: null,
+  };
+}
+
+/**
+ * Classify one activity row as a delete undo. Both undo entry points share
+ * the generic task-restore path, so the allowance to write into a trashed
+ * row must be decided per row: only a row whose own write trashed the task
+ * (`task.delete`, or a live before snapshot with a trashed after snapshot)
+ * may resurrect it. Every other action (update/complete/snooze/…) keeps the
+ * store's default `already_deleted` guard. The rev guard is the
+ * assertAfterRevision equivalent from the domain undo delete path, taken
+ * from the activity's after snapshot; a forced proposal undo skips it, the
+ * same way force skips the modified-since-apply pre-scan.
+ */
+function deleteUndoRestoreOptions(
+  action: string,
+  before: ActivityEnvelope,
+  after: ActivityEnvelope,
+  force = false,
+): { allowDeleted: true; expectedAfterRev?: number } | undefined {
+  const trashedByThisRow =
+    before.task != null &&
+    before.task["deleted_at"] == null &&
+    after.task != null &&
+    after.task["deleted_at"] != null;
+  if (action !== "task.delete" && !trashedByThisRow) return undefined;
+  const expectedAfterRev = Number(after.task?.["rev"]);
+  return {
+    allowDeleted: true,
+    ...(!force && Number.isFinite(expectedAfterRev)
+      ? { expectedAfterRev }
+      : {}),
   };
 }
 
@@ -1196,7 +1504,11 @@ export function undoProposal(
       }
       const currentRow = store.getTaskRow(entityId);
       if (before.task) {
-        store.restoreTaskRow(before.task, entityId);
+        store.restoreTaskRow(
+          before.task,
+          entityId,
+          deleteUndoRestoreOptions(action, before, after, options.force),
+        );
       }
       if (after.completion && after.completion["id"]) {
         store.softDeleteCompletion(
@@ -1224,7 +1536,7 @@ export function undoProposal(
     const updated = store.getProposal(proposalId);
     if (!updated) throw new AgentError("write_failed", "Proposal was not persisted.", 500);
     return {
-      proposal: attachPreview(updated, store.timezone()),
+      proposal: attachPreview(store, updated),
       undone,
       batchId: undoBatchId,
     };
@@ -1365,7 +1677,11 @@ export function undoActivityBatch(
             );
           }
         }
-        store.restoreTaskRow(before.task, entityId);
+        store.restoreTaskRow(
+          before.task,
+          entityId,
+          deleteUndoRestoreOptions(action, before, after),
+        );
         if (after.completion && after.completion["id"]) {
           store.softDeleteCompletion(
             String(after.completion["id"]),

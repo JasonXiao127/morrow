@@ -26,7 +26,11 @@ export function canonicalJson(value: unknown): string {
 function sortValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortValue);
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    // Null-prototype output: assigning "__proto__" to a plain object invokes
+    // the inherited setter and silently drops the key, so payloads differing
+    // only by a "__proto__" value hashed identically. On a null-prototype
+    // object it is an ordinary own enumerable key that JSON.stringify keeps.
+    const out: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       out[key] = sortValue((value as Record<string, unknown>)[key]);
     }

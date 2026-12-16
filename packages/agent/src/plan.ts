@@ -82,12 +82,17 @@ export function buildPlanMyDay(
     // A recurring overdue task is anchored by its series; rescheduling it as
     // a one-off would clear its next occurrence. Leave it to the series.
     if (task.rrule) return false;
-    if (task.allDay && task.dueDate) return task.dueDate < today;
+    // A date-only task counts by its dueDate regardless of the all_day flag:
+    // the API maintains due_date/sort_day_key for { dueDate } creates even
+    // when allDay was not set, and the sort-key counts already treat those
+    // as overdue. Requiring allDay here made such tasks invisible (neither
+    // overdue nor unscheduled). Timed tasks (dueAt set) keep the dueAt path.
+    if (task.dueDate && !task.dueAt) return task.dueDate < today;
     if (task.dueAt) return wallDateInZone(task.dueAt, timezone) < today;
     return false;
   });
   const dueToday = open.filter((task) => {
-    if (task.allDay && task.dueDate) return task.dueDate === today;
+    if (task.dueDate && !task.dueAt) return task.dueDate === today;
     if (task.dueAt) return wallDateInZone(task.dueAt, timezone) === today;
     return false;
   });
@@ -109,13 +114,14 @@ export function buildPlanMyDay(
   for (const [index, item] of chosen.entries()) {
     const slot = localWallAfterMinutes(new Date(cursor), timezone);
     if (index === 0) planDate = slot.date;
+    // No nextOccurrence* keys: occurrence arming is recomputed by the
+    // store from the new schedule (these chosen tasks are non-recurring,
+    // so it clears to null), and bookkeeping columns are not patchable.
     const patch = {
       dueAt: slot.instant,
       dueDate: null,
       allDay: false,
       timezone,
-      nextOccurrenceAt: null,
-      nextOccurrenceLocal: null,
     };
     operations.push({
       kind: "update_task",

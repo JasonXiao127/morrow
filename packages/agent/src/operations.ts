@@ -8,6 +8,7 @@
  * pocket, so a malformed model call fails with the same typed errors.
  */
 import {
+  assertValidRecurrence,
   newId,
   resolveWallTime,
   wallDateInZone,
@@ -209,6 +210,28 @@ export function scheduleFields(
       bits.dtstartLocal = null;
     }
   }
+  // An explicit RRULE supplied via `repeat` is parsed by the shared
+  // validator here, at normalize time, so an invalid rule (e.g.
+  // FREQ=BANANA) fails proposal creation instead of sitting pending.
+  if (bits.rrule && bits.dtstartLocal) {
+    try {
+      assertValidRecurrence({
+        rrule: bits.rrule as never,
+        dtstartLocal: bits.dtstartLocal as never,
+        timezone,
+        allDay: bits.allDay === true,
+        reminderTimeLocal: bits.reminderTimeLocal ?? null,
+      });
+    } catch (error) {
+      throw new AgentError(
+        "invalid_recurrence",
+        `Invalid recurrence rule: ${
+          error instanceof Error ? error.message : "could not be parsed"
+        }`,
+        400,
+      );
+    }
+  }
   return bits;
 }
 
@@ -222,7 +245,26 @@ function resolveListId(
     if (listId !== null && typeof listId !== "string") {
       throw new AgentError("invalid_list", "listId must be a string or null.", 400);
     }
-    return listId as string | null;
+    if (listId === null) return null;
+    // An explicit id gets the same existence check the listName path (and
+    // update_list_note) already perform. Without it a bogus id was accepted
+    // into a pending proposal and only failed at apply time with
+    // `unknown_list`, leaving the proposal stuck. A list created earlier in
+    // this same batch is not in the store yet, so mirror the listName path's
+    // pendingLists allowance for ids minted by a preceding create_list op.
+    const candidate = listId.trim();
+    const pendingIds = new Set(pendingLists.values());
+    if (!pendingIds.has(candidate) && !pendingIds.has(listId)) {
+      const list = store.getList(candidate);
+      if (!list) {
+        throw new AgentError(
+          "invalid_list_name",
+          `No list with id “${candidate}”. Create it with create_list first, or use listName.`,
+          400,
+        );
+      }
+    }
+    return candidate;
   }
   const listName = text(op["listName"]);
   if (!listName) return undefined;
@@ -303,8 +345,19 @@ function assertAppendContent(
 
 /**
  * Normalize a model/LLM operation list into domain proposal operations.
- * Existing legacy operation kinds are accepted so the REST apply path and
- * older stored proposals remain valid.
+ *
+ * The accepted input kinds are exactly the modern item-operation allowlist
+ * (`ITEM_OPERATION_KINDS`, the same set the strict MCP schema enforces).
+ * Legacy passthrough kinds (`create_task` with arbitrary input,
+ * `update_task` with an arbitrary patch, `snooze_task`, `skip_task`, and
+ * the `complete_task`/`delete_task` aliases) are rejected: they let a
+ * model choose task ids, RRULEs, internal bookkeeping columns, or its own
+ * `baseRev`. Internal stored-proposal kinds remain valid downstream
+ * (`validateOperations`/`applyProposal`) for proposals already persisted
+ * and for deterministic internal producers such as plan-my-day; they are
+ * simply no longer an LLM-facing input surface. The only production
+ * callers of this function are the MCP tool and the Hermes pocket
+ * adoption path, and both are instructed to emit modern kinds.
  */
 export function normalizeItemOperations(
   store: TaskStore,
@@ -341,6 +394,13 @@ export function normalizeItemOperations(
     }
     const operationId =
       text(op["operationId"]) ?? `op-${index + 1}`;
+    if (!(ITEM_OPERATION_KINDS as readonly string[]).includes(kind)) {
+      throw new AgentError(
+        "invalid_proposal",
+        `Operation ${operationId} has an unsupported kind.`,
+        400,
+      );
+    }
     if (usedIds.has(operationId)) {
       throw new AgentError(
         "invalid_proposal",
@@ -420,22 +480,6 @@ export function normalizeItemOperations(
       continue;
     }
 
-    if (kind === "create_task") {
-      // Legacy/raw operation: keep the existing shape but resolve listName.
-      const input = asRecord(op["input"], index);
-      const listId = resolveListId(input, store, pendingLists);
-      const nextInput = { ...input } as Record<string, unknown>;
-      if (listId !== undefined) nextInput["listId"] = listId;
-      delete nextInput["listName"];
-      normalized.push({
-        kind: "create_task",
-        operationId,
-        input: nextInput as never,
-        title: text(op["title"]) ?? text(input["title"]) ?? undefined,
-      });
-      continue;
-    }
-
     if (kind === "update_daily_note") {
       const date = text(op["date"]);
       if (!date || !isWallDate(date)) {
@@ -448,6 +492,8 @@ export function normalizeItemOperations(
       const content = noteContent(op, operationId, ["content", "note"]);
       const mode = noteMode(op, operationId);
       if (mode === "append") assertAppendContent(content, operationId);
+      // No expectedRev here: it is server-stamped in createProposal, and any
+      // client/LLM-supplied value in `op` is dropped by this allowlist shape.
       normalized.push({
         kind: "update_daily_note",
         operationId,
@@ -518,6 +564,7 @@ export function normalizeItemOperations(
         listId = list.id;
         listTitle = list.name;
       }
+      // expectedRev is server-stamped in createProposal (see daily note).
       normalized.push({
         kind: "update_list_note",
         operationId,
@@ -598,7 +645,7 @@ export function normalizeItemOperations(
       continue;
     }
 
-    if (kind === "complete_item" || kind === "complete_task") {
+    if (kind === "complete_item") {
       const completed = op["completed"] !== false;
       if (completed) {
         normalized.push({
@@ -648,7 +695,7 @@ export function normalizeItemOperations(
       continue;
     }
 
-    if (kind === "delete_item" || kind === "delete_task") {
+    if (kind === "delete_item") {
       normalized.push({
         kind: "delete_task",
         operationId,
@@ -659,47 +706,10 @@ export function normalizeItemOperations(
       continue;
     }
 
-    if (kind === "update_task") {
-      const patch = asRecord(op["patch"], index);
-      const nextPatch = { ...patch } as Record<string, unknown>;
-      const listId = resolveListId(nextPatch, store, pendingLists);
-      if (listId !== undefined) nextPatch["listId"] = listId;
-      delete nextPatch["listName"];
-      normalized.push({
-        kind: "update_task",
-        operationId,
-        taskId: itemId,
-        baseRev:
-          typeof op["baseRev"] === "number" ? op["baseRev"] : existing.rev,
-        patch: nextPatch as TaskUpdateInput,
-        title,
-      });
-      continue;
-    }
-
-    if (kind === "snooze_task" || kind === "skip_task") {
-      if (kind === "snooze_task" && !text(op["until"])) {
-        throw new AgentError(
-          "invalid_proposal",
-          `Operation ${operationId} needs an until timestamp.`,
-          400,
-        );
-      }
-      normalized.push({
-        kind,
-        operationId,
-        taskId: itemId,
-        baseRev:
-          typeof op["baseRev"] === "number" ? op["baseRev"] : existing.rev,
-        ...(kind === "snooze_task" ? { until: String(op["until"]) } : {}),
-        ...(text(op["occurrenceKey"])
-          ? { occurrenceKey: text(op["occurrenceKey"]) }
-          : {}),
-        title,
-      } as ProposalOperation);
-      continue;
-    }
-
+    // Unreachable for allowed kinds (every ITEM_OPERATION_KINDS member is
+    // handled above); kept as the fail-closed default. Note that every
+    // branch stamps `baseRev: existing.rev` from the store — an
+    // LLM-supplied numeric baseRev is never honored on this path.
     throw new AgentError(
       "invalid_proposal",
       `Operation ${operationId} has an unsupported kind.`,

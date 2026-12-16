@@ -26,6 +26,7 @@ import {
 import { MAX_PROPOSAL_OPERATIONS, validateOperations } from "./policy.js";
 import { applyProposal, createProposal, listProposalsWithPreview } from "./proposals.js";
 import { normalizeItemOperations } from "./operations.js";
+import { quotas as defaultQuotas, type QuotaTracker } from "./quotas.js";
 import { SnapshotService, projectWorkspaceItem } from "./snapshot.js";
 import { TaskStore } from "./store.js";
 import { hashPayload, untrustedBlock } from "./util.js";
@@ -306,12 +307,34 @@ export function readApprovalPolicy(store: TaskStore): ApprovalPolicy {
     : "always_review";
 }
 
-function isSimpleAddBatch(operations: ProposalOperation[]): boolean {
+function isSimpleAddBatch(
+  operations: ProposalOperation[],
+  rawOperations?: unknown[],
+): boolean {
   if (operations.length === 0 || operations.length > 5) return false;
+  // Belt-and-suspenders: auto-apply is only for batches that arrived as
+  // modern `create_item` operations. A created normalized `create_task`
+  // shape alone is not enough (a legacy raw `create_task` used to produce
+  // the same shape with a caller-chosen id/input).
+  if (!rawOperations || rawOperations.length !== operations.length) {
+    return false;
+  }
+  const rawKindsAreCreateItem = rawOperations.every(
+    (raw) =>
+      raw !== null &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      (raw as Record<string, unknown>)["kind"] === "create_item",
+  );
+  if (!rawKindsAreCreateItem) return false;
   return operations.every((operation) => {
     if (operation.kind !== "create_task") return false;
     const input = operation.input as unknown as Record<string, unknown>;
-    return input["completedAt"] == null && input["status"] !== "done";
+    return (
+      input["id"] == null &&
+      input["completedAt"] == null &&
+      input["status"] !== "done"
+    );
   });
 }
 
@@ -329,15 +352,32 @@ export interface ProposalToolResult {
  * Shared by the MCP tool and the in-app Hermes pocket: normalize a raw
  * operation list, create the proposal, and optionally auto-apply a simple
  * create-only batch in the same transaction.
+ *
+ * Quotas are enforced here so both entry points share them:
+ * - the pending-proposal operation cap (`checkProposalOps`, against the
+ *   operations already pending for this store user) is a hard error;
+ * - an auto-applied batch must reserve one write token per operation
+ *   from the burst/refill bucket (`tryReserveWrites`, the non-throwing
+ *   form of `checkWrite`). When the bucket cannot cover the batch it
+ *   degrades gracefully to a pending proposal instead of executing or
+ *   erroring — the user can still approve it in the review queue.
+ * Idempotent MCP replays never reach this function (the replay check in
+ * `callToolInner` runs first), so they consume no quota.
  */
 export function proposeOperations(
-  ctx: Pick<McpToolContext, "store" | "appUrl">,
+  ctx: Pick<McpToolContext, "store" | "appUrl" | "onProposalCreated"> & {
+    quotas?: QuotaTracker;
+  },
   input: {
     summary: string;
     rawOperations: unknown[];
     actorId?: string;
     now?: Date;
     timezone?: string;
+    /** Explicit tracker (MCP passes its context tracker); defaults to the process-wide one the pocket shares. */
+    quotas?: QuotaTracker;
+    /** Bucket key; defaults to `user:<store user id>`, matching the MCP session key derivation. */
+    quotaSessionKey?: string;
     /**
      * Runs inside the same transaction that creates (and, under the opt-in
      * policy, applies) the proposal. MCP uses this to persist its idempotency
@@ -356,12 +396,33 @@ export function proposeOperations(
   });
   validateOperations(operations);
   const policy = readApprovalPolicy(store);
-  const autoApply = policy === "auto_apply_simple_adds" && isSimpleAddBatch(operations);
+  const wouldAutoApply =
+    policy === "auto_apply_simple_adds" &&
+    isSimpleAddBatch(operations, input.rawOperations);
+  const quotaTracker = input.quotas ?? ctx.quotas ?? defaultQuotas;
+  const quotaSessionKey =
+    input.quotaSessionKey ?? `user:${store.getUser().id}`;
+  // Pending-cap check first (hard error, consumes nothing): with the
+  // quota-degradation path below, a denied auto-apply lands as pending
+  // only when the cap still has room for it.
+  quotaTracker.checkProposalOps(
+    quotaSessionKey,
+    operations.length,
+    store.pendingProposalOperations(null),
+  );
+  let autoApply = wouldAutoApply;
+  if (wouldAutoApply) {
+    autoApply = quotaTracker.tryReserveWrites(
+      quotaSessionKey,
+      operations.length,
+      input.now?.getTime(),
+    );
+  }
   const actorId = input.actorId ?? store.getUser().id;
   const batchId = newId();
   const base = ctx.appUrl?.replace(/\/+$/, "");
 
-  return store.transaction(() => {
+  const result = store.transaction(() => {
     const created = createProposal(store, {
       conversationId: null,
       summary: input.summary,
@@ -379,6 +440,7 @@ export function proposeOperations(
         summary: created.summary,
         operationCount: created.operations.length,
         policy,
+        writeQuotaDeferred: wouldAutoApply && !autoApply,
       },
       summary: `Proposed ${created.operations.length} change(s): ${created.summary}`,
     });
@@ -402,6 +464,20 @@ export function proposeOperations(
     input.onCreated?.(result);
     return result;
   });
+  // Post-commit only: the creation transaction has returned, so a
+  // notification can never race a rollback, and an auto-applied batch
+  // (status `applied`) stays silent. Idempotent MCP replays never reach
+  // this function (the replay check in `callToolInner` returns first); a
+  // caller that re-invokes this directly gets a fresh proposal, and the
+  // notifier's deterministic delivery id is what dedupes downstream.
+  if (result.status === "pending") {
+    try {
+      ctx.onProposalCreated?.(result);
+    } catch {
+      // A notification hook must never fail a committed proposal.
+    }
+  }
+  return result;
 }
 
 function storeOperationResult(
@@ -513,19 +589,16 @@ async function callToolInner(
       // A retry that is served from the idempotency record must not consume a
       // second tool-call slot; check the quota only after a replay miss.
       ctx.quotas.checkToolCall(sessionKey);
-      const operations = normalizeItemOperations(
-        ctx.store,
-        input.operations,
-        { timezone, localDate: wallDateInZone(now, timezone) },
-      );
-      const pending = ctx.store.pendingProposalOperations(null);
-      ctx.quotas.checkProposalOps(sessionKey, operations.length, pending);
+      // Pending-cap and write-bucket enforcement live in proposeOperations
+      // (shared with the Hermes pocket); the replay check above already
+      // returned for idempotent retries, so they consume no quota.
       const result = proposeOperations(ctx, {
         summary: input.summary,
         rawOperations: input.operations,
         actorId: ctx.auth.userId,
         now,
         timezone,
+        quotaSessionKey: sessionKey,
         onCreated: (created) =>
           storeOperationResult(ctx, opId, payloadHash, created),
       });
@@ -699,11 +772,6 @@ export function createRemindersMcpServer(
   const server = new McpServer({ name: "morrow-reminders", version: "1.1.0" });
   registerRemindersTools(server, base);
   return server;
-}
-
-/** Test/contract hook: tool names actually exposed by a server instance. */
-export function exportedToolNames(): readonly string[] {
-  return MCP_TOOL_NAMES;
 }
 
 export { TaskStore };

@@ -84,13 +84,7 @@ export class QuotaTracker {
     session.callTimes.push(now);
   }
 
-  /**
-   * Reserve one immediate write from a token bucket: burst `writesPerRun`,
-   * refilling one token every 20 seconds. A retry that succeeds through
-   * idempotency never reaches this check.
-   */
-  checkWrite(sessionKey: string, now = Date.now()): void {
-    const session = this.session(sessionKey, now);
+  private refillWrites(session: SessionQuota, now: number): void {
     const elapsed = Math.max(0, now - session.lastWriteRefillAt);
     const refill = Math.floor(elapsed / WRITE_REFILL_MS);
     if (refill > 0) {
@@ -100,15 +94,42 @@ export class QuotaTracker {
       );
       session.lastWriteRefillAt += refill * WRITE_REFILL_MS;
     }
-    if (session.writeTokens < 1) {
+  }
+
+  /**
+   * Reserve one immediate write from a token bucket: burst `writesPerRun`,
+   * refilling one token every 20 seconds. A retry that succeeds through
+   * idempotency never reaches this check.
+   */
+  checkWrite(sessionKey: string, now = Date.now()): void {
+    if (!this.tryReserveWrites(sessionKey, 1, now)) {
       throw new AgentError(
         "quota_writes",
         `Write quota exhausted (burst ${this.limits.writesPerRun}, refill 1/20s). Use morrow_propose_changes for structural changes.`,
         429,
       );
     }
-    session.writeTokens -= 1;
-    session.writes += 1;
+  }
+
+  /**
+   * All-or-nothing reservation of `count` immediate writes (one per task
+   * write in a batch). Returns false without consuming any token when the
+   * bucket cannot cover the whole batch, so callers can degrade to a
+   * pending proposal instead of partially applying.
+   */
+  tryReserveWrites(
+    sessionKey: string,
+    count: number,
+    now = Date.now(),
+  ): boolean {
+    if (!Number.isInteger(count) || count < 0) return false;
+    if (count === 0) return true;
+    const session = this.session(sessionKey, now);
+    this.refillWrites(session, now);
+    if (session.writeTokens < count) return false;
+    session.writeTokens -= count;
+    session.writes += count;
+    return true;
   }
 
   /**
