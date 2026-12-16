@@ -17,15 +17,29 @@ import {
   cancelPendingDeliveriesForTaskIds,
   deletePendingDeliveriesForTask,
 } from "./deliveries.js";
-import { writeActivityTx } from "./activity.js";
+import { ActivityError, writeActivityTx } from "./activity.js";
 import type { TaskCompletionRow, TaskRow } from "./types.js";
+
+/**
+ * Typed persist failure (409). Carries `statusCode` as well as the domain
+ * `status` so the HTTP layer's generic error handler maps it to a problem
+ * response instead of a 500.
+ */
+export class TaskWriteError extends ActivityError {
+  readonly statusCode: number;
+  constructor(code: string, detail: string, status = 409) {
+    super(status, code, detail);
+    this.name = "TaskWriteError";
+    this.statusCode = status;
+  }
+}
 
 export type TaskWriteMode = "create" | "update" | "delete";
 export type TaskDeliveryPolicy = "none" | "all" | "lost-access";
 
 export interface TaskCompletionInput {
   /** Explicit id when the caller already built a completion snapshot. */
-  id?: string;
+  id?: string | undefined;
   key: string;
   status: "completed" | "skipped";
   at: string;
@@ -61,6 +75,90 @@ export interface TaskPersistResult {
     entityId: string;
     rev: number;
   } | null;
+}
+
+/**
+ * Namespaced sidecar key stored in the activity `after` snapshot when a
+ * `txWork` callback changed tag links or recurrence exceptions (CalDAV PUT
+ * categories/EXDATEs). The task-row snapshot alone cannot revert those rows,
+ * so persistTask records the id diff here and domain undo applies its inverse.
+ * It is never a task column: row-restore helpers skip it explicitly, and the
+ * undo engine is the only reader. Absent entirely when the diff is empty, so
+ * legacy activity bytes stay identical for txWork writes that touch neither.
+ */
+export const TXWORK_SIDECAR_KEY = "__txWork";
+
+export interface TxWorkSidecar {
+  v: 1;
+  addedTagIds: string[];
+  removedTagIds: string[];
+  /** Recurrence keys of exceptions txWork created (informational mirror). */
+  exdateAdded: string[];
+  /** Recurrence keys of exceptions txWork removed (informational mirror). */
+  exdateRemoved: string[];
+  /** Full exception rows created by txWork (undo soft-deletes them by id). */
+  addedExceptions: Record<string, unknown>[];
+  /** Full exception rows soft-deleted by txWork (undo revives them by id). */
+  removedExceptions: Record<string, unknown>[];
+}
+
+function readTaskTagIds(db: BetterDb, taskId: string): string[] {
+  const rows = db
+    .prepare("SELECT tag_id FROM task_tags WHERE task_id = ? ORDER BY tag_id ASC")
+    .all(taskId) as Array<{ tag_id: string }>;
+  return rows.map((row) => row.tag_id);
+}
+
+function readLiveExceptionRows(
+  db: BetterDb,
+  taskId: string,
+): Record<string, unknown>[] {
+  return db
+    .prepare(
+      `SELECT * FROM task_recurrence_exceptions
+        WHERE task_id = ? AND deleted_at IS NULL
+        ORDER BY recurrence_id ASC, id ASC`,
+    )
+    .all(taskId) as Record<string, unknown>[];
+}
+
+function txWorkDiff(
+  preTags: readonly string[],
+  preExceptions: readonly Record<string, unknown>[],
+  postTags: readonly string[],
+  postExceptions: readonly Record<string, unknown>[],
+): TxWorkSidecar | null {
+  const preTagSet = new Set(preTags);
+  const postTagSet = new Set(postTags);
+  const addedTagIds = postTags.filter((id) => !preTagSet.has(id)).sort();
+  const removedTagIds = preTags.filter((id) => !postTagSet.has(id)).sort();
+  const preIds = new Set(preExceptions.map((row) => String(row["id"])));
+  const postIds = new Set(postExceptions.map((row) => String(row["id"])));
+  const addedExceptions = postExceptions.filter(
+    (row) => !preIds.has(String(row["id"])),
+  );
+  const removedExceptions = preExceptions.filter(
+    (row) => !postIds.has(String(row["id"])),
+  );
+  if (
+    addedTagIds.length === 0 &&
+    removedTagIds.length === 0 &&
+    addedExceptions.length === 0 &&
+    removedExceptions.length === 0
+  ) {
+    return null;
+  }
+  return {
+    v: 1,
+    addedTagIds,
+    removedTagIds,
+    exdateAdded: addedExceptions.map((row) => String(row["recurrence_id"])),
+    exdateRemoved: removedExceptions.map((row) =>
+      String(row["recurrence_id"]),
+    ),
+    addedExceptions: addedExceptions.map((row) => ({ ...row })),
+    removedExceptions: removedExceptions.map((row) => ({ ...row })),
+  };
 }
 
 /** Exact physical columns a task writer may set. */
@@ -225,7 +323,7 @@ export function updateTaskRow(
     updatedBy?: string | null;
     requireLive?: boolean;
   } = {},
-): void {
+): number {
   const assignments: string[] = [];
   const args: unknown[] = [];
   for (const [column, value] of Object.entries(fields)) {
@@ -244,13 +342,16 @@ export function updateTaskRow(
     assignments.push("updated_by = ?");
     args.push(options.updatedBy);
   }
-  if (assignments.length === 0) return;
+  if (assignments.length === 0) return 0;
   args.push(id);
-  db.prepare(
-    `UPDATE tasks SET ${assignments.join(", ")} WHERE id = ?${
-      options.requireLive ? " AND deleted_at IS NULL" : ""
-    }`,
-  ).run(...args);
+  const info = db
+    .prepare(
+      `UPDATE tasks SET ${assignments.join(", ")} WHERE id = ?${
+        options.requireLive ? " AND deleted_at IS NULL" : ""
+      }`,
+    )
+    .run(...args);
+  return Number(info.changes);
 }
 
 /** Bump a task's revision without changing content (CalDAV journal touch). */
@@ -360,6 +461,9 @@ export function restoreTaskRowFields(
   const columns: string[] = [];
   for (const column of Object.keys(snapshot)) {
     if (TASK_GENERATED_COLUMNS.has(column)) continue;
+    // The txWork sidecar is activity metadata, not a task column. The undo
+    // engine consumes (and validates) it separately; never interpolate it.
+    if (column === TXWORK_SIDECAR_KEY) continue;
     if (!TASK_UNDO_WRITABLE.has(column) || !SAFE_COLUMN_RE.test(column)) {
       throw new Error(
         `Undo snapshot contains a non-undoable task column: ${column.slice(0, 64)}`,
@@ -393,6 +497,7 @@ export function restoreTaskRowSnapshot(
   const columns: string[] = [];
   for (const column of Object.keys(snapshot)) {
     if (TASK_GENERATED_COLUMNS.has(column)) continue;
+    if (column === TXWORK_SIDECAR_KEY) continue;
     if (TASK_FULL_UNDO_PROTECTED.has(column) || column === "deleted_at") {
       continue;
     }
@@ -425,7 +530,24 @@ export function restoreTaskRowSnapshot(
     typeof snapshot["created_at"] === "string"
       ? (snapshot["created_at"] as string)
       : now;
-  const insertColumns = [...columns, "created_at", "rev", "updated_at", "deleted_at"];
+  // `user_id` is protected from the update-diff above (restore must never
+  // reassign ownership of a live row), but a re-inserted row needs the
+  // snapshot's owner: the column is NOT NULL with no default.
+  const insertColumns = [...columns];
+  const insertValues: unknown[] = columns.map(
+    (column) => snapshot[column] ?? null,
+  );
+  if (!insertColumns.includes("user_id") && snapshot["user_id"] !== undefined) {
+    insertColumns.push("user_id");
+    insertValues.push(snapshot["user_id"] ?? null);
+  }
+  insertColumns.push("created_at", "rev", "updated_at", "deleted_at");
+  insertValues.push(
+    createdAt,
+    nextRev,
+    now,
+    (snapshot["deleted_at"] ?? null) as string | null,
+  );
   db.prepare(
     `INSERT INTO tasks (id${
       insertColumns.length > 0
@@ -437,14 +559,7 @@ export function restoreTaskRowSnapshot(
          ? ", " + insertColumns.map(() => "?").join(", ")
          : ""
      })`,
-  ).run(
-    id,
-    ...columns.map((column) => snapshot[column] ?? null),
-    createdAt,
-    nextRev,
-    now,
-    (snapshot["deleted_at"] ?? null) as string | null,
-  );
+  ).run(id, ...insertValues);
   return readTaskRow(db, id) ?? {};
 }
 
@@ -475,7 +590,7 @@ export function getTaskCompletionRow(
 export function insertTaskCompletion(
   db: BetterDb,
   input: {
-    id?: string;
+    id?: string | undefined;
     taskId: string;
     occurrenceKey: string;
     status: "completed" | "skipped" | "missed";
@@ -500,7 +615,16 @@ export function insertTaskCompletion(
       ).run(input.status, input.at, input.source, live.id);
       return getTaskCompletionRow(db, input.taskId, input.occurrenceKey);
     }
-    return live;
+    // A live completed/skipped row disagrees with the incoming resolution
+    // (e.g. PATCH done after a skip). Align the row to the caller's status
+    // instead of silently swallowing the completion; the partial unique
+    // index keeps one live row per occurrence either way.
+    db.prepare(
+      `UPDATE task_completions
+          SET status = ?, completed_at = ?, source = ?, rev = rev + 1
+        WHERE id = ? AND deleted_at IS NULL`,
+    ).run(input.status, input.at, input.source, live.id);
+    return getTaskCompletionRow(db, input.taskId, input.occurrenceKey);
   }
   const existing = db
     .prepare("SELECT * FROM task_completions WHERE id = ?")
@@ -509,12 +633,14 @@ export function insertTaskCompletion(
   if (existing) {
     // Undo soft-deletes the completion row. Completing the same occurrence
     // again revives that row instead of silently ignoring the insert; the
-    // live-row partial unique index still prevents a duplicate.
+    // live-row partial unique index still prevents a duplicate. The revived
+    // row must take the new resolution's status (complete → undo → skip
+    // revives as skipped, not the stale completed).
     db.prepare(
       `UPDATE task_completions
-          SET deleted_at = NULL, completed_at = ?, source = ?, rev = rev + 1
+          SET deleted_at = NULL, status = ?, completed_at = ?, source = ?, rev = rev + 1
         WHERE id = ?`,
-    ).run(input.at, input.source, id);
+    ).run(input.status, input.at, input.source, id);
     return getTaskCompletionRow(db, input.taskId, input.occurrenceKey);
   }
   db.prepare(
@@ -585,7 +711,17 @@ export class TaskMutationService {
     const now = nowIso();
     const taskId = input.after.id;
     let persistedAfter: TaskRow = input.after;
+    let completionRow: TaskCompletionRow | null = null;
     const tx = db.transaction(() => {
+      // Capture the tag/exception state txWork is about to replace (CalDAV
+      // PUT categories/EXDATEs) so the activity row can carry an undoable
+      // sidecar diff. Reads happen inside this transaction, before any row
+      // write, so a txWork failure rolls the diff (and the task) back together.
+      const captureTxWork = input.txWork !== undefined;
+      const preTagIds = captureTxWork ? readTaskTagIds(db, taskId) : [];
+      const preExceptions = captureTxWork
+        ? readLiveExceptionRows(db, taskId)
+        : [];
       if (input.mode === "create") {
         const values = Object.fromEntries(
           TASK_WRITE_COLUMNS.map((column) => [
@@ -595,6 +731,19 @@ export class TaskMutationService {
         );
         insertTaskRow(db, values);
       } else if (input.mode === "update") {
+        const current = readTaskRow(db, taskId);
+        if (!current) {
+          throw new TaskWriteError(
+            "task_not_found",
+            `Task ${taskId} no longer exists; the update was not persisted.`,
+          );
+        }
+        if (current["deleted_at"] != null) {
+          throw new TaskWriteError(
+            "already_deleted",
+            `Task ${taskId} is deleted; restore it before updating.`,
+          );
+        }
         const fields = Object.fromEntries(
           TASK_WRITE_COLUMNS.filter(
             (column) => column !== "id" && column !== "created_at",
@@ -603,8 +752,23 @@ export class TaskMutationService {
             columnValue(input.after, column, input.before),
           ]),
         );
-        updateTaskRow(db, taskId, fields, { bumpRev: false });
+        const changes = updateTaskRow(db, taskId, fields, {
+          bumpRev: false,
+          requireLive: true,
+        });
+        if (changes === 0) {
+          throw new TaskWriteError(
+            "task_not_found",
+            `Task ${taskId} no longer exists; the update was not persisted.`,
+          );
+        }
       } else {
+        if (!readTaskRow(db, taskId)) {
+          throw new TaskWriteError(
+            "task_not_found",
+            `Task ${taskId} no longer exists; the delete was not persisted.`,
+          );
+        }
         softDeleteTaskRow(db, taskId, {
           deletedAt: input.after.deleted_at ?? now,
           rev: input.after.rev,
@@ -614,7 +778,7 @@ export class TaskMutationService {
       }
 
       if (input.completion) {
-        insertTaskCompletion(db, {
+        completionRow = insertTaskCompletion(db, {
           id: input.completion.id,
           taskId,
           occurrenceKey: input.completion.key,
@@ -626,18 +790,24 @@ export class TaskMutationService {
       }
       // Generated view columns are computed by SQLite; return the stored row
       // so every API response and idempotency replay has the same shape.
-      persistedAfter =
-        (readTaskRow(db, taskId) as unknown as TaskRow | null) ?? input.after;
-      const activityAfter =
+      // Never fabricate `after` from the caller's row: a missing stored row
+      // means the write did not land and the transaction must roll back.
+      const stored = readTaskRow(db, taskId) as unknown as TaskRow | null;
+      if (!stored) {
+        throw new TaskWriteError(
+          "task_not_found",
+          `Task ${taskId} no longer exists; the write was not persisted.`,
+        );
+      }
+      persistedAfter = stored;
+      let activityAfter: unknown =
         input.activityAfter ??
         (input.completion
           ? {
               ...persistedAfter,
-              completion: getTaskCompletionRow(
-                db,
-                taskId,
-                input.completion.key,
-              ),
+              completion:
+                completionRow ??
+                getTaskCompletionRow(db, taskId, input.completion.key),
             }
           : persistedAfter);
       if ((input.deliveryPolicy ?? "none") === "all") {
@@ -646,6 +816,20 @@ export class TaskMutationService {
         cancelPendingDeliveriesForTask(db, taskId, new Date(now));
       }
       input.txWork?.(persistedAfter);
+      if (captureTxWork && activityAfter !== null && typeof activityAfter === "object" && !Array.isArray(activityAfter)) {
+        const diff = txWorkDiff(
+          preTagIds,
+          preExceptions,
+          readTaskTagIds(db, taskId),
+          readLiveExceptionRows(db, taskId),
+        );
+        if (diff) {
+          activityAfter = {
+            ...(activityAfter as Record<string, unknown>),
+            [TXWORK_SIDECAR_KEY]: diff,
+          };
+        }
+      }
       writeActivityTx(db, {
         batchId: input.batchId ?? `task-write-${taskId}-${now}`,
         opId: input.opId ?? null,

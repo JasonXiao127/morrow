@@ -7,6 +7,7 @@ import { newId } from "@morrow/shared";
 import {
   TaskMutationService,
   canAccessList,
+  deliveryRecipientLostAccess,
   recordActivity,
   undoActivity,
   type TaskRow,
@@ -174,5 +175,829 @@ describe("@morrow/domain", () => {
       .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
       .get(`tc_${row.id}`) as { deleted_at: string | null };
     expect(completion.deleted_at).not.toBeNull();
+  });
+
+  it("fails closed for a deleted or missing task, but not for a missing subscription", () => {
+    const row = taskRow();
+    db.prepare(
+      `INSERT INTO tasks (id, user_id, title, status, priority, all_day,
+         occurrence_seq, missed_count, sort_key, rev, created_at, updated_at)
+       VALUES (?, ?, ?, 'open', 0, 0, 0, 0, 'V00000000000000', 1, ?, ?)`,
+    ).run(row.id, USER_ID, row.title, NOW, NOW);
+    const subscriptionId = newId();
+    db.prepare(
+      `INSERT INTO push_subscriptions
+         (id, user_id, endpoint, endpoint_hash, p256dh, auth, enabled,
+          fail_count, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'p256dh-test', 'auth-test', 1, 0, ?, ?)`,
+    ).run(
+      subscriptionId,
+      USER_ID,
+      `https://fcm.googleapis.com/fcm/send/${subscriptionId}`,
+      `hash-${subscriptionId}`,
+      NOW,
+      NOW,
+    );
+    const delivery = (overrides: {
+      channel?: string;
+      subscription_id?: string;
+      task_id?: string;
+    }) => ({
+      channel: "webpush",
+      subscription_id: subscriptionId,
+      task_id: row.id,
+      ...overrides,
+    });
+
+    // Live private task owned by the subscription user: access retained.
+    expect(deliveryRecipientLostAccess(db, delivery({}))).toBe(false);
+    // The '' no-device marker and non-webpush channels are not this check.
+    expect(
+      deliveryRecipientLostAccess(db, delivery({ subscription_id: "" })),
+    ).toBe(false);
+    expect(
+      deliveryRecipientLostAccess(db, delivery({ channel: "ntfy" })),
+    ).toBe(false);
+    // Missing subscription alone stays false: send paths dead-letter
+    // missing/disabled subscriptions separately.
+    expect(
+      deliveryRecipientLostAccess(
+        db,
+        delivery({ subscription_id: newId() }),
+      ),
+    ).toBe(false);
+    // Missing task: lost access.
+    expect(
+      deliveryRecipientLostAccess(db, delivery({ task_id: newId() })),
+    ).toBe(true);
+    // Soft-deleted task: lost access (fail closed), even though the owner
+    // would otherwise match the access query.
+    db.prepare("UPDATE tasks SET deleted_at = ? WHERE id = ?").run(
+      NOW,
+      row.id,
+    );
+    expect(deliveryRecipientLostAccess(db, delivery({}))).toBe(true);
+  });
+});
+
+function liveRow(id: string): Record<string, unknown> {
+  return db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as Record<
+    string,
+    unknown
+  >;
+}
+
+function activityCountFor(id: string): number {
+  return (
+    db
+      .prepare("SELECT COUNT(*) AS n FROM activity WHERE entity_id = ?")
+      .get(id) as { n: number }
+  ).n;
+}
+
+function latestSeq(id: string, action?: string): number {
+  const row = action
+    ? db
+        .prepare(
+          "SELECT seq FROM activity WHERE entity_id = ? AND action = ? ORDER BY seq DESC LIMIT 1",
+        )
+        .get(id, action)
+    : db
+        .prepare(
+          "SELECT seq FROM activity WHERE entity_id = ? ORDER BY seq DESC LIMIT 1",
+        )
+        .get(id);
+  return (row as { seq: number }).seq;
+}
+
+function createViaService(overrides: Partial<TaskRow> = {}): TaskRow {
+  const row = taskRow(overrides);
+  service().persistTask({
+    mode: "create",
+    before: null,
+    after: row,
+    actor: "user",
+    actorId: USER_ID,
+    action: "task.create",
+    eventType: "task.create",
+    summary: "created",
+  });
+  return row;
+}
+
+function updateViaService(
+  row: TaskRow,
+  changes: Partial<TaskRow>,
+  action = "task.update",
+  completion?: { key: string; status: "completed" | "skipped" },
+): void {
+  service().persistTask({
+    mode: "update",
+    before: row,
+    after: { ...row, ...changes, rev: row.rev + 1 },
+    actor: "user",
+    actorId: USER_ID,
+    action,
+    eventType: action,
+    summary: action,
+    completion: completion
+      ? { ...completion, at: NOW, source: "user" }
+      : null,
+  });
+}
+
+function deleteViaService(row: TaskRow): void {
+  service().persistTask({
+    mode: "delete",
+    before: row,
+    after: { ...row, deleted_at: NOW, rev: row.rev + 1, updated_at: NOW },
+    actor: "user",
+    actorId: USER_ID,
+    action: "task.delete",
+    eventType: "task.delete",
+    summary: "deleted",
+  });
+}
+
+describe("undo refuses system and non-mutation rows", () => {
+  it("refuses scheduler reminder.enqueued/scheduler.error undo and leaves the task untouched", () => {
+    const row = createViaService();
+    for (const [action, after] of [
+      [
+        "reminder.enqueued",
+        { occurrenceKey: NOW, deliveryIds: [], rev: row.rev + 1 },
+      ],
+      ["scheduler.error", { error: "boom", rev: row.rev + 1 }],
+      ["task.missed", { occurrenceKey: NOW, status: "missed", rev: row.rev + 1 }],
+    ] as const) {
+      const seq = recordActivity(db, {
+        actor: "scheduler",
+        action,
+        entityType: "task",
+        entityId: row.id,
+        before: null,
+        after,
+      });
+      expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+        expect.objectContaining({ status: 409, code: "undo_unavailable" }),
+      );
+      const live = liveRow(row.id);
+      expect(live["deleted_at"]).toBeNull();
+      expect(live["rev"]).toBe(row.rev);
+      expect(live["title"]).toBe(row.title);
+    }
+  });
+
+  it("refuses CalDAV recurrence-exception undo (actor-bearing) instead of soft-deleting the base task", () => {
+    const row = createViaService();
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: { recurrenceId: "2026-11-02", status: "done", href: "x.ics", rev: 1 },
+    });
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_unavailable" }),
+    );
+    const live = liveRow(row.id);
+    expect(live["deleted_at"]).toBeNull();
+    expect(live["rev"]).toBe(row.rev);
+  });
+
+  it("refuses identical-snapshot task.update journals (exception-delete shape) as a no-op undo", () => {
+    const row = createViaService();
+    const snapshot = liveRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.update",
+      entityType: "task",
+      entityId: row.id,
+      before: snapshot,
+      after: snapshot,
+    });
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_unavailable" }),
+    );
+    expect(liveRow(row.id)["rev"]).toBe(row.rev);
+  });
+
+  it("refuses actor-less user-shaped rows and non-allowlisted actor rows", () => {
+    const row = createViaService();
+    const actorless = recordActivity(db, {
+      actor: "user",
+      action: "task.create",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: liveRow(row.id),
+    });
+    expect(() => undoActivity(db, actorless, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_unavailable" }),
+    );
+    const rebase = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.timezone.rebase",
+      entityType: "task",
+      entityId: row.id,
+      before: { nextOccurrenceAt: null, remindAt: null },
+      after: { nextOccurrenceAt: NOW, remindAt: NOW },
+    });
+    expect(() => undoActivity(db, rebase, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_unavailable" }),
+    );
+    expect(liveRow(row.id)["deleted_at"]).toBeNull();
+  });
+});
+
+describe("CalDAV recurrence-exception undo", () => {
+  function insertExceptionRow(
+    taskId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const row: Record<string, unknown> = {
+      id: newId(),
+      task_id: taskId,
+      user_id: USER_ID,
+      recurrence_id: "2026-11-03T09:00:00.000Z",
+      caldav_href: `${newId()}.ics`,
+      ical_sequence: 0,
+      patch_json: JSON.stringify({ title: "Exception v1" }),
+      status: "open",
+      completed_at: null,
+      ical_extra_json: null,
+      rev: 1,
+      created_at: NOW,
+      updated_at: NOW,
+      deleted_at: null,
+      ...overrides,
+    };
+    db.prepare(
+      `INSERT INTO task_recurrence_exceptions
+         (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+          patch_json, status, completed_at, ical_extra_json, rev, created_at,
+          updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row["id"],
+      row["task_id"],
+      row["user_id"],
+      row["recurrence_id"],
+      row["caldav_href"],
+      row["ical_sequence"],
+      row["patch_json"],
+      row["status"],
+      row["completed_at"],
+      row["ical_extra_json"],
+      row["rev"],
+      row["created_at"],
+      row["updated_at"],
+      row["deleted_at"],
+    );
+    return db
+      .prepare("SELECT * FROM task_recurrence_exceptions WHERE id = ?")
+      .get(row["id"]) as Record<string, unknown>;
+  }
+
+  function exceptionRow(id: string): Record<string, unknown> {
+    return db
+      .prepare("SELECT * FROM task_recurrence_exceptions WHERE id = ?")
+      .get(id) as Record<string, unknown>;
+  }
+
+  it("undoes an exception create by removing only the exception (base stays alive)", () => {
+    const row = createViaService();
+    const exception = insertExceptionRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception.upsert",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: exception,
+    });
+    const undone = undoActivity(db, seq, { actorId: USER_ID });
+    expect(undone.row["id"]).toBe(row.id);
+    expect(exceptionRow(String(exception["id"]))["deleted_at"]).not.toBeNull();
+    const live = liveRow(row.id);
+    expect(live["deleted_at"]).toBeNull();
+    expect(live["title"]).toBe(row.title);
+    const undoRow = db
+      .prepare("SELECT action FROM activity WHERE seq = ?")
+      .get(undone.seq) as { action: string };
+    expect(undoRow.action).toBe("task.recurrence_exception.upsert.undo");
+  });
+
+  it("undoes an exception update by restoring the prior row, and conflicts on intervening edits", () => {
+    const row = createViaService();
+    const v1 = insertExceptionRow(row.id);
+    db.prepare(
+      `UPDATE task_recurrence_exceptions
+          SET patch_json = ?, rev = 2, updated_at = ? WHERE id = ?`,
+    ).run(
+      JSON.stringify({ title: "Exception v2" }),
+      NOW,
+      v1["id"],
+    );
+    const v2 = exceptionRow(String(v1["id"]));
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception.upsert",
+      entityType: "task",
+      entityId: row.id,
+      before: v1,
+      after: v2,
+    });
+    // Intervening edit bumps the exception rev past the recorded after.
+    db.prepare(
+      "UPDATE task_recurrence_exceptions SET rev = 3 WHERE id = ?",
+    ).run(v1["id"]);
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_conflict" }),
+    );
+    expect(exceptionRow(String(v1["id"]))["rev"]).toBe(3);
+    // Restore the recorded state; undo now reverts to v1 exactly.
+    db.prepare(
+      "UPDATE task_recurrence_exceptions SET rev = 2 WHERE id = ?",
+    ).run(v1["id"]);
+    undoActivity(db, seq, { actorId: USER_ID });
+    const restored = exceptionRow(String(v1["id"]));
+    expect(restored["patch_json"]).toBe(v1["patch_json"]);
+    expect(restored["rev"]).toBe(3);
+    expect(restored["deleted_at"]).toBeNull();
+  });
+
+  it("undoes an exception delete by reviving the deleted row", () => {
+    const row = createViaService();
+    const live = insertExceptionRow(row.id);
+    db.prepare(
+      `UPDATE task_recurrence_exceptions
+          SET deleted_at = ?, rev = 2, updated_at = ? WHERE id = ?`,
+    ).run(NOW, NOW, live["id"]);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception.delete",
+      entityType: "task",
+      entityId: row.id,
+      before: live,
+      after: null,
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    const restored = exceptionRow(String(live["id"]));
+    expect(restored["deleted_at"]).toBeNull();
+    expect(restored["patch_json"]).toBe(live["patch_json"]);
+    expect(restored["recurrence_id"]).toBe(live["recurrence_id"]);
+  });
+
+  it("undoes a base-name journal row when it carries a full exception snapshot", () => {
+    const row = createViaService();
+    const exception = insertExceptionRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: exception,
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    expect(exceptionRow(String(exception["id"]))["deleted_at"]).not.toBeNull();
+    expect(liveRow(row.id)["deleted_at"]).toBeNull();
+  });
+
+  it("refuses exception undo when the base task is trashed", () => {
+    const row = createViaService();
+    const exception = insertExceptionRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception.upsert",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: exception,
+    });
+    deleteViaService(row);
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "already_deleted" }),
+    );
+    expect(exceptionRow(String(exception["id"]))["deleted_at"]).toBeNull();
+  });
+
+  it("lets a shared-list member undo their own exception change and refuses a non-member actor", () => {
+    const listId = newId();
+    db.prepare(
+      `INSERT INTO lists (id, user_id, name, sort_key, rev, created_at, updated_at)
+       VALUES (?, ?, 'shared exceptions', 'V00000000000000', 1, ?, ?)`,
+    ).run(listId, USER_ID, NOW, NOW);
+    db.prepare(
+      `INSERT INTO list_members (list_id, user_id, role, created_at)
+       VALUES (?, ?, 'member', ?)`,
+    ).run(listId, OTHER_ID, NOW);
+    const row = createViaService({ list_id: listId });
+    const exception = insertExceptionRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: OTHER_ID,
+      action: "task.recurrence_exception.upsert",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: exception,
+    });
+    const thirdId = newId();
+    db.prepare(
+      `INSERT INTO users (id, username, password_hash, timezone, rev, created_at, updated_at)
+       VALUES (?, 'third', 'not-used', 'UTC', 1, ?, ?)`,
+    ).run(thirdId, NOW, NOW);
+    expect(() => undoActivity(db, seq, { actorId: thirdId })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_conflict" }),
+    );
+    expect(exceptionRow(String(exception["id"]))["deleted_at"]).toBeNull();
+    undoActivity(db, seq, { actorId: OTHER_ID });
+    expect(exceptionRow(String(exception["id"]))["deleted_at"]).not.toBeNull();
+    expect(liveRow(row.id)["deleted_at"]).toBeNull();
+  });
+
+  it("captures a txWork sidecar in persistTask and inverts it on update undo", () => {
+    const row = createViaService();
+    const oldTagId = newId();
+    const newTagId = newId();
+    for (const [tagId, name] of [
+      [oldTagId, "old-tag"],
+      [newTagId, "new-tag"],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO tags (id, user_id, name, color, rev, created_at, updated_at)
+         VALUES (?, ?, ?, NULL, 1, ?, ?)`,
+      ).run(tagId, USER_ID, name, NOW, NOW);
+    }
+    db.prepare(
+      "INSERT INTO task_tags (task_id, tag_id, created_at) VALUES (?, ?, ?)",
+    ).run(row.id, oldTagId, NOW);
+    const oldException = insertExceptionRow(row.id, {
+      recurrence_id: "2026-11-04",
+      caldav_href: "old-exdate.ics",
+      patch_json: "{}",
+      status: "cancelled",
+    });
+    const newExceptionId = newId();
+
+    service().persistTask({
+      mode: "update",
+      before: row,
+      after: { ...row, title: "Renamed by txWork", rev: row.rev + 1 },
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.update",
+      eventType: "task.update",
+      summary: "caldav update",
+      txWork: () => {
+        db.prepare("DELETE FROM task_tags WHERE task_id = ? AND tag_id = ?").run(
+          row.id,
+          oldTagId,
+        );
+        db.prepare(
+          "INSERT INTO task_tags (task_id, tag_id, created_at) VALUES (?, ?, ?)",
+        ).run(row.id, newTagId, NOW);
+        db.prepare(
+          `UPDATE task_recurrence_exceptions
+              SET deleted_at = ?, rev = rev + 1, updated_at = ? WHERE id = ?`,
+        ).run(NOW, NOW, oldException["id"]);
+        db.prepare(
+          `INSERT INTO task_recurrence_exceptions
+             (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+              patch_json, status, completed_at, ical_extra_json, rev,
+              created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, '2026-11-05', 'new-exdate.ics', 0, '{}',
+              'cancelled', NULL, NULL, 1, ?, ?, NULL)`,
+        ).run(newExceptionId, row.id, USER_ID, NOW, NOW);
+      },
+    });
+
+    const journal = db
+      .prepare(
+        "SELECT after_json FROM activity WHERE entity_id = ? AND action = 'task.update' ORDER BY seq DESC LIMIT 1",
+      )
+      .get(row.id) as { after_json: string };
+    const sidecar = (JSON.parse(journal.after_json) as {
+      __txWork?: {
+        addedTagIds: string[];
+        removedTagIds: string[];
+        exdateAdded: string[];
+        exdateRemoved: string[];
+        addedExceptions: Array<{ id: string }>;
+        removedExceptions: Array<{ id: string }>;
+      };
+    }).__txWork;
+    expect(sidecar).toBeDefined();
+    expect(sidecar!.addedTagIds).toEqual([newTagId]);
+    expect(sidecar!.removedTagIds).toEqual([oldTagId]);
+    expect(sidecar!.addedExceptions.map((entry) => entry.id)).toEqual([
+      newExceptionId,
+    ]);
+    expect(sidecar!.removedExceptions.map((entry) => entry.id)).toEqual([
+      oldException["id"],
+    ]);
+    expect(sidecar!.exdateAdded).toEqual(["2026-11-05"]);
+    expect(sidecar!.exdateRemoved).toEqual(["2026-11-04"]);
+
+    undoActivity(db, latestSeq(row.id, "task.update"), {
+      actorId: USER_ID,
+    });
+    expect(liveRow(row.id)["title"]).toBe(row.title);
+    const tagIds = (
+      db
+        .prepare("SELECT tag_id FROM task_tags WHERE task_id = ?")
+        .all(row.id) as Array<{ tag_id: string }>
+    ).map((entry) => entry.tag_id);
+    expect(tagIds).toEqual([oldTagId]);
+    expect(exceptionRow(String(oldException["id"]))["deleted_at"]).toBeNull();
+    expect(exceptionRow(newExceptionId)["deleted_at"]).not.toBeNull();
+  });
+
+  it("writes no txWork sidecar when txWork touches neither tags nor exceptions", () => {
+    const row = createViaService();
+    service().persistTask({
+      mode: "update",
+      before: row,
+      after: { ...row, title: "No sidecar", rev: row.rev + 1 },
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.update",
+      eventType: "task.update",
+      summary: "plain update",
+      txWork: () => {},
+    });
+    const journal = db
+      .prepare(
+        "SELECT after_json FROM activity WHERE entity_id = ? ORDER BY seq DESC LIMIT 1",
+      )
+      .get(row.id) as { after_json: string };
+    expect(journal.after_json).not.toContain("__txWork");
+  });
+});
+
+describe("create/delete undo revision guards", () => {
+  it("conflicts undo-create after an intervening edit; task stays alive with the edit", () => {
+    const row = createViaService();
+    const createSeq = latestSeq(row.id, "task.create");
+    updateViaService(row, { title: "Edited after create" });
+    expect(() => undoActivity(db, createSeq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_conflict" }),
+    );
+    const live = liveRow(row.id);
+    expect(live["deleted_at"]).toBeNull();
+    expect(live["title"]).toBe("Edited after create");
+  });
+
+  it("conflicts undo-delete after an intervening change to the trashed row", () => {
+    const row = createViaService();
+    deleteViaService(row);
+    const deleteSeq = latestSeq(row.id, "task.delete");
+    db.prepare(
+      "UPDATE tasks SET title = 'edited in trash', rev = rev + 1 WHERE id = ?",
+    ).run(row.id);
+    expect(() => undoActivity(db, deleteSeq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_conflict" }),
+    );
+    const trashed = liveRow(row.id);
+    expect(trashed["deleted_at"]).not.toBeNull();
+    expect(trashed["title"]).toBe("edited in trash");
+  });
+
+  it("clean undo-delete still restores the row", () => {
+    const row = createViaService();
+    deleteViaService(row);
+    const undone = undoActivity(db, latestSeq(row.id, "task.delete"), {
+      actorId: USER_ID,
+    });
+    expect(undone.row["deleted_at"]).toBeNull();
+    expect(liveRow(row.id)["user_id"]).toBe(USER_ID);
+  });
+});
+
+describe("snapshot re-insert after hard delete", () => {
+  it("resurrects a hard-deleted row with the snapshot user_id", () => {
+    const row = createViaService();
+    deleteViaService(row);
+    const deleteSeq = latestSeq(row.id, "task.delete");
+    db.prepare("DELETE FROM tasks WHERE id = ?").run(row.id);
+    const undone = undoActivity(db, deleteSeq, { actorId: USER_ID });
+    expect(undone.row["deleted_at"]).toBeNull();
+    expect(undone.row["user_id"]).toBe(USER_ID);
+    expect(undone.row["title"]).toBe(row.title);
+  });
+
+  it("maps a NOT NULL failure on re-insert to a typed 409, not a raw SqliteError", () => {
+    const row = createViaService();
+    const before = liveRow(row.id);
+    const { user_id: _dropped, ...withoutOwner } = before;
+    deleteViaService(row);
+    db.prepare("DELETE FROM tasks WHERE id = ?").run(row.id);
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.delete",
+      entityType: "task",
+      entityId: row.id,
+      before: withoutOwner,
+      after: null,
+    });
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "undo_conflict" }),
+    );
+    expect(liveRow(row.id)).toBeUndefined();
+  });
+});
+
+describe("persistTask guards", () => {
+  it("refuses a stale update on a trashed task: typed error, still trashed, no activity", () => {
+    const row = createViaService();
+    deleteViaService(row);
+    const before = activityCountFor(row.id);
+    expect(() =>
+      updateViaService(row, { title: "stale resurrect" }),
+    ).toThrow(expect.objectContaining({ status: 409, code: "already_deleted" }));
+    const live = liveRow(row.id);
+    expect(live["deleted_at"]).not.toBeNull();
+    expect(live["title"]).toBe(row.title);
+    expect(activityCountFor(row.id)).toBe(before);
+  });
+
+  it("refuses an update on a purged id: typed error and no phantom activity", () => {
+    const row = createViaService();
+    db.prepare("DELETE FROM tasks WHERE id = ?").run(row.id);
+    const before = activityCountFor(row.id);
+    expect(() =>
+      updateViaService(row, { title: "phantom" }),
+    ).toThrow(expect.objectContaining({ status: 409, code: "task_not_found" }));
+    expect(activityCountFor(row.id)).toBe(before);
+  });
+
+  it("rejects a trashed-row update that would resurrect it: typed error, still trashed, no activity", () => {
+    const row = createViaService();
+    deleteViaService(row);
+    const trashed = liveRow(row.id) as unknown as TaskRow;
+    const before = activityCountFor(row.id);
+    expect(() =>
+      service().persistTask({
+        mode: "update",
+        before: trashed,
+        after: {
+          ...trashed,
+          title: "restored via opt-in",
+          deleted_at: null,
+          rev: trashed.rev + 1,
+        },
+        actor: "user",
+        actorId: USER_ID,
+        action: "task.restore",
+        eventType: "task.restore",
+        summary: "restored",
+      }),
+    ).toThrow(expect.objectContaining({ status: 409, code: "already_deleted" }));
+    const live = liveRow(row.id);
+    expect(live["deleted_at"]).not.toBeNull();
+    expect(live["title"]).toBe(row.title);
+    expect(activityCountFor(row.id)).toBe(before);
+  });
+});
+
+describe("completion status alignment", () => {
+  it("complete -> undo -> skip revives the deterministic completion as skipped", () => {
+    const row = createViaService();
+    const key = "2026-11-02";
+    updateViaService(
+      row,
+      { status: "done", completed_at: NOW },
+      "task.complete",
+      { key, status: "completed" },
+    );
+    undoActivity(db, latestSeq(row.id, "task.complete"), {
+      actorId: USER_ID,
+    });
+    const reopened = liveRow(row.id) as unknown as TaskRow;
+    expect(reopened.status).toBe("open");
+    updateViaService(
+      reopened,
+      { status: "cancelled" },
+      "task.skip",
+      { key, status: "skipped" },
+    );
+    const completion = db
+      .prepare(
+        "SELECT status, deleted_at FROM task_completions WHERE task_id = ? AND occurrence_key = ?",
+      )
+      .get(row.id, key) as { status: string; deleted_at: string | null };
+    expect(completion.status).toBe("skipped");
+    expect(completion.deleted_at).toBeNull();
+    expect(liveRow(row.id)["status"]).toBe("cancelled");
+  });
+
+  it("done after skip aligns the live completion row and the activity snapshot", () => {
+    const row = createViaService();
+    const key = "2026-11-03";
+    updateViaService(row, {}, "task.skip", { key, status: "skipped" });
+    const skippedRow = liveRow(row.id) as unknown as TaskRow;
+    updateViaService(
+      skippedRow,
+      { status: "done", completed_at: NOW },
+      "task.update",
+      { key, status: "completed" },
+    );
+    expect(liveRow(row.id)["status"]).toBe("done");
+    const completion = db
+      .prepare(
+        "SELECT status FROM task_completions WHERE task_id = ? AND occurrence_key = ? AND deleted_at IS NULL",
+      )
+      .get(row.id, key) as { status: string };
+    expect(completion.status).toBe("completed");
+    const afterJson = db
+      .prepare(
+        "SELECT after_json FROM activity WHERE entity_id = ? ORDER BY seq DESC LIMIT 1",
+      )
+      .get(row.id) as { after_json: string };
+    const parsed = JSON.parse(afterJson.after_json) as {
+      completion?: { status?: string };
+    };
+    expect(parsed.completion?.status).toBe("completed");
+  });
+});
+
+describe("legacy completion undo", () => {
+  const DUE = "2026-11-05T09:00:00.000Z";
+  const DONE_AT = "2026-11-06T00:00:00.000Z";
+
+  function seedLegacyDone(
+    completionKey: string,
+    completionAt: string,
+  ): TaskRow {
+    const row = taskRow({ due_at: DUE });
+    db.prepare(
+      `INSERT INTO tasks (id, user_id, title, status, priority, all_day, due_at,
+         occurrence_seq, missed_count, completed_at, sort_key, rev, created_at, updated_at)
+       VALUES (?, ?, ?, 'done', 0, 0, ?, 0, 0, ?, 'V00000000000000', 2, ?, ?)`,
+    ).run(row.id, USER_ID, row.title, DUE, DONE_AT, NOW, NOW);
+    db.prepare(
+      `INSERT INTO task_completions
+         (id, task_id, occurrence_key, status, completed_at, source, rev, created_at)
+       VALUES (?, ?, ?, 'completed', ?, 'user', 1, ?)`,
+    ).run(`tc_legacy_${row.id}`, row.id, completionKey, completionAt, NOW);
+    return row;
+  }
+
+  it("exact-match legacy undo still reopens and soft-deletes the completion", () => {
+    const row = seedLegacyDone(DUE, DONE_AT);
+    const before = { ...(liveRow(row.id) as unknown as TaskRow), status: "open", completed_at: null, rev: 1 };
+    const after = liveRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.complete",
+      entityType: "task",
+      entityId: row.id,
+      before,
+      after,
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    expect(liveRow(row.id)["status"]).toBe("open");
+    const completion = db
+      .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
+      .get(`tc_legacy_${row.id}`) as { deleted_at: string | null };
+    expect(completion.deleted_at).not.toBeNull();
+  });
+
+  it("mismatched legacy undo fails closed 409 and leaves task + completion untouched", () => {
+    const row = seedLegacyDone("2026-12-01T09:00:00.000Z", "2026-12-01T10:00:00.000Z");
+    const before = { ...(liveRow(row.id) as unknown as TaskRow), status: "open", completed_at: null, rev: 1 };
+    const after = liveRow(row.id);
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.complete",
+      entityType: "task",
+      entityId: row.id,
+      before,
+      after,
+    });
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 409, code: "already_undone" }),
+    );
+    const live = liveRow(row.id);
+    expect(live["status"]).toBe("done");
+    expect(live["rev"]).toBe(2);
+    const completion = db
+      .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
+      .get(`tc_legacy_${row.id}`) as { deleted_at: string | null };
+    expect(completion.deleted_at).toBeNull();
   });
 });

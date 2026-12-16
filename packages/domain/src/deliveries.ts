@@ -18,7 +18,25 @@
 import type { BetterDb } from "@morrow/db";
 import { toUtcIso } from "@morrow/shared";
 
-/** True when a web-push delivery's subscription owner can still read the task. */
+/**
+ * The `last_error` marker for deliveries skipped because the recipient lost
+ * task access. It is the discriminator the scheduler uses to tell a
+ * resurrectable lost-access cancellation apart from other terminal skips
+ * (`occurrence completed`, `task snoozed`, `no push subscriptions`, ...).
+ */
+export const LOST_ACCESS_DELIVERY_ERROR =
+  "recipient no longer has task access";
+
+/**
+ * True when a web-push delivery's subscription owner can still read the task.
+ *
+ * A missing task is already lost access (the access query below finds no
+ * row), and a soft-deleted task is now excluded the same way, so both fail
+ * closed for direct callers. A missing subscription alone is deliberately
+ * NOT lost access: send paths dead-letter missing/disabled subscriptions
+ * separately (`push subscription missing or disabled`), and reporting it
+ * here would mislabel that ledger row as an access cancellation.
+ */
 export function deliveryRecipientLostAccess(
   db: BetterDb,
   delivery: { channel: string; subscription_id: string; task_id: string },
@@ -36,7 +54,7 @@ export function deliveryRecipientLostAccess(
         `SELECT 1 AS allowed
            FROM tasks t
            JOIN push_subscriptions s ON s.id = ?
-          WHERE t.id = ?
+          WHERE t.id = ? AND t.deleted_at IS NULL
             AND (
               (t.list_id IS NULL AND s.user_id = t.user_id)
               OR (t.list_id IS NOT NULL AND (
@@ -82,7 +100,7 @@ export function cancelPendingDeliveriesForTask(
                 next_attempt_at = NULL,
                 claim_token = NULL,
                 lease_until = NULL,
-                last_error = 'recipient no longer has task access',
+                last_error = ?,
                 updated_at = ?,
                 rev = rev + 1
           WHERE task_id = ?
@@ -112,7 +130,7 @@ export function cancelPendingDeliveriesForTask(
                WHERE t.id = ?
             )`,
       )
-      .run(toUtcIso(now), taskId, taskId);
+      .run(LOST_ACCESS_DELIVERY_ERROR, toUtcIso(now), taskId, taskId);
     return Number(info.changes);
   } catch {
     return 0;
@@ -169,7 +187,7 @@ export function cancelPendingDeliveriesForTaskIds(
               next_attempt_at = NULL,
               claim_token = NULL,
               lease_until = NULL,
-              last_error = 'recipient no longer has task access',
+              last_error = ?,
               updated_at = ?,
               rev = rev + 1
         WHERE task_id IN (${placeholders})
@@ -209,7 +227,7 @@ export function cancelPendingDeliveriesForTaskIds(
       const placeholders = chunk.map(() => "?").join(", ");
       const info = db
         .prepare(sqlFor(placeholders))
-        .run(toUtcIso(now), ...chunk);
+        .run(LOST_ACCESS_DELIVERY_ERROR, toUtcIso(now), ...chunk);
       cancelled += Number(info.changes);
     }
   } catch {
