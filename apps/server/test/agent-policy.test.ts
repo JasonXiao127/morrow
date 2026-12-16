@@ -11,6 +11,7 @@ import {
   applyProposal,
   callTool,
   createProposal,
+  dismissProposal,
   listProposalsWithPreview,
   undoActivityBatch,
   undoProposal,
@@ -642,6 +643,237 @@ describe("proposal apply atomicity and undo", () => {
       .prepare("SELECT deleted_at FROM lists WHERE id = ?")
       .get(list.id) as { deleted_at: string | null };
     expect(deletedList.deleted_at).not.toBeNull();
+    database.close();
+  });
+
+  it("soft-deletes on approved delete_task apply and restores live on batch undo", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000351";
+    addTask(database, taskId, "Delete me via proposal");
+
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Delete the task",
+      operations: [deleteOp(taskId)],
+    });
+    // Proposing alone must not delete: approval (apply) is the gate.
+    const beforeApply = database.sqlite
+      .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+      .get(taskId) as { deleted_at: string | null };
+    expect(beforeApply.deleted_at).toBeNull();
+
+    const applied = applyProposal(store, proposal.id, {
+      actorId: USER_ID,
+      baseRev: proposal.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(1);
+
+    const deleted = database.sqlite
+      .prepare("SELECT deleted_at, title, due_at, list_id, status FROM tasks WHERE id = ?")
+      .get(taskId) as {
+      deleted_at: string | null;
+      title: string;
+      due_at: string;
+      list_id: string;
+      status: string;
+    };
+    expect(deleted.deleted_at).not.toBeNull();
+    // Gone from open views: default open list and search both exclude it.
+    expect(store.listTasks().some((task) => task.id === taskId)).toBe(false);
+    expect(store.searchTasks("Delete me via proposal").some((task) => task.id === taskId)).toBe(false);
+
+    const undone = undoActivityBatch(store, applied.batchId, USER_ID);
+    expect(undone.undone).toBe(1);
+
+    const restored = database.sqlite
+      .prepare("SELECT deleted_at, title, due_at, list_id, status FROM tasks WHERE id = ?")
+      .get(taskId) as {
+      deleted_at: string | null;
+      title: string;
+      due_at: string;
+      list_id: string;
+      status: string;
+    };
+    expect(restored.deleted_at).toBeNull();
+    expect(restored.title).toBe(deleted.title);
+    expect(restored.due_at).toBe(deleted.due_at);
+    expect(restored.list_id).toBe(LIST_ID);
+    expect(restored.status).toBe("open");
+    expect(store.listTasks().some((task) => task.id === taskId)).toBe(true);
+    database.close();
+  });
+
+  it("soft-deletes on approved delete_item apply and restores on proposal undo", async () => {
+    const database = seed();
+    const ctx = toolContext(database);
+    const taskId = "01900000-0000-7000-8000-000000000352";
+    addTask(database, taskId, "Delete item via tool proposal");
+
+    const applied = await proposeAndApply(ctx, [
+      { kind: "delete_item", itemId: taskId },
+    ]);
+    expect(applied.applied).toBe(1);
+
+    const deleted = database.sqlite
+      .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+      .get(taskId) as { deleted_at: string | null };
+    expect(deleted.deleted_at).not.toBeNull();
+    expect(ctx.store.listTasks().some((task) => task.id === taskId)).toBe(false);
+
+    const undone = undoProposal(ctx.store, applied.proposalId, USER_ID);
+    expect(undone.undone).toBe(1);
+
+    const restored = database.sqlite
+      .prepare("SELECT deleted_at, title, due_at, list_id FROM tasks WHERE id = ?")
+      .get(taskId) as {
+      deleted_at: string | null;
+      title: string;
+      due_at: string;
+      list_id: string;
+    };
+    expect(restored.deleted_at).toBeNull();
+    expect(restored.title).toBe("Delete item via tool proposal");
+    expect(restored.due_at).toBe("2026-10-31T09:00:00.000Z");
+    expect(restored.list_id).toBe(LIST_ID);
+    expect(ctx.store.listTasks().some((task) => task.id === taskId)).toBe(true);
+    database.close();
+  });
+
+  it("rejects a second apply of the same proposal with 409 proposal_not_pending", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000361";
+    addTask(database, taskId, "Apply only once");
+
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Rename once",
+      operations: [
+        {
+          kind: "update_task",
+          operationId: "rename",
+          taskId,
+          baseRev: 1,
+          patch: { title: "Renamed once" },
+        },
+      ],
+    });
+    const applied = applyProposal(store, proposal.id, {
+      actorId: USER_ID,
+      baseRev: proposal.baseRev ?? undefined,
+    });
+    expect(applied.applied).toBe(1);
+
+    let thrown: unknown;
+    try {
+      applyProposal(store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AgentError);
+    expect((thrown as AgentError).code).toBe("proposal_not_pending");
+    expect((thrown as AgentError).status).toBe(409);
+
+    const row = database.sqlite
+      .prepare("SELECT title, rev FROM tasks WHERE id = ?")
+      .get(taskId) as { title: string; rev: number };
+    expect(row.title).toBe("Renamed once");
+    // The rejected second apply must not bump the revision again.
+    expect(row.rev).toBe(2);
+    database.close();
+  });
+
+  it("rejects applying an expired pending proposal with 409 proposal_expired", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000362";
+    addTask(database, taskId, "Too late to apply");
+
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Rename too late",
+      operations: [
+        {
+          kind: "update_task",
+          operationId: "rename",
+          taskId,
+          baseRev: 1,
+          patch: { title: "Renamed too late" },
+        },
+      ],
+    });
+    database.sqlite
+      .prepare("UPDATE proposals SET expires_at = ? WHERE id = ?")
+      .run("2020-01-01T00:00:00.000Z", proposal.id);
+
+    let thrown: unknown;
+    try {
+      applyProposal(store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AgentError);
+    expect((thrown as AgentError).code).toBe("proposal_expired");
+    expect((thrown as AgentError).status).toBe(409);
+
+    // Note: the expired mark happens inside the apply transaction, so the
+    // throw rolls it back and the row remains pending; do not pin that here.
+    const row = database.sqlite
+      .prepare("SELECT title, rev FROM tasks WHERE id = ?")
+      .get(taskId) as { title: string; rev: number };
+    expect(row).toEqual({ title: "Too late to apply", rev: 1 });
+    database.close();
+  });
+
+  it("rejects applying a dismissed proposal with 409 proposal_not_pending", () => {
+    const database = seed();
+    const store = new TaskStore(database.sqlite);
+    const taskId = "01900000-0000-7000-8000-000000000363";
+    addTask(database, taskId, "Dismissed, so hands off");
+
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Rename dismissed",
+      operations: [
+        {
+          kind: "update_task",
+          operationId: "rename",
+          taskId,
+          baseRev: 1,
+          patch: { title: "Renamed dismissed" },
+        },
+      ],
+    });
+    dismissProposal(store, proposal.id, USER_ID);
+
+    let thrown: unknown;
+    try {
+      applyProposal(store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AgentError);
+    expect((thrown as AgentError).code).toBe("proposal_not_pending");
+    expect((thrown as AgentError).status).toBe(409);
+
+    const row = database.sqlite
+      .prepare("SELECT title, rev, deleted_at FROM tasks WHERE id = ?")
+      .get(taskId) as { title: string; rev: number; deleted_at: string | null };
+    expect(row).toEqual({
+      title: "Dismissed, so hands off",
+      rev: 1,
+      deleted_at: null,
+    });
     database.close();
   });
 });

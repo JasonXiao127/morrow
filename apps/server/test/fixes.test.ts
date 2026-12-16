@@ -373,6 +373,226 @@ describe("terminal task guards", () => {
   });
 });
 
+describe("skip/reopen dead-end regressions", () => {
+  type CompletionDbRow = {
+    status: string;
+    completed_at: string | null;
+    deleted_at: string | null;
+  };
+
+  function completionRows(taskId: string): CompletionDbRow[] {
+    return getDb()
+      .prepare(
+        `SELECT status, completed_at, deleted_at FROM task_completions
+          WHERE task_id = ? ORDER BY created_at, rowid`,
+      )
+      .all(taskId) as CompletionDbRow[];
+  }
+
+  function liveCompletions(taskId: string): CompletionDbRow[] {
+    return completionRows(taskId).filter((row) => row.deleted_at === null);
+  }
+
+  type TaskBody = {
+    status?: string;
+    rev?: number;
+    completed_at?: string | null;
+    next_occurrence_at?: string | null;
+  };
+
+  it("skip -> reopen -> complete performs a real completion, not a replay", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Skip reopen complete" },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const skipped = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(skipped.statusCode).toBe(200);
+    expect((skipped.json() as TaskBody).status).toBe("cancelled");
+    expect(liveCompletions(id).map((row) => row.status)).toEqual(["skipped"]);
+
+    const reopened = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": '"rev-2"' },
+    });
+    expect(reopened.statusCode).toBe(200);
+    expect((reopened.json() as TaskBody).status).toBe("open");
+    expect((reopened.json() as TaskBody).rev).toBe(3);
+    // Reopening retired the skipped completion instead of leaving it live.
+    expect(liveCompletions(id)).toHaveLength(0);
+
+    const completed = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-3"' },
+    });
+    expect(completed.statusCode).toBe(200);
+    expect(completed.headers["idempotent-replayed"]).not.toBe("true");
+    const body = completed.json() as TaskBody;
+    expect(body.status).toBe("done");
+    expect(body.rev).toBe(4);
+    expect(typeof body.completed_at).toBe("string");
+    expect(liveCompletions(id).map((row) => row.status)).toEqual([
+      "completed",
+    ]);
+  });
+
+  it("skip -> reopen -> skip again cancels again with a new skipped completion", async () => {
+    const id = newId();
+    await api("POST", "/api/tasks", {
+      payload: { id, title: "Skip reopen skip" },
+    });
+    const skipped = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(skipped.statusCode).toBe(200);
+
+    const reopened = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": '"rev-2"' },
+    });
+    expect(reopened.statusCode).toBe(200);
+
+    const skipped2 = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-3"' },
+    });
+    expect(skipped2.statusCode).toBe(200);
+    expect(skipped2.headers["idempotent-replayed"]).not.toBe("true");
+    const body = skipped2.json() as TaskBody;
+    expect(body.status).toBe("cancelled");
+    expect(body.rev).toBe(4);
+    expect(liveCompletions(id).map((row) => row.status)).toEqual(["skipped"]);
+    // The retired first skip stays auditable as a soft-deleted row.
+    expect(completionRows(id)).toHaveLength(2);
+  });
+
+  it("complete on a skip-cancelled task (no reopen) -> 409 task_not_open", async () => {
+    const id = newId();
+    await api("POST", "/api/tasks", {
+      payload: { id, title: "Complete after skip" },
+    });
+    const skipped = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(skipped.statusCode).toBe(200);
+    expect((skipped.json() as TaskBody).status).toBe("cancelled");
+
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-2"' },
+    });
+    expect(done.statusCode).toBe(409);
+    expect((done.json() as { code?: string }).code).toBe("task_not_open");
+  });
+
+  it("double-skip without reopen stays a 200 idempotent no-op", async () => {
+    const id = newId();
+    await api("POST", "/api/tasks", {
+      payload: { id, title: "Double skip" },
+    });
+    const first = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(first.statusCode).toBe(200);
+    expect((first.json() as TaskBody).rev).toBe(2);
+
+    const second = await api("POST", `/api/tasks/${id}/skip`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.headers["idempotent-replayed"]).toBe("true");
+    const body = second.json() as TaskBody;
+    expect(body.status).toBe("cancelled");
+    expect(body.rev).toBe(2);
+    expect(completionRows(id)).toHaveLength(1);
+    expect(liveCompletions(id).map((row) => row.status)).toEqual(["skipped"]);
+  });
+
+  it("done -> reopen -> complete cycle still works", async () => {
+    const id = newId();
+    await api("POST", "/api/tasks", {
+      payload: { id, title: "Done reopen complete" },
+    });
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    expect((done.json() as TaskBody).status).toBe("done");
+
+    const reopened = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": '"rev-2"' },
+    });
+    expect(reopened.statusCode).toBe(200);
+    expect((reopened.json() as TaskBody).completed_at).toBeNull();
+
+    const completed = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-3"' },
+    });
+    expect(completed.statusCode).toBe(200);
+    expect(completed.headers["idempotent-replayed"]).not.toBe("true");
+    const body = completed.json() as TaskBody;
+    expect(body.status).toBe("done");
+    expect(body.rev).toBe(4);
+    expect(typeof body.completed_at).toBe("string");
+  });
+
+  it("recurring: PATCH-cancel -> reopen -> complete advances the occurrence", async () => {
+    const id = newId();
+    const startIso = "2027-10-01T09:00:00.000Z";
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Recurring cancel reopen complete",
+        dueAt: startIso,
+        dtstartLocal: "2027-10-01T09:00:00",
+        timezone: "UTC",
+        rrule: "FREQ=DAILY",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    expect((created.json() as TaskBody).next_occurrence_at).toBe(startIso);
+
+    const cancelled = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "cancelled" },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(cancelled.statusCode).toBe(200);
+    expect((cancelled.json() as TaskBody).status).toBe("cancelled");
+
+    const reopened = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { status: "open" },
+      headers: { "if-match": '"rev-2"' },
+    });
+    expect(reopened.statusCode).toBe(200);
+    expect((reopened.json() as TaskBody).next_occurrence_at).toBe(startIso);
+
+    const completed = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-3"' },
+    });
+    expect(completed.statusCode).toBe(200);
+    expect(completed.headers["idempotent-replayed"]).not.toBe("true");
+    const body = completed.json() as TaskBody;
+    expect(body.status).toBe("open");
+    expect(body.next_occurrence_at).not.toBe(startIso);
+    expect(typeof body.completed_at).toBe("string");
+    expect(liveCompletions(id).map((row) => row.status)).toEqual([
+      "completed",
+    ]);
+  });
+});
+
 describe("tags", () => {
   it("scopes open_count to accessible tasks and audits writes", async () => {
     const tag = await api("POST", "/api/tags", { payload: { name: "QA tag" } });

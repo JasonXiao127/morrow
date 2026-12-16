@@ -55,13 +55,28 @@ function setSessionTimes(values: {
     );
 }
 
-async function getBootstrap(): Promise<void> {
+async function getBootstrap(): Promise<{
+  headers: Record<string, unknown>;
+}> {
   const res = await app.inject({
     method: "GET",
     url: "/api/bootstrap",
     headers: { cookie },
   });
   expect(res.statusCode).toBe(200);
+  return res;
+}
+
+function setCookieOf(res: { headers: Record<string, unknown> }): string {
+  const raw = res.headers["set-cookie"];
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  return first === undefined ? "" : String(first);
+}
+
+function maxAgeOf(setCookie: string): number {
+  const m = /Max-Age=(\d+)/i.exec(setCookie);
+  expect(m, `no Max-Age in: ${setCookie}`).toBeTruthy();
+  return Number(m![1]);
 }
 
 beforeAll(async () => {
@@ -132,6 +147,107 @@ describe("session touch throttling", () => {
       Date.parse(nearExpiry) + 24 * 3600 * 1000,
     );
     expect(Date.parse(row.expires_at)).toBeLessThanOrEqual(Date.parse(absolute));
+  });
+
+  it("re-issues the session cookie with the extended Max-Age only on slide", async () => {
+    const now = Date.now();
+    const nearExpiry = new Date(now + 60_000).toISOString();
+    const absolute = new Date(now + 30 * 24 * 3600 * 1000).toISOString();
+    setSessionTimes({
+      last_seen_at: new Date(now - 30_000).toISOString(),
+      expires_at: nearExpiry,
+      absolute_expires_at: absolute,
+    });
+
+    const res = await getBootstrap();
+    const setCookie = setCookieOf(res);
+    expect(setCookie).toContain("reminders_session=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Strict");
+    const maxAge = maxAgeOf(setCookie);
+    // Slide extends to (almost) the full 7-day idle window…
+    expect(maxAge).toBeGreaterThan(6 * 24 * 3600);
+    expect(maxAge).toBeLessThanOrEqual(7 * 24 * 3600);
+    // …and never past the absolute cap.
+    expect(maxAge).toBeLessThanOrEqual(
+      Math.ceil((Date.parse(absolute) - now) / 1000),
+    );
+  });
+
+  it("does not re-issue the session cookie when the window has not slid", async () => {
+    const now = Date.now();
+    setSessionTimes({
+      last_seen_at: new Date(now - 10_000).toISOString(),
+      expires_at: new Date(now + 6 * 24 * 3600 * 1000).toISOString(),
+      absolute_expires_at: new Date(now + 30 * 24 * 3600 * 1000).toISOString(),
+    });
+
+    const res = await getBootstrap();
+    expect(setCookieOf(res)).toBe("");
+  });
+
+  it("caps the re-issued cookie Max-Age at absolute expiry", async () => {
+    const now = Date.now();
+    const absolute = new Date(now + 3_600_000).toISOString();
+    setSessionTimes({
+      last_seen_at: new Date(now - 30_000).toISOString(),
+      expires_at: new Date(now + 60_000).toISOString(),
+      absolute_expires_at: absolute,
+    });
+
+    const res = await getBootstrap();
+    const maxAge = maxAgeOf(setCookieOf(res));
+    expect(maxAge).toBeGreaterThan(0);
+    expect(maxAge).toBeLessThanOrEqual(3_600 + 5);
+    const row = sessionRow();
+    expect(Date.parse(row.expires_at)).toBeLessThanOrEqual(Date.parse(absolute));
+  });
+
+  it("re-issues the cookie on slide via a requireAuth route that never threads reply", async () => {
+    // /api/tags authenticates through authz.requireAuth → authenticateRequest
+    // (req) with no reply. The slide must still reach the browser via the
+    // request stash + onSend hook, or the cookie dies at login Max-Age.
+    const now = Date.now();
+    const nearExpiry = new Date(now + 60_000).toISOString();
+    const absolute = new Date(now + 30 * 24 * 3600 * 1000).toISOString();
+    setSessionTimes({
+      last_seen_at: new Date(now - 30_000).toISOString(),
+      expires_at: nearExpiry,
+      absolute_expires_at: absolute,
+    });
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/tags",
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(200);
+    const setCookie = setCookieOf(res);
+    expect(setCookie).toContain("reminders_session=");
+    expect(setCookie).toContain("HttpOnly");
+    const maxAge = maxAgeOf(setCookie);
+    expect(maxAge).toBeGreaterThan(6 * 24 * 3600);
+    expect(maxAge).toBeLessThanOrEqual(7 * 24 * 3600);
+    const row = sessionRow();
+    expect(Date.parse(row.expires_at)).toBeGreaterThan(Date.parse(nearExpiry));
+    expect(Date.parse(row.expires_at)).toBeLessThanOrEqual(Date.parse(absolute));
+  });
+
+  it("does not churn Set-Cookie on a no-slide requireAuth request", async () => {
+    const now = Date.now();
+    setSessionTimes({
+      last_seen_at: new Date(now - 10_000).toISOString(),
+      expires_at: new Date(now + 6 * 24 * 3600 * 1000).toISOString(),
+      absolute_expires_at: new Date(now + 30 * 24 * 3600 * 1000).toISOString(),
+    });
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/tags",
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(setCookieOf(res)).toBe("");
   });
 
   it("refreshes last_seen_at once the 60s throttle has elapsed", async () => {

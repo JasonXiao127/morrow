@@ -10,8 +10,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { closeDb } from "@morrow/db";
-import { extractAddrSpec } from "../src/captureTokens.js";
+import { closeDb, getDb } from "@morrow/db";
+import {
+  effectiveCaptureReminderTimeLocal,
+  extractAddrSpec,
+} from "../src/captureTokens.js";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 import { parseCapture } from "../src/captureParse.js";
@@ -127,6 +130,19 @@ describe("parseCapture (deterministic, fixed clock)", () => {
     expect(out.dtstartLocal).toBe("2026-11-09T09:00:00");
   });
 
+  it("parses 'remind me 15m before' as a -15 offset with a shifted remindAt", () => {
+    const out = parseCapture(
+      "Call Sam tomorrow at 9am remind me 15m before",
+      "UTC",
+      FIXED_NOW,
+    );
+    expect(out.title).toBe("Call Sam");
+    expect(out.dueAt).toBe("2026-11-05T09:00:00.000Z");
+    expect(out.remindOffsetMinutes).toBe(-15);
+    // Parser shifts the absolute reminder once; consumers must not shift again.
+    expect(out.remindAt).toBe("2026-11-05T08:45:00.000Z");
+  });
+
   it("extracts priority #p1 and list @name", () => {
     const out = parseCapture("Read #p1 @home", "UTC", FIXED_NOW);
     expect(out.title).toBe("Read");
@@ -169,6 +185,18 @@ describe("POST /api/capture/parse (contract)", () => {
     expect(badTz.statusCode).toBe(400);
   });
 
+  it("rejects NUL-containing text with 400 invalid_text, not 500", async () => {
+    // The shared parser deliberately throws RangeError on NUL (pinned in
+    // @morrow/shared); the route must translate it to a typed 400.
+    const res = await api("POST", "/api/capture/parse", {
+      payload: { text: "buy\u0000milk tomorrow", timezone: "UTC" },
+    });
+    expect(res.statusCode).toBe(400);
+    const body = res.json() as { code?: string; detail?: string };
+    expect(body.code).toBe("invalid_text");
+    expect(body.detail).toMatch(/NUL/);
+  });
+
   it("rejects an unknown timezone on the AI path with a typed code", async () => {
     // mode=auto takes the assistant preHandler; an invalid zone used to reach
     // the Temporal polyfill and surface as an unhandled 500.
@@ -177,6 +205,254 @@ describe("POST /api/capture/parse (contract)", () => {
     });
     expect(res.statusCode).toBe(400);
     expect((res.json() as { code?: string }).code).toBe("invalid_timezone");
+  });
+});
+
+describe("capture-token quick create with a reminder offset", () => {
+  it("stores remindOffsetMinutes=-15 for 'remind me 15m before' without double-shifting remind_at", async () => {
+    const created = await api("POST", "/api/capture/tokens", {
+      payload: { name: "Offset shortcuts" },
+    });
+    expect(created.statusCode).toBe(201);
+    const token = (created.json() as { token: string }).token;
+
+    const quick = await app.inject({
+      method: "POST",
+      url: "/api/capture/quick",
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        text: "Call Sam tomorrow at 9am remind me 15m before",
+        timezone: "UTC",
+      },
+    });
+    expect(quick.statusCode).toBe(201);
+    const body = quick.json() as {
+      task: {
+        title: string;
+        due_at: string;
+        remind_at: string;
+        remind_offset_minutes: number;
+      };
+      parsed: { remindOffsetMinutes: number; remindAt: string };
+    };
+    expect(body.parsed.remindOffsetMinutes).toBe(-15);
+    expect(body.task.remind_offset_minutes).toBe(-15);
+    // Explicit parser remindAt (due - 15m) is stored as-is: applying the
+    // offset again on top would land at due - 30m.
+    const expectedRemindAt = new Date(
+      Date.parse(body.task.due_at) - 15 * 60_000,
+    ).toISOString();
+    expect(body.task.remind_at).toBe(expectedRemindAt);
+    expect(body.task.remind_at).toBe(body.parsed.remindAt);
+
+    const stored = getDb()
+      .prepare(
+        "SELECT remind_offset_minutes FROM tasks WHERE title = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(body.task.title) as { remind_offset_minutes: number } | undefined;
+    expect(stored?.remind_offset_minutes).toBe(-15);
+  });
+});
+
+describe("effectiveCaptureReminderTimeLocal (unit)", () => {
+  it("substitutes the setting only for the parser all-day default", () => {
+    expect(
+      effectiveCaptureReminderTimeLocal(
+        { allDay: true, remindAt: null, reminderTimeLocal: "09:00:00" },
+        "07:30:00",
+      ),
+    ).toBe("07:30:00");
+  });
+
+  it("preserves an explicit non-default reminderTimeLocal", () => {
+    // The shared parser never yields a non-default all-day value (explicit
+    // reminder-at-time phrases parse as timed), so this pins the guard at
+    // unit level rather than through capture prose.
+    expect(
+      effectiveCaptureReminderTimeLocal(
+        { allDay: true, remindAt: null, reminderTimeLocal: "21:00:00" },
+        "07:30:00",
+      ),
+    ).toBe("21:00:00");
+  });
+
+  it("leaves timed parses and explicit remindAt untouched", () => {
+    expect(
+      effectiveCaptureReminderTimeLocal(
+        {
+          allDay: false,
+          remindAt: "2026-11-05T09:00:00.000Z",
+          reminderTimeLocal: null,
+        },
+        "07:30:00",
+      ),
+    ).toBeNull();
+    expect(
+      effectiveCaptureReminderTimeLocal(
+        {
+          allDay: true,
+          remindAt: "2026-11-05T05:00:00.000Z",
+          reminderTimeLocal: "09:00:00",
+        },
+        "07:30:00",
+      ),
+    ).toBe("09:00:00");
+  });
+
+  it("keeps the parser default while the setting is unset (null)", () => {
+    expect(
+      effectiveCaptureReminderTimeLocal(
+        { allDay: true, remindAt: null, reminderTimeLocal: "09:00:00" },
+        null,
+      ),
+    ).toBe("09:00:00");
+  });
+});
+
+describe("capture-token quick create honors defaultRemindTime (all-day)", () => {
+  // Account timezone is UTC (setup above), so 07:30 local = 07:30Z on the
+  // due date. The `it` order matters: the unset case runs before the setting
+  // is written (tests in a suite run sequentially).
+  type QuickBody = {
+    task: {
+      id: string;
+      all_day: number;
+      due_date: string | null;
+      due_at: string | null;
+      remind_at: string | null;
+      reminder_time_local: string | null;
+      remind_offset_minutes: number | null;
+    };
+    parsed: {
+      allDay: boolean;
+      reminderTimeLocal: string | null;
+      remindOffsetMinutes: number | null;
+    };
+  };
+
+  async function makeToken(name: string): Promise<string> {
+    const created = await api("POST", "/api/capture/tokens", {
+      payload: { name },
+    });
+    expect(created.statusCode).toBe(201);
+    return (created.json() as { token: string }).token;
+  }
+
+  async function quick(token: string, text: string): Promise<QuickBody> {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/capture/quick",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { text, timezone: "UTC" },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    return res.json() as QuickBody;
+  }
+
+  it("keeps the parser 09:00 reminder while the setting is unset", async () => {
+    const token = await makeToken("Default remind unset");
+    const body = await quick(token, "Submit report tomorrow");
+    expect(body.parsed.allDay).toBe(true);
+    expect(body.parsed.reminderTimeLocal).toBe("09:00:00");
+    expect(body.task.due_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(body.task.reminder_time_local).toBe("09:00:00");
+    expect(body.task.remind_at).toBe(`${body.task.due_date}T09:00:00.000Z`);
+  });
+
+  it("arms a new all-day capture at the 07:30 setting once it is set", async () => {
+    const patch = await api("PATCH", "/api/settings", {
+      payload: { defaultRemindTime: "07:30" },
+    });
+    expect(patch.statusCode).toBe(200);
+
+    const token = await makeToken("Default remind set");
+    const body = await quick(token, "Submit report tomorrow");
+    expect(body.task.all_day).toBe(1);
+    expect(body.task.due_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(body.task.reminder_time_local).toBe("07:30:00");
+    expect(body.task.remind_at).toBe(`${body.task.due_date}T07:30:00.000Z`);
+    // The parser output reported to the caller is still the raw parse.
+    expect(body.parsed.reminderTimeLocal).toBe("09:00:00");
+
+    const stored = getDb()
+      .prepare(
+        "SELECT reminder_time_local, remind_at FROM tasks WHERE id = ?",
+      )
+      .get(body.task.id) as
+      | { reminder_time_local: string; remind_at: string }
+      | undefined;
+    expect(stored?.reminder_time_local).toBe("07:30:00");
+    expect(stored?.remind_at).toBe(`${body.task.due_date}T07:30:00.000Z`);
+  });
+
+  it("applies the same default on the inbound-email path", async () => {
+    const token = await makeToken("Default remind email");
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/inbound/email",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { subject: "File taxes tomorrow" },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const body = res.json() as QuickBody;
+    expect(body.task.all_day).toBe(1);
+    expect(body.task.reminder_time_local).toBe("07:30:00");
+    expect(body.task.remind_at).toBe(`${body.task.due_date}T07:30:00.000Z`);
+  });
+
+  it("leaves timed captures unchanged while the setting is set", async () => {
+    const token = await makeToken("Default remind timed");
+    const body = await quick(token, "Call Sam tomorrow at 9am");
+    expect(body.task.all_day).toBe(0);
+    expect(body.task.reminder_time_local).toBeNull();
+    expect(body.task.due_at).toMatch(/T09:00:00\.000Z$/);
+    expect(body.task.remind_at).toBe(body.task.due_at);
+  });
+
+  it("applies a parsed offset on top of the setting-derived time", async () => {
+    const token = await makeToken("Default remind offset");
+    const body = await quick(
+      token,
+      "Submit report tomorrow remind me 30m before",
+    );
+    expect(body.parsed.remindOffsetMinutes).toBe(-30);
+    expect(body.task.remind_offset_minutes).toBe(-30);
+    expect(body.task.reminder_time_local).toBe("07:30:00");
+    expect(body.task.remind_at).toBe(`${body.task.due_date}T07:00:00.000Z`);
+  });
+});
+
+describe("capture-token quick create rejects NUL text", () => {
+  it("returns 400 invalid_text and creates no task", async () => {
+    const created = await api("POST", "/api/capture/tokens", {
+      payload: { name: "NUL shortcuts" },
+    });
+    expect(created.statusCode).toBe(201);
+    const token = (created.json() as { token: string }).token;
+
+    const countBefore = (
+      getDb().prepare("SELECT COUNT(*) AS n FROM tasks").get() as {
+        n: number;
+      }
+    ).n;
+
+    const quick = await app.inject({
+      method: "POST",
+      url: "/api/capture/quick",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { text: "buy\u0000milk tomorrow", timezone: "UTC" },
+    });
+    expect(quick.statusCode).toBe(400);
+    const body = quick.json() as { code?: string; detail?: string };
+    expect(body.code).toBe("invalid_text");
+    expect(body.detail).toMatch(/NUL/);
+
+    const countAfter = (
+      getDb().prepare("SELECT COUNT(*) AS n FROM tasks").get() as {
+        n: number;
+      }
+    ).n;
+    expect(countAfter).toBe(countBefore);
   });
 });
 

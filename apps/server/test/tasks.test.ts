@@ -378,6 +378,93 @@ describe("complete / snooze / skip", () => {
     expect(typeof body.current?.updatedAt).toBe("string");
   });
 
+  it("scheduler enqueue does not strand an offline complete at rev-1", async () => {
+    const id = newId();
+    const dueAt = isoIn(2 * 60 * 60 * 1000);
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Fire then complete offline", dueAt },
+    });
+    expect(created.statusCode).toBe(201);
+    expect(revOf(created)).toBe('"rev-1"');
+
+    // The reminder fires while the client is offline (its queued complete
+    // still carries If-Match rev-1).
+    const enqueued = enqueueDueWork(getDb(), {
+      now: new Date(Date.now() + 2.5 * 60 * 60 * 1000),
+    });
+    expect(enqueued.deliveriesInserted).toBeGreaterThanOrEqual(1);
+    const delivery = getDb()
+      .prepare(
+        "SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ?",
+      )
+      .get(id) as { n: number };
+    expect(delivery.n).toBeGreaterThanOrEqual(1);
+    const systemActivity = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM activity
+          WHERE entity_id = ? AND action = 'reminder.enqueued' AND actor = 'scheduler'`,
+      )
+      .get(id) as { n: number };
+    expect(systemActivity.n).toBeGreaterThanOrEqual(1);
+
+    // Pure system activity must not move rev/ETag...
+    const fetched = await api("GET", `/api/tasks/${id}`);
+    expect(fetched.statusCode).toBe(200);
+    expect(revOf(fetched)).toBe('"rev-1"');
+
+    // ...so the offline complete at rev-1 lands instead of a false 412
+    // that would head-of-line block the outbox behind it.
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    expect((done.json() as { status?: string }).status).toBe("done");
+  });
+
+  it("undo of a user edit still works after a pure scheduler enqueue", async () => {
+    const id = newId();
+    const dueAt = isoIn(2 * 60 * 60 * 1000);
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Undo me after tick", dueAt },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { title: "Undo me after tick v2" },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(patched.statusCode).toBe(200);
+    expect(revOf(patched)).toBe('"rev-2"');
+    const updateActivity = getDb()
+      .prepare(
+        `SELECT seq FROM activity
+          WHERE entity_id = ? AND action = 'task.update'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(id) as { seq: number } | undefined;
+    expect(updateActivity).toBeDefined();
+
+    // System enqueue between the user edit and its undo.
+    enqueueDueWork(getDb(), {
+      now: new Date(Date.now() + 2.5 * 60 * 60 * 1000),
+    });
+    const fetched = await api("GET", `/api/tasks/${id}`);
+    expect(revOf(fetched)).toBe('"rev-2"');
+
+    const undone = await api(
+      "POST",
+      `/api/activity/${updateActivity!.seq}/undo`,
+    );
+    expect(undone.statusCode).toBe(200);
+
+    const restored = await api("GET", `/api/tasks/${id}`);
+    expect(restored.statusCode).toBe(200);
+    expect((restored.json() as { title?: string }).title).toBe(
+      "Undo me after tick",
+    );
+  });
+
   it("completing a recurring series advances instead of closing", async () => {
     const id = newId();
     const today = new Date().toISOString().slice(0, 10);

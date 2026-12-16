@@ -163,6 +163,57 @@ describe("agent task scope follows REST list access", () => {
     ).toThrow(/no longer access/i);
   });
 
+  it("refuses to restore an undo snapshot onto a trashed task", () => {
+    const store = new TaskStore(database.sqlite, OWNER);
+    // Positive control: a live task restores normally.
+    store.restoreTaskRow({ id: "owner-private", title: "Owner private v2" });
+    const liveRow = database.sqlite
+      .prepare("SELECT title, deleted_at, rev FROM tasks WHERE id = ?")
+      .get("owner-private") as {
+      title: string;
+      deleted_at: string | null;
+      rev: number;
+    };
+    expect(liveRow).toMatchObject({ title: "Owner private v2", deleted_at: null });
+
+    const trashedAt = "2026-11-09T00:00:00.000Z";
+    database.sqlite
+      .prepare(
+        "UPDATE tasks SET deleted_at = ?, title = 'Trashed title' WHERE id = ?",
+      )
+      .run(trashedAt, "owner-private");
+    const trashedRow = database.sqlite
+      .prepare("SELECT title, deleted_at, rev FROM tasks WHERE id = ?")
+      .get("owner-private") as {
+      title: string;
+      deleted_at: string | null;
+      rev: number;
+    };
+
+    let error: unknown = null;
+    try {
+      store.restoreTaskRow({
+        id: "owner-private",
+        title: "Hijacked title",
+        deleted_at: null,
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ code: "already_deleted", status: 409 });
+    expect((error as Error).message).toMatch(/restore it from trash/i);
+
+    const after = database.sqlite
+      .prepare("SELECT title, deleted_at, rev FROM tasks WHERE id = ?")
+      .get("owner-private") as {
+      title: string;
+      deleted_at: string | null;
+      rev: number;
+    };
+    expect(after).toEqual(trashedRow);
+  });
+
   it("lets a shared-list member read and update a task created by the list owner", () => {
     const store = new TaskStore(database.sqlite, MEMBER);
     expect(store.getTask("owner-in-member-list")?.title).toBe(

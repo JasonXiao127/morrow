@@ -12,7 +12,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "vitest";
 
 const PASSWORD = "supersecretpw01";
 const SETUP_TOKEN = "headers-test-token";
@@ -209,6 +217,19 @@ describe("cache rules", () => {
     expect(missing.headers["cache-control"]).toBe("no-store");
   });
 
+  it("sets no-store on an encoded /%61pi response that routes to /api", async () => {
+    const app = await freshApp();
+    const cookie = await setup(app);
+
+    const encoded = await app.inject({
+      method: "GET",
+      url: "/%61pi/bootstrap",
+      headers: { cookie },
+    });
+    expect(encoded.statusCode).toBe(200);
+    expect(encoded.headers["cache-control"]).toBe("no-store");
+  });
+
   it("sets no-store on /healthz and /readyz", async () => {
     const app = await freshApp();
     for (const url of ["/healthz", "/readyz"]) {
@@ -234,6 +255,60 @@ describe("cache rules", () => {
     expect(body.schema?.applied).toBe(body.schema?.bundled);
     expect(body.schema?.pending).toBe(0);
     expect(body.schema?.newer).toBe(false);
+  });
+});
+
+describe("SPA fallback", () => {
+  // The built SPA index/static root are resolved relative to the process
+  // cwd (the repo root in production); workspace test runs start in the
+  // package dir, so build these apps from the repo root.
+  let originalCwd = "";
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    process.chdir(path.resolve(__dirname, "..", "..", ".."));
+  });
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+
+  it("404s a missing /assets file with an empty body instead of serving index.html", async () => {
+    const app = await freshApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/assets/nope.js",
+      headers: { accept: "text/html" },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.headers["content-type"] ?? "").not.toContain("text/html");
+    expect(res.payload).toBe("");
+  });
+
+  it("still serves the SPA for client routes and keeps /sw.js", async () => {
+    const app = await freshApp();
+    await setup(app);
+
+    const today = await app.inject({
+      method: "GET",
+      url: "/today",
+      headers: { accept: "text/html" },
+    });
+    expect(today.statusCode).toBe(200);
+    expect(today.headers["content-type"]).toContain("text/html");
+
+    const sw = await app.inject({ method: "GET", url: "/sw.js" });
+    expect(sw.statusCode).toBe(200);
+    // sw.js/manifest revalidate explicitly; hashed assets keep defaults.
+    expect(sw.headers["cache-control"]).toBe(
+      "public, max-age=0, must-revalidate",
+    );
+    const manifest = await app.inject({
+      method: "GET",
+      url: "/manifest.webmanifest",
+    });
+    expect(manifest.statusCode).toBe(200);
+    expect(manifest.headers["cache-control"]).toBe(
+      "public, max-age=0, must-revalidate",
+    );
   });
 });
 

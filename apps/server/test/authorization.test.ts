@@ -1039,3 +1039,156 @@ describe("startup role backfill", () => {
     expect(bootBody.workspaceEpoch).toBe(meBody.workspaceEpoch);
   });
 });
+
+describe("foreign-access negatives for subtasks, attachments, and daily notes", () => {
+  it("returns 404 for a member patching or deleting an owner's subtask on a private task", async () => {
+    const task = await api("POST", "/api/tasks", {
+      payload: { id: newId(), title: "Owner private subtask task" },
+    });
+    expect(task.statusCode).toBe(201);
+    const privateTaskId = (task.json() as { id: string }).id;
+
+    const subtask = await api("POST", `/api/tasks/${privateTaskId}/subtasks`, {
+      payload: { title: "Owner-only subtask" },
+    });
+    expect(subtask.statusCode).toBe(201);
+    const subtaskId = (subtask.json() as { id: string }).id;
+
+    const patched = await api("PATCH", `/api/subtasks/${subtaskId}`, {
+      cookie: memberCookie,
+      payload: { title: "Hijacked by member", done: true },
+    });
+    expect(patched.statusCode).toBe(404);
+
+    const removed = await api("DELETE", `/api/subtasks/${subtaskId}`, {
+      cookie: memberCookie,
+    });
+    expect(removed.statusCode).toBe(404);
+
+    const memberList = await api("GET", `/api/tasks/${privateTaskId}/subtasks`, {
+      cookie: memberCookie,
+    });
+    expect(memberList.statusCode).toBe(404);
+
+    // The owner's subtask is untouched by the foreign attempts.
+    const ownerList = await api("GET", `/api/tasks/${privateTaskId}/subtasks`);
+    expect(ownerList.statusCode).toBe(200);
+    const rows = (
+      ownerList.json() as { subtasks: Array<{ id: string; title: string; done: number }> }
+    ).subtasks;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: subtaskId,
+      title: "Owner-only subtask",
+      done: 0,
+    });
+  });
+
+  it("returns 404 for a member downloading or deleting an owner's attachment on a private task", async () => {
+    const task = await api("POST", "/api/tasks", {
+      payload: { id: newId(), title: "Owner private attachment task" },
+    });
+    expect(task.statusCode).toBe(201);
+    const privateTaskId = (task.json() as { id: string }).id;
+
+    const boundary = "----morrow-authz-attachment-boundary";
+    const payload = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="file"; filename="secret-note.txt"',
+      "Content-Type: text/plain",
+      "",
+      "owner attachment body",
+      `--${boundary}--`,
+      "",
+    ].join("\r\n");
+    const uploaded = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${privateTaskId}/attachments`,
+      headers: {
+        cookie: ownerCookie,
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+    expect(uploaded.statusCode).toBe(201);
+    const attachmentId = (uploaded.json() as { id: string }).id;
+
+    const download = await api("GET", `/api/attachments/${attachmentId}/download`, {
+      cookie: memberCookie,
+    });
+    expect(download.statusCode).toBe(404);
+    expect(download.body).not.toContain("owner attachment body");
+
+    const removed = await api("DELETE", `/api/attachments/${attachmentId}`, {
+      cookie: memberCookie,
+    });
+    expect(removed.statusCode).toBe(404);
+
+    const memberList = await api(
+      "GET",
+      `/api/tasks/${privateTaskId}/attachments`,
+      { cookie: memberCookie },
+    );
+    expect(memberList.statusCode).toBe(404);
+
+    // The owner's attachment survives the foreign attempts intact.
+    const ownerDownload = await api(
+      "GET",
+      `/api/attachments/${attachmentId}/download`,
+    );
+    expect(ownerDownload.statusCode).toBe(200);
+    expect(ownerDownload.body).toBe("owner attachment body");
+  });
+
+  it("isolates daily notes per account: a member neither reads nor overwrites the owner's note for a date", async () => {
+    const date = "2026-12-06";
+    const ownerPut = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "OWNER-ONLY daily note body" },
+    });
+    expect(ownerPut.statusCode).toBe(200);
+
+    // Member read of the same date sees the empty per-user default, not the
+    // owner's content (the route keys notes by (user_id, date)).
+    const memberGet = await api("GET", `/api/daily-notes/${date}`, {
+      cookie: memberCookie,
+    });
+    expect(memberGet.statusCode).toBe(200);
+    expect(memberGet.json()).toMatchObject({ date, content: "", rev: 0 });
+
+    const memberList = await api("GET", `/api/daily-notes?date=${date}`, {
+      cookie: memberCookie,
+    });
+    expect(memberList.statusCode).toBe(200);
+    expect(
+      (memberList.json() as { notes: Array<{ content: string }> }).notes,
+    ).toEqual([]);
+
+    // A member write for the same date creates only the member's own row.
+    const memberPut = await api("PUT", `/api/daily-notes/${date}`, {
+      cookie: memberCookie,
+      payload: { content: "MEMBER daily note body" },
+    });
+    expect(memberPut.statusCode).toBe(200);
+
+    const ownerAfter = await api("GET", `/api/daily-notes/${date}`);
+    expect(ownerAfter.statusCode).toBe(200);
+    expect((ownerAfter.json() as { content: string }).content).toBe(
+      "OWNER-ONLY daily note body",
+    );
+
+    const memberAfter = await api("GET", `/api/daily-notes/${date}`, {
+      cookie: memberCookie,
+    });
+    expect((memberAfter.json() as { content: string }).content).toBe(
+      "MEMBER daily note body",
+    );
+
+    const ownerList = await api("GET", `/api/daily-notes?date=${date}`);
+    const ownerNotes = (
+      ownerList.json() as { notes: Array<{ content: string }> }
+    ).notes;
+    expect(ownerNotes.map((note) => note.content)).toEqual([
+      "OWNER-ONLY daily note body",
+    ]);
+  });
+});
