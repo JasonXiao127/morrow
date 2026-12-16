@@ -48,7 +48,11 @@ test("product: tag, subtask, attachment, calendar, integrations", async ({ page 
 
   await page.goto("/upcoming?view=month");
   await expect(page.getByRole("heading", { level: 1, name: "Upcoming" })).toBeVisible();
+  // Month cells render only the first 3 chips, so a busy day can hide this title in overflow.
+  const todayKey = new Date().toISOString().slice(0, 10);
+  await page.getByRole("button", { name: new RegExp(`^${todayKey},`) }).click();
   await expect(page.getByText(title).first()).toBeVisible();
+  await page.goto("/upcoming?view=month");
 
   // Clicking a calendar day must seed the capture sheet on its first open
   // after a fresh load (the sheet's parser-clear effect used to wipe it).

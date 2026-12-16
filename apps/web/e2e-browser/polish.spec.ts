@@ -12,20 +12,29 @@ test("polish: route focus does not draw a page-wide error frame", async ({ page 
   expect(outline.style).toBe("none");
 });
 
-test("polish: capture clears the repeat-date error once a date is set", async ({ page }) => {
+test("polish: capture anchors a repeat without a manual date to today", async ({ page }) => {
   await ensureAuth(page);
   await page.goto("/today");
-  await page.getByRole("button", { name: "Add", exact: true }).first().click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Today" }),
+  ).toBeVisible();
+  // /today has no exact-"Add" capture opener: the inline quick-add "Add"
+  // submits inline and never opens CaptureSheet. Open the sheet via the
+  // command palette's "Add a task" action instead.
+  await page.keyboard.press("Control+k");
+  await page.getByRole("option", { name: /add a task/i }).click();
   const title = page.locator("#capture-title");
   await expect(title).toBeVisible();
-  await title.fill("Polish stale capture error");
+  await title.fill(`Polish repeat default ${Date.now()}`);
   await page.locator("#capture-repeat").selectOption("daily");
-  await page.getByRole("button", { name: /^Capture$/ }).click();
-  await expect(page.getByRole("alert")).toContainText(
-    "Choose a date or time before setting a repeat.",
-  );
 
-  await page.locator("#capture-when").fill("2026-11-28T09:00");
+  const today = await page.evaluate(() => new Date().toISOString().slice(0, 10));
+  const when = page.locator("#capture-when");
+  await expect(when).toHaveValue(today);
+  await expect(page.getByRole("checkbox", { name: "All day" })).toBeChecked();
+
+  await page.getByRole("button", { name: /^Capture$/ }).click();
+  await expect(page.locator("#capture-title")).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
@@ -69,7 +78,15 @@ test("polish: calendar day targets and FAB do not collide on mobile", async ({ p
   await ensureAuth(page);
   await page.goto("/calendar");
 
-  const days = await page.locator("button[aria-label]").evaluateAll((buttons) =>
+  // goto resolves before the month grid renders; wait for a day button
+  // (same YYYY-MM-DD, N tasks accessible-name pattern as product.spec.ts)
+  // to be visible before measuring, else evaluateAll races the render.
+  const dayButtons = page.getByRole("button", {
+    name: /^\d{4}-\d{2}-\d{2}, \d+ tasks?$/,
+  });
+  await dayButtons.first().waitFor({ state: "visible", timeout: 15_000 });
+
+  const days = await dayButtons.evaluateAll((buttons) =>
     buttons
       .filter((button) =>
         /^\d{4}-\d{2}-\d{2}, \d+ tasks?$/.test(
@@ -91,11 +108,85 @@ test("polish: calendar day targets and FAB do not collide on mobile", async ({ p
     expect(day.height, day.label ?? "").toBeGreaterThanOrEqual(44);
   }
 
+  // Week-row pitch: a week row whose days all carry 0 tasks is compact -
+  // the pitch to the next week row stays under 60px (44px day button plus
+  // its 4px bottom margin and border), while a busy row grows with its
+  // task chips. Rows are grouped by the month cell's offsetTop (the day
+  // button itself is offsetTop 0 inside its relative wrapper, so the
+  // cell - the grid item - is the row marker). Only empty rows are
+  // asserted: the seeded fixture worker may hold tasks due today (rows
+  // containing today are not compact), so pitch is checked on the empty
+  // rows, which exist in the displayed month unless every row is busy;
+  // in that case fall back to the next month, whose trailing rows are
+  // empty in this fixture.
+  type WeekRow = { offsetTop: number; empty: boolean; labels: string[] };
+  const collectWeekRows = async (): Promise<WeekRow[]> =>
+    dayButtons.evaluateAll((buttons) => {
+      const rows = new Map<number, WeekRow>();
+      for (const button of buttons) {
+        const label = button.getAttribute("aria-label") ?? "";
+        if (!/^\d{4}-\d{2}-\d{2}, \d+ tasks?$/.test(label)) continue;
+        const cell = button.parentElement?.parentElement;
+        const offsetTop = cell?.offsetTop ?? button.offsetTop;
+        const row = rows.get(offsetTop) ?? {
+          offsetTop,
+          empty: true,
+          labels: [] as string[],
+        };
+        row.labels.push(label);
+        if (!label.endsWith(", 0 tasks")) row.empty = false;
+        rows.set(offsetTop, row);
+      }
+      return [...rows.values()].sort((a, b) => a.offsetTop - b.offsetTop);
+    });
+  const emptyRowPitches = (rows: WeekRow[]): number[] =>
+    rows.flatMap((row, index) =>
+      row.empty && index < rows.length - 1
+        ? [rows[index + 1]!.offsetTop - row.offsetTop]
+        : [],
+    );
+
+  let weekRows = await collectWeekRows();
+  let emptyPitches = emptyRowPitches(weekRows);
+  if (emptyPitches.length === 0) {
+    const firstLabelBefore = weekRows[0]?.labels[0];
+    await page.getByRole("button", { name: "Next month", exact: true }).click();
+    await expect
+      .poll(
+        async () =>
+          (await collectWeekRows())[0]?.labels[0] ?? null,
+        { message: "next month grid should render after Next month click" },
+      )
+      .not.toBe(firstLabelBefore);
+    weekRows = await collectWeekRows();
+    emptyPitches = emptyRowPitches(weekRows);
+  }
+  expect(weekRows.length).toBeGreaterThanOrEqual(5);
+  expect(
+    emptyPitches.length,
+    "expected at least one empty week row with a following row to measure pitch",
+  ).toBeGreaterThan(0);
+  for (const pitch of emptyPitches) {
+    expect(pitch, `empty week-row pitch ${pitch}px should be < 60px`).toBeLessThan(
+      60,
+    );
+  }
+
   const today = await page
     .getByRole("button", { name: "Today", exact: true })
     .boundingBox();
   expect(today).not.toBeNull();
   expect(today!.height).toBeGreaterThanOrEqual(44);
+
+  // The embedded month toolbar's prev/next controls (aria-labeled in
+  // CalendarPage's embedded branch) get the same real-measurement check.
+  for (const name of ["Previous month", "Next month"] as const) {
+    const control = page.getByRole("button", { name, exact: true });
+    await expect(control).toBeVisible();
+    const box = await control.boundingBox();
+    expect(box, name).not.toBeNull();
+    expect(box!.height, name).toBeGreaterThanOrEqual(44);
+  }
 
   await expect(
     page.getByRole("button", { name: /add a reminder/i }),
@@ -167,7 +258,7 @@ test("polish: inline subtask rename persists after reload", async ({ page }, tes
 
   await page.goto(`/tasks/${seeded.taskId}`);
   await page.getByRole("button", { name: "Rename Draft subtask" }).click();
-  const input = page.getByRole("textbox", { name: "Subtask title" });
+  const input = page.getByRole("textbox", { name: "Subtask title", exact: true });
   await input.fill("  Renamed subtask  ");
   await input.press("Enter");
   await expect(page.getByText("Renamed subtask", { exact: true })).toBeVisible();
@@ -182,8 +273,8 @@ test("polish: inline subtask rename persists after reload", async ({ page }, tes
   );
 
   await page.getByRole("button", { name: "Rename Renamed subtask" }).click();
-  await page.getByRole("textbox", { name: "Subtask title" }).fill("Discarded edit");
-  await page.getByRole("textbox", { name: "Subtask title" }).press("Escape");
+  await page.getByRole("textbox", { name: "Subtask title", exact: true }).fill("Discarded edit");
+  await page.getByRole("textbox", { name: "Subtask title", exact: true }).press("Escape");
   await expect(page.getByText("Renamed subtask", { exact: true })).toBeVisible();
 });
 
@@ -224,7 +315,9 @@ test("polish: settings tag and token actions meet the touch target", async ({ pa
   }
 
   await page.goto("/settings?section=integrations");
-  const revoke = page.getByRole("button", { name: "Revoke", exact: true }).first();
+  const revoke = page
+    .getByRole("button", { name: /^Revoke Capture token touch-token$/ })
+    .first();
   await expect(revoke).toBeVisible();
   const box = await revoke.boundingBox();
   expect(box).not.toBeNull();
@@ -244,7 +337,9 @@ test("polish: settings session revoke meets the touch target", async ({ page }, 
   expect(login.status()).toBe(200);
 
   await page.goto("/settings");
-  const revoke = page.getByRole("button", { name: "Revoke", exact: true }).first();
+  const revoke = page
+    .getByRole("button", { name: /^Revoke session for / })
+    .first();
   await expect(revoke).toBeVisible();
   const box = await revoke.boundingBox();
   expect(box).not.toBeNull();

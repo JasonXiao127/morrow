@@ -82,3 +82,76 @@ test("mobile 390px: tabs + FAB + keyboard path", async ({ page }, testInfo) => {
   ).toBeVisible({ timeout: 15_000 });
   await page.keyboard.press("Escape");
 });
+
+test("mobile 390px: row Actions snooze items stay in viewport and snooze applies", async ({
+  page,
+}, testInfo) => {
+  // This file already drives the mobile TaskRow Actions button at 390px
+  // (seeded task + "Actions for ..." locator + FAB geometry above), so the
+  // snooze-geometry case lives here rather than duplicating that setup in
+  // polish.spec.ts.
+  test.skip(testInfo.project.name !== "mobile", "mobile row actions menu");
+  await ensureAuth(page);
+
+  const taskId = "01900000-0000-7000-8000-00000000a1b3";
+  const seeded = await page.evaluate(async (id) => {
+    const response = await fetch("/api/tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id,
+        title: "Mobile QA snooze geometry target",
+        dueAt: new Date().toISOString(),
+      }),
+    });
+    return response.status;
+  }, taskId);
+  expect(seeded).toBe(201);
+
+  await page.goto("/today");
+  const actions = page.getByRole("button", {
+    name: "Actions for Mobile QA snooze geometry target",
+  });
+  await expect(actions).toBeVisible();
+  await actions.click();
+
+  // The snooze items are flattened into the root menu (no submenu that
+  // opened off-screen at phone widths); each must sit fully inside the
+  // 390px viewport horizontally.
+  // Accessible names concatenate the label and time spans with no space
+  // (e.g. "10 minutesSun 8:13 PM"), so anchor on the label prefix only.
+  const snoozeItems = [
+    ["10 minutes", page.getByRole("menuitem", { name: /^10 minutes/ })],
+    ["1 hour", page.getByRole("menuitem", { name: /^1 hour/ })],
+    [
+      "Tomorrow, 9:00",
+      page.getByRole("menuitem", { name: /^Tomorrow, 9:00/ }),
+    ],
+  ] as const;
+  for (const [name, item] of snoozeItems) {
+    await expect(item).toBeVisible();
+    const box = await item.boundingBox();
+    expect(box, name).not.toBeNull();
+    expect(box!.x, name).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width, name).toBeLessThanOrEqual(390);
+  }
+
+  await snoozeItems[1][1].tap();
+  await expect(
+    page.locator("[data-sonner-toast]", { hasText: "Snoozed." }).first(),
+  ).toBeVisible();
+
+  const task = await page.request.get(`/api/tasks/${taskId}`);
+  expect(task.status()).toBe(200);
+  // Raw API rows carry snake_case (snoozed_until); the web client
+  // normalizes to snoozedUntil, but page.request sees the raw payload.
+  const raw = (await task.json()) as {
+    task?: { snoozedUntil?: string | null; snoozed_until?: string | null };
+    snoozedUntil?: string | null;
+    snoozed_until?: string | null;
+  };
+  const body = raw.task ?? raw;
+  const snoozedUntil = body.snoozedUntil ?? body.snoozed_until;
+  expect(snoozedUntil).toBeTruthy();
+  expect(new Date(snoozedUntil!).getTime()).toBeGreaterThan(Date.now());
+});

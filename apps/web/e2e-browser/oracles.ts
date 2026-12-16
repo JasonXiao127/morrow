@@ -38,6 +38,26 @@ function expectedStatusFromConsole(text: string): number | null {
   return match ? Number.parseInt(match[1] as string, 10) : null;
 }
 
+// Push refresh/resync probes `GET /api/push/vapid-public-key` to learn the
+// server config (`checkPushServerConfig` in lib/push.ts). On an unconfigured
+// server that probe intentionally returns 503 `push_not_configured`, so
+// Chromium logs a repeated 503 console error (and a 503 response) for a
+// healthy, expected request. Allowlist ONLY that exact path + 503 pair;
+// every other console error and every other 5xx still fails the oracle.
+const VAPID_PUBLIC_KEY_PATH = "/api/push/vapid-public-key";
+
+function urlHasPath(url: string, path: string): boolean {
+  try {
+    return new URL(url).pathname === path;
+  } catch {
+    return url.includes(path);
+  }
+}
+
+function isExpectedVapid503(url: string, status: number | null): boolean {
+  return status === 503 && urlHasPath(url, VAPID_PUBLIC_KEY_PATH);
+}
+
 export function installOracles(
   page: Page,
   testInfo: TestInfo,
@@ -58,6 +78,11 @@ export function installOracles(
     // is exactly for those checks; real JS errors still fail.
     if (status !== null && expected.has(status)) return;
     const location = message.location().url;
+    // Expected unconfigured-push probe (see VAPID_PUBLIC_KEY_PATH above):
+    // Chromium reports the resource URL in the console location; fall back
+    // to the text only when no location was reported.
+    if (isExpectedVapid503(location, status)) return;
+    if (!location && isExpectedVapid503(text, status)) return;
     consoleErrors.push(location ? `${text} (${location})` : text);
   };
   const onPageError = (error: Error): void => {
@@ -69,6 +94,10 @@ export function installOracles(
   }): void => {
     const status = response.status();
     if (status >= 500) {
+      // Same expected probe as the console allowlist above: 503 from the
+      // vapid-public-key endpoint is the unconfigured-server signal, not a
+      // server error. All other 5xx responses still fail.
+      if (isExpectedVapid503(response.url(), status)) return;
       serverErrors.push(`${status} ${response.url()}`);
       return;
     }

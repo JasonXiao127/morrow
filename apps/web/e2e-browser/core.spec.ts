@@ -47,9 +47,9 @@ test("core: login → Today → task renders → edit → complete", async ({ pa
   const doneButton = page.getByRole("button", { name: /mark done|completed/i });
   await expect(doneButton.first()).toBeVisible();
   await doneButton.first().click();
-  // Completed state shows "Completed" (button disabled or label change).
+  // Completed state relabels the button to "Mark incomplete".
   await expect(
-    page.getByRole("button", { name: /completed/i }).first(),
+    page.getByRole("button", { name: /mark incomplete/i }).first(),
   ).toBeVisible({ timeout: 15_000 });
   await expectApiUiTaskParity(page, taskId);
 });
