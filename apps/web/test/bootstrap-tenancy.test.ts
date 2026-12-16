@@ -57,3 +57,38 @@ describe("api.bootstrap mcp tenancy", () => {
     expect(result.mcpTenancy).toBe("owner");
   });
 });
+
+describe("api.bootstrap task cap fields", () => {
+  it("preserves tasksTotal/tasksTruncated from the response", async () => {
+    mockBootstrap({
+      ...baseBootstrap,
+      tasksTotal: 6001,
+      tasksTruncated: true,
+    });
+
+    const result = await api.bootstrap();
+
+    expect(result.tasksTotal).toBe(6001);
+    expect(result.tasksTruncated).toBe(true);
+  });
+
+  it("defaults missing/malformed cap fields", async () => {
+    mockBootstrap(baseBootstrap);
+    const missing = await api.bootstrap();
+    expect(missing.tasksTotal).toBeUndefined();
+    expect(missing.tasksTruncated).toBe(false);
+
+    mockBootstrap({ ...baseBootstrap, tasksTotal: "6001", tasksTruncated: "yes" });
+    const malformed = await api.bootstrap();
+    expect(malformed.tasksTotal).toBeUndefined();
+    expect(malformed.tasksTruncated).toBe(false);
+
+    // Non-finite / negative / fractional totals (e.g. JSON `1e999` parses to
+    // Infinity) must not reach the UI as a task count.
+    for (const bad of [Number.POSITIVE_INFINITY, Number.NaN, -1, 1.5]) {
+      mockBootstrap({ ...baseBootstrap, tasksTotal: bad });
+      const result = await api.bootstrap();
+      expect(result.tasksTotal).toBeUndefined();
+    }
+  });
+});

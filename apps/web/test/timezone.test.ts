@@ -36,6 +36,20 @@ describe("timezone helpers", () => {
     expect(new Set(zones).size).toBe(zones.length);
   });
 
+  it("always includes UTC exactly once, sorted, even when supportedValuesOf omits it", () => {
+    vi.spyOn(Intl, "supportedValuesOf").mockImplementation(() => [
+      "Africa/Abidjan",
+      "Europe/London",
+      "Europe/Berlin",
+    ]);
+
+    const zones = timezoneList();
+    expect(zones.filter((zone) => zone === "UTC")).toHaveLength(1);
+    expect(zones).toContain(detectedTimezone());
+    expect(new Set(zones).size).toBe(zones.length);
+    expect(zones).toEqual([...zones].sort((a, b) => a.localeCompare(b)));
+  });
+
   it("falls back to a short list when supportedValuesOf is unavailable", () => {
     vi.spyOn(Intl, "supportedValuesOf").mockImplementation(() => {
       throw new Error("not supported");

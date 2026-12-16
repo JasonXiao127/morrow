@@ -16,6 +16,7 @@ import {
   groupTasksByDay,
   isCancelledTask,
   isCompletedOccurrenceToday,
+  isDateOnlyTask,
   isDoneTask,
   isHighPriority,
   isOpenTask,
@@ -215,6 +216,83 @@ describe("task day selection", () => {
     expect(isTaskOverdue(task, now, "UTC")).toBe(true);
   });
 
+  it("keeps all-day and date-only tasks due today quiet all account-local day", () => {
+    // The suite runs in America/New_York (vitest.config.ts) while the
+    // account zone here is UTC, so browser zone != account zone.
+    const dueToday = makeTask({ dueDate: "2026-12-12" }); // no allDay flag
+    const flagged = makeTask({ dueDate: "2026-12-12", allDay: true });
+    for (const task of [dueToday, flagged]) {
+      expect(isDateOnlyTask(task)).toBe(true);
+      expect(taskTimeLabel(task, "UTC")).toBe("All day");
+      expect(taskHasTime(task)).toBe(false);
+      expect(formatTaskDate(task, "UTC")).toBe(
+        `All day · ${shortDate(new Date(2026, 11, 12))}`,
+      );
+      for (const iso of [
+        "2026-12-12T00:30:00.000Z",
+        "2026-12-12T12:00:00.000Z",
+        "2026-12-12T23:59:59.000Z",
+      ]) {
+        const now = new Date(iso);
+        expect(isTaskOverdue(task, now, "UTC")).toBe(false);
+        expect(isTaskDueToday(task, now, "UTC")).toBe(true);
+        expect(isTaskBeforeToday(task, now, "UTC")).toBe(false);
+      }
+      // Only once the account-local date has passed is it overdue.
+      expect(
+        isTaskOverdue(task, new Date("2026-12-13T00:00:00.000Z"), "UTC"),
+      ).toBe(true);
+    }
+  });
+
+  it("treats a date-only yesterday as overdue and timed tasks by instant", () => {
+    const now = new Date("2026-12-12T12:00:00.000Z");
+
+    const dateOnlyYesterday = makeTask({ dueDate: "2026-12-11" });
+    expect(isTaskOverdue(dateOnlyYesterday, now, "UTC")).toBe(true);
+    expect(taskTimeLabel(dateOnlyYesterday, "UTC")).toBe("All day");
+
+    const timedPast = makeTask({
+      dueAt: "2026-12-12T01:00:00.000Z",
+      dueDate: "2026-12-12",
+    });
+    expect(isDateOnlyTask(timedPast)).toBe(false);
+    expect(taskHasTime(timedPast)).toBe(true);
+    expect(taskTimeLabel(timedPast, "UTC")).toBe("1:00 AM");
+    expect(isTaskOverdue(timedPast, now, "UTC")).toBe(true);
+
+    const timedFuture = makeTask({ dueAt: "2026-12-12T23:00:00.000Z" });
+    expect(taskTimeLabel(timedFuture, "UTC")).toBe("11:00 PM");
+    expect(isTaskOverdue(timedFuture, now, "UTC")).toBe(false);
+  });
+
+  it("does not let the browser zone flip a date-only due date early or late", () => {
+    // 02:00Z is Dec 11 in New York but already Dec 12 in UTC.
+    const now = new Date("2026-12-12T02:00:00.000Z");
+    const dueDec12 = makeTask({ dueDate: "2026-12-12" });
+    expect(isTaskOverdue(dueDec12, now, "UTC")).toBe(false);
+    expect(isTaskDueToday(dueDec12, now, "UTC")).toBe(true);
+
+    const dueDec11 = makeTask({ dueDate: "2026-12-11" });
+    expect(isTaskOverdue(dueDec11, now, "America/New_York")).toBe(false);
+    expect(isTaskOverdue(dueDec11, now, "UTC")).toBe(true);
+  });
+
+  it("recognises a recurring all-day series missing the flag by its wall date", () => {
+    const task = makeTask({
+      dueDate: "2026-12-12",
+      nextOccurrenceAt: "2026-12-12T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-12-12",
+      rrule: "RRULE:FREQ=DAILY",
+    });
+    expect(isDateOnlyTask(task)).toBe(true);
+    expect(taskTimeLabel(task, "UTC")).toBe("All day");
+    expect(taskDayKey(task, "UTC")).toBe("2026-12-12");
+    expect(
+      isTaskOverdue(task, new Date("2026-12-12T15:00:00.000Z"), "UTC"),
+    ).toBe(false);
+  });
+
   it("treats priorities 3 and 4 as high, but not 2", () => {
     expect(isHighPriority(4)).toBe(true);
     expect(isHighPriority(3)).toBe(true);
@@ -336,6 +414,30 @@ describe("sorting and grouping", () => {
       "alpha",
       "beta",
     ]);
+  });
+
+  it("orders all-day tasks by UTC midnight, matching the server sort_ts", () => {
+    // The harness pins the browser zone to America/New_York
+    // (vitest.config.ts), where local midnight of 2026-12-12 is 05:00Z.
+    // UTC/server ordering puts the all-day task (00:00Z) before a timed
+    // 02:00Z task; the old browser-local midnight flipped them in NY.
+    const timed = makeTask({
+      id: "timed-2am",
+      title: "Timed",
+      allDay: false,
+      dueAt: "2026-12-12T02:00:00.000Z",
+    });
+    for (const allDay of [
+      makeTask({ id: "all-day", title: "All day", allDay: true, dueDate: "2026-12-12" }),
+      makeTask({ id: "date-only", title: "Date only", allDay: false, dueDate: "2026-12-12" }),
+    ]) {
+      expect([timed, allDay].sort(sortTasks).map((task) => task.id)).toEqual([
+        allDay.id,
+        timed.id,
+      ]);
+      expect(sortTasks(allDay, timed)).toBeLessThan(0);
+      expect(sortTasks(timed, allDay)).toBeGreaterThan(0);
+    }
   });
 
   it("groups dated tasks by day, sorted within each group", () => {
