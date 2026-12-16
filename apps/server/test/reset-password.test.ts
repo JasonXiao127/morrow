@@ -181,6 +181,30 @@ describe("reset-password CLI transports", () => {
     expect(sessionCountFor(USER_ID)).toBe(1);
   });
 
+  it("clears login_reset_required on a successful reset", async () => {
+    seedUserAndSession(await hashPassword("old-password-12345"));
+    const db = getDb();
+    db.prepare(
+      "INSERT OR REPLACE INTO settings (key, value, rev, updated_at) VALUES ('login_reset_required', 'true', 1, ?)",
+    ).run(new Date().toISOString());
+    const before = db
+      .prepare("SELECT value FROM settings WHERE key = 'login_reset_required'")
+      .get() as { value: string } | undefined;
+    expect(before?.value).toBe("true");
+
+    const code = await runResetPassword(["reset-password-after-restore-01"], {
+      stdin: Readable.from([]),
+      stdout: sink().stream,
+      stderr: sink().stream,
+    });
+
+    expect(code).toBe(0);
+    const after = db
+      .prepare("SELECT value FROM settings WHERE key = 'login_reset_required'")
+      .get() as { value: string } | undefined;
+    expect(after).toBeUndefined();
+  });
+
   it("rejects an empty stdin password without touching the hash", async () => {
     seedUserAndSession(await hashPassword("old-password-12345"));
     const before = userHash();
