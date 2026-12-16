@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import {
+  assertMigrationIntegrity,
   databaseIntegrity,
   migrationStatus,
   openDatabase,
@@ -540,6 +541,159 @@ describe("migration failure rollback", () => {
       });
     } finally {
       inspect.close();
+    }
+  });
+});
+
+describe("migration history integrity", () => {
+  const BUNDLED = FULL_JOURNAL.entries.length;
+
+  function scratchMigratedDbPath(name: string): string {
+    const dir = fs.mkdtempSync(path.join(root, `${name}-`));
+    const dbPath = path.join(dir, "morrow.db");
+    const handle = openDatabase({ path: dbPath });
+    try {
+      const status = migrationStatus(handle.sqlite);
+      expect(status.pending).toBe(0);
+      expect(status.appliedCount).toBe(BUNDLED);
+      expect(status.integrityError).toBeNull();
+    } finally {
+      handle.close();
+    }
+    return dbPath;
+  }
+
+  it("surfaces a deleted middle journal row and refuses to reopen", () => {
+    const dbPath = scratchMigratedDbPath("integrity-deleted");
+    const middle = FULL_JOURNAL.entries[5]!;
+    const raw = new Database(dbPath);
+    try {
+      raw
+        .prepare("DELETE FROM __drizzle_migrations WHERE created_at = ?")
+        .run(middle.when);
+    } finally {
+      raw.close();
+    }
+
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      const status = migrationStatus(inspect);
+      // The watermark still reads "up to date" — pending alone cannot see
+      // the hole. The count mismatch is the integrity signal.
+      expect(status.pending).toBe(0);
+      expect(status.newer).toBe(false);
+      expect(status.appliedCount).toBe(BUNDLED - 1);
+      expect(status.bundledCount).toBe(BUNDLED);
+      expect(status.integrityError).toContain(
+        `${BUNDLED - 1} applied migration(s)`,
+      );
+      expect(status.integrityError).toContain(`expected ${BUNDLED} applied`);
+      expect(() => assertMigrationIntegrity(inspect)).toThrow(
+        /migration history integrity check failed/,
+      );
+    } finally {
+      inspect.close();
+    }
+
+    expect(() => openDatabase({ path: dbPath })).toThrow(
+      /migration history integrity check failed/,
+    );
+  });
+
+  it("surfaces extra applied rows beyond the bundled count", () => {
+    const dbPath = scratchMigratedDbPath("integrity-extra");
+    const latest = FULL_JOURNAL.entries[FULL_JOURNAL.entries.length - 1]!;
+    const raw = new Database(dbPath);
+    try {
+      raw
+        .prepare(
+          "INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('extra', ?)",
+        )
+        .run(latest.when);
+    } finally {
+      raw.close();
+    }
+
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      const status = migrationStatus(inspect);
+      expect(status.pending).toBe(0);
+      expect(status.newer).toBe(false);
+      expect(status.appliedCount).toBe(BUNDLED + 1);
+      expect(status.integrityError).toContain(
+        `${BUNDLED + 1} applied migration(s)`,
+      );
+      expect(status.integrityError).toContain(`expected ${BUNDLED} applied`);
+    } finally {
+      inspect.close();
+    }
+
+    expect(() => openDatabase({ path: dbPath })).toThrow(
+      /migration history integrity check failed/,
+    );
+  });
+
+  it("refuses a same-count dummy swap (wrong when) at pending=0 (D3)", () => {
+    const dbPath = scratchMigratedDbPath("integrity-dummy-swap");
+    const middle = FULL_JOURNAL.entries[5]!;
+    const dummyWhen = middle.when + 12345;
+    const raw = new Database(dbPath);
+    try {
+      raw
+        .prepare(
+          "UPDATE __drizzle_migrations SET created_at = ? WHERE created_at = ?",
+        )
+        .run(dummyWhen, middle.when);
+    } finally {
+      raw.close();
+    }
+
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      const status = migrationStatus(inspect);
+      // Same count and same watermark — only the sequence check can see it.
+      expect(status.pending).toBe(0);
+      expect(status.newer).toBe(false);
+      expect(status.appliedCount).toBe(BUNDLED);
+      expect(status.bundledCount).toBe(BUNDLED);
+      expect(status.integrityError).toContain(
+        "migration history integrity check failed",
+      );
+      expect(status.integrityError).toContain(`${BUNDLED} applied migration(s)`);
+      expect(status.integrityError).toContain(`expected ${BUNDLED} applied`);
+      expect(status.integrityError).toContain(String(dummyWhen));
+      expect(status.integrityError).toContain(String(middle.when));
+      expect(() => assertMigrationIntegrity(inspect)).toThrow(
+        /migration history integrity check failed/,
+      );
+    } finally {
+      inspect.close();
+    }
+
+    expect(() => openDatabase({ path: dbPath })).toThrow(
+      /migration history integrity check failed/,
+    );
+  });
+
+  it("warns, not errors, when a fresh database has no journal table yet", () => {
+    const raw = new Database(":memory:");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const status = migrationStatus(raw);
+      expect(status.applied).toBeNull();
+      expect(status.appliedCount).toBe(0);
+      expect(status.bundledCount).toBe(BUNDLED);
+      expect(status.pending).toBe(BUNDLED);
+      expect(status.integrityError).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("no __drizzle_migrations table yet"),
+      );
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      raw.close();
     }
   });
 });

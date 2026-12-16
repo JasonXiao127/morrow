@@ -45,6 +45,9 @@ export const users = sqliteTable(
   (t) => [
     uniqueIndex("users_username_unique").on(t.username),
     check("users_rev_check", sql`${t.rev} >= 1`),
+    // Inline (unnamed) in migration 0006; restated here so schema.ts is the
+    // complete declaration the parity test compares by normalized body.
+    check("users_role_check", sql`${t.role} in ('owner','member')`),
   ],
 );
 
@@ -130,9 +133,9 @@ export const lists = sqliteTable(
       .on(t.userId, t.caldavSlug)
       .where(sql`${t.caldavSlug} is not null and ${t.deletedAt} is null`),
     check("lists_rev_check", sql`${t.rev} >= 1`),
-    // `lists.mode` also has an inline CHECK in migration 0026. SQLite does not
-    // expose a name for an ALTER TABLE column constraint, so it is not
-    // restated here as a named Drizzle check.
+    // Inline (unnamed) in migration 0026; restated here so schema.ts is the
+    // complete declaration the parity test compares by normalized body.
+    check("lists_mode_check", sql`${t.mode} in ('tasks','checklist')`),
   ],
 );
 
@@ -544,6 +547,12 @@ export const captureTokens = sqliteTable(
     uniqueIndex("capture_tokens_hash_unique").on(t.tokenHash),
     index("capture_tokens_user_idx").on(t.userId),
     index("capture_tokens_kind_idx").on(t.userId, t.kind),
+    // Inline (unnamed) in migration 0006; restated here so schema.ts is the
+    // complete declaration the parity test compares by normalized body.
+    check(
+      "capture_tokens_kind_check",
+      sql`${t.kind} in ('capture','caldav')`,
+    ),
   ],
 );
 

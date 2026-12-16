@@ -10,6 +10,7 @@ import {
   databaseIntegrity,
   getDb,
   listTables,
+  migrateDatabase,
   openDatabase,
   resolveMigrationsFolder,
   setDatabaseReopenBlocked,
@@ -96,6 +97,25 @@ describe("SQLite client pragmas and schema", () => {
     expect(sqlite.pragma("foreign_keys", { simple: true })).toBe(1);
     // synchronous: 0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA
     expect(sqlite.pragma("synchronous", { simple: true })).toBe(2);
+  });
+
+  it("applies pragmas (including WAL on file databases) in migrateDatabase", () => {
+    const rawDir = mkdtempSync(join(tmpdir(), "morrow-migrate-pragmas-"));
+    const rawPath = join(rawDir, "raw.db");
+    const raw = new Database(rawPath);
+    try {
+      // A raw connection starts in rollback journal mode; migrateDatabase
+      // must configure the connection before handing it out.
+      expect(raw.pragma("journal_mode", { simple: true })).toBe("delete");
+      migrateDatabase(raw);
+      expect(raw.pragma("journal_mode", { simple: true })).toBe("wal");
+      expect(raw.pragma("busy_timeout", { simple: true })).toBe(5000);
+      expect(raw.pragma("foreign_keys", { simple: true })).toBe(1);
+      expect(raw.pragma("synchronous", { simple: true })).toBe(2);
+    } finally {
+      raw.close();
+      rmSync(rawDir, { recursive: true, force: true });
+    }
   });
 
   it("creates every §3 table plus the Drizzle journal", () => {
@@ -812,14 +832,22 @@ describe("rows, defaults, and constraints", () => {
 
 describe("restore reopen guard", () => {
   it("fails closed while the database file is being swapped", () => {
+    // Pin the singleton to this test's temp DB: with DATABASE_PATH unset the
+    // resolver now defaults to /data/morrow.db, and the singleton must not
+    // open (or create) a real path from a unit test.
+    const saved = process.env["DATABASE_PATH"];
     closeDb();
+    process.env["DATABASE_PATH"] = dbPath;
     setDatabaseReopenBlocked(true);
     try {
       expect(() => getDb()).toThrow(/being restored/);
+      setDatabaseReopenBlocked(false);
+      expect(getDb()).toBeTruthy();
     } finally {
       setDatabaseReopenBlocked(false);
+      closeDb();
+      if (saved === undefined) delete process.env["DATABASE_PATH"];
+      else process.env["DATABASE_PATH"] = saved;
     }
-    expect(getDb()).toBeTruthy();
-    closeDb();
   });
 });

@@ -24,7 +24,7 @@ export type BetterDb = Database.Database;
 export type MorrowDb = BetterSQLite3Database<typeof schema>;
 
 export interface OpenDatabaseOptions {
-  /** Defaults to DATABASE_PATH or ./data/morrow.db. */
+  /** Defaults to DATABASE_PATH or /data/morrow.db. */
   path?: string;
   /** Defaults to true. */
   migrate?: boolean;
@@ -45,10 +45,14 @@ export interface MorrowDatabase {
 let singleton: MorrowDatabase | null = null;
 
 export function resolveDatabasePath(): string {
-  return (
-    process.env["DATABASE_PATH"] ??
-    path.join(process.cwd(), "data", "morrow.db")
-  );
+  // Production image contract: /data (matches loadConfig().databasePath in
+  // apps/server/src/config.ts and the Dockerfile/compose env). Bare-metal
+  // dev/tests set DATABASE_PATH explicitly (.env.example, e2e, tests).
+  // Blank/whitespace-only counts as unset; ends are trimmed only, so
+  // ":memory:" and paths with internal spaces are preserved.
+  const raw = process.env["DATABASE_PATH"];
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : "/data/morrow.db";
 }
 
 /**
@@ -64,12 +68,23 @@ export interface MigrationStatus {
   applied: number | null;
   /** Latest bundled migration timestamp, or null. */
   bundled: number | null;
-  /** Bundled migrations not yet applied. */
+  /** Bundled migrations not yet applied, by watermark comparison. */
   pending: number;
   /** True when the database is ahead of this app build. */
   newer: boolean;
   appliedCount: number;
   bundledCount: number;
+  /**
+   * Migration-history integrity failure, or null when the recorded history
+   * is consistent. Set only when `pending === 0` but the applied count or
+   * timestamp sequence differs from the bundled journal — e.g. a middle
+   * `__drizzle_migrations` row was deleted or swapped for a dummy timestamp
+   * (the watermark still reads "up to date") or rows were added. The
+   * watermark-based `pending` alone cannot see those cases, so closing the
+   * database on this condition is what stands between silent schema drift
+   * and a loud refusal to start.
+   */
+  integrityError: string | null;
 }
 
 interface JournalEntry {
@@ -97,9 +112,70 @@ function readAppliedMigrations(
         "SELECT created_at FROM __drizzle_migrations ORDER BY created_at ASC",
       )
       .all() as Array<{ created_at: number }>;
-  } catch {
+  } catch (err) {
+    // A fresh/unmigrated database legitimately has no journal table yet, but
+    // the same failure on a populated database means the migration history
+    // is unreadable. Never swallow this silently as "nothing applied", and
+    // keep the empty-return contract either way. Distinguish the expected
+    // first-boot case (warn, not error; normal boot reads the journal once
+    // before migrating, so this still logs only about once) from a genuine
+    // read failure on a database that should have a journal (error).
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.includes("no such table")) {
+      console.warn(
+        `[morrow-db] no __drizzle_migrations table yet (fresh database); treating the database as unmigrated: ${message}`,
+      );
+    } else {
+      console.error(
+        `[morrow-db] failed to read applied migrations from __drizzle_migrations; treating the database as unmigrated: ${message}`,
+      );
+    }
     return [];
   }
+}
+
+/**
+ * The consistency rule behind `MigrationStatus.integrityError`: once the
+ * watermark says nothing is pending, the recorded migrations must match the
+ * bundled journal in count AND in sequence (ordered `created_at` list vs
+ * journal `when` list, entries sorted by `idx`). A count mismatch means a
+ * history row was deleted or added; a sequence mismatch at the same count
+ * means a row was swapped for a dummy timestamp. Hash comparison is
+ * deliberately NOT done (brick risk on legacy databases whose stored hashes
+ * legitimately differ).
+ */
+function migrationIntegrityError(
+  appliedWhens: number[],
+  bundledWhens: number[],
+  pending: number,
+): string | null {
+  if (pending !== 0) return null;
+  const appliedCount = appliedWhens.length;
+  const bundledCount = bundledWhens.length;
+  const heading =
+    `migration history integrity check failed: ${appliedCount} applied migration(s) recorded ` +
+    `in __drizzle_migrations but ${bundledCount} bundled (expected ${bundledCount} applied, ` +
+    `bundled ${bundledCount}) with 0 pending by watermark.`;
+  if (appliedCount !== bundledCount) {
+    return (
+      `${heading} A migration journal row may have ` +
+      `been deleted or added. Restore __drizzle_migrations from a backup or restore the database ` +
+      `before starting; refusing to start on an inconsistent migration history.`
+    );
+  }
+  const sequenceMatches =
+    appliedWhens.length === bundledWhens.length &&
+    appliedWhens.every((when, i) => when === bundledWhens[i]);
+  if (!sequenceMatches) {
+    return (
+      `${heading} Applied migration timestamps [${appliedWhens.join(", ")}] do not match ` +
+      `the bundled journal sequence [${bundledWhens.join(", ")}] (expected ${bundledCount} applied, ` +
+      `bundled ${bundledCount}; actual ${appliedCount} applied). A migration journal row may have ` +
+      `been replaced. Restore __drizzle_migrations from a backup or restore the database ` +
+      `before starting; refusing to start on an inconsistent migration history.`
+    );
+  }
+  return null;
 }
 
 /**
@@ -119,12 +195,13 @@ export function migrationStatus(
       : null;
   const bundled =
     journal.length > 0 ? Number(journal[journal.length - 1]?.when) : null;
+  const pending = journal.filter(
+    (entry) => applied === null || entry.when > applied,
+  ).length;
   return {
     applied,
     bundled,
-    pending: journal.filter(
-      (entry) => applied === null || entry.when > applied,
-    ).length,
+    pending,
     newer:
       applied !== null &&
       bundled !== null &&
@@ -133,7 +210,30 @@ export function migrationStatus(
       applied > bundled,
     appliedCount: appliedRows.length,
     bundledCount: journal.length,
+    integrityError: migrationIntegrityError(
+      appliedRows.map((row) => Number(row.created_at)),
+      [...journal]
+        .sort((left, right) => left.idx - right.idx)
+        .map((entry) => Number(entry.when)),
+      pending,
+    ),
   };
+}
+
+/**
+ * Fail closed when the recorded migration history is inconsistent with the
+ * bundled journal (see `MigrationStatus.integrityError`). Call after
+ * migrate/status resolution, when `pending` must be 0.
+ */
+export function assertMigrationIntegrity(
+  sqlite: BetterDb,
+  migrationsFolder = resolveMigrationsFolder(),
+): MigrationStatus {
+  const status = migrationStatus(sqlite, migrationsFolder);
+  if (status.integrityError) {
+    throw new Error(status.integrityError);
+  }
+  return status;
 }
 
 /** Fail closed when the database schema is newer than this app build. */
@@ -201,7 +301,7 @@ function pruneMigrationBackups(databasePath: string, keep: number): void {
 
 export interface MigrationBackupOptions {
   /** Number of pre-migration snapshots to keep. Defaults to 3. */
-  keep?: number;
+  keep?: number | undefined;
 }
 
 /**
@@ -236,13 +336,17 @@ function verifyForeignKeys(sqlite: BetterDb): void {
   const violations = sqlite.pragma("foreign_key_check") as unknown[];
   if (violations.length > 0) {
     throw new Error(
-      `Database foreign-key check failed after migration (${violations.length} violation(s)); refusing to start.`,
+      `Database foreign-key check failed after migration (${violations.length} violation(s)); refusing to start on a corrupt foreign-key graph. ` +
+        `Restore from a backup, or repair the database with sqlite3 (run foreign_key_check to list the violations, then fix or remove the offending rows), then restart.`,
     );
   }
 }
 
-function applyPragmas(sqlite: BetterDb): void {
-  sqlite.pragma("journal_mode = WAL");
+function applyPragmas(sqlite: BetterDb, databasePath?: string): void {
+  const journalMode = sqlite.pragma("journal_mode = WAL") as Array<{
+    journal_mode?: string;
+  }>;
+  const actualMode = journalMode[0]?.journal_mode;
   sqlite.pragma("busy_timeout = 5000");
   sqlite.pragma("foreign_keys = ON");
   sqlite.pragma("synchronous = FULL");
@@ -251,6 +355,23 @@ function applyPragmas(sqlite: BetterDb): void {
   if (foreignKeys !== 1) {
     throw new Error("SQLite foreign_keys pragma could not be enabled");
   }
+
+  // Verify WAL actually took effect on file databases. Some filesystems
+  // (network mounts, exotic containers) silently stay in rollback/memory
+  // journal mode; that must be loud, naming the path, rather than a silent
+  // durability/concurrency downgrade. In-memory databases always report
+  // "memory" and test databases must not fail boot for this — warn only,
+  // never throw, and never warn for `:memory:`.
+  const resolvedPath = databasePath ?? sqlite.name;
+  const isMemoryDatabase =
+    !resolvedPath || resolvedPath === ":memory:" || actualMode === "memory";
+  if (!isMemoryDatabase && actualMode !== "wal") {
+    console.error(
+      `[morrow-db] WARNING: requested journal_mode=WAL for database ${resolvedPath} but SQLite reported '${actualMode ?? "unknown"}'; ` +
+        `continuing without WAL. The underlying filesystem may not support WAL (for example a network mount); ` +
+        `durability and concurrency guarantees are reduced until the database lives on a WAL-capable filesystem.`,
+    );
+  }
 }
 
 /** Run migrations on an existing connection (idempotent). */
@@ -258,8 +379,10 @@ export function migrateDatabase(
   sqlite: BetterDb,
   migrationsFolder = resolveMigrationsFolder(),
 ): void {
+  applyPragmas(sqlite);
   assertDatabaseNotNewer(sqlite, migrationsFolder);
   migrate(drizzle(sqlite, { schema }), { migrationsFolder });
+  assertMigrationIntegrity(sqlite, migrationsFolder);
   verifyForeignKeys(sqlite);
 }
 
@@ -292,7 +415,7 @@ export function openDatabase(
   const sqlite = new Database(databasePath);
   hardenDatabaseFiles(databasePath);
   try {
-    applyPragmas(sqlite);
+    applyPragmas(sqlite, databasePath);
     hardenDatabaseFiles(databasePath);
     const db = drizzle(sqlite, { schema });
     if (options.migrate !== false) {
@@ -305,6 +428,10 @@ export function openDatabase(
         });
       }
       migrate(db, { migrationsFolder });
+      // With the watermark at the bundled head, the recorded history must
+      // contain exactly the bundled migrations. A deleted middle row (or
+      // an added one) leaves pending=0 forever and is otherwise invisible.
+      assertMigrationIntegrity(sqlite, migrationsFolder);
       verifyForeignKeys(sqlite);
       hardenDatabaseFiles(databasePath);
     }
