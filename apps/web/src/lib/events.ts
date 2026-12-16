@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { queryClient } from "./query";
 
 /**
  * Activity SSE client (plan §5 / §7).
@@ -10,8 +11,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * manual reconnect with exponential backoff for the CLOSED case and
  * reconnects immediately when the browser comes back online.
  *
- * It intentionally does not import the query client: consumers can listen for
- * `morrow:activity` (or use `onEvent`) and invalidate the queries they own.
+ * Consumers normally listen for `morrow:activity` (or use `onEvent`) and
+ * invalidate the queries they own. The one exception is the `resync` frame:
+ * it means events behind the cursor were skipped for good (cursor clamped,
+ * malformed cursor, or a replay backlog longer than the server will send),
+ * so the only heal is a full refetch — this module invalidates every query
+ * on the shared client, adopts the frame cursor as the new Last-Event-ID,
+ * and also fires `onResync` / `morrow:resync` for consumers that want to
+ * react explicitly.
  */
 
 export interface ActivityEnvelope<T = unknown> {
@@ -30,10 +37,26 @@ export interface ActivityHello {
   heartbeatMs?: number;
 }
 
+export type ActivityResyncReason =
+  | "malformed_cursor"
+  | "cursor_clamped"
+  | "replay_truncated"
+  | string;
+
+/** `resync` frame: events before `cursor` will not arrive on this stream. */
+export interface ActivityResync {
+  v: 1;
+  type: "resync";
+  at: string;
+  cursor: number;
+  reason: ActivityResyncReason;
+}
+
 export interface ActivityStreamOptions {
   url?: string;
   onEvent?: (event: ActivityEnvelope) => void;
   onHello?: (hello: ActivityHello) => void;
+  onResync?: (resync: ActivityResync) => void;
   onError?: (error: Event | Error) => void;
 }
 
@@ -45,6 +68,7 @@ export interface ActivityStreamState {
 }
 
 const ACTIVITY_EVENT = "morrow:activity";
+const RESYNC_EVENT = "morrow:resync";
 const DEFAULT_URL = "/api/events";
 const MAX_BACKOFF_MS = 30_000;
 
@@ -91,6 +115,29 @@ function parseEnvelope(raw: string): ActivityEnvelope | null {
   }
 }
 
+export function parseResyncFrame(raw: string): ActivityResync | null {
+  try {
+    const value = JSON.parse(raw) as Partial<ActivityResync>;
+    if (!value || value.v !== 1 || value.type !== "resync") return null;
+    if (
+      typeof value.cursor !== "number" ||
+      !Number.isSafeInteger(value.cursor) ||
+      value.cursor < 0
+    ) {
+      return null;
+    }
+    return {
+      v: 1,
+      type: "resync",
+      at: typeof value.at === "string" ? value.at : "",
+      cursor: value.cursor,
+      reason: typeof value.reason === "string" ? value.reason : "unknown",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export interface ActivityStreamHandle {
   close: () => void;
   reconnect: () => void;
@@ -108,7 +155,6 @@ export function connectActivityStream(
   let lastEventId: string | null = null;
   let backoffMs = 1_000;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let authFailed = false;
 
   const clearTimer = (): void => {
     if (timer) {
@@ -142,7 +188,6 @@ export function connectActivityStream(
 
     es.addEventListener("hello", (event) => {
       backoffMs = 1_000;
-      authFailed = false;
       try {
         const hello = JSON.parse((event as MessageEvent).data) as ActivityHello;
         if (typeof hello.cursor === "number" && !lastEventId) {
@@ -156,7 +201,6 @@ export function connectActivityStream(
 
     es.onmessage = (event: MessageEvent<string>) => {
       backoffMs = 1_000;
-      authFailed = false;
       if (event.lastEventId) lastEventId = event.lastEventId;
       const envelope = parseEnvelope(event.data);
       if (!envelope) return;
@@ -168,6 +212,24 @@ export function connectActivityStream(
         }),
       );
     };
+
+    es.addEventListener("resync", (event) => {
+      backoffMs = 1_000;
+      const message = event as MessageEvent<string>;
+      // The frame's `id:` line (mirrored in `cursor`) is authoritative: a
+      // clamped/malformed cursor must be replaced, never resent.
+      if (message.lastEventId) lastEventId = message.lastEventId;
+      const resync = parseResyncFrame(message.data);
+      if (!resync) return;
+      lastEventId = String(resync.cursor);
+      options.onResync?.(resync);
+      window.dispatchEvent(
+        new CustomEvent<ActivityResync>(RESYNC_EVENT, { detail: resync }),
+      );
+      // Full-sync heal: refetch bootstrap and every other query. The skipped
+      // backlog will never be delivered on this stream.
+      void queryClient.invalidateQueries();
+    });
 
     // Some proxies may name activity events explicitly.
     es.addEventListener("activity", (event) => {
@@ -185,16 +247,10 @@ export function connectActivityStream(
 
     es.onerror = (event) => {
       // 401/403 cannot be distinguished from a network failure here. The app
-      // session layer handles expiry; retrying a few times is harmless.
+      // session layer handles expiry; retrying with backoff is harmless.
       options.onError?.(event);
       if (es.readyState === EventSource.CLOSED) {
-        if (!authFailed) {
-          authFailed = true;
-          // Try one immediate reconnect once; then fall back to backoff.
-          schedule();
-        } else {
-          schedule();
-        }
+        schedule();
       }
     };
 
@@ -266,6 +322,16 @@ export function useActivityStream(options: ActivityStreamOptions = {}): Activity
           error: null,
         }));
       },
+      onResync: (resync) => {
+        optionsRef.current.onResync?.(resync);
+        setState((previous) => ({
+          ...previous,
+          connected: true,
+          cursor: resync.cursor,
+          lastEventId: String(resync.cursor),
+          error: null,
+        }));
+      },
       onError: (error) => {
         optionsRef.current.onError?.(error);
         if (disposed) return;
@@ -295,16 +361,16 @@ export function useActivityStream(options: ActivityStreamOptions = {}): Activity
   return { ...state, reconnect };
 }
 
-/** Listen for envelopes without owning a connection. */
-export function onActivity(
-  handler: (event: ActivityEnvelope) => void,
+/** Listen for resync frames without owning a connection. */
+export function onActivityResync(
+  handler: (resync: ActivityResync) => void,
 ): () => void {
   const listener = (event: Event) => {
-    const detail = (event as CustomEvent<ActivityEnvelope>).detail;
+    const detail = (event as CustomEvent<ActivityResync>).detail;
     if (detail) handler(detail);
   };
-  window.addEventListener(ACTIVITY_EVENT, listener);
-  return () => window.removeEventListener(ACTIVITY_EVENT, listener);
+  window.addEventListener(RESYNC_EVENT, listener);
+  return () => window.removeEventListener(RESYNC_EVENT, listener);
 }
 
-export { ACTIVITY_EVENT };
+export { ACTIVITY_EVENT, RESYNC_EVENT };

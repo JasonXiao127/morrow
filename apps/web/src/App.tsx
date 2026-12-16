@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -10,10 +16,33 @@ import { CaptureSheet } from "@/components/CaptureSheet";
 import { CommandPalette } from "@/components/CommandPalette";
 import { ConflictDialog } from "@/components/ConflictDialog";
 import { ContextualPanelHost } from "@/components/ContextualPanelHost";
-import { MobileTabs, CaptureFab } from "@/components/MobileTabs";
+import {
+  MobileTabs,
+  CaptureFab,
+  shouldFabBeVisible,
+} from "@/components/MobileTabs";
 import { OfflineBanner } from "@/components/OfflineBanner";
 import { Sidebar } from "@/components/Sidebar";
 import { SlideOver } from "@/components/SlideOver";
+import {
+  TaskEditDraftProvider,
+  type TaskEditDraft,
+} from "@/components/TaskDetail";
+import {
+  captureDialogOpener,
+  isPanelEscapeFocusEligible,
+  restorePanelFocusOnEscape,
+  type PanelFocusReturn,
+} from "@/lib/dialog-focus";
+
+// Re-exported so existing importers keep resolving the panel Escape
+// restore helpers from the shell module; the canonical implementation
+// lives in lib/dialog-focus.ts.
+export {
+  isPanelEscapeFocusEligible,
+  restorePanelFocusOnEscape,
+} from "@/lib/dialog-focus";
+export type { PanelFocusReturn } from "@/lib/dialog-focus";
 import { TopBar } from "@/components/TopBar";
 import {
   ShellActionsProvider,
@@ -42,7 +71,7 @@ import { endSession } from "@/lib/session";
 import { focusTaskField } from "@/lib/shortcuts";
 import { undoLast } from "@/lib/undo";
 import { inMinutes } from "@/lib/schedule";
-import { isEditableTarget, isInteractiveTarget } from "@/lib/utils";
+import { cn, isEditableTarget, isInteractiveTarget } from "@/lib/utils";
 
 export function ShellSkeleton() {
   return (
@@ -156,6 +185,238 @@ export function resolvePanelKind(
   return railTab;
 }
 
+/**
+ * Whether any menu is currently rendered (Radix dropdowns and the TopBar
+ * overflow menu both use `role="menu"` and unmount when closed). The global
+ * keydown handler ignores its shortcuts while a menu is open — Radix does
+ * not stop propagation, so e.g. ArrowDown would otherwise also drive the
+ * inspector selection behind the menu instead of menu navigation.
+ */
+export function hasOpenMenu(doc: Document): boolean {
+  return doc.querySelector('[role="menu"]') !== null;
+}
+
+/**
+ * Whether Cmd/Ctrl+J should open the Hermes pocket. It opens for
+ * every account that may use proposals, including when Hermes itself
+ * is off: the pocket then renders its existing off state (the same
+ * sheet mobile More → Ask Hermes opens) instead of the shortcut
+ * silently doing nothing. When Hermes is available this is exactly
+ * the previous behaviour (open + focus the composer).
+ */
+export function shouldOpenHermesWithShortcut({
+  canUseProposals,
+}: {
+  canUseProposals: boolean;
+}): boolean {
+  return canUseProposals;
+}
+
+/** A queued bootstrap-time ⌘J is only honored within this window. */
+export const HERMES_SHORTCUT_QUEUE_TTL_MS = 10_000;
+
+/**
+ * Whether a Ctrl/Cmd+J press should be queued for later instead of opening
+ * the pocket now: only while bootstrap data is still undefined. Once data
+ * has landed, `canUseProposals === false` means the account itself cannot
+ * use proposals (a member) — that path never queues, so a member's ⌘J can
+ * never pop the pocket open later if the account's data changes.
+ */
+export function shouldQueueHermesShortcut({
+  hasBootstrapData,
+}: {
+  hasBootstrapData: boolean;
+}): boolean {
+  return !hasBootstrapData;
+}
+
+export function isHermesShortcutQueueFresh(
+  queuedAt: number | null | undefined,
+  now: number,
+): boolean {
+  return (
+    queuedAt != null &&
+    now - queuedAt >= 0 &&
+    now - queuedAt <= HERMES_SHORTCUT_QUEUE_TTL_MS
+  );
+}
+
+/**
+ * Whether a Ctrl/Cmd+J queued during bootstrap should open the pocket once
+ * the bootstrap data lands, instead of the keypress having been a silent
+ * no-op. The queue expires after {@link HERMES_SHORTCUT_QUEUE_TTL_MS}
+ * (stale intent is dropped, never replayed), requires an account that may
+ * use proposals, and never fires over an already-open dialog.
+ */
+export function shouldOpenQueuedHermesShortcut({
+  queued,
+  queuedAt,
+  now = Date.now(),
+  canUseProposals,
+  hasBootstrapData,
+  hasOpenDialog: dialogOpen = false,
+}: {
+  queued?: boolean;
+  queuedAt?: number | null;
+  now?: number;
+  canUseProposals: boolean;
+  hasBootstrapData: boolean;
+  hasOpenDialog?: boolean;
+}): boolean {
+  const fresh =
+    queuedAt !== undefined
+      ? isHermesShortcutQueueFresh(queuedAt, now)
+      : queued === true;
+  return fresh && hasBootstrapData && canUseProposals && !dialogOpen;
+}
+
+/** Whether any Radix dialog is currently open (`data-state="open"`). */
+export function hasOpenDialog(doc: Document): boolean {
+  return (
+    doc.querySelector('[role="dialog"][data-state="open"]') !== null
+  );
+}
+
+/**
+ * Move focus to the navigation toggle after the mobile drawer closes by
+ * crossing into the desktop breakpoint (which unmounts the drawer). The
+ * mobile "Open navigation" button is hidden at desktop widths, so prefer
+ * any rendered candidate (its rects are non-empty) — the desktop
+ * sidebar expand/collapse toggle — and fall back to the first candidate
+ * in environments without layout (jsdom). Returns the focused element.
+ */
+export function focusNavigationToggle(
+  ownerDocument: Document = document,
+): HTMLElement | null {
+  const candidates = [
+    ...ownerDocument.querySelectorAll<HTMLElement>(
+      '[aria-label="Open navigation"], [aria-label="Expand sidebar"], [aria-label="Collapse sidebar"]',
+    ),
+  ].filter((el) => !(el as HTMLButtonElement).disabled);
+  if (candidates.length === 0) return null;
+  const target =
+    candidates.find((el) => el.getClientRects().length > 0) ?? candidates[0];
+  if (!target) return null;
+  target.focus({ preventScroll: true });
+  return ownerDocument.activeElement === target ? target : null;
+}
+
+/**
+ * Move focus to the desktop inspector's heading after it opens at
+ * rail width (>=1100px, where the inspector is an inline panel, not
+ * a dialog): keyboard users who opened it from a row (Enter on the
+ * title) otherwise stay on the row with no signal the panel took
+ * over. Returns the heading focused, if one is mounted yet.
+ */
+export function focusInspectorHeading(
+  ownerDocument: Document = document,
+): HTMLElement | null {
+  const heading = ownerDocument.querySelector<HTMLElement>(
+    "[data-inspector-heading]",
+  );
+  if (!heading) return null;
+  if (!heading.hasAttribute("tabindex")) heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  return heading;
+}
+
+/**
+ * Whether the month calendar is on screen (legacy `/calendar`, now a
+ * redirect, or Upcoming's Month view), where the capture FAB stays hidden.
+ * Extracted as a pure predicate so every router-state branch is unit-testable.
+ */
+export function isCalendarMonthViewPath(
+  pathname: string,
+  searchStr: string,
+): boolean {
+  return (
+    pathname === "/calendar" ||
+    (pathname === "/upcoming" &&
+      new URLSearchParams(searchStr).get("view") === "month")
+  );
+}
+
+/**
+ * Arrival key for the default-collapsed rail: arriving at Today, Inbox, or
+ * the Upcoming month view collapses the rail once per arrival. The key is
+ * pathname plus the month-view search (via `isCalendarMonthViewPath`), so a
+ * search-only change inside the same view is not a new arrival, while
+ * leaving to another route (key `null`) and returning is.
+ */
+export function railCollapseArrivalKey(
+  pathname: string,
+  searchStr: string,
+): string | null {
+  if (pathname === "/today") return "today";
+  if (pathname === "/inbox") return "inbox";
+  if (isCalendarMonthViewPath(pathname, searchStr)) return "upcoming-month";
+  return null;
+}
+
+/**
+ * Whether the default-collapsed rail should collapse for `nextKey` now.
+ * `appliedKey` is the arrival key the collapse was actually APPLIED for on
+ * the desktop layout (not merely seen): a mobile arrival consumes nothing,
+ * so the same key still collapses when the desktop layout arrives later.
+ */
+export function shouldCollapseRailOnArrival(
+  appliedKey: string | null,
+  nextKey: string | null,
+  desktopLayout: boolean,
+): boolean {
+  return desktopLayout && nextKey !== null && appliedKey !== nextKey;
+}
+
+/** Seen-vs-applied rail arrival state (see the arrival layout effect). */
+export interface RailCollapseArrivalState {
+  seenKey: string | null;
+  appliedKey: string | null;
+}
+
+/**
+ * Advance the seen/applied arrival state for a route/layout observation.
+ * A changed key is a new arrival and resets `appliedKey`; a continuing key
+ * (e.g. a resize into the desktop layout) keeps it, so a collapse already
+ * applied - or a manual expand after it - survives until the next arrival.
+ */
+export function advanceRailCollapseArrival(
+  state: RailCollapseArrivalState,
+  nextKey: string | null,
+  desktopLayout: boolean,
+): RailCollapseArrivalState & { shouldCollapse: boolean } {
+  const isNewArrival = nextKey !== state.seenKey;
+  let appliedKey = isNewArrival ? null : state.appliedKey;
+  const shouldCollapse = shouldCollapseRailOnArrival(
+    appliedKey,
+    nextKey,
+    desktopLayout,
+  );
+  if (shouldCollapse) appliedKey = nextKey;
+  return { seenKey: nextKey, appliedKey, shouldCollapse };
+}
+
+/** Whether the >=1100px rail layout applies right now (checked at effect time). */
+export function isRailDesktopLayoutAt(targetWindow?: Window): boolean {
+  const win =
+    targetWindow ??
+    (typeof window !== "undefined" ? window : undefined);
+  return (
+    win !== undefined &&
+    typeof win.matchMedia === "function" &&
+    win.matchMedia("(min-width: 1100px)").matches
+  );
+}
+
+/** Field-wise equality so re-reported drafts don't churn App state/renders. */
+function isSameTaskEditDraft(
+  a: TaskEditDraft,
+  b: TaskEditDraft,
+): boolean {
+  return (Object.keys(a) as Array<keyof TaskEditDraft>).every((key) =>
+    Object.is(a[key], b[key]),
+  );
+}
+
 export function App() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -184,14 +445,65 @@ export function App() {
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  // In-memory-only inspector edit drafts, keyed by task id. `App` is the
+  // ancestor that does not remount when the viewport crosses 1100px (the
+  // panel swaps BottomSheet <-> inline rail, remounting `TaskDetail`), so
+  // lifting drafts here lets an in-progress edit survive that remount — and
+  // a panel close/reopen — within this SPA session. `TaskDetail` clears its
+  // entry on Save/Cancel; nothing here is persisted to storage, so a fresh
+  // load never resurrects a stale draft.
+  const [taskEditDrafts, setTaskEditDrafts] = useState<
+    Record<string, TaskEditDraft>
+  >({});
+  const handleTaskEditDraftChange = useCallback(
+    (taskId: string, draft: TaskEditDraft | null) => {
+      setTaskEditDrafts((prev) => {
+        if (!draft) {
+          if (!(taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        }
+        const existing = prev[taskId];
+        if (existing && isSameTaskEditDraft(existing, draft)) return prev;
+        return { ...prev, [taskId]: draft };
+      });
+    },
+    [],
+  );
   const [conflict, setConflict] = useState<ConflictReport | null>(null);
+  // Scroll-aware capture FAB: hidden once the main list is scrolled past
+  // the threshold (see `shouldFabBeVisible` in MobileTabs), shown again
+  // back near the top. Visual state only — the route/panel exclusion
+  // below still decides whether the FAB is mounted at all.
+  const mainRef = useRef<HTMLElement | null>(null);
+  const [fabScrollVisible, setFabScrollVisible] = useState(true);
   const canUseProposals = canUseMcpProposals(data, data?.user);
   const hermesSettings = useHermesSettings(canUseProposals);
   const activePanel = resolvePanelKind(proposalId, railTab, selectedTaskId);
   const railVisible = railDesktop ? !railCollapsed : overlayOpen;
   const previousRailTab = useRef<RailTab>("calendar");
+  // Ctrl/Cmd+J pressed while bootstrap data is still undefined: queued
+  // intent (stamped with the press time; expires after 10s), opened once
+  // the data resolves (see the effect below).
+  const hermesShortcutQueuedAtRef = useRef<number | null>(null);
   const previousPath = useRef(pathname);
   const previousSearch = useRef(searchStr);
+  // Rail-collapse seen-vs-applied arrival state: `seenKey` tracks the
+  // current continuous stay at a collapse route, `appliedKey` only records
+  // a key once the collapse was actually applied on the desktop layout -
+  // so a mobile arrival does not consume the collapse a later desktop
+  // crossing should apply, and a manual expand survives until the next
+  // arrival. See `advanceRailCollapseArrival`.
+  const railArrivalStateRef = useRef<RailCollapseArrivalState>({
+    seenKey: null,
+    appliedKey: null,
+  });
+  // Opener captured when a panel opens, for Escape focus restore.
+  const panelFocusReturnRef = useRef<PanelFocusReturn>({
+    opener: null,
+    taskId: null,
+  });
 
   const tasks = data?.tasks ?? [];
   const lists = data?.lists ?? [];
@@ -221,6 +533,29 @@ export function App() {
     null;
   const keyboardTask = routeTaskId ? routeTask : selectedTask;
 
+  // Default-collapsed rail on ARRIVAL at Today / Inbox / month view: once
+  // per arrival, never continuous enforcement, so a manual expand (or any
+  // auto-open path below) survives until the next arrival. The collapse is
+  // only recorded as applied when the desktop layout actually applies it
+  // (see `advanceRailCollapseArrival`): a mobile arrival leaves the key
+  // unapplied, and this effect rerunning on the `railDesktop` flip applies
+  // it then. A layout effect (not a passive effect) so the collapse lands
+  // before paint instead of flashing the expanded rail for one frame from
+  // the initial `railCollapsed=false` state.
+  // Declared before the ?review= effect so a review deep link wins.
+  useLayoutEffect(() => {
+    const nextKey = railCollapseArrivalKey(pathname, searchStr);
+    const advanced = advanceRailCollapseArrival(
+      railArrivalStateRef.current,
+      nextKey,
+      railDesktop,
+    );
+    railArrivalStateRef.current = advanced;
+    if (advanced.shouldCollapse) {
+      setRailCollapsed(true);
+    }
+  }, [pathname, searchStr, railDesktop]);
+
   // Deep links: `?review=<proposalId>` opens review over the active view.
   useEffect(() => {
     const params = new URLSearchParams(searchStr);
@@ -247,6 +582,29 @@ export function App() {
       setOverlayOpen(false);
     }
   }, [pathname, searchStr]);
+
+  // Crossing into the desktop breakpoint unmounts the drawer (the rail
+  // renders instead); clear its open state so crossing back to mobile
+  // does not resurrect the drawer (and steal focus into it). When the
+  // drawer was open, unmounting it drops focus to <body> — restore it to
+  // the nav toggle (two frames: state commit + portal removal) unless
+  // the user already moved focus outside the drawer.
+  useEffect(() => {
+    if (!desktop || !sidebarOpen) return;
+    setSidebarOpen(false);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const active = document.activeElement;
+        if (
+          active === document.body ||
+          active === null ||
+          active instanceof HTMLElement && active.closest('[role="dialog"]')
+        ) {
+          focusNavigationToggle(document);
+        }
+      });
+    });
+  }, [desktop, sidebarOpen]);
 
   // Clear a selected task when it disappears (completed elsewhere, deleted).
   useEffect(() => {
@@ -391,9 +749,54 @@ export function App() {
     return () => window.removeEventListener("morrow:session-expired", onExpired);
   }, [navigate]);
 
+  // Track the main scroll container for the capture FAB: passive scroll
+  // listener, rAF-throttled into a boolean. Re-syncs when the shell-main
+  // mounts (after bootstrap) and on navigation, when the retained <main>
+  // may have been clamped to a new scrollTop without a scroll event.
+  useEffect(() => {
+    const main = mainRef.current;
+    if (!main) return;
+    setFabScrollVisible(shouldFabBeVisible(main.scrollTop));
+    let raf: number | null = null;
+    const onScroll = () => {
+      if (raf !== null) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = null;
+        setFabScrollVisible(shouldFabBeVisible(main.scrollTop));
+      });
+    };
+    main.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      main.removeEventListener("scroll", onScroll);
+      if (raf !== null) window.cancelAnimationFrame(raf);
+    };
+  }, [isPending, isError, pathname]);
+
   const openRail = () => {
     setRailCollapsed(false);
     setOverlayOpen(true);
+  };
+
+  // Capture the opener (element + task) before a panel takes over, for the
+  // Escape restore in `restorePanelFocusOnEscape`. `captureDialogOpener`
+  // reuses the dialog-focus tracking (last outside-dialog focus) so an
+  // opener inside a sheet still resolves after Radix moves focus.
+  const capturePanelOpener = (taskId: string | null) => {
+    panelFocusReturnRef.current = {
+      opener: captureDialogOpener(),
+      taskId,
+    };
+  };
+
+  // Two frames: the close state must commit (and unmount a rail/sheet)
+  // before probing connectedness, mirroring the drawer-close restore.
+  const restorePanelFocusSoon = () => {
+    const snapshot = panelFocusReturnRef.current;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        restorePanelFocusOnEscape(snapshot);
+      });
+    });
   };
 
   const closePanel = () => {
@@ -424,12 +827,14 @@ export function App() {
   };
 
   const openCalendar = () => {
+    capturePanelOpener(null);
     setProposalId(null);
     setRailTab("calendar");
     openRail();
   };
 
   const openHermes = () => {
+    capturePanelOpener(null);
     setProposalId(null);
     setRailTab("hermes");
     openRail();
@@ -439,6 +844,7 @@ export function App() {
   };
 
   const openHermesWithPrompt = (prompt: string) => {
+    capturePanelOpener(null);
     setProposalId(null);
     setRailTab("hermes");
     openRail();
@@ -449,24 +855,69 @@ export function App() {
     });
   };
 
+  // Flush a Ctrl/Cmd+J queued during bootstrap: open the pocket once the
+  // bootstrap resolves instead of the keypress having been lost. The queue
+  // is consumed either way; stale (>10s), member-account, and
+  // dialog-already-open flushes are dropped by the predicate.
+  useEffect(() => {
+    const queuedAt = hermesShortcutQueuedAtRef.current;
+    if (!data || queuedAt === null) return;
+    hermesShortcutQueuedAtRef.current = null;
+    if (
+      shouldOpenQueuedHermesShortcut({
+        queuedAt,
+        now: Date.now(),
+        canUseProposals,
+        hasBootstrapData: true,
+        hasOpenDialog: hasOpenDialog(document),
+      })
+    ) {
+      openHermes();
+    }
+  }, [canUseProposals, data]);
+
+  // At rail width the inspector is an inline panel (not a dialog),
+  // so nothing moves focus into it on open. Defer two frames: the
+  // heading mounts with the panel content committed after this
+  // state update. Mobile/tablet sheets are Radix dialogs that trap
+  // and restore focus themselves, so they are left alone. Arrow-key
+  // selection below does not go through `selectTask`/`openInspector`
+  // and deliberately keeps its focus on the list.
+  const focusInspectorHeadingSoon = () => {
+    if (!railDesktop) return;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => focusInspectorHeading());
+    });
+  };
+
   const selectTask = (taskId: string) => {
+    capturePanelOpener(taskId);
     if (railTab !== "task") previousRailTab.current = railTab;
     setProposalId(null);
     setSelectedTaskId(taskId);
     setRailTab("task");
     openRail();
+    focusInspectorHeadingSoon();
   };
 
   const openInspector = () => {
+    capturePanelOpener(selectedTaskId);
     setProposalId(null);
     setRailTab("task");
     openRail();
+    focusInspectorHeadingSoon();
   };
 
   // Keyboard path: N quick add, Cmd+K palette, Cmd+J Hermes, Cmd+\ sidebar,
   // 1–4 navigation, arrows select, Space complete, Esc closes panels.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // An open menu owns the keyboard — including the Cmd-modified
+      // shortcuts below: Radix does not stop propagation, so without
+      // this guard they would open the palette/Hermes/sidebar over the
+      // still-mounted menu. Escape is unaffected (Radix closes the
+      // menu); no other shortcut is needed while a menu is open.
+      if (hasOpenMenu(document)) return;
       const key = event.key.toLowerCase();
       const command = event.metaKey || event.ctrlKey;
 
@@ -482,7 +933,17 @@ export function App() {
 
       if (command && key === "j") {
         event.preventDefault();
-        if (canUseProposals && hermesSettings.data?.available) openHermes();
+        // Open even when Hermes is off: the pocket renders its off
+        // state instead of the shortcut silently doing nothing.
+        if (shouldOpenHermesWithShortcut({ canUseProposals })) {
+          openHermes();
+        } else if (shouldQueueHermesShortcut({ hasBootstrapData })) {
+          // Bootstrap data is still undefined: queue the stamped intent
+          // so the pocket still opens once the data lands (10s expiry in
+          // the flush predicate). A loaded member account
+          // (`!canUseProposals` with data present) never queues.
+          hermesShortcutQueuedAtRef.current = Date.now();
+        }
         return;
       }
 
@@ -493,7 +954,8 @@ export function App() {
         return;
       }
 
-      if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+      if (document.querySelector('[role="dialog"][data-state="open"]'))
+        return;
 
       if (command && key === "z" && !isEditableTarget(event.target)) {
         event.preventDefault();
@@ -505,20 +967,23 @@ export function App() {
       if (paletteOpen || captureOpen) return;
 
       if (key === "escape") {
+        // Fallback only: a TaskDetail-internal Escape/edit-cancel stops
+        // propagation and handles itself first, so this handler never
+        // fights it. Restore focus only when it is still in the closing
+        // panel (or on <body>) - never steal a deliberate focus move.
+        const restoreEligible = isPanelEscapeFocusEligible(document);
         if (proposalId) {
           closePanel();
-          return;
-        }
-        if (railTab === "task" && selectedTaskId) {
+        } else if (railTab === "task" && selectedTaskId) {
           closeInspector();
-          return;
-        }
-        if (railVisible) {
+        } else if (railVisible) {
           if (railDesktop) setRailCollapsed(true);
           else setOverlayOpen(false);
+        } else {
+          setSidebarOpen(false);
           return;
         }
-        setSidebarOpen(false);
+        if (restoreEligible) restorePanelFocusSoon();
         return;
       }
 
@@ -575,6 +1040,21 @@ export function App() {
             : Math.max(0, Math.min(openTasks.length - 1, currentIndex + delta));
         const next = openTasks[nextIndex];
         if (next) {
+          // Keep the newly selected row as the Escape fallback; only keep
+          // the live opener element when focus is already on that row.
+          const activeEl = document.activeElement;
+          const activeRowId =
+            activeEl instanceof HTMLElement
+              ? (activeEl.closest("[data-task-id]")?.getAttribute("data-task-id") ??
+                null)
+              : null;
+          panelFocusReturnRef.current = {
+            opener:
+              activeRowId === next.id && activeEl instanceof HTMLElement
+                ? activeEl
+                : null,
+            taskId: next.id,
+          };
           if (railTab !== "task") previousRailTab.current = railTab;
           setSelectedTaskId(next.id);
           setRailTab("task");
@@ -630,6 +1110,7 @@ export function App() {
     complete,
     data?.user?.timezone,
     desktop,
+    hasBootstrapData,
     hermesSettings.data?.available,
     keyboardTask,
     navigate,
@@ -659,6 +1140,7 @@ export function App() {
     railVisible,
     proposalId,
     openProposal: (id) => {
+      capturePanelOpener(null);
       setProposalId(id);
       openRail();
     },
@@ -676,6 +1158,7 @@ export function App() {
       else setOverlayOpen((value) => !value);
     },
     sidebarCollapsed: collapsed,
+    sidebarOpen,
     toggleSidebar: () => setCollapsed((value) => !value),
     openSidebar: () => setSidebarOpen(true),
   };
@@ -694,6 +1177,21 @@ export function App() {
 
   const panelOpen = Boolean(proposalId) || railVisible;
   const panelTitle = panelOpen ? PANEL_TITLES[activePanel] : undefined;
+  // /calendar redirects to /upcoming?view=month (v1.1); keep the FAB hidden
+  // on that month view, as it was on the old /calendar route.
+  const isCalendarMonthView = isCalendarMonthViewPath(pathname, searchStr);
+  // Capture FAB visibility (rendered below). When it is on screen the
+  // fixed FAB overlays the bottom-right of the scroll area, so <main>
+  // gets bottom padding on mobile to let end-of-scroll content clear
+  // the FAB zone; routes where the FAB is hidden are unchanged.
+  const fabVisible = !(
+    pathname.startsWith("/tasks/") ||
+    pathname === "/settings" ||
+    isCalendarMonthView ||
+    // Hidden behind the mobile BottomSheet / tablet SlideOver (both
+    // driven by `panelOpen`) while the contextual panel is open.
+    panelOpen
+  );
 
   const railContent = (
     <ContextualPanelHost tasks={tasks} lists={lists} variant="rail" />
@@ -701,6 +1199,10 @@ export function App() {
 
   return (
     <ShellActionsProvider value={actions}>
+      <TaskEditDraftProvider
+        drafts={taskEditDrafts}
+        onDraftChange={handleTaskEditDraftChange}
+      >
       <a href="#main" className="skip-link">
         Skip to content
       </a>
@@ -722,8 +1224,17 @@ export function App() {
           <div className="relative flex min-h-0 flex-1">
             <main
               id="main"
+              ref={mainRef}
               tabIndex={-1}
-              className="min-w-0 flex-1 overflow-y-auto focus:outline-none"
+              // Belt-and-suspenders with the modal Dialog's focus/pointer
+              // trap: background content is inert while the nav drawer is
+              // open. TopBar (outside <main>) stays live so the opener can
+              // reclaim focus on close.
+              inert={sidebarOpen ? true : undefined}
+              className={cn(
+                "min-w-0 flex-1 overflow-y-auto focus:outline-none",
+                fabVisible && "pb-28 md:pb-0",
+              )}
             >
               <Outlet />
             </main>
@@ -748,6 +1259,8 @@ export function App() {
           onOpenChange={setSidebarOpen}
           title="Navigation"
           side="left"
+          hideHeader
+          id="primary-navigation-drawer"
         >
           <Sidebar
             collapsed={false}
@@ -782,9 +1295,7 @@ export function App() {
         </BottomSheet>
       ) : null}
 
-      {pathname.startsWith("/tasks/") || pathname === "/settings" ? null : (
-        <CaptureFab />
-      )}
+      {fabVisible ? <CaptureFab visible={fabScrollVisible} /> : null}
 
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
 
@@ -797,6 +1308,7 @@ export function App() {
       />
 
       <ConflictDialog report={conflict} onClose={() => setConflict(null)} />
+      </TaskEditDraftProvider>
     </ShellActionsProvider>
   );
 }

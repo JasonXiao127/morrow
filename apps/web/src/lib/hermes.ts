@@ -1,8 +1,9 @@
 /**
  * In-app Hermes Pocket client (v1.1).
  *
- * The server is stateless: this client keeps at most three ephemeral turns in
- * component memory for context and never persists a chat thread.
+ * The server is stateless: this client keeps the full ephemeral thread in
+ * component memory for display and never persists a chat thread. Only the
+ * request payload is windowed (see `HERMES_MAX_TURNS`).
  *
  * `askHermesStream` consumes the live-progress SSE twin of `/hermes/ask` and
  * falls back to the plain JSON contract if a proxy or an older server answers
@@ -28,15 +29,56 @@ export type HermesApprovalPolicy =
 export interface HermesSettings {
   mode: HermesMode;
   approvalPolicy: HermesApprovalPolicy;
+  /**
+   * Push-notify the owner when Hermes creates a proposal. Optional because
+   * older servers omit it; absent means ON (the effective default).
+   */
+  hermesNotifyProposals?: boolean;
   gatewayUrl: string | null;
   llmConfigured: boolean;
-  model: string;
+  /**
+   * Null for non-owner per-user members: the server withholds the owner's
+   * gateway/model details from them (web consumers read only `available`).
+   */
+  model: string | null;
   available: boolean;
 }
 
 export interface HermesTurn {
   role: "user" | "assistant";
   text: string;
+}
+
+/**
+ * Server cap for the `turns` array on `/hermes/ask` (routesHermes
+ * `askSchema`: `z.array(turnSchema).max(3)`), counted in individual
+ * messages — one entry per bubble, not per exchange. The pocket keeps every
+ * message for display and slices only the request payload to this cap.
+ */
+export const HERMES_MAX_TURNS = 3;
+
+/** The last `HERMES_MAX_TURNS` messages, for the request payload only. */
+export function hermesTurnsForRequest(
+  turns: readonly HermesTurn[],
+): HermesTurn[] {
+  return turns.slice(-HERMES_MAX_TURNS);
+}
+
+/**
+ * Threads within this many px of the bottom count as "at the bottom" for
+ * the pocket's auto-scroll policy (see `isHermesThreadNearBottom`).
+ */
+export const HERMES_THREAD_NEAR_BOTTOM_PX = 80;
+
+export function isHermesThreadNearBottom(metrics: {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}): boolean {
+  return (
+    metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight <=
+    HERMES_THREAD_NEAR_BOTTOM_PX
+  );
 }
 
 export interface HermesProposal {
@@ -75,6 +117,25 @@ export interface HermesAskInput {
     listHeaderNote?: string | null;
   };
   turns?: HermesTurn[];
+}
+
+/**
+ * Assemble one ask payload from a prompt, a freshly built context, and the
+ * prior display turns (windowed to the request cap). Normal sends and
+ * failure retries share this builder so a retry resends the same prompt and
+ * prior turns but with the *current* context, never the stale snapshot
+ * captured when the failed attempt was first sent.
+ */
+export function buildHermesAskInput({
+  prompt,
+  context,
+  turns,
+}: {
+  prompt: string;
+  context: HermesAskInput["context"];
+  turns?: readonly HermesTurn[];
+}): HermesAskInput {
+  return { prompt, context, turns: hermesTurnsForRequest(turns ?? []) };
 }
 
 export type HermesProgressStage =
@@ -120,7 +181,7 @@ export function useHermesSettings(enabled = true) {
   });
 }
 
-function isAbortError(error: unknown): boolean {
+export function isAbortError(error: unknown): boolean {
   return (
     (typeof DOMException !== "undefined" &&
       error instanceof DOMException &&
@@ -331,22 +392,67 @@ export function mergeHermesSteps(
   return next;
 }
 
-export function useAskHermes() {
+export interface UseAskHermesOptions {
+  /**
+   * When true, failures do not fire the error toast; the caller renders the
+   * error inline instead (the pocket). Defaults to false so any other
+   * caller keeps the toast behavior.
+   */
+  suppressErrorToast?: boolean;
+}
+
+const STAGE_ORDER: Record<HermesProgressStage, number> = {
+  preparing: 0,
+  connecting: 1,
+  waiting: 2,
+  proposal: 3,
+};
+
+export function useAskHermes(options: UseAskHermesOptions = {}) {
   const queryClient = useQueryClient();
   const [progress, setProgress] = useState<HermesProgress | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
+  // Furthest server stage seen in the current mutation. Server frames can
+  // land back-to-back (and a reset must never replay an earlier label), so
+  // the displayed stage is monotonic within one ask.
+  const furthestServerStageRef = useRef<HermesProgressStage | null>(null);
 
   const mutation = useMutation({
     mutationFn: async (input: HermesAskInput) => {
       setPendingPrompt(input.prompt);
-      setProgress(null);
+      // Initialize progress on submit instead of flashing the null-progress
+      // fallback: the first pending render already carries a stable label,
+      // and the synthetic `waiting` stage keeps the bar indeterminate until
+      // the first real server frame replaces it.
+      furthestServerStageRef.current = null;
+      setProgress({
+        stage: "waiting",
+        label: "Sending to Hermes…",
+        elapsedMs: 0,
+        steps: [],
+      });
       const controller = new AbortController();
       controllerRef.current = controller;
       try {
         return await askHermesStream(input, {
           signal: controller.signal,
           onProgress: (event) => {
+            const furthest = furthestServerStageRef.current;
+            if (furthest && STAGE_ORDER[event.stage] < STAGE_ORDER[furthest]) {
+              // Late or replayed earlier-stage frame: keep the furthest
+              // label/stage, refreshing only the elapsed clock.
+              setProgress((previous) =>
+                previous
+                  ? {
+                      ...previous,
+                      elapsedMs: Math.max(previous.elapsedMs, event.elapsedMs),
+                    }
+                  : previous,
+              );
+              return;
+            }
+            furthestServerStageRef.current = event.stage;
             setProgress((previous) => ({
               ...event,
               steps: mergeHermesSteps(previous?.steps ?? [], event),
@@ -382,14 +488,19 @@ export function useAskHermes() {
     onError: (error) => {
       // A user pressing Stop is not a failure worth a red toast.
       if (isAbortError(error)) return;
+      // The pocket passes suppressErrorToast and renders failures inline in
+      // the thread area, where they persist until the next send.
+      if (options.suppressErrorToast) return;
       toast.error(apiErrorMessage(error));
     },
   });
 
   const cancel = useCallback(() => {
+    // Abort only. Clearing the pending prompt/progress here would flash the
+    // null-progress "Sending…" fallback while the mutation is still settling;
+    // the pending UI unmounts when the abort error lands (fast: the abort
+    // propagates through the fetch/stream immediately).
     controllerRef.current?.abort();
-    setPendingPrompt(null);
-    setProgress(null);
   }, []);
 
   return { ...mutation, progress, pendingPrompt, cancel };

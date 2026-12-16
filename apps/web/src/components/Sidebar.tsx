@@ -17,6 +17,7 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
 import { usePushStatus } from "@/lib/push";
 import { toast } from "sonner";
@@ -75,6 +76,7 @@ function SidebarNavItem({
   active,
   collapsed,
   indicator = false,
+  onActivate,
 }: {
   to: NavPath;
   label: string;
@@ -83,19 +85,26 @@ function SidebarNavItem({
   active: boolean;
   collapsed: boolean;
   indicator?: boolean;
+  /** Drawer overlay only: close on activation, even for the current route
+      (App otherwise closes the drawer only on pathname change). */
+  onActivate?: () => void;
 }) {
   const link = (
     <Link
       to={to}
       className={cn("nav-item", collapsed && "justify-center px-0")}
       aria-current={active ? "page" : undefined}
+      onClick={onActivate}
     >
       <span
         className="relative flex h-5 w-5 shrink-0 items-center justify-center"
         aria-hidden="true"
       >
         {icon}
-        {indicator ? (
+        {/* Collapsed rail has no trailing slot, so the badge rides the icon.
+            Expanded rows show the trailing dot instead — exactly one
+            indicator per row in either mode. */}
+        {indicator && collapsed ? (
           <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-warning" />
         ) : null}
       </span>
@@ -103,16 +112,19 @@ function SidebarNavItem({
         <span className="sr-only">
           {label}
           {typeof count === "number" && count > 0 ? `, ${count}` : ""}
+          {indicator ? ", Notifications need attention" : ""}
         </span>
       ) : (
         <>
           <span className="truncate">{label}</span>
           {indicator ? (
-            <span
-              className="ml-auto h-1.5 w-1.5 rounded-full bg-warning"
-              title="Notifications need attention"
-              aria-label="Notifications need attention"
-            />
+            <>
+              <span
+                className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
+                aria-hidden="true"
+              />
+              <span className="sr-only">, Notifications need attention</span>
+            </>
           ) : null}
           {typeof count === "number" && count > 0 ? (
             <span className="ml-auto text-12 tabular-nums text-faint">{count}</span>
@@ -125,7 +137,7 @@ function SidebarNavItem({
   if (!collapsed) return link;
   return (
     <Hint
-      label={`${label}${typeof count === "number" && count > 0 ? ` · ${count}` : ""}`}
+      label={`${label}${typeof count === "number" && count > 0 ? ` · ${count}` : ""}${indicator ? " · Notifications need attention" : ""}`}
       side="right"
     >
       {link}
@@ -226,6 +238,10 @@ export function Sidebar({
   };
 
   const name = userDisplayName(user);
+  // Drawer overlay: any nav activation closes the drawer (onToggle is wired
+  // to setSidebarOpen(false) there), including same-route taps that produce
+  // no pathname change for App's effect to react to.
+  const drawerClose = overlay ? onToggle : undefined;
 
   return (
     <>
@@ -233,21 +249,28 @@ export function Sidebar({
         id="primary-sidebar"
         className={cn(
           "shrink-0 flex-col border-r border-hairline bg-surface transition-[width] duration-200",
-          overlay ? "flex w-[236px]" : "hidden md:flex",
+          // flex-1/min-h-0 (not h-full %) fills the SlideOver wrapper's
+          // definite height through the flex chain — no % resolution doubt.
+          overlay ? "flex min-h-0 flex-1 w-[236px]" : "hidden md:flex",
           collapsed ? "w-[76px]" : "w-[236px]",
         )}
         aria-label="Primary"
       >
         <div
           className={cn(
-            "flex items-center border-b border-hairline",
-            collapsed ? "flex-col gap-1 px-3 py-2" : "h-14 gap-2 px-3",
+            "flex shrink-0 items-center border-b border-hairline",
+            // safe-top clears the status bar in standalone PWA (inset is 0 on
+            // desktop, so the rail is unchanged there); min-h-14 (not h-14)
+            // lets the row grow by the inset instead of squeezing.
+            overlay && "safe-top",
+            collapsed ? "flex-col gap-1 px-3 py-2" : "min-h-14 gap-2 px-3",
           )}
         >
           <Link
             to="/today"
             className="flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-md"
             aria-label="Morrow — Today"
+            onClick={drawerClose}
           >
             <BrandMark />
             {!collapsed ? (
@@ -257,12 +280,23 @@ export function Sidebar({
           <button
             type="button"
             className={cn("icon-btn", !collapsed && "ml-auto")}
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            aria-expanded={!collapsed}
+            // In the mobile overlay this button closes the drawer (App wires
+            // onToggle to setSidebarOpen(false)); the desktop rail keeps its
+            // collapse/expand semantics and icons.
+            aria-label={
+              overlay
+                ? "Close navigation"
+                : collapsed
+                  ? "Expand sidebar"
+                  : "Collapse sidebar"
+            }
+            aria-expanded={overlay ? undefined : !collapsed}
             aria-controls="primary-sidebar"
             onClick={onToggle}
           >
-            {collapsed ? (
+            {overlay ? (
+              <X className="h-[18px] w-[18px]" aria-hidden="true" />
+            ) : collapsed ? (
               <PanelLeftOpen className="h-[18px] w-[18px]" aria-hidden="true" />
             ) : (
               <PanelLeftClose className="h-[18px] w-[18px]" aria-hidden="true" />
@@ -271,7 +305,7 @@ export function Sidebar({
         </div>
 
         <nav
-          className="flex-1 overflow-y-auto overflow-x-hidden px-2 py-3"
+          className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-2 py-3"
           aria-label="Main navigation"
         >
           <div className="space-y-0.5">
@@ -282,6 +316,7 @@ export function Sidebar({
               count={todayCount}
               active={pathname === "/today"}
               collapsed={collapsed}
+              onActivate={drawerClose}
             />
             <SidebarNavItem
               to="/upcoming"
@@ -290,6 +325,7 @@ export function Sidebar({
               count={upcomingCount}
               active={pathname === "/upcoming"}
               collapsed={collapsed}
+              onActivate={drawerClose}
             />
             <SidebarNavItem
               to="/inbox"
@@ -298,6 +334,7 @@ export function Sidebar({
               count={inboxCount}
               active={pathname === "/inbox"}
               collapsed={collapsed}
+              onActivate={drawerClose}
             />
           </div>
 
@@ -344,6 +381,7 @@ export function Sidebar({
                       className="nav-item justify-center px-0"
                       aria-current={active ? "page" : undefined}
                       aria-label={name}
+                      onClick={drawerClose}
                     >
                       <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                         <span className="list-dot" aria-hidden="true" />
@@ -364,6 +402,7 @@ export function Sidebar({
                     data-list-color={listColorSlug(list.color)}
                     className="nav-item min-w-0 flex-1"
                     aria-current={active ? "page" : undefined}
+                    onClick={drawerClose}
                   >
                     <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                       <span className="list-dot" aria-hidden="true" />
@@ -391,7 +430,7 @@ export function Sidebar({
                       <button
                         type="button"
                         className="icon-btn h-8 w-8 shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 group-hover/list:opacity-100"
-                        aria-label={`Actions for ${name}`}
+                        aria-label={`Sidebar actions for ${name}`}
                       >
                         <MoreHorizontal
                           className="h-4 w-4"
@@ -483,6 +522,7 @@ export function Sidebar({
                       className={cn("nav-item", collapsed && "justify-center px-0")}
                       aria-current={active ? "page" : undefined}
                       aria-label={collapsed ? tag.name : undefined}
+                      onClick={drawerClose}
                     >
                       <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                         <span className="h-2 w-2 rounded-full bg-current opacity-60" aria-hidden="true" />
@@ -514,13 +554,14 @@ export function Sidebar({
           ) : null}
         </nav>
 
-        <div className="border-t border-hairline p-2">
+        <div className="shrink-0 border-t border-hairline p-2">
           <SidebarNavItem
             to="/trash"
             label="Recently deleted"
             icon={<Trash2 className="h-[18px] w-[18px]" />}
             active={pathname === "/trash"}
             collapsed={collapsed}
+            onActivate={drawerClose}
           />
           <SidebarNavItem
             to="/settings"
@@ -531,6 +572,7 @@ export function Sidebar({
             }
             collapsed={collapsed}
             indicator={notificationsNeedAttention}
+            onActivate={drawerClose}
           />
 
           <DropdownMenu.Root>
@@ -577,14 +619,20 @@ export function Sidebar({
                 <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
                 <DropdownMenu.Item
                   className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                  onSelect={() => void navigate({ to: "/settings" })}
+                  onSelect={() => {
+                    void navigate({ to: "/settings" });
+                    drawerClose?.();
+                  }}
                 >
                   <Settings className="h-4 w-4 text-muted" aria-hidden="true" />
                   Settings
                 </DropdownMenu.Item>
                 <DropdownMenu.Item
                   className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                  onSelect={() => void navigate({ to: "/install" })}
+                  onSelect={() => {
+                    void navigate({ to: "/install" });
+                    drawerClose?.();
+                  }}
                 >
                   <Smartphone className="h-4 w-4 text-muted" aria-hidden="true" />
                   Install Morrow

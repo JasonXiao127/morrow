@@ -60,6 +60,9 @@ export function TodayPage() {
         }`;
 
   const planMyDay = () => {
+    // aria-disabled keeps the button focusable while pending; this guard
+    // makes Enter/Space/click a no-op instead of dropping focus to <body>.
+    if (plan.isPending) return;
     // With Hermes available, open the conversational planner so it can read
     // today's scratchpad, list notes, overdue work, and upcoming deadlines.
     // With AI off, the deterministic proposal keeps the same button working.
@@ -81,7 +84,7 @@ export function TodayPage() {
         eyebrow={
           <button
             type="button"
-            className="serif text-17 text-muted hover:text-ink"
+            className="today-date-btn serif text-17 text-muted hover:text-ink"
             onClick={openCalendar}
             title="Open the calendar panel"
           >
@@ -96,7 +99,7 @@ export function TodayPage() {
               type="button"
               className="btn btn-secondary"
               onClick={planMyDay}
-              disabled={plan.isPending}
+              aria-disabled={plan.isPending ? true : undefined}
               aria-busy={plan.isPending}
               title="Propose a plan for today without changing anything"
             >

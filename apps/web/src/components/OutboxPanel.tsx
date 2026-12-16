@@ -12,16 +12,35 @@ import {
   type ReplayResult,
 } from "@/lib/outbox";
 import { announce } from "@/lib/announce";
+import type { OutboxKind } from "@/lib/idb";
 import { invalidateTaskQueries } from "@/lib/query";
 import { DialogFrame } from "./DialogFrame";
 
-const KIND_LABEL: Record<string, string> = {
+/**
+ * Human label per outbox kind. Typed as a full `Record<OutboxKind, string>`
+ * so adding a kind to the v3 union in `lib/idb.ts` without a label here
+ * fails typecheck instead of falling back to the raw kind string.
+ */
+export const KIND_LABEL: Record<OutboxKind, string> = {
   create: "Capture",
   update: "Edit",
   complete: "Complete",
   snooze: "Snooze",
   skip: "Skip",
   delete: "Delete",
+  "subtask.create": "Add subtask",
+  "subtask.update": "Edit subtask",
+  "subtask.delete": "Delete subtask",
+  "tag.create": "Create tag",
+  "tag.update": "Edit tag",
+  "tag.delete": "Delete tag",
+  "task-tags.set": "Update task tags",
+  "list.create": "Create list",
+  "list.update": "Edit list",
+  "list.delete": "Delete list",
+  "list.clear-checked": "Clear checked tasks",
+  "daily-note.put": "Save daily note",
+  "settings.patch": "Change settings",
 };
 
 function describeReplay(result: ReplayResult): string {

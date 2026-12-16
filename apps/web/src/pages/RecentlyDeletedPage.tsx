@@ -30,6 +30,8 @@ interface PurgeTarget {
   title: string;
 }
 
+// Persisted by lib/query-persistence (PERSISTED_KEYS) so the bin renders its
+// last-known contents offline; see the data-present guards below.
 const TRASH_QUERY_KEY = ["trash"] as const;
 
 function useTrash() {
@@ -141,6 +143,8 @@ function PurgeDialog({
                 onChange={(event) => setPassword(event.target.value)}
                 autoComplete="current-password"
                 placeholder="Your Morrow password"
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? "purge-error" : undefined}
               />
               <p className="field-help">
                 Confirms it is really you. Required once per session for
@@ -148,7 +152,7 @@ function PurgeDialog({
               </p>
             </div>
             {error ? (
-              <p role="alert" className="text-13 text-danger">
+              <p id="purge-error" role="alert" className="text-13 text-danger">
                 {error}
               </p>
             ) : null}
@@ -280,11 +284,11 @@ export function RecentlyDeletedPage() {
         }
       />
 
-      {trash.isPending ? (
+      {trash.isPending && !trash.data ? (
         <div className="mt-8">
           <TaskListSkeleton rows={3} />
         </div>
-      ) : trash.isError ? (
+      ) : trash.isError && !trash.data ? (
         <div className="mt-8">
           <TaskListError
             error={trash.error}

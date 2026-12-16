@@ -15,9 +15,14 @@ import { clientsClaim } from "workbox-core";
 import {
   cleanupOutdatedCaches,
   createHandlerBoundToURL,
+  matchPrecache,
   precacheAndRoute,
 } from "workbox-precaching";
-import { NavigationRoute, registerRoute } from "workbox-routing";
+import {
+  NavigationRoute,
+  registerRoute,
+  setCatchHandler,
+} from "workbox-routing";
 import { NetworkOnly } from "workbox-strategies";
 import {
   normalizePushPayload,
@@ -70,6 +75,42 @@ registerRoute(
   }),
 );
 
+/**
+ * Navigation precache-miss fallback: if the precached app shell was evicted
+ * (storage pressure) but this worker survived, a cold navigation must get an
+ * app document instead of the browser's offline error page. Prefer the
+ * precached index when present; otherwise serve a minimal inline shell that
+ * explains the state and self-recovers on the next online navigation. The
+ * /api + /caldav denylist above is unchanged, and non-navigation failures
+ * rethrow (the browser keeps its normal network-error behavior for them).
+ */
+const OFFLINE_FALLBACK_HTML =
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+  "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+  "<title>Morrow — offline</title></head><body>" +
+  "<main style=\"font-family:system-ui,sans-serif;padding:2rem 1rem;text-align:center\">" +
+  "<h1>You're offline — reopen Morrow when connected</h1>" +
+  "<p>Morrow could not load its saved app shell. Reconnect and reopen the app; " +
+  "saved reminders and queued changes are still on this device.</p>" +
+  "</main></body></html>";
+
+setCatchHandler(async ({ request }) => {
+  if (request.mode !== "navigate") {
+    throw new Error("Request failed and no fallback is available.");
+  }
+  try {
+    const precached =
+      (await matchPrecache("index.html")) ??
+      (await matchPrecache("/index.html"));
+    if (precached) return precached;
+  } catch {
+    // Fall through to the inline offline shell.
+  }
+  return new Response(OFFLINE_FALLBACK_HTML, {
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+});
+
 /* -------------------------------------------------------------------------- */
 /* Updates                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -77,9 +118,50 @@ registerRoute(
 sw.addEventListener("message", (event: ExtendableMessageEvent) => {
   const data = event.data as { type?: string } | null;
   if (data?.type === "SKIP_WAITING") {
-    void sw.skipWaiting();
+    // Tie activation to the message event's lifetime. The page drains its
+    // own long-lived fetches (SSE) separately — see lib/pwa.ts.
+    event.waitUntil(sw.skipWaiting());
   }
 });
+
+/* -------------------------------------------------------------------------- */
+/* Background Sync (one-shot outbox wake-up)                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Page-mediated only: this handler deliberately does NOT read the outbox
+ * IndexedDB and replay mutations from the worker. The page owns the auth
+ * session/cookies, the cross-tab Web Lock, revision propagation between
+ * chained ops, and conflict handling (lib/outbox.ts) — duplicating that
+ * here would risk replaying against the wrong workspace or double-applying.
+ * So the worker only wakes open clients; each client drains its own queue
+ * via `replayOutbox()`. With no clients open, the handler simply completes:
+ * the next launch drains the queue through `replayOutboxBeforeBootstrap`.
+ */
+const onBackgroundSync = (event: ExtendableEvent & { tag?: string }) => {
+  if (event.tag !== "morrow-outbox") return;
+  event.waitUntil(
+    (async () => {
+      try {
+        const windowClients = await sw.clients.matchAll({
+          type: "window",
+          includeUncontrolled: true,
+        });
+        for (const client of windowClients) {
+          try {
+            client.postMessage({ type: "morrow:outbox-sync" });
+          } catch {
+            // Best effort per client.
+          }
+        }
+      } catch {
+        // Best effort; launch-time replay is the backstop.
+      }
+    })(),
+  );
+};
+// `sync` is not in this lib's ServiceWorkerGlobalScopeEventMap, hence the cast.
+sw.addEventListener("sync", onBackgroundSync as unknown as EventListener);
 
 /* -------------------------------------------------------------------------- */
 /* Push                                                                       */

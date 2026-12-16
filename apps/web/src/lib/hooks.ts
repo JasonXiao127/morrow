@@ -53,29 +53,6 @@ export function useNow(intervalMs = 30_000): number {
   return now;
 }
 
-export function useOutboxCount(): number {
-  const [count, setCount] = useState(0);
-
-  const refresh = useCallback(() => {
-    void getOutboxCount().then(setCount);
-  }, []);
-
-  useEffect(() => {
-    refresh();
-    const onChange = () => refresh();
-    window.addEventListener("morrow:outbox", onChange);
-    window.addEventListener("online", onChange);
-    const timer = window.setInterval(refresh, 20_000);
-    return () => {
-      window.removeEventListener("morrow:outbox", onChange);
-      window.removeEventListener("online", onChange);
-      window.clearInterval(timer);
-    };
-  }, [refresh]);
-
-  return count;
-}
-
 export interface OutboxState {
   count: number;
   conflicts: number;

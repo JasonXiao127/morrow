@@ -108,6 +108,8 @@ export function LoginPage() {
               onChange={(event) => setPassword(event.target.value)}
               autoComplete="current-password"
               autoFocus
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? "login-error" : undefined}
             />
             <button
               type="button"
@@ -126,6 +128,7 @@ export function LoginPage() {
 
         {error ? (
           <div
+            id="login-error"
             role="alert"
             className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2.5 text-13 text-danger"
           >
@@ -149,6 +152,12 @@ export function LoginPage() {
           )}
         </button>
       </form>
+
+      <p className="mt-4 text-center text-12 leading-relaxed text-muted">
+        There is no password reset email. The instance operator can reset
+        your password on the server with the reset-password CLI - see
+        RUNBOOK.
+      </p>
 
       {setupStatus.data?.setupRequired === true ? (
         <>

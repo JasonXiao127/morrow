@@ -43,7 +43,19 @@ export function TaskDetailPage() {
             <EmptyState
               icon={<Check className="h-5 w-5" aria-hidden="true" />}
               title="This task isn’t here."
-              description="Recently deleted keeps a copy for 30 days. Restore it from the trash."
+              description={
+                <>
+                  Recently deleted keeps a copy for 30 days. Restore it
+                  from the{" "}
+                  <Link
+                    to="/trash"
+                    className="underline underline-offset-2 hover:text-ink"
+                  >
+                    trash
+                  </Link>
+                  .
+                </>
+              }
             />
           ) : (
             <TaskListError

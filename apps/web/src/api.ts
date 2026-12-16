@@ -102,7 +102,11 @@ export interface Attachment {
   bytes: number;
   sha256?: string;
   createdAt?: string;
-  url: string;
+  /**
+   * Download URL, or null when the server-supplied value failed the
+   * http(s)/relative allowlist in `normalizeAttachment` (render no link).
+   */
+  url: string | null;
   [key: string]: unknown;
 }
 
@@ -187,6 +191,10 @@ export interface BootstrapData {
   settings?: AppSettings;
   lists: TaskList[];
   tasks: Task[];
+  /** Accessible-task total on the server (the snapshot list is capped). */
+  tasksTotal?: number;
+  /** True when `tasks` was capped and excludes some accessible tasks. */
+  tasksTruncated?: boolean;
   dailyNotes?: DailyNote[];
   tags?: Tag[];
   taskTags?: TaskTag[];
@@ -403,6 +411,43 @@ export function normalizeSubtask(raw: unknown): Subtask {
   };
 }
 
+/**
+ * Attachment URL allowlist (defense in depth; React already escapes href
+ * text, but a hostile/compromised server payload must not turn a download
+ * link into a `javascript:`/`data:` navigation). Server urls are relative
+ * `/api/attachments/...`; absolute http(s) urls are also accepted. Anything
+ * else (other schemes, protocol-relative `//host`, backslash tricks like
+ * `/\host`, embedded whitespace/control characters) drops to null so the
+ * renderer skips the link. A *missing* url keeps the legacy fallback.
+ */
+function safeAttachmentUrl(value: unknown, id: string): string | null {
+  const fallback = `/api/attachments/${encodeURIComponent(id)}/download`;
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "string") return null;
+  const url = value.trim();
+  if (!url) return fallback;
+  if (/[\s\\\u0000-\u001f\u007f]/.test(url)) return null;
+  if (url.startsWith("//")) return null;
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url)?.[1]?.toLowerCase();
+  if (scheme) {
+    if (scheme !== "http" && scheme !== "https") return null;
+    try {
+      const parsed = new URL(url);
+      return parsed.protocol === "http:" || parsed.protocol === "https:"
+        ? url
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  // Relative reference: rooted (`/api/...`) or a bare path. A leading colon
+  // or colon before the first path separator would be scheme-like; reject.
+  const firstSep = url.search(/[/?#]/);
+  const colonIdx = url.indexOf(":");
+  if (colonIdx !== -1 && (firstSep === -1 || colonIdx < firstSep)) return null;
+  return url;
+}
+
 export function normalizeAttachment(raw: unknown): Attachment {
   const row = unwrapRecord(raw);
   const id = String(row["id"] ?? "");
@@ -415,9 +460,7 @@ export function normalizeAttachment(raw: unknown): Attachment {
     bytes: numeric(pick<unknown>(row, "bytes")) ?? 0,
     sha256: pick<string>(row, "sha256") ?? undefined,
     createdAt: pick<string>(row, "createdAt", "created_at") ?? undefined,
-    url:
-      pick<string>(row, "url") ??
-      `/api/attachments/${encodeURIComponent(id)}/download`,
+    url: safeAttachmentUrl(row["url"], id),
   };
 }
 
@@ -713,6 +756,13 @@ export const api = {
           ? { ...task, listId: null }
           : task,
       ),
+      tasksTotal:
+        typeof payload["tasksTotal"] === "number" &&
+        Number.isSafeInteger(payload["tasksTotal"]) &&
+        payload["tasksTotal"] >= 0
+          ? payload["tasksTotal"]
+          : undefined,
+      tasksTruncated: payload["tasksTruncated"] === true,
       dailyNotes: (Array.isArray(payload["dailyNotes"])
         ? payload["dailyNotes"]
         : Array.isArray(payload["daily_notes"])
@@ -1607,6 +1657,10 @@ export const backupApi = {
     dryRun: boolean;
     counts: Record<string, number>;
     diff?: unknown;
+    /** Server dry-run truncation flag; absent on older servers. */
+    activityTruncated?: boolean;
+    /** Server dry-run warnings; absent on older servers. */
+    warnings?: string[];
     [key: string]: unknown;
   }> {
     const form = new FormData();
@@ -1684,6 +1738,13 @@ export function apiErrorMessage(error: unknown): string {
       return "Too many attempts. Wait a moment and try again.";
     }
     if (error.status >= 500) {
+      // Hermes config/upstream failures carry owner-actionable detail
+      // (e.g. `503 hermes_config_missing` naming the missing env var).
+      // Surface that detail for `hermes_*` codes only; every other 5xx
+      // keeps the generic mask so internal detail never leaks.
+      if (error.code?.startsWith("hermes_") && error.detail) {
+        return error.detail;
+      }
       return "Morrow hit a problem. Your data is safe; try again.";
     }
     return error.detail || error.message || "Something didn't work.";

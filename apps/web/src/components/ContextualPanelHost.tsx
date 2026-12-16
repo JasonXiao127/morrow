@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Task, TaskList } from "@/api";
 import {
   CalendarDays,
@@ -5,9 +6,10 @@ import {
   PanelRightClose,
   Sparkles,
 } from "lucide-react";
-import { useTaskDetail } from "@/lib/queries";
+import { canUseMcpProposals } from "@/lib/mcp";
+import { useAppData, useTaskDetail } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { useShell } from "./shell-context";
+import { useShell, type RailTab } from "./shell-context";
 import { CalendarPanel } from "./CalendarPanel";
 import { HermesPocketBar } from "./HermesPocketBar";
 import { ProposalReviewPanel } from "./ProposalReviewPanel";
@@ -19,6 +21,29 @@ const TABS = [
   { id: "hermes", label: "Hermes", icon: Sparkles },
   { id: "task", label: "Inspector", icon: PanelRight },
 ] as const;
+
+/**
+ * APG tabs navigation index for ArrowLeft/Right/Home/End (wrapping), or
+ * null for keys that do not move tab focus. Arrows move FOCUS only -
+ * activation is manual (Enter/Space), because activating steals focus
+ * into the panel (Hermes composer, inspector heading).
+ */
+export function nextRailTabIndex(
+  currentIndex: number,
+  key: string,
+  count: number,
+): number | null {
+  if (count <= 0) return null;
+  if (key === "ArrowRight") return (currentIndex + 1) % count;
+  if (key === "ArrowLeft") return (currentIndex + count - 1) % count;
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  return null;
+}
+
+export function isRailTabActivationKey(key: string): boolean {
+  return key === "Enter" || key === " ";
+}
 
 function EmptyInspector() {
   return (
@@ -47,10 +72,70 @@ export function ContextualPanelHost({
   variant?: "rail" | "sheet";
 }) {
   const shell = useShell();
+  // Keying the pocket by account (below) remounts it on a user switch, so
+  // one account's ephemeral Hermes thread can never bleed into another's —
+  // the server thread is stateless, this client state is the only copy.
+  const { user, bootstrap } = useAppData();
+  // Same gate as the pocket itself and Ctrl+J: accounts that may not use
+  // proposals get no Hermes tab (the pocket would render nothing for
+  // them, leaving a blank tabpanel behind a tab they cannot use).
+  const canUseHermes = canUseMcpProposals(bootstrap, user);
+  const visibleTabs = TABS.filter(
+    (tab) => tab.id !== "hermes" || canUseHermes,
+  );
+  // A stale hermes selection (e.g. after an account switch) falls back to
+  // the calendar panel instead of an empty Hermes tabpanel.
+  const effectivePanel =
+    shell.activePanel === "hermes" && !canUseHermes
+      ? "calendar"
+      : shell.activePanel;
   const detail = useTaskDetail(
-    shell.activePanel === "task" ? shell.selectedTaskId : null,
+    effectivePanel === "task" ? shell.selectedTaskId : null,
   );
   const proposalActive = shell.activePanel === "proposal" && shell.proposalId;
+
+  // Roving tabindex: exactly one tab is in the tab order. It follows the
+  // SELECTED tab on external activation, but follows FOCUS while arrowing
+  // (manual activation), so `aria-selected` and the tab stop diverge until
+  // Enter/Space activates the focused tab.
+  const [focusedTabId, setFocusedTabId] = useState<RailTab>(shell.railTab);
+  useEffect(() => {
+    setFocusedTabId(shell.railTab);
+  }, [shell.railTab]);
+  // The single tab stop: the focused tab when it is rendered, else the
+  // selected (effective) panel's tab, else the first visible tab.
+  const rovingTabId = visibleTabs.some((tab) => tab.id === focusedTabId)
+    ? focusedTabId
+    : visibleTabs.some((tab) => tab.id === effectivePanel)
+      ? (effectivePanel as RailTab)
+      : visibleTabs[0]!.id;
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const activateTab = (tabId: RailTab) => {
+    if (tabId === "calendar") shell.openCalendar();
+    else if (tabId === "hermes") shell.openHermes();
+    else shell.openInspector();
+  };
+
+  const onTabKeyDown = (event: KeyboardEvent, index: number) => {
+    const tab = visibleTabs[index];
+    if (!tab) return;
+    if (isRailTabActivationKey(event.key)) {
+      // preventDefault also suppresses the native button click, so the
+      // tab activates exactly once.
+      event.preventDefault();
+      setFocusedTabId(tab.id);
+      activateTab(tab.id);
+      return;
+    }
+    const nextIndex = nextRailTabIndex(index, event.key, visibleTabs.length);
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = visibleTabs[nextIndex];
+    if (!nextTab) return;
+    setFocusedTabId(nextTab.id);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface">
@@ -60,26 +145,34 @@ export function ContextualPanelHost({
           aria-label="Right sidebar"
           className="flex min-w-0 flex-1 items-center gap-0.5"
         >
-          {TABS.map((tab) => {
+          {visibleTabs.map((tab, index) => {
             const Icon = tab.icon;
-            const active = !proposalActive && shell.railTab === tab.id;
+            const active = !proposalActive && effectivePanel === tab.id;
             return (
               <button
                 key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[index] = el;
+                }}
+                id={`rail-tab-${tab.id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                aria-controls={`rail-panel-${tab.id}`}
+                // Only the active tab owns a mounted tabpanel; inactive
+                // tabs (and every tab during a proposal override) omit
+                // aria-controls instead of pointing at an unmounted panel.
+                aria-controls={active ? `rail-panel-${tab.id}` : undefined}
+                tabIndex={rovingTabId === tab.id ? 0 : -1}
+                onKeyDown={(event) => onTabKeyDown(event, index)}
                 className={cn(
-                  "inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-12 transition-colors",
+                  "rail-tab-btn inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-12 transition-colors",
                   active
                     ? "bg-selection font-medium text-ink"
                     : "text-muted hover:bg-selection/60 hover:text-ink-soft",
                 )}
                 onClick={() => {
-                  if (tab.id === "calendar") shell.openCalendar();
-                  else if (tab.id === "hermes") shell.openHermes();
-                  else shell.openInspector();
+                  setFocusedTabId(tab.id);
+                  activateTab(tab.id);
                 }}
               >
                 <Icon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -90,7 +183,7 @@ export function ContextualPanelHost({
         </div>
         <button
           type="button"
-          className="icon-btn h-9 w-9 shrink-0"
+          className="icon-btn touch-icon-44 h-9 w-9 shrink-0"
           aria-label="Collapse right sidebar"
           title="Collapse panel"
           onClick={shell.closeRail}
@@ -107,8 +200,13 @@ export function ContextualPanelHost({
               onClose={shell.closePanel}
             />
           </div>
-        ) : shell.activePanel === "task" ? (
-          <div id="rail-panel-task" className="flex min-h-0 flex-1 flex-col">
+        ) : effectivePanel === "task" ? (
+          <div
+            id="rail-panel-task"
+            role="tabpanel"
+            aria-labelledby="rail-tab-task"
+            className="flex min-h-0 flex-1 flex-col"
+          >
             {shell.selectedTaskId ? (
               (() => {
                 const task =
@@ -133,12 +231,22 @@ export function ContextualPanelHost({
               <EmptyInspector />
             )}
           </div>
-        ) : shell.activePanel === "hermes" ? (
-          <div id="rail-panel-hermes" className="flex min-h-0 flex-1 flex-col">
-            <HermesPocketBar variant={variant} />
+        ) : effectivePanel === "hermes" ? (
+          <div
+            id="rail-panel-hermes"
+            role="tabpanel"
+            aria-labelledby="rail-tab-hermes"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <HermesPocketBar key={user?.id ?? "anonymous"} variant={variant} />
           </div>
         ) : (
-          <div id="rail-panel-calendar" className="flex min-h-0 flex-1 flex-col">
+          <div
+            id="rail-panel-calendar"
+            role="tabpanel"
+            aria-labelledby="rail-tab-calendar"
+            className="flex min-h-0 flex-1 flex-col"
+          >
             <CalendarPanel tasks={tasks} />
           </div>
         )}

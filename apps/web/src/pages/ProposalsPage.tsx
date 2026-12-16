@@ -47,6 +47,9 @@ export function ProposalsPage() {
   );
 
   const planMyDay = () => {
+    // aria-disabled keeps the button focusable while pending; this guard
+    // makes Enter/Space/click a no-op instead of dropping focus to <body>.
+    if (plan.isPending) return;
     plan.mutate({
       timezone: zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
@@ -115,7 +118,7 @@ export function ProposalsPage() {
               type="button"
               className="btn btn-secondary"
               onClick={planMyDay}
-              disabled={plan.isPending}
+              aria-disabled={plan.isPending ? true : undefined}
               aria-busy={plan.isPending}
               title="Propose a plan for today without changing anything"
             >
@@ -162,7 +165,7 @@ export function ProposalsPage() {
                     type="button"
                     className="btn btn-secondary"
                     onClick={planMyDay}
-                    disabled={plan.isPending}
+                    aria-disabled={plan.isPending ? true : undefined}
                     aria-busy={plan.isPending}
                   >
                     <Sparkles

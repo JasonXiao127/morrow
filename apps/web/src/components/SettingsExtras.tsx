@@ -190,6 +190,7 @@ export function SessionsPanel() {
                 className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
                 onClick={() => void revokeOther(session.id)}
                 disabled={revoke.isPending}
+                aria-label={`Revoke session for ${session.current ? "This device" : session.userAgent || "Unknown device"} (last seen ${formatWhen(session.lastSeenAt)})`}
               >
                 Revoke
               </button>
@@ -658,7 +659,13 @@ export function CaptureTokensPanel() {
   const [name, setName] = useState("Shortcuts");
   const [kind, setKind] = useState<"capture" | "caldav">("capture");
   const [stepUpPassword, setStepUpPassword] = useState("");
-  const [freshToken, setFreshToken] = useState<string | null>(null);
+  // Snapshot of the minted token with the kind/name chosen at creation
+  // time, so editing the form afterwards cannot relabel the fresh token.
+  const [freshToken, setFreshToken] = useState<{
+    token: string;
+    kind: "capture" | "caldav";
+    name: string;
+  } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const submit = async () => {
@@ -672,8 +679,14 @@ export function CaptureTokensPanel() {
       // CalDAV tokens are persistent read/write credentials, so the server
       // requires a fresh password proof before minting one.
       if (kind === "caldav") await authApi.stepUp(stepUpPassword);
-      const token = await create.mutateAsync({ name: name.trim(), kind });
-      setFreshToken(token.token ?? null);
+      const mintedName = name.trim();
+      const mintedKind = kind;
+      const token = await create.mutateAsync({ name: mintedName, kind: mintedKind });
+      setFreshToken(
+        token.token
+          ? { token: token.token, kind: mintedKind, name: mintedName }
+          : null,
+      );
       setStepUpPassword("");
     } catch (error) {
       toast.error(apiErrorMessage(error));
@@ -704,9 +717,12 @@ export function CaptureTokensPanel() {
         <select
           className="select w-auto"
           value={kind}
-          onChange={(event) =>
-            setKind(event.target.value === "caldav" ? "caldav" : "capture")
-          }
+          onChange={(event) => {
+            // Changing the purpose for the next token must not destroy an
+            // uncopied fresh token: the box snapshots the minted kind and
+            // badges it, so it stays unambiguous while the select moves on.
+            setKind(event.target.value === "caldav" ? "caldav" : "capture");
+          }}
           aria-label="Token purpose"
         >
           <option value="capture">Capture / email</option>
@@ -743,13 +759,23 @@ export function CaptureTokensPanel() {
           <p className="text-12 font-semibold text-warning">
             Copy this token now. It will not be shown again.
           </p>
+          <p className="mt-1 text-12 text-ink-soft">
+            {freshToken.name}
+            <span className="ml-2 rounded-full border border-hairline bg-surface px-1.5 py-0.5 text-11 uppercase tracking-wide text-muted">
+              {freshToken.kind === "caldav" ? "CalDAV" : "Capture"}
+            </span>{" "}
+            -{" "}
+            {freshToken.kind === "caldav"
+              ? "CalDAV token - paste as calendar password"
+              : "Capture token - Shortcuts, Siri and email"}
+          </p>
           <div className="mt-2 flex gap-2">
-            <input className="input mono flex-1 text-12" readOnly value={freshToken} />
+            <input className="input mono flex-1 text-12" readOnly value={freshToken.token} />
             <button
               type="button"
               className="btn btn-secondary"
               onClick={async () => {
-                const copied = await copyToClipboard(freshToken);
+                const copied = await copyToClipboard(freshToken.token);
                 if (copied) {
                   toast.success("Token copied.");
                 } else {
@@ -800,6 +826,7 @@ export function CaptureTokensPanel() {
               className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
               onClick={() => revoke.mutate(token.id)}
               disabled={revoke.isPending}
+              aria-label={`Revoke ${token.kind === "caldav" ? "CalDAV" : "Capture"} token ${token.name}`}
             >
               Revoke
             </button>
@@ -872,6 +899,8 @@ export function BackupRestorePanel() {
   const [preview, setPreview] = useState<{
     counts: Record<string, number>;
     diff?: RestorePreviewDiff;
+    activityTruncated?: boolean;
+    warnings?: string[];
   } | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -899,9 +928,17 @@ export function BackupRestorePanel() {
         file: chosen,
         dryRun: true,
       });
+      const warnings = Array.isArray(result.warnings)
+        ? result.warnings.filter(
+            (warning): warning is string =>
+              typeof warning === "string" && warning.trim().length > 0,
+          )
+        : [];
       setPreview({
         counts: result.counts,
         diff: result.diff as RestorePreviewDiff | undefined,
+        activityTruncated: result.activityTruncated === true,
+        warnings: warnings.length > 0 ? warnings : undefined,
       });
     } catch (err) {
       setError(apiErrorMessage(err));
@@ -998,6 +1035,40 @@ export function BackupRestorePanel() {
             {preview.counts.taskCompletions ?? 0} completions ·{" "}
             {preview.counts.settings ?? 0} settings
           </p>
+          {(() => {
+            const warnings = preview.warnings ?? [];
+            const alreadyWarnsTruncation = warnings.some((warning) =>
+              /activity[_\s-]*truncated|truncated.*activity/i.test(warning),
+            );
+            const showDerivedTruncationWarning =
+              preview.activityTruncated === true && !alreadyWarnsTruncation;
+            if (warnings.length === 0 && !showDerivedTruncationWarning) {
+              return null;
+            }
+            const retainedActivityRows = preview.counts.activity;
+            const derivedTruncationWarning =
+              typeof retainedActivityRows === "number"
+                ? `Activity history in this backup was truncated (${retainedActivityRows} activity rows included); older activity history is not in the backup, and undoing a batch that straddles the cut may restore only part of it.`
+                : "Activity history in this backup was truncated; older activity history is not in the backup, and undoing a batch that straddles the cut may restore only part of it.";
+            return (
+              <div
+                role="status"
+                className="mt-2 rounded-md border border-warning/30 bg-warning-soft p-2 text-warning"
+              >
+                <p className="font-semibold">Restore warnings</p>
+                {warnings.length > 0 ? (
+                  <ul className="mt-1 list-disc space-y-1 pl-4">
+                    {warnings.map((warning, index) => (
+                      <li key={`${index}-${warning}`}>{warning}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                {showDerivedTruncationWarning ? (
+                  <p className="mt-1">{derivedTruncationWarning}</p>
+                ) : null}
+              </div>
+            );
+          })()}
           {(() => {
             const diff = preview.diff;
             if (!diff) return null;

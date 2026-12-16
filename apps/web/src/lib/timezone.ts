@@ -9,7 +9,13 @@ export function timezoneList(): string[] {
       Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
     ).supportedValuesOf?.("timeZone");
     if (supported?.length) {
-      return supported.includes(current) ? supported : [current, ...supported];
+      // `supportedValuesOf('timeZone')` omits "UTC" in Chromium, so a
+      // UTC account value matched no <option> and the select fell back
+      // to displaying the first zone. Always merge "UTC" (and the
+      // detected zone) in, deduplicated and sorted.
+      return Array.from(new Set([current, "UTC", ...supported])).sort(
+        (a, b) => a.localeCompare(b),
+      );
     }
   } catch {
     // Fall through to the small list.

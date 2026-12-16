@@ -22,6 +22,7 @@ import {
   formatTimestamp,
   listDisplayName,
   parseDateKey,
+  todayKeyInZone,
 } from "@/lib/format";
 import { useAppData, useCreateTask } from "@/lib/queries";
 import {
@@ -41,8 +42,6 @@ import { uuidv7 } from "@/lib/utils";
 import { useOnline } from "@/lib/hooks";
 
 import { DialogFrame } from "./DialogFrame";
-
-const REPEAT_DATE_ERROR = "Choose a date or time before setting a repeat.";
 
 /**
  * The deterministic parser can leave a dangling connector after removing a
@@ -134,6 +133,17 @@ export function CaptureSheet({
   const [recurrence, setRecurrence] = useState("none");
   const [customRrule, setCustomRrule] = useState("");
   const [parsed, setParsed] = useState<ParsedCapture | null>(null);
+  // The trimmed title `parsed` was computed for. A parse is only ever used
+  // (displayed or submitted) while this equals the current trimmed title;
+  // editing the text invalidates the previous suggestion immediately.
+  const [parsedForTitle, setParsedForTitle] = useState<string | null>(null);
+  // The in-flight debounced parse (registered when its timer fires), so
+  // submit() can await the parse for the *current* title instead of either
+  // submitting a stale suggestion or racing a second parse.
+  const pendingParseRef = useRef<{
+    title: string;
+    promise: Promise<ParsedCapture | null>;
+  } | null>(null);
   const [parsing, setParsing] = useState(false);
   const [parserAvailable, setParserAvailable] = useState(true);
   const [ignoreParsedTitle, setIgnoreParsedTitle] = useState(false);
@@ -155,6 +165,8 @@ export function CaptureSheet({
     setRecurrence("none");
     setCustomRrule("");
     setParsed(null);
+    setParsedForTitle(null);
+    pendingParseRef.current = null;
     setParsing(false);
     setParserAvailable(true);
     setIgnoreParsedTitle(false);
@@ -162,14 +174,6 @@ export function CaptureSheet({
     setManualList(Boolean(initialListId));
     setError(null);
   }, [initialDate, initialListId, initialTitle, open]);
-
-  // A repeat-without-date error becomes stale as soon as the user supplies the
-  // missing date. Clear it from live state so the form stops asking for input
-  // that is already visible.
-  useEffect(() => {
-    if (!dateValue) return;
-    setError((current) => (current === REPEAT_DATE_ERROR ? null : current));
-  }, [dateValue]);
 
   const lastTimezoneRef = useRef(accountTimezone);
   useEffect(() => {
@@ -179,6 +183,7 @@ export function CaptureSheet({
     // The parse (and any manual wall time) was computed for the previous zone.
     // Drop the suggestion and rebase a timed value through its instant.
     setParsed(null);
+    setParsedForTitle(null);
     if (!allDay && dateValue) {
       const iso = wallDateTimeInZoneToIso(dateValue, previous);
       if (iso) setDateValue(toDateTimeLocalInZone(iso, accountTimezone));
@@ -195,6 +200,7 @@ export function CaptureSheet({
     const trimmed = title.trim();
     if (trimmed.length < 2 || !online) {
       setParsed(null);
+      setParsedForTitle(null);
       setParsing(false);
       if (!manualSchedule && !hasSeededDate) {
         setAllDay(false);
@@ -207,15 +213,18 @@ export function CaptureSheet({
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setParsing(true);
-      void (async () => {
+      // Registered (by source title) before the request settles so submit()
+      // can await exactly this parse when it fires for the current title.
+      const promise = (async (): Promise<ParsedCapture | null> => {
         try {
           const result = await captureApi.parse(
             trimmed,
             accountTimezone,
             controller.signal,
           );
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted) return null;
           setParsed(result);
+          setParsedForTitle(trimmed);
           setParserAvailable(true);
           if (!manualSchedule && !hasSeededDate) {
             const schedule = captureScheduleFromParsed(result, accountTimezone);
@@ -227,12 +236,14 @@ export function CaptureSheet({
           if (!manualList && !initialListId) {
             setListId(resolveCaptureListId(result, lists));
           }
+          return result;
         } catch (parseError) {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted) return null;
           if (isMissingRoute(parseError)) {
             setParserAvailable(false);
           }
           setParsed(null);
+          setParsedForTitle(null);
           if (!manualSchedule && !hasSeededDate) {
             // Never leave a stale suggestion from the previous text in place.
             setAllDay(false);
@@ -240,15 +251,24 @@ export function CaptureSheet({
             setRecurrence("none");
             setCustomRrule("");
           }
+          return null;
         } finally {
           if (!controller.signal.aborted) setParsing(false);
+          if (pendingParseRef.current?.title === trimmed) {
+            pendingParseRef.current = null;
+          }
         }
       })();
+      pendingParseRef.current = { title: trimmed, promise };
+      void promise;
     }, 450);
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      if (pendingParseRef.current?.title === trimmed) {
+        pendingParseRef.current = null;
+      }
     };
   }, [
     accountTimezone,
@@ -262,9 +282,45 @@ export function CaptureSheet({
     title,
   ]);
 
+  // Editing the text away from the parsed-for title invalidates the old
+  // suggestion immediately (its chips/title would otherwise still submit a
+  // stale date/title if the user saves inside the 450ms debounce window).
+  // Auto-applied (non-manual) schedule/list fields derived from that parse
+  // are cleared with it, so even the unparsed fallback submit cannot carry
+  // the stale date/list; a manual schedule/list choice is left untouched.
+  useEffect(() => {
+    if (parsed && parsedForTitle !== null && title.trim() !== parsedForTitle) {
+      setParsed(null);
+      setParsedForTitle(null);
+      setIgnoreParsedTitle(false);
+      if (!manualSchedule && !initialDate) {
+        setAllDay(false);
+        setDateValue("");
+        setRecurrence("none");
+        setCustomRrule("");
+      }
+      if (!manualList) {
+        setListId(initialListId ?? "");
+      }
+    }
+  }, [
+    initialDate,
+    initialListId,
+    manualList,
+    manualSchedule,
+    parsed,
+    parsedForTitle,
+    title,
+  ]);
+
+  // Only a parse computed for the exact current title may be displayed or
+  // submitted; anything else is treated as no parse yet.
+  const displayParsed =
+    parsed && parsedForTitle === title.trim() ? parsed : null;
+
   const effectiveRecurrence = recurrence;
-  const dateLabel = parsed && !manualSchedule
-    ? parsedDateLabel(parsed, accountTimezone)
+  const dateLabel = displayParsed && !manualSchedule
+    ? parsedDateLabel(displayParsed, accountTimezone)
     : dateValue
       ? allDay
         ? parseDateKey(dateValue.slice(0, 10))
@@ -274,10 +330,12 @@ export function CaptureSheet({
       : null;
   const savedTitle = useMemo(() => {
     if (ignoreParsedTitle) return title.trim();
-    const parsedTitle = parsed?.title ? tidyParsedTitle(parsed.title) : "";
+    const parsedTitle = displayParsed?.title
+      ? tidyParsedTitle(displayParsed.title)
+      : "";
     return parsedTitle || title.trim();
-  }, [ignoreParsedTitle, parsed?.title, title]);
-  const parsedListId = resolveCaptureListId(parsed, lists);
+  }, [ignoreParsedTitle, displayParsed?.title, title]);
+  const parsedListId = resolveCaptureListId(displayParsed, lists);
   const parsedList = lists.find((list) => list.id === parsedListId);
 
   const markScheduleManual = () => {
@@ -285,14 +343,14 @@ export function CaptureSheet({
   };
 
   const applySuggestion = () => {
-    if (!parsed) return;
-    const schedule = captureScheduleFromParsed(parsed, accountTimezone);
+    if (!displayParsed) return;
+    const schedule = captureScheduleFromParsed(displayParsed, accountTimezone);
     setManualSchedule(false);
     setAllDay(schedule.allDay);
     setDateValue(schedule.allDay ? schedule.dateLocal : schedule.dateTimeLocal);
     setRecurrence(schedule.recurrence);
     setCustomRrule(schedule.customRrule);
-    if (!manualList) setListId(resolveCaptureListId(parsed, lists));
+    if (!manualList) setListId(resolveCaptureListId(displayParsed, lists));
   };
 
   const submit = async () => {
@@ -306,8 +364,39 @@ export function CaptureSheet({
       textRef.current?.focus();
       return;
     }
+    // Claim before any await so a second Cmd+Enter/click during the parse
+    // below cannot submit twice.
+    submitInFlight.current = true;
+    try {
+    // A parse may only be submitted for the exact title it was computed
+    // from. If the text changed (or was never parsed) and a parse for the
+    // current title is pending — in flight, or still inside its debounce
+    // window (<450ms since the edit) — await/start that parse now; if it
+    // fails, submit unparsed with the current title instead of resurrecting
+    // the stale suggestion.
+    let effectiveParsed: ParsedCapture | null = displayParsed;
+    if (!effectiveParsed && online && parserAvailable && typed.length >= 2) {
+      try {
+        const pending = pendingParseRef.current;
+        effectiveParsed =
+          pending && pending.title === typed
+            ? await pending.promise
+            : await captureApi.parse(typed, accountTimezone);
+      } catch {
+        effectiveParsed = null;
+      }
+      if (effectiveParsed) {
+        setParsed(effectiveParsed);
+        setParsedForTitle(typed);
+        setParserAvailable(true);
+      }
+    }
+    const effectiveSavedTitle =
+      !ignoreParsedTitle && effectiveParsed?.title
+        ? tidyParsedTitle(effectiveParsed.title) || typed
+        : typed;
     const timezone = accountTimezone;
-    const useParsedSchedule = Boolean(parsed) && !manualSchedule;
+    const useParsedSchedule = Boolean(effectiveParsed) && !manualSchedule;
     const customRule = stripRruleBounds(customRrule);
     if (
       !useParsedSchedule &&
@@ -318,20 +407,34 @@ export function CaptureSheet({
       repeatRef.current?.focus();
       return;
     }
-    const schedule = useParsedSchedule && parsed
+    let schedule = useParsedSchedule && effectiveParsed
       ? {
-          dueAt: parsed.dueAt ?? null,
-          dueDate: parsed.dueDate ? parsed.dueDate.slice(0, 10) : null,
-          allDay: Boolean(parsed.allDay || (parsed.dueDate && !parsed.dueAt)),
-          timezone: parsed.timezone ?? timezone,
-          rrule: stripRruleBounds(parsed.rrule) || null,
+          dueAt: effectiveParsed.dueAt ?? null,
+          dueDate: effectiveParsed.dueDate
+            ? effectiveParsed.dueDate.slice(0, 10)
+            : null,
+          allDay: Boolean(
+            effectiveParsed.allDay ||
+              (effectiveParsed.dueDate && !effectiveParsed.dueAt),
+          ),
+          // All-day outcomes carry NO timezone (mirrors scheduleFields: the
+          // server stores null and derives the account zone, so an account
+          // timezone change rebases the wall date). Timed parses keep the
+          // parsed/account timezone explicitly.
+          ...(
+            !effectiveParsed.allDay &&
+            !(effectiveParsed.dueDate && !effectiveParsed.dueAt)
+              ? { timezone: effectiveParsed.timezone ?? timezone }
+              : {}
+          ),
+          rrule: stripRruleBounds(effectiveParsed.rrule) || null,
           dtstartLocal:
-            parsed.dtstartLocal ??
-            (parsed.dueAt
+            effectiveParsed.dtstartLocal ??
+            (effectiveParsed.dueAt
               ? wallDateTimeFromLocal(
-                  toDateTimeLocalInZone(parsed.dueAt, accountTimezone),
+                  toDateTimeLocalInZone(effectiveParsed.dueAt, accountTimezone),
                 )
-              : parsed.dueDate?.slice(0, 10) ?? null),
+              : effectiveParsed.dueDate?.slice(0, 10) ?? null),
         }
       : scheduleFields({
           dateTimeLocal: allDay ? "" : dateValue,
@@ -343,8 +446,8 @@ export function CaptureSheet({
         });
 
     const requestedRrule =
-      useParsedSchedule && parsed
-        ? parsed.rrule ?? null
+      useParsedSchedule && effectiveParsed
+        ? effectiveParsed.rrule ?? null
         : rruleForValue(effectiveRecurrence, customRule);
     if (
       recurrenceNeedsStart({
@@ -353,9 +456,18 @@ export function CaptureSheet({
         dueDate: schedule.dueDate,
       })
     ) {
-      setError(REPEAT_DATE_ERROR);
-      dateRef.current?.focus();
-      return;
+      // A repeat without a chosen start anchors to today, all day. This also
+      // covers clearing the date after picking a repeat: the rule is kept
+      // instead of being rejected or silently dropped.
+      const fallbackDate = todayKeyInZone(accountTimezone);
+      schedule = {
+        dueAt: null,
+        dueDate: fallbackDate,
+        allDay: true,
+        // No `timezone`: all-day creates omit it (see parsed branch above).
+        rrule: stripRruleBounds(requestedRrule) || null,
+        dtstartLocal: fallbackDate,
+      };
     }
 
     // A custom RRULE may carry inline COUNT/UNTIL. The rule itself is stored
@@ -363,7 +475,7 @@ export function CaptureSheet({
     // series would be saved unbounded.
     const bounds = rruleEndFields(
       useParsedSchedule
-        ? parsed?.rrule ?? null
+        ? effectiveParsed?.rrule ?? null
         : effectiveRecurrence === "custom"
           ? customRrule
           : null,
@@ -371,20 +483,37 @@ export function CaptureSheet({
 
     const input = {
       id: uuidv7(),
-      title: savedTitle || typed,
-      listId: listId || (manualList ? null : resolveCaptureListId(parsed, lists)) || null,
-      timezone,
-      remindAt: useParsedSchedule ? parsed?.remindAt ?? null : null,
+      title: effectiveSavedTitle || typed,
+      listId:
+        listId ||
+        (manualList ? null : resolveCaptureListId(effectiveParsed, lists)) ||
+        null,
+      // Conditional shorthand: scheduleFields' all-day branch now omits
+      // `timezone`, so an unconditional shorthand here would survive the
+      // `...schedule` spread below and stamp the creation zone onto all-day
+      // creates. Timed/undated outcomes keep the explicit account timezone
+      // (schedule.timezone, when present, still wins via the spread).
+      ...(schedule.allDay ? {} : { timezone }),
+      // Omit `remindAt` entirely unless the parsed sentence supplied an
+      // explicit reminder instant. Sending `remindAt: null` is an explicit
+      // "no reminder" to the server (deriveReminder explicit-null-wins),
+      // which left sheet-created tasks armless; omitting the key lets the
+      // server derive timed -> dueAt+offset and all-day ->
+      // reminderTimeLocal+offset (with the defaultRemindTime setting as the
+      // all-day fallback when no reminderTimeLocal rides along).
+      ...(useParsedSchedule && effectiveParsed?.remindAt
+        ? { remindAt: effectiveParsed.remindAt }
+        : {}),
       reminderTimeLocal: useParsedSchedule
-        ? parsed?.reminderTimeLocal ?? null
+        ? effectiveParsed?.reminderTimeLocal ?? null
         : null,
       remindOffsetMinutes: useParsedSchedule
-        ? parsed?.remindOffsetMinutes ?? null
+        ? effectiveParsed?.remindOffsetMinutes ?? null
         : null,
       // `#p1`–`#p4` in the capture text must survive into the created task,
       // even when the user edits the date/repeat by hand. Omit the field when
       // the sentence has no priority instead of sending null.
-      priority: parsed?.priority ?? undefined,
+      priority: effectiveParsed?.priority ?? undefined,
       ...schedule,
       ...(schedule.rrule
         ? {
@@ -397,10 +526,8 @@ export function CaptureSheet({
     };
 
     setError(null);
-    submitInFlight.current = true;
-    try {
-      await createTask.mutateAsync(input);
-      onOpenChange(false);
+    await createTask.mutateAsync(input);
+    onOpenChange(false);
     } catch (submitError) {
       setError(apiErrorMessage(submitError));
     } finally {
@@ -410,10 +537,10 @@ export function CaptureSheet({
 
   const recurrenceText = recurrenceLabelForValue(
     effectiveRecurrence,
-    parsed?.rrule,
+    displayParsed?.rrule,
   );
-  const reminderLabel = parsed?.remindAt
-    ? formatTimestamp(parsed.remindAt, accountTimezone)
+  const reminderLabel = displayParsed?.remindAt
+    ? formatTimestamp(displayParsed.remindAt, accountTimezone)
     : null;
 
   return (
@@ -478,13 +605,19 @@ export function CaptureSheet({
                   ? "Dates and repeats are read from the sentence; everything stays editable."
                   : "The date parser isn’t deployed yet. Use the fields below and the task still saves."}
           </p>
+          {parserAvailable ? (
+            <p className="field-help">
+              For example: “Read #p1 @home every Monday” - #p1 is most
+              urgent and @home names one list.
+            </p>
+          ) : null}
 
           <div
             className="mt-3 flex min-h-11 flex-wrap items-center gap-1.5"
             role="status"
             aria-live="polite"
           >
-            {parsed && savedTitle && savedTitle !== title.trim() ? (
+            {displayParsed && savedTitle && savedTitle !== title.trim() ? (
               <span className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-accent/30 bg-accent-soft px-3 text-12 text-accent">
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                 Saves as “{savedTitle}”
@@ -523,7 +656,7 @@ export function CaptureSheet({
                 {reminderLabel}
               </span>
             ) : null}
-            {manualSchedule && parsed ? (
+            {manualSchedule && displayParsed ? (
               <button
                 type="button"
                 className="btn btn-ghost min-h-11 px-2 text-12"
@@ -599,6 +732,17 @@ export function CaptureSheet({
                   />
                   All day
                 </label>
+                <button
+                  type="button"
+                  className="btn btn-ghost min-h-11 px-2 text-12"
+                  onClick={() => {
+                    setDateValue(todayKeyInZone(accountTimezone));
+                    setAllDay(true);
+                    markScheduleManual();
+                  }}
+                >
+                  Today (no time)
+                </button>
                 {dateValue ? (
                   <button
                     type="button"
@@ -625,8 +769,13 @@ export function CaptureSheet({
               className="select"
               value={recurrence}
               onChange={(event) => {
-                setRecurrence(event.target.value);
+                const next = event.target.value;
+                setRecurrence(next);
                 markScheduleManual();
+                if (next !== "none" && !dateValue) {
+                  setDateValue(todayKeyInZone(accountTimezone));
+                  setAllDay(true);
+                }
               }}
             >
               {RECURRENCE_OPTIONS.map((option) => (
@@ -659,10 +808,13 @@ export function CaptureSheet({
               Matched to {listDisplayName(parsedList)}
             </p>
           ) : null}
-          {parsed?.listName && !parsedList && !manualList && !initialListId ? (
+          {displayParsed?.listName &&
+          !parsedList &&
+          !manualList &&
+          !initialListId ? (
             <p className="mt-3 inline-flex items-center gap-1.5 text-12 text-warning">
               <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              No list named @{parsed.listName}; saving to Inbox.
+              No list named @{displayParsed.listName}; saving to Inbox.
             </p>
           ) : null}
 

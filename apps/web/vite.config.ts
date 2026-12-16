@@ -20,9 +20,13 @@ export default defineConfig({
       // reviewed without generating icons at build time.
       manifest: false,
       injectManifest: {
-        globPatterns: [
-          "**/*.{js,css,html,svg,png,woff,woff2,webmanifest}",
-        ],
+        // woff2 only: the .woff files are legacy fallbacks the bundled
+        // @fontsource CSS lists second, so no supported browser fetches
+        // them — precaching them cost ~207KB for nothing. Install-only
+        // assets (store screenshots, iOS startup images) are served from
+        // dist but never needed offline, so keep them out of precache too.
+        globPatterns: ["**/*.{js,css,html,svg,png,woff2,webmanifest}"],
+        globIgnores: ["**/screenshots/*.png", "**/splash/*.png"],
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
       },
       devOptions: {

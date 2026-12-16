@@ -89,19 +89,56 @@
       "name": "Upcoming",
       "short_name": "Upcoming",
       "description": "See what is coming",
-      "url": "/upcoming"
+      "url": "/upcoming",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     },
     {
       "name": "Inbox",
       "short_name": "Inbox",
       "description": "Open unscheduled tasks",
-      "url": "/inbox"
+      "url": "/inbox",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     },
     {
       "name": "Calendar",
       "short_name": "Calendar",
       "description": "Open the month calendar",
-      "url": "/calendar"
+      "url": "/calendar",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/screenshots/today-mobile-390.png",
+      "sizes": "390x844",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Morrow Today on a phone — today's reminders and the day scratchpad"
+    },
+    {
+      "src": "/screenshots/today-desktop-1280.png",
+      "sizes": "1280x800",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Morrow Today on desktop — reminders with the navigation rail"
     }
   ]
 }

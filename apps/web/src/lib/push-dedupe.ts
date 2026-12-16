@@ -20,7 +20,7 @@ export interface NormalizedPushPayload {
   deliveryId: string;
   tag: string;
   badgeCount?: number;
-  kind?: "reminder" | "digest" | "test";
+  kind?: "reminder" | "digest" | "test" | "proposal";
 }
 
 export interface DedupeCacheLike {
@@ -40,6 +40,10 @@ function stringValue(value: unknown, fallback: string, max: number): string {
 
 function safeNotificationUrl(value: unknown): string {
   const raw = typeof value === "string" && value ? value : "/today";
+  // Any backslash is rejected (mirrors the pwa.ts MORROW_NAVIGATE guard):
+  // "/\evil.example" can be normalized by some URL parsers to a
+  // protocol-relative/off-origin target even though it starts with "/".
+  if (raw.includes("\\")) return "/today";
   if (!raw.startsWith("/") || raw.startsWith("//")) return "/today";
   if (raw === "/events" || raw.startsWith("/events?") || raw.startsWith("/api/")) {
     return "/today";
@@ -52,14 +56,22 @@ export function normalizePushPayload(raw: unknown): NormalizedPushPayload {
     raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const deliveryId = stringValue(data["deliveryId"], "", 120);
   const kind =
-    data["kind"] === "reminder" || data["kind"] === "digest" || data["kind"] === "test"
+    data["kind"] === "reminder" ||
+    data["kind"] === "digest" ||
+    data["kind"] === "test" ||
+    data["kind"] === "proposal"
       ? data["kind"]
       : undefined;
-  // A digest without an explicit server tag coalesces under one key so a
-  // burst of digests replaces instead of stacking. iOS may ignore `tag`
-  // anyway; the server keeps bursts small and prefers one digest.
+  // A digest or proposal push without an explicit server tag coalesces
+  // under one key so a burst replaces instead of stacking. iOS may ignore
+  // `tag` anyway; the server keeps bursts small and prefers one digest.
+  // An explicit payload `tag` always wins over these defaults.
   const defaultTag =
-    kind === "digest" ? "morrow-digest" : deliveryId || "morrow-reminder";
+    kind === "digest"
+      ? "morrow-digest"
+      : kind === "proposal"
+        ? "morrow-proposal"
+        : deliveryId || "morrow-reminder";
   return {
     title: stringValue(data["title"], "Morrow", 120),
     body: stringValue(data["body"], "A reminder is due.", 800),

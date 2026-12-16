@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { pushApi } from "@/api";
+import { isApiError, pushApi } from "@/api";
 import { urlBase64ToUint8Array } from "./push-dedupe";
+import { requestPersistentStorage } from "./storage";
 
 /**
  * Push state + subscription management (plan §7).
@@ -13,12 +14,27 @@ import { urlBase64ToUint8Array } from "./push-dedupe";
  *   `resyncPushSubscription()` when permission is granted.
  * - A granted permission without a PushManager subscription is repaired on
  *   launch; the server upsert is idempotent by endpoint hash.
+ * - `subscribed` is server-aware: it stays false when the server positively
+ *   reports `503 push_not_configured`, even if this browser still holds a
+ *   local PushManager subscription. Such a subscription is undeliverable
+ *   (VAPID removed / pre-configuration / restored DB) and must never render
+ *   as "Registered" or enable a test ping that can only 503.
  */
 
 export interface PushStatus {
   supported: boolean;
   permission: NotificationPermission | "unsupported";
   subscribed: boolean;
+  /**
+   * Server-side Web Push configuration from `GET /api/push/vapid-public-key`:
+   * `true` when the server returned a key, `false` only on the typed
+   * `503 push_not_configured`, and `null` when unknown (not checked yet,
+   * unsupported, offline, 401, or any other fetch failure). Unknown must
+   * never render as "not configured".
+   */
+  configured: boolean | null;
+  /** True only when the server positively reported `push_not_configured`. */
+  unconfigured: boolean;
   standalone: boolean;
   ios: boolean;
   /** False on a plain-HTTP LAN origin; Web Push needs a secure context. */
@@ -106,9 +122,42 @@ async function activeRegistration(): Promise<ServiceWorkerRegistration | null> {
   }
 }
 
+export const PUSH_NOT_CONFIGURED_MESSAGE =
+  "Web Push is not configured on this server.";
+
+/** Typed server signal (routesPush): 503 + `code: "push_not_configured"`. */
+export function isPushNotConfiguredError(error: unknown): boolean {
+  return (
+    isApiError(error) && error.status === 503 && error.code === "push_not_configured"
+  );
+}
+
+function pushErrorMessage(error: unknown, fallback: string): string {
+  // The generic 5xx mask in apiErrorMessage would hide this; the detail is
+  // operator-actionable and safe to show (it names no secret).
+  if (isPushNotConfiguredError(error)) return PUSH_NOT_CONFIGURED_MESSAGE;
+  return error instanceof Error ? error.message : fallback;
+}
+
 async function fetchVapidKey(): Promise<string | null> {
   const body = await pushApi.vapidPublicKey();
   return body.publicKey || body.key || null;
+}
+
+/**
+ * Positive server-config probe used by `refresh()` and launch resync.
+ * `true` = server returned a VAPID key; `false` = typed 503
+ * `push_not_configured`; `null` = unknown (offline, 401, other 5xx, or a
+ * keyless 200), in which case callers keep the local-subscription fallback
+ * instead of claiming the server is unconfigured.
+ */
+export async function checkPushServerConfig(): Promise<boolean | null> {
+  try {
+    const key = await fetchVapidKey();
+    return key ? true : null;
+  } catch (error) {
+    return isPushNotConfiguredError(error) ? false : null;
+  }
 }
 
 /**
@@ -137,6 +186,11 @@ export async function subscribeToPush(): Promise<PushSubscription | null> {
   }
 
   await pushApi.subscribe(subscription.toJSON());
+  // A successful subscribe is an engagement signal browsers weight for
+  // storage persistence; retry silently (persist() never prompts) so the
+  // offline outbox/bootstrap are protected. Fire-and-forget: a denied
+  // request must not fail the subscription the user just granted.
+  void requestPersistentStorage();
   return subscription;
 }
 
@@ -187,6 +241,12 @@ export async function resyncPushSubscription(): Promise<boolean> {
   ) {
     return false;
   }
+  // Silent repair only: when the server positively says push is not
+  // configured, posting the held local subscription can only 503 (and a
+  // SW `MORROW_PUSH_RESYNC` echo must not turn into a retry loop). Unknown
+  // (`null`) keeps today's repair attempt. Explicit subscribe() actions
+  // deliberately still go through subscribeToPush so the 503 surfaces.
+  if ((await checkPushServerConfig()) === false) return false;
   try {
     await subscribeToPush();
     return true;
@@ -201,6 +261,7 @@ export function usePushStatus(): PushStatus {
     NotificationPermission | "unsupported"
   >("default");
   const [subscribed, setSubscribed] = useState(false);
+  const [configured, setConfigured] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -213,6 +274,7 @@ export function usePushStatus(): PushStatus {
       setSupported(false);
       setPermission("unsupported");
       setSubscribed(false);
+      setConfigured(null);
       setLoading(false);
       return false;
     }
@@ -220,9 +282,24 @@ export function usePushStatus(): PushStatus {
     setSupported(true);
     setPermission(Notification.permission);
     try {
-      const registration = await activeRegistration();
-      const subscription = await registration?.pushManager.getSubscription();
-      const registered = Boolean(subscription);
+      // Server config and the local PushManager subscription are observed
+      // together; permissions above compose unchanged, but a positive
+      // unconfigured signal overrides any local subscription.
+      const [localResult, configResult] = await Promise.allSettled([
+        (async () => {
+          const registration = await activeRegistration();
+          return (
+            (await registration?.pushManager.getSubscription()) ?? null
+          );
+        })(),
+        checkPushServerConfig(),
+      ]);
+      const localSubscribed =
+        localResult.status === "fulfilled" ? Boolean(localResult.value) : false;
+      const serverConfigured =
+        configResult.status === "fulfilled" ? configResult.value : null;
+      const registered = serverConfigured === false ? false : localSubscribed;
+      setConfigured(serverConfigured);
       setSubscribed(registered);
       return registered;
     } catch {
@@ -288,10 +365,15 @@ export function usePushStatus(): PushStatus {
       }
       return subscription;
     } catch (err) {
+      // A typed 503 here (held local sub POSTed to an unconfigured server)
+      // must flip status immediately, not only on the next refresh: the
+      // subscription is undeliverable and must stop rendering as registered.
+      if (isPushNotConfiguredError(err)) {
+        setConfigured(false);
+        setSubscribed(false);
+      }
       setError(
-        err instanceof Error
-          ? err.message
-          : "Could not register for push notifications.",
+        pushErrorMessage(err, "Could not register for push notifications."),
       );
       return null;
     } finally {
@@ -307,9 +389,7 @@ export function usePushStatus(): PushStatus {
       await refresh();
       return removed;
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Could not remove this device.",
-      );
+      setError(pushErrorMessage(err, "Could not remove this device."));
       return false;
     } finally {
       setBusy(false);
@@ -322,9 +402,7 @@ export function usePushStatus(): PushStatus {
     try {
       return await sendTestPush();
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "The test push did not send.",
-      );
+      setError(pushErrorMessage(err, "The test push did not send."));
       throw err;
     } finally {
       setBusy(false);
@@ -350,9 +428,7 @@ export function usePushStatus(): PushStatus {
       await refresh();
       return result;
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Notification permission failed.",
-      );
+      setError(pushErrorMessage(err, "Notification permission failed."));
       return Notification.permission;
     } finally {
       setBusy(false);
@@ -363,6 +439,8 @@ export function usePushStatus(): PushStatus {
     supported,
     permission,
     subscribed,
+    configured,
+    unconfigured: configured === false,
     standalone,
     ios,
     secureContext,

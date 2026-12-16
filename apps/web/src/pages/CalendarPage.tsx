@@ -29,6 +29,80 @@ function monthLabel(date: Date): string {
   return date.toLocaleDateString(undefined, { month: "long", year: "numeric" });
 }
 
+/** Session-storage key for the browsed Month anchor (YYYY-MM). */
+export const MONTH_ANCHOR_STORAGE_KEY = "morrow.month-anchor";
+
+export function monthAnchorKey(date: Date): string {
+  return `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}`;
+}
+
+/**
+ * Parse a stored YYYY-MM month anchor, or null when the shape or the
+ * month range is invalid.
+ */
+export function parseMonthAnchorKey(
+  value: string | null | undefined,
+): Date | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(value ?? "");
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  const date = new Date(0);
+  date.setFullYear(year, month - 1, 1);
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+
+/**
+ * Initial Month anchor: a valid `?date=` search month wins (that is the
+ * Upcoming route's date parameter), then the stored session anchor, then
+ * the fallback month (today). Storage reads that throw (private mode)
+ * are ignored.
+ */
+export function initialMonthAnchor(
+  fallbackMonth: Date,
+  search: string,
+  storage: Pick<Storage, "getItem"> | null,
+): Date {
+  try {
+    const rawDate = new URLSearchParams(search).get("date");
+    if (rawDate) {
+      const parsed = parseDateKey(rawDate);
+      if (parsed && dayKey(parsed) === rawDate) {
+        return new Date(parsed.getFullYear(), parsed.getMonth(), 1);
+      }
+    }
+  } catch {
+    // Malformed search text falls through to the stored anchor.
+  }
+  try {
+    const stored = parseMonthAnchorKey(storage?.getItem(MONTH_ANCHOR_STORAGE_KEY));
+    if (stored) return stored;
+  } catch {
+    // Storage unavailable (private mode): today remains the anchor.
+  }
+  return fallbackMonth;
+}
+
+/** Persist the Month anchor for this session; storage errors are ignored. */
+export function storeMonthAnchor(
+  date: Date,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const target =
+      storage === undefined
+        ? typeof window !== "undefined"
+          ? window.sessionStorage
+          : null
+        : storage;
+    target?.setItem(MONTH_ANCHOR_STORAGE_KEY, monthAnchorKey(date));
+  } catch {
+    // Private mode / quota: the browsed month simply does not persist.
+  }
+}
+
 function monthGrid(anchor: Date, weekStartsOn = 0): Date[] {
   const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
   const start = new Date(first);
@@ -42,6 +116,10 @@ function monthGrid(anchor: Date, weekStartsOn = 0): Date[] {
   });
 }
 
+// Below sm a month cell is ~41px wide, so a chip's checkbox + title
+// rendered as 1-letter fragments. There the chip collapses to its
+// coloured dot only (the day button's label still carries the task
+// count); sm+ keeps the full checkbox + truncated title chip.
 function CalendarTask({
   task,
   lists,
@@ -64,7 +142,7 @@ function CalendarTask({
       <button
         type="button"
         className={cn(
-          "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border",
+          "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border max-sm:hidden",
           done
             ? "border-accent bg-accent text-accent-ink"
             : "border-hairline-strong text-transparent hover:border-success hover:bg-success-soft hover:text-success",
@@ -98,7 +176,7 @@ function CalendarTask({
           event.stopPropagation();
         }}
         className={cn(
-          "min-w-0 truncate text-left transition-colors hover:bg-selection",
+          "min-w-0 truncate text-left transition-colors hover:bg-selection max-sm:hidden",
           done && "line-through",
         )}
         title={task.title}
@@ -122,9 +200,20 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
   // Build the wall-calendar month from the account's current day, not the
   // browser's. Around midnight the two can be different dates.
   const today = parseDateKey(todayKeyInZone(zone)) ?? new Date();
-  const [anchor, setAnchor] = useState(
-    () => new Date(today.getFullYear(), today.getMonth(), 1),
-  );
+  const [anchor, setAnchor] = useState(() => {
+    const fallbackMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+    let storage: Storage | null = null;
+    try {
+      storage = typeof window !== "undefined" ? window.sessionStorage : null;
+    } catch {
+      storage = null;
+    }
+    return initialMonthAnchor(
+      fallbackMonth,
+      typeof window !== "undefined" ? window.location.search : "",
+      storage,
+    );
+  });
 
   const byDay = useMemo(() => {
     const map = new Map<string, Task[]>();
@@ -150,8 +239,13 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
   const todayKey = dayKey(today);
   const month = anchor.getMonth();
 
+  const applyAnchor = (next: Date) => {
+    setAnchor(next);
+    storeMonthAnchor(next);
+  };
+
   const shift = (amount: number) => {
-    setAnchor(new Date(anchor.getFullYear(), anchor.getMonth() + amount, 1));
+    applyAnchor(new Date(anchor.getFullYear(), anchor.getMonth() + amount, 1));
   };
 
   return (
@@ -160,7 +254,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
       <PageHeader
         eyebrow={<span className="label-caps">Month view</span>}
         title="Calendar"
-        description="See the shape of the month. Click a day to capture; click a task to open it."
+        description="See the shape of the month. Click a busy day to open its list; click an empty day to capture; click a task to open it."
         actions={
           <div className="flex items-center gap-1">
             <button
@@ -174,7 +268,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
             <button
               type="button"
               className="btn btn-secondary min-h-11 px-3 text-12"
-              onClick={() => setAnchor(new Date(today.getFullYear(), today.getMonth(), 1))}
+              onClick={() => applyAnchor(new Date(today.getFullYear(), today.getMonth(), 1))}
             >
               Today
             </button>
@@ -199,14 +293,14 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
       />
       ) : null}
 
-      <div className={embedded ? "mt-0 flex items-center justify-between" : "mt-6 flex items-center justify-between"}>
-        <h2 className="serif text-22">{monthLabel(anchor)}</h2>
-        <div className="flex items-center gap-1">
+      <div className={embedded ? "mt-0 flex items-center justify-between gap-2" : "mt-6 flex items-center justify-between gap-2"}>
+        <h2 className="serif flex-none whitespace-nowrap text-[17px] leading-6 sm:text-22 sm:leading-7">{monthLabel(anchor)}</h2>
+        <div className="flex min-w-0 items-center gap-1">
           {embedded ? (
             <>
               <button
                 type="button"
-                className="icon-btn h-9 w-9"
+                className="icon-btn min-h-11 min-w-11"
                 aria-label="Previous month"
                 onClick={() => shift(-1)}
               >
@@ -214,16 +308,16 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
               </button>
               <button
                 type="button"
-                className="btn btn-ghost min-h-9 px-2 text-[11px]"
+                className="btn btn-ghost min-h-11 px-2 text-[11px]"
                 onClick={() =>
-                  setAnchor(new Date(today.getFullYear(), today.getMonth(), 1))
+                  applyAnchor(new Date(today.getFullYear(), today.getMonth(), 1))
                 }
               >
                 Today
               </button>
               <button
                 type="button"
-                className="icon-btn h-9 w-9"
+                className="icon-btn min-h-11 min-w-11"
                 aria-label="Next month"
                 onClick={() => shift(1)}
               >
@@ -231,7 +325,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
               </button>
             </>
           ) : null}
-          <span className="mono text-11 text-faint">
+          <span className="mono shrink-0 whitespace-nowrap text-11 text-faint">
           {[...byDay.values()]
             .flat()
             .filter((task) => {
@@ -240,7 +334,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
                 `${anchor.getFullYear()}-${pad(anchor.getMonth() + 1)}`,
               );
             }).length}{" "}
-          scheduled
+          <span className="sr-only sm:not-sr-only">scheduled</span>
           </span>
         </div>
       </div>
@@ -266,15 +360,24 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
               <div
                 key={key}
                 className={cn(
-                  "min-h-[92px] border-b border-r border-hairline p-0 align-top transition-colors last:border-r-0 md:min-h-[120px] md:p-1.5",
+                  "relative border-b border-r border-hairline p-0 align-top transition-colors last:border-r-0 md:p-1.5",
                   !inMonth && "bg-canvas/60 text-faint",
                 )}
               >
-                <div className="mb-1 flex items-center justify-between">
+                <div className="relative mb-1">
                   <button
                     type="button"
-                    onClick={() => openCapture(null, { date: key })}
-                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    onClick={() => {
+                      if (dayTasks.length > 0) {
+                        navigate({
+                          to: "/day/$date",
+                          params: { date: key },
+                        });
+                      } else {
+                        openCapture(null, { date: key });
+                      }
+                    }}
+                    className="mx-auto flex h-11 w-full max-w-11 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     aria-label={`${key}, ${dayTasks.length} task${dayTasks.length === 1 ? "" : "s"}`}
                   >
                     <span
@@ -291,7 +394,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
                     </span>
                   </button>
                   {dayTasks.length > 3 ? (
-                    <span className="mono text-[10px] text-faint">
+                    <span className="absolute right-0 top-0 z-10 mono shrink-0 rounded-full bg-surface px-0.5 text-[10px] leading-tight text-faint">
                       +{dayTasks.length - 3}
                     </span>
                   ) : null}

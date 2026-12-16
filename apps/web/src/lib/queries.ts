@@ -18,6 +18,7 @@ import {
   listApi,
   taskApi,
   trashApi,
+  userApi,
   type BootstrapData,
   type CreateListInput,
   type CreateTaskInput,
@@ -29,7 +30,7 @@ import {
 } from "@/api";
 import { announce } from "./announce";
 import { reportConflict } from "./conflict";
-import { enqueueOutbox } from "./outbox";
+import { enqueueOutbox, isQueueableSettingsPatch } from "./outbox";
 import { bootstrapQueryOptions, invalidateTaskQueries, queryKeys, type TaskListKey } from "./query";
 import {
   isOpenTask,
@@ -41,12 +42,18 @@ import {
 import {
   getCachedTask,
   mapTaskInCaches,
+  patchListInCaches,
+  patchSettingsInCaches,
+  removeDoneTasksForList,
+  removeListFromCaches,
   removeTaskFromCaches,
   restoreTaskCaches,
+  setDailyNoteInCaches,
   snapshotTaskCaches,
   upsertTaskInCaches,
+  withoutPendingOpId,
 } from "./task-cache";
-import { pushUndo, undoById } from "./undo";
+import { pushPendingUndo, pushUndo, undoById } from "./undo";
 
 /* -------------------------------------------------------------------------- */
 /* Reads                                                                      */
@@ -91,9 +98,10 @@ export function useTaskView(params: TaskViewParams) {
           signal,
         });
       } catch (error) {
-        // M1 server routes are a parallel track. Until GET /api/tasks exists
-        // (or while the connection is down), derive this view from the real
-        // bootstrap snapshot instead of showing an empty mock.
+        // GET /api/tasks exists (apps/server/src/tasks.ts). This fallback
+        // fires only on a missing-route response or an offline TypeError
+        // (the request never reached the server), deriving the view from
+        // the real bootstrap snapshot instead of showing an empty mock.
         if (!shouldUseBootstrapFallback(error)) throw error;
         const bootstrap = await bootstrapSnapshot(queryClient);
         return bootstrapTaskPage(bootstrap, params);
@@ -376,6 +384,30 @@ function optimisticTask(input: CreateTaskInput): Task {
   };
 }
 
+function optimisticList(input: CreateListInput): TaskList {
+  return {
+    id: input.id,
+    name: input.name,
+    color: input.color ?? null,
+    mode: input.mode ?? "tasks",
+    pinned: Boolean(input.pinned),
+    pinnedOrder: input.pinnedOrder ?? null,
+    headerNote: input.headerNote ?? null,
+    headerNoteCollapsed: Boolean(input.headerNoteCollapsed),
+  };
+}
+
+function beforeFrom(
+  source: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const before: Record<string, unknown> = {};
+  for (const key of Object.keys(patch)) {
+    if (key in source) before[key] = source[key];
+  }
+  return before;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Mutations                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -385,12 +417,16 @@ export function useCreateTask() {
   return useMutation({
     mutationFn: async (input: CreateTaskInput): Promise<Task> => {
       const queue = async (): Promise<Task> => {
-        await enqueueOutbox({
+        const record = await enqueueOutbox({
           kind: "create",
           entityId: input.id,
           payload: { ...input, taskTitle: input.title },
         });
-        return { ...optimisticTask(input), pendingSync: true };
+        return {
+          ...optimisticTask(input),
+          pendingSync: true,
+          pendingOpId: record?.opId,
+        } as Task;
       };
 
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -429,12 +465,21 @@ export function useCreateTask() {
       });
     },
     onSuccess: async (task) => {
-      upsertTaskInCaches(queryClient, task);
+      upsertTaskInCaches(queryClient, withoutPendingOpId(task));
       if (isPendingSync(task)) {
         announce(`Saved “${task.title}” on this device. It will sync when online.`);
         toast("Saved on this device", {
           description: "Morrow will sync this capture when you reconnect.",
         });
+        pushPendingUndo(
+          `capture of “${task.title}”`,
+          {
+            kind: "delete",
+            entityId: task.id,
+            payload: { rev: task.rev, taskTitle: task.title },
+          },
+          task.pendingOpId as string | undefined,
+        );
         return;
       }
       await invalidateTaskQueries(queryClient);
@@ -469,40 +514,37 @@ export function useUpdateTask() {
       silent?: boolean;
       onResolved?: () => void;
     }) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        return enqueueOutbox({
+      const before = beforeFrom(
+        task as unknown as Record<string, unknown>,
+        patch as Record<string, unknown>,
+      );
+      const queue = async (): Promise<Task> => {
+        const record = await enqueueOutbox({
           kind: "update",
           entityId: task.id,
           payload: {
             patch,
             rev: task.rev,
             taskTitle: task.title,
+            before,
           },
-        }).then(
-          () =>
-            ({
-              ...task,
-              ...patch,
-              updatedAt: new Date().toISOString(),
-              pendingSync: true,
-            }) as Task,
-        );
-      }
-      try {
-        return await taskApi.update(task, patch);
-      } catch (error) {
-        if (!(error instanceof TypeError)) throw error;
-        await enqueueOutbox({
-          kind: "update",
-          entityId: task.id,
-          payload: { patch, rev: task.rev, taskTitle: task.title },
         });
         return {
           ...task,
           ...patch,
           updatedAt: new Date().toISOString(),
           pendingSync: true,
+          pendingOpId: record?.opId,
         } as Task;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queue();
+      }
+      try {
+        return await taskApi.update(task, patch);
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        return queue();
       }
     },
     onMutate: async ({ task, patch }) => {
@@ -543,13 +585,35 @@ export function useUpdateTask() {
       toast.error(apiErrorMessage(error));
     },
     onSuccess: async (updated, { task, patch, label, silent }) => {
-      upsertTaskInCaches(queryClient, updated);
+      upsertTaskInCaches(queryClient, withoutPendingOpId(updated));
       if (isPendingSync(updated)) {
         if (!silent) {
           announce(`Saved ${updated.title} on this device.`);
           toast("Saved on this device", {
             description: "The edit will sync when Morrow reconnects.",
           });
+          // Silent autosaves keep the existing no-undo-per-keystroke rule;
+          // an explicit edit gets a queued inverse (before-field snapshot).
+          const revert = beforeFrom(
+            task as unknown as Record<string, unknown>,
+            patch as Record<string, unknown>,
+          );
+          if (Object.keys(revert).length > 0) {
+            pushPendingUndo(
+              label ?? `edit of “${updated.title}”`,
+              {
+                kind: "update",
+                entityId: task.id,
+                payload: {
+                  patch: revert,
+                  rev: task.rev,
+                  taskTitle: task.title,
+                  before: patch as Record<string, unknown>,
+                },
+              },
+              updated.pendingOpId as string | undefined,
+            );
+          }
         }
         return;
       }
@@ -594,8 +658,8 @@ export function useCompleteTask() {
       task: Task;
       occurrenceKey?: string;
     }) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        await enqueueOutbox({
+      const queue = async (): Promise<Task> => {
+        const record = await enqueueOutbox({
           kind: "complete",
           entityId: task.id,
           payload: {
@@ -609,27 +673,17 @@ export function useCompleteTask() {
           status: task.rrule ? task.status : "done",
           completedAt: new Date().toISOString(),
           pendingSync: true,
+          pendingOpId: record?.opId,
         } as Task;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queue();
       }
       try {
         return await taskApi.complete(task, occurrenceKey);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        await enqueueOutbox({
-          kind: "complete",
-          entityId: task.id,
-          payload: {
-            rev: task.rev,
-            occurrenceKey: occurrenceKey ?? taskOccurrenceKey(task),
-            taskTitle: task.title,
-          },
-        });
-        return {
-          ...task,
-          status: task.rrule ? task.status : "done",
-          completedAt: new Date().toISOString(),
-          pendingSync: true,
-        } as Task;
+        return queue();
       }
     },
     onMutate: async ({ task }) => {
@@ -665,12 +719,34 @@ export function useCompleteTask() {
       toast.error(apiErrorMessage(error));
     },
     onSuccess: async (completed, { task }) => {
-      upsertTaskInCaches(queryClient, completed);
+      upsertTaskInCaches(queryClient, withoutPendingOpId(completed));
       if (isPendingSync(completed)) {
         announce(`Saved completion of ${completed.title} on this device.`);
         toast("Saved on this device", {
           description: "Completion will sync when Morrow reconnects.",
         });
+        // Non-recurring complete → reopen-as-update inverse. A recurring
+        // completion advances an occurrence server-side; an update cannot
+        // un-complete it, so no pending undo is offered there (deferred).
+        if (!task.rrule) {
+          pushPendingUndo(
+            `completion of “${completed.title}”`,
+            {
+              kind: "update",
+              entityId: task.id,
+              payload: {
+                patch: { status: "open", completedAt: null },
+                rev: task.rev,
+                taskTitle: task.title,
+                before: {
+                  status: task.status ?? "open",
+                  completedAt: task.completedAt ?? null,
+                },
+              },
+            },
+            completed.pendingOpId as string | undefined,
+          );
+        }
         return;
       }
       await invalidateTaskQueries(queryClient);
@@ -720,10 +796,18 @@ export function useReopenTask() {
     mutationFn: async (task: Task): Promise<Task> => {
       const patch: UpdateTaskInput = { status: "open" };
       const queue = async (): Promise<Task> => {
-        await enqueueOutbox({
+        const record = await enqueueOutbox({
           kind: "update",
           entityId: task.id,
-          payload: { patch, rev: task.rev, taskTitle: task.title },
+          payload: {
+            patch,
+            rev: task.rev,
+            taskTitle: task.title,
+            before: {
+              status: task.status ?? "done",
+              completedAt: task.completedAt ?? null,
+            },
+          },
         });
         return {
           ...task,
@@ -731,6 +815,7 @@ export function useReopenTask() {
           completedAt: null,
           updatedAt: new Date().toISOString(),
           pendingSync: true,
+          pendingOpId: record?.opId,
         } as Task;
       };
 
@@ -777,13 +862,30 @@ export function useReopenTask() {
       }
       toast.error(apiErrorMessage(error));
     },
-    onSuccess: async (reopened) => {
-      upsertTaskInCaches(queryClient, reopened);
+    onSuccess: async (reopened, task) => {
+      upsertTaskInCaches(queryClient, withoutPendingOpId(reopened));
       if (isPendingSync(reopened)) {
         announce(`Saved reopening of ${reopened.title} on this device.`);
         toast("Saved on this device", {
           description: "The task will reopen when Morrow reconnects.",
         });
+        pushPendingUndo(
+          `reopening of “${reopened.title}”`,
+          {
+            kind: "update",
+            entityId: task.id,
+            payload: {
+              patch: {
+                status: task.status ?? "done",
+                completedAt: task.completedAt ?? null,
+              },
+              rev: task.rev,
+              taskTitle: task.title,
+              before: { status: "open", completedAt: null },
+            },
+          },
+          reopened.pendingOpId as string | undefined,
+        );
         return;
       }
       await invalidateTaskQueries(queryClient);
@@ -825,24 +927,27 @@ export function useSnoozeTask() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({ task, until }: { task: Task; until: string }) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        await enqueueOutbox({
+      const queue = async (): Promise<Task> => {
+        const record = await enqueueOutbox({
           kind: "snooze",
           entityId: task.id,
           payload: { rev: task.rev, until, taskTitle: task.title },
         });
-        return { ...task, snoozedUntil: until, pendingSync: true } as Task;
+        return {
+          ...task,
+          snoozedUntil: until,
+          pendingSync: true,
+          pendingOpId: record?.opId,
+        } as Task;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queue();
       }
       try {
         return await taskApi.snooze(task, until);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        await enqueueOutbox({
-          kind: "snooze",
-          entityId: task.id,
-          payload: { rev: task.rev, until, taskTitle: task.title },
-        });
-        return { ...task, snoozedUntil: until, pendingSync: true } as Task;
+        return queue();
       }
     },
     onMutate: async ({ task, until }) => {
@@ -872,13 +977,27 @@ export function useSnoozeTask() {
       }
       toast.error(apiErrorMessage(error));
     },
-    onSuccess: async (snoozed) => {
-      upsertTaskInCaches(queryClient, snoozed);
+    onSuccess: async (snoozed, { task }) => {
+      upsertTaskInCaches(queryClient, withoutPendingOpId(snoozed));
       if (isPendingSync(snoozed)) {
         announce(`Saved snooze of ${snoozed.title} on this device.`);
         toast("Saved on this device", {
           description: "Snooze will sync when Morrow reconnects.",
         });
+        pushPendingUndo(
+          `snooze of “${snoozed.title}”`,
+          {
+            kind: "update",
+            entityId: task.id,
+            payload: {
+              patch: { snoozedUntil: task.snoozedUntil ?? null },
+              rev: task.rev,
+              taskTitle: task.title,
+              before: { snoozedUntil: snoozed.snoozedUntil ?? null },
+            },
+          },
+          snoozed.pendingOpId as string | undefined,
+        );
         return;
       }
       await invalidateTaskQueries(queryClient);
@@ -909,8 +1028,8 @@ export function useSkipTask() {
       task: Task;
       occurrenceKey?: string;
     }) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        await enqueueOutbox({
+      const queue = async (): Promise<Task> => {
+        const record = await enqueueOutbox({
           kind: "skip",
           entityId: task.id,
           payload: {
@@ -919,22 +1038,20 @@ export function useSkipTask() {
             taskTitle: task.title,
           },
         });
-        return { ...task, pendingSync: true } as Task;
+        return {
+          ...task,
+          pendingSync: true,
+          pendingOpId: record?.opId,
+        } as Task;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queue();
       }
       try {
         return await taskApi.skip(task, occurrenceKey);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        await enqueueOutbox({
-          kind: "skip",
-          entityId: task.id,
-          payload: {
-            rev: task.rev,
-            occurrenceKey: occurrenceKey ?? taskOccurrenceKey(task),
-            taskTitle: task.title,
-          },
-        });
-        return { ...task, pendingSync: true } as Task;
+        return queue();
       }
     },
     onMutate: async ({ task }) => {
@@ -969,12 +1086,14 @@ export function useSkipTask() {
       toast.error(apiErrorMessage(error));
     },
     onSuccess: async (skipped, { task }) => {
-      upsertTaskInCaches(queryClient, skipped);
+      upsertTaskInCaches(queryClient, withoutPendingOpId(skipped));
       if (isPendingSync(skipped)) {
         announce(`Saved skip of ${skipped.title} on this device.`);
         toast("Saved on this device", {
           description: "The skipped occurrence will sync when Morrow reconnects.",
         });
+        // No pending undo for a queued skip (deferred): skipping advances
+        // the server occurrence, and no local inverse can un-skip it.
         return;
       }
       await invalidateTaskQueries(queryClient);
@@ -1002,26 +1121,30 @@ export function useSkipTask() {
 export function useDeleteTask() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (task: Task) => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        await enqueueOutbox({
+    mutationFn: async (
+      task: Task,
+    ): Promise<{ queued: boolean; pendingOpId?: string }> => {
+      const queue = async () => {
+        const record = await enqueueOutbox({
           kind: "delete",
           entityId: task.id,
-          payload: { rev: task.rev, taskTitle: task.title },
+          payload: {
+            rev: task.rev,
+            taskTitle: task.title,
+            beforeTask: task,
+          },
         });
-        return;
+        return { queued: true, pendingOpId: record?.opId };
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queue();
       }
       try {
         await taskApi.remove(task);
         return { queued: false };
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        await enqueueOutbox({
-          kind: "delete",
-          entityId: task.id,
-          payload: { rev: task.rev, taskTitle: task.title },
-        });
-        return { queued: true };
+        return queue();
       }
     },
     onMutate: async (task) => {
@@ -1056,6 +1179,15 @@ export function useDeleteTask() {
         toast("Saved on this device", {
           description: "The deletion will sync when Morrow reconnects.",
         });
+        // Pending-only undo: cancelling the still-queued delete restores
+        // the task locally. Post-drain recreate is deferred — the server
+        // tombstones the task id and its subtask/tag rows stay attached to
+        // the deleted identity.
+        pushPendingUndo(
+          `deletion of “${task.title}”`,
+          undefined,
+          result?.pendingOpId,
+        );
         return;
       }
       await invalidateTaskQueries(queryClient);
@@ -1075,21 +1207,117 @@ export function useDeleteTask() {
 export function useCreateList() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: CreateListInput) => listApi.create(input),
+    mutationFn: async (input: CreateListInput): Promise<TaskList> => {
+      const queue = async (): Promise<TaskList> => {
+        const record = await enqueueOutbox({
+          kind: "list.create",
+          entityId: input.id,
+          payload: { ...input },
+        });
+        return {
+          ...optimisticList(input),
+          pendingSync: true,
+          pendingOpId: record?.opId,
+        } as TaskList;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        return await listApi.create(input);
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async (input) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      const offline =
+        typeof navigator !== "undefined" && !navigator.onLine;
+      patchListInCaches(queryClient, {
+        ...optimisticList(input),
+        ...(offline ? { pendingSync: true } : {}),
+      } as TaskList);
+      return { snapshot };
+    },
     onSuccess: async (list: TaskList) => {
+      if (list.pendingSync === true) {
+        patchListInCaches(queryClient, withoutPendingOpId(list));
+        toast("Saved on this device", {
+          description: "The list will sync when Morrow reconnects.",
+        });
+        pushPendingUndo(
+          `creation of list “${list.name || list.title || "List"}”`,
+          {
+            kind: "list.delete",
+            entityId: list.id,
+            payload: { before: withoutPendingOpId(list) },
+          },
+          list.pendingOpId as string | undefined,
+        );
+        announce(`Created list ${list.name ?? "Untitled"}.`);
+        return;
+      }
+      patchListInCaches(queryClient, list);
       await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
       announce(`Created list ${list.name ?? "Untitled"}.`);
       toast.success(`“${list.name || list.title || "List"}” added.`);
     },
-    onError: (error) => toast.error(apiErrorMessage(error)),
+    onError: (error, _input, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
   });
 }
 
 export function useClearCheckedList() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (list: TaskList) => listApi.clearChecked(list),
+    mutationFn: async (
+      list: TaskList,
+    ): Promise<{
+      cleared: number;
+      taskIds: string[];
+      batchId: string;
+      rev?: number;
+      queued?: boolean;
+      pendingOpId?: string;
+    }> => {
+      const queue = async () => {
+        const record = await enqueueOutbox({
+          kind: "list.clear-checked",
+          entityId: list.id,
+          payload: { rev: list.rev },
+        });
+        return {
+          cleared: 0,
+          taskIds: [],
+          batchId: "",
+          queued: true,
+          pendingOpId: record?.opId,
+        };
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        const result = await listApi.clearChecked(list);
+        return { ...result, queued: false };
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async (list) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      removeDoneTasksForList(queryClient, list.id);
+      return { snapshot };
+    },
     onSuccess: async (result) => {
+      if (result.queued) {
+        toast("Saved on this device", {
+          description: "Checked items will be cleared when Morrow reconnects.",
+        });
+        // No pending undo: the undoClearChecked batch id only exists after
+        // the server replay, so there is nothing safe to queue as inverse.
+        return;
+      }
       await invalidateTaskQueries(queryClient);
       if (result.cleared === 0) {
         toast.success("Nothing checked to clear.");
@@ -1115,35 +1343,93 @@ export function useClearCheckedList() {
         },
       );
     },
-    onError: (error) => toast.error(apiErrorMessage(error)),
+    onError: (error, _list, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
   });
 }
 
 export function useUpdateList() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       list,
       patch,
     }: {
       list: TaskList;
       patch: UpdateListInput;
-    }) => listApi.update(list, patch),
-    onSuccess: async (updated) => {
-      const bootstrap = queryClient.getQueryData<BootstrapData>(queryKeys.bootstrap);
-      if (bootstrap) {
-        queryClient.setQueryData(queryKeys.bootstrap, {
-          ...bootstrap,
-          lists: bootstrap.lists.map((list) =>
-            list.id === updated.id ? updated : list,
-          ),
+    }): Promise<TaskList> => {
+      // Parked rev: the list's rev at enqueue time. A later chained queued
+      // update inherits the replayed rev via propagateRevision; a genuine
+      // external edit 412s on replay and stops the queue as a conflict.
+      const before = beforeFrom(
+        list as unknown as Record<string, unknown>,
+        patch as Record<string, unknown>,
+      );
+      const queue = async (): Promise<TaskList> => {
+        const record = await enqueueOutbox({
+          kind: "list.update",
+          entityId: list.id,
+          payload: { patch, rev: list.rev, before },
         });
+        return {
+          ...list,
+          ...patch,
+          pendingSync: true,
+          pendingOpId: record?.opId,
+        } as TaskList;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        return await listApi.update(list, patch);
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async ({ list, patch }) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      const offline =
+        typeof navigator !== "undefined" && !navigator.onLine;
+      patchListInCaches(queryClient, {
+        ...list,
+        ...patch,
+        ...(offline ? { pendingSync: true } : {}),
+      } as TaskList);
+      return { snapshot };
+    },
+    onSuccess: async (updated, { list, patch }) => {
+      patchListInCaches(queryClient, withoutPendingOpId(updated));
+      if (updated.pendingSync === true) {
+        toast("Saved on this device", {
+          description: "The list edit will sync when Morrow reconnects.",
+        });
+        pushPendingUndo(
+          `edit of list “${updated.name || updated.title || "List"}”`,
+          {
+            kind: "list.update",
+            entityId: list.id,
+            payload: {
+              patch: beforeFrom(
+                list as unknown as Record<string, unknown>,
+                patch as Record<string, unknown>,
+              ),
+              rev: list.rev,
+              before: patch as Record<string, unknown>,
+            },
+          },
+          updated.pendingOpId as string | undefined,
+        );
+        announce(`Saved list ${updated.name ?? "Untitled"}.`);
+        return;
       }
       await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
       announce(`Saved list ${updated.name ?? "Untitled"}.`);
       toast.success("List saved.");
     },
-    onError: (error) => {
+    onError: (error, _variables, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
       if (isConcurrencyError(error)) {
         reportConflict({
           kind: "stale",
@@ -1164,15 +1450,54 @@ export function useUpdateList() {
 export function useDeleteList() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (list: TaskList) => listApi.remove(list),
-    onSuccess: async (_result, list) => {
+    mutationFn: async (
+      list: TaskList,
+    ): Promise<{ queued: boolean; pendingOpId?: string }> => {
+      const queue = async () => {
+        const record = await enqueueOutbox({
+          kind: "list.delete",
+          entityId: list.id,
+          payload: { rev: list.rev, before: list },
+        });
+        return { queued: true, pendingOpId: record?.opId };
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        await listApi.remove(list);
+        return { queued: false };
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async (list) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      removeListFromCaches(queryClient, list.id);
+      return { snapshot };
+    },
+    onSuccess: async (result, list) => {
+      if (result?.queued) {
+        toast("Saved on this device", {
+          description: "The list deletion will sync when Morrow reconnects.",
+        });
+        // Pending-only undo (see useDeleteTask): post-drain recreate is
+        // deferred — the id is tombstoned and its tasks were unlinked.
+        pushPendingUndo(
+          `deletion of list “${list.name || list.title || "List"}”`,
+          undefined,
+          result.pendingOpId,
+        );
+        announce(`Deleted list ${list.name ?? "Untitled"}.`);
+        return;
+      }
       await invalidateTaskQueries(queryClient);
       announce(`Deleted list ${list.name ?? "Untitled"}.`);
       toast.success("List deleted.", {
         description: "Its tasks are kept and can still be found in Inbox.",
       });
     },
-    onError: (error) => {
+    onError: (error, _list, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
       if (isConcurrencyError(error)) {
         reportConflict({
           kind: "stale",
@@ -1197,26 +1522,58 @@ export function useDeleteList() {
 export function useUpdateListNote() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       list,
       patch,
     }: {
       list: TaskList;
       patch: Pick<UpdateListInput, "headerNote" | "headerNoteCollapsed">;
-    }) => listApi.update(list, patch),
-    onSuccess: (updated) => {
-      const bootstrap =
-        queryClient.getQueryData<BootstrapData>(queryKeys.bootstrap);
-      if (bootstrap) {
-        queryClient.setQueryData(queryKeys.bootstrap, {
-          ...bootstrap,
-          lists: bootstrap.lists.map((list) =>
-            list.id === updated.id ? updated : list,
-          ),
+    }): Promise<TaskList> => {
+      const before = beforeFrom(
+        list as unknown as Record<string, unknown>,
+        patch as Record<string, unknown>,
+      );
+      const queue = async (): Promise<TaskList> => {
+        const record = await enqueueOutbox({
+          kind: "list.update",
+          entityId: list.id,
+          payload: { patch, rev: list.rev, before },
         });
+        return {
+          ...list,
+          ...patch,
+          pendingSync: true,
+          pendingOpId: record?.opId,
+        } as TaskList;
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        return await listApi.update(list, patch);
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
       }
     },
-    onError: (error) => toast.error(apiErrorMessage(error)),
+    onMutate: async ({ list, patch }) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      const offline =
+        typeof navigator !== "undefined" && !navigator.onLine;
+      patchListInCaches(queryClient, {
+        ...list,
+        ...patch,
+        ...(offline ? { pendingSync: true } : {}),
+      } as TaskList);
+      return { snapshot };
+    },
+    onSuccess: (updated) => {
+      // Quiet offline too (autosave): the editor shows Saved once the op is
+      // queued locally; no toast and no undo entry per debounce.
+      patchListInCaches(queryClient, withoutPendingOpId(updated));
+    },
+    onError: (error, _variables, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
   });
 }
 
@@ -1224,52 +1581,77 @@ export function useUpdateListNote() {
 export function useSaveDailyNote() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       date,
       content,
     }: {
       date: string;
       content: string;
-    }) => dailyNotesApi.save(date, content),
+    }) => {
+      // Capture the pre-save text here (before any optimistic patch) so the
+      // queued op's rollback/undo inverse returns to it. The outbox
+      // coalesces same-date puts, keeping the earliest beforeContent.
+      const bootstrap = queryClient.getQueryData<BootstrapData>(
+        queryKeys.bootstrap,
+      );
+      const existingNote = (bootstrap?.dailyNotes ?? []).find(
+        (candidate) => candidate.date === date,
+      );
+      const beforeContent = existingNote?.content ?? "";
+      const queue = async () => {
+        const record = await enqueueOutbox({
+          kind: "daily-note.put",
+          entityId: date,
+          payload: { date, content, beforeContent },
+        });
+        setDailyNoteInCaches(queryClient, date, content);
+        return {
+          date,
+          content,
+          rev: existingNote?.rev ?? 0,
+          updatedAt: new Date().toISOString(),
+          pendingSync: true,
+          pendingOpId: record?.opId,
+          beforeContent,
+        };
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        return await dailyNotesApi.save(date, content);
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async () => ({ snapshot: snapshotTaskCaches(queryClient) }),
     onSuccess: (note, { date, content }) => {
-      const bootstrap =
-        queryClient.getQueryData<BootstrapData>(queryKeys.bootstrap);
-      if (!bootstrap) return;
-      const existing = bootstrap.dailyNotes ?? [];
-      const dailyNotes = content.trim()
-        ? [...existing.filter((candidate) => candidate.date !== date), note].sort(
-            (left, right) => left.date.localeCompare(right.date),
-          )
-        : existing.filter((candidate) => candidate.date !== date);
-      queryClient.setQueryData(queryKeys.bootstrap, {
-        ...bootstrap,
-        dailyNotes,
-      });
+      const clean = withoutPendingOpId(note as Record<string, unknown>) as typeof note;
+      setDailyNoteInCaches(queryClient, date, clean.content ?? content);
+      if ((note as { pendingSync?: unknown }).pendingSync === true) {
+        // Quiet (autosave): text is safe in the queue, DailyScratchpad's own
+        // status line reports Saved. Undo inverse = prior content.
+        pushPendingUndo(
+          `edit of the ${date} daily note`,
+          {
+            kind: "daily-note.put",
+            entityId: date,
+            payload: {
+              date,
+              content:
+                typeof (note as { beforeContent?: unknown }).beforeContent ===
+                "string"
+                  ? ((note as { beforeContent: string }).beforeContent as string)
+                  : "",
+              beforeContent: content,
+            },
+          },
+          (note as { pendingOpId?: string }).pendingOpId,
+        );
+      }
     },
-    onError: (error) => toast.error(apiErrorMessage(error)),
-  });
-}
-
-/**
- * Soft-delete used by Inbox → Scratchpad. The caller owns the toast and the
- * combined note+task undo entry, so this hook stays silent.
- */
-export function useArchiveTask() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (task: Task) => taskApi.remove(task),
-    onMutate: async (task) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
-      const snapshot = snapshotTaskCaches(queryClient);
-      removeTaskFromCaches(queryClient, task.id);
-      return { snapshot };
-    },
-    onError: (error, _task, context) => {
+    onError: (error, _variables, context) => {
       restoreTaskCaches(queryClient, context?.snapshot);
       toast.error(apiErrorMessage(error));
-    },
-    onSuccess: async () => {
-      await invalidateTaskQueries(queryClient);
     },
   });
 }
@@ -1357,15 +1739,168 @@ export function useSendTaskToScratchpad() {
   });
 }
 
+/**
+ * Settings save with the v3 offline boundary: ONLY the allowlisted scalar
+ * prefs (`theme`, `timezone`, `defaultRemindTime` — see
+ * SETTINGS_PATCH_ALLOWLIST in outbox.ts) may queue offline. Any other key
+ * (Hermes/step-up keys, secrets, objects) fails exactly as before with the
+ * error toast and is never enqueued, even as part of a mixed patch — a
+ * partially-queued settings save would silently drop the rest.
+ */
 export function useUpdateSettings() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (patch: Record<string, unknown>) => api.updateSettings(patch),
-    onSuccess: async () => {
+    mutationFn: async (
+      patch: Record<string, unknown>,
+    ): Promise<{
+      settings: Record<string, unknown>;
+      pendingSync?: boolean;
+      pendingOpId?: string;
+      before?: Record<string, unknown>;
+    }> => {
+      const queueable = isQueueableSettingsPatch(patch);
+      const queue = async () => {
+        if (!queueable) {
+          // Preserve the pre-v3 offline failure surface (error toast via
+          // onError) instead of parking a non-queueable patch.
+          throw new TypeError(
+            "This setting can’t be saved offline. Reconnect and try again.",
+          );
+        }
+        const bootstrap = queryClient.getQueryData<BootstrapData>(
+          queryKeys.bootstrap,
+        );
+        const before: Record<string, unknown> = {};
+        for (const key of Object.keys(patch)) {
+          before[key] = bootstrap?.settings?.[key];
+        }
+        const record = await enqueueOutbox({
+          kind: "settings.patch",
+          entityId: "settings",
+          payload: { target: "settings", patch, before },
+        });
+        patchSettingsInCaches(queryClient, patch, "settings");
+        return {
+          settings: { ...(bootstrap?.settings ?? {}), ...patch },
+          pendingSync: true,
+          pendingOpId: record?.opId,
+          before,
+        };
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        const result = await api.updateSettings(patch);
+        return { settings: result.settings as Record<string, unknown> };
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async (patch) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      if (isQueueableSettingsPatch(patch)) {
+        patchSettingsInCaches(queryClient, patch, "settings");
+      }
+      return { snapshot };
+    },
+    onSuccess: async (result) => {
+      if (result.pendingSync) {
+        toast("Saved on this device", {
+          description: "The setting will sync when Morrow reconnects.",
+        });
+        pushPendingUndo(
+          "settings change",
+          {
+            kind: "settings.patch",
+            entityId: "settings",
+            payload: {
+              target: "settings",
+              patch: result.before ?? {},
+              before: result.settings,
+            },
+          },
+          result.pendingOpId,
+        );
+        return;
+      }
       await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
       toast.success("Settings saved.");
     },
-    onError: (error) => toast.error(apiErrorMessage(error)),
+    onError: (error, _patch, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
+  });
+}
+
+/**
+ * Account timezone (PATCH /api/me). Queueable offline as a `settings.patch`
+ * op with target `me` — the server replays it as `{timezone}` only.
+ */
+export function useUpdateAccountTimezone() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (
+      timezone: string,
+    ): Promise<{ pendingSync?: boolean; pendingOpId?: string; before?: string }> => {
+      const bootstrap = queryClient.getQueryData<BootstrapData>(
+        queryKeys.bootstrap,
+      );
+      const before = bootstrap?.user?.timezone ?? undefined;
+      const queue = async () => {
+        const record = await enqueueOutbox({
+          kind: "settings.patch",
+          entityId: "me",
+          payload: {
+            target: "me",
+            patch: { timezone },
+            before: { timezone: before },
+          },
+        });
+        patchSettingsInCaches(queryClient, { timezone }, "me");
+        return { pendingSync: true, pendingOpId: record?.opId, before };
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
+      try {
+        await userApi.updateTimezone(timezone);
+        return {};
+      } catch (error) {
+        if (error instanceof TypeError) return queue();
+        throw error;
+      }
+    },
+    onMutate: async (timezone) => {
+      const snapshot = snapshotTaskCaches(queryClient);
+      patchSettingsInCaches(queryClient, { timezone }, "me");
+      return { snapshot };
+    },
+    onSuccess: async (result, timezone) => {
+      if (result.pendingSync) {
+        toast("Saved on this device", {
+          description: "Account timezone will sync when Morrow reconnects.",
+        });
+        pushPendingUndo(
+          "account timezone change",
+          {
+            kind: "settings.patch",
+            entityId: "me",
+            payload: {
+              target: "me",
+              patch: { timezone: result.before },
+              before: { timezone },
+            },
+          },
+          result.pendingOpId,
+        );
+        return;
+      }
+      toast.success("Account timezone saved.");
+      await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
+    },
+    onError: (error, _timezone, context) => {
+      restoreTaskCaches(queryClient, context?.snapshot);
+      toast.error(apiErrorMessage(error));
+    },
   });
 }
 

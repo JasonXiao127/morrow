@@ -1,5 +1,5 @@
 import type { ParsedCapture, Task, UpdateTaskInput } from "@/api";
-import { dateKey, parseDateKey, todayKeyInZone } from "./format";
+import { dateKey, isDateOnlyTask, parseDateKey, todayKeyInZone } from "./format";
 
 export interface RecurrenceOption {
   id: string;
@@ -259,10 +259,22 @@ export function wallDateTimeInZoneToIso(
   timezone: string,
 ): string | null {
   if (!value) return null;
-  const [datePart, timePart = "00:00"] = value.split("T");
+  const valueParts = value.split("T");
+  const datePart = valueParts[0];
+  if (!datePart) return null;
+  const timePart = valueParts[1] ?? "00:00";
   const [year, month, day] = datePart.split("-").map(Number);
   const [hour, minute] = timePart.split(":").map(Number);
-  if (![year, month, day, hour, minute].every(Number.isFinite)) return null;
+  if (
+    year === undefined ||
+    month === undefined ||
+    day === undefined ||
+    hour === undefined ||
+    minute === undefined ||
+    ![year, month, day, hour, minute].every(Number.isFinite)
+  ) {
+    return null;
+  }
   const wallAsUtc = Date.UTC(year, month - 1, day, hour, minute);
   const requestedWall = `${datePart}T${timePart.slice(0, 5)}`;
 
@@ -413,11 +425,18 @@ export function scheduleFields(input: ScheduleInput): UpdateTaskInput {
   const allDay = Boolean(input.allDay || (!input.dateTimeLocal && input.dateLocal));
 
   if (allDay && input.dateLocal) {
+    // Deliberately omit `timezone` for all-day creates: the server stores
+    // null and derives the zone from the account timezone, so an account
+    // timezone change rebases the wall date. Stamping the creation-zone
+    // timezone here pinned UI all-day tasks to that zone forever (timezone
+    // rebase only touches null-tz tasks), splitting them from API null-tz
+    // all-day tasks. Timed creates below keep an explicit timezone because
+    // their wall time is the user's intent. Existing explicitly-stamped
+    // all-day rows are unchanged (legacy pinned).
     return {
       dueAt: null,
       dueDate: input.dateLocal,
       allDay: true,
-      timezone,
       rrule,
       dtstartLocal: rrule ? input.dateLocal : null,
     };
@@ -517,7 +536,11 @@ export function scheduleForTask(
           ? String(task.recurrenceCount)
           : "10",
   };
-  if (task.allDay) {
+  // Date-only rows created with only `{ dueDate }` have `allDay: false`
+  // (server default) but must open in the editor as all-day with the date
+  // populated, not as a timed task with an empty datetime-local. Reuse
+  // `isDateOnlyTask` so editor derivation matches display derivation.
+  if (isDateOnlyTask(task)) {
     return {
       dateTimeLocal: "",
       dateLocal: toDateInput(task.nextOccurrenceLocal ?? task.dueDate),

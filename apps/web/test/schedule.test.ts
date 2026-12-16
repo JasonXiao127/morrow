@@ -187,14 +187,18 @@ describe("schedule payloads", () => {
       timezone: NY,
     });
 
+    // No `timezone` key: an explicit stamp would pin the task to the
+    // creation zone (rebase only touches null-tz tasks). Omitting it lets
+    // the server store null and inherit the account timezone. Timed
+    // payloads above keep their explicit timezone (wall-time intent).
     expect(fields).toEqual({
       dueAt: null,
       dueDate: "2026-07-15",
       allDay: true,
-      timezone: NY,
       rrule: "RRULE:FREQ=WEEKLY",
       dtstartLocal: "2026-07-15",
     });
+    expect(fields).not.toHaveProperty("timezone");
   });
 
   it("infers all-day when only a date is supplied", () => {
@@ -206,6 +210,7 @@ describe("schedule payloads", () => {
     expect(fields.dueDate).toBe("2026-07-16");
     expect(fields.dueAt).toBeNull();
     expect(fields.dtstartLocal).toBeNull();
+    expect(fields).not.toHaveProperty("timezone");
   });
 
   it("clears the schedule and recurrence together", () => {
@@ -244,6 +249,7 @@ describe("schedule payloads", () => {
     });
     expect(noRepeat.rrule).toBeNull();
     expect(noRepeat.dtstartLocal).toBeNull();
+    expect(noRepeat).not.toHaveProperty("timezone");
   });
 
   it("keeps a raw capture RRULE and gives it a DTSTART", () => {
@@ -479,6 +485,36 @@ describe("capture and task schedule hydration", () => {
     );
     expect(timedInUtc.dateTimeLocal).toBe("2026-07-17T13:30");
   });
+
+  it("hydrates a date-only row without the allDay flag as all-day in the editor", () => {
+    // Server defaults `allDay=false` for `{ dueDate }`-only creates. The
+    // editor must still open all-day with the date populated (via
+    // `isDateOnlyTask`), not timed with an empty datetime-local. A proper
+    // timed row (dueAt present) and a flagged all-day row are unchanged —
+    // both are already asserted in the test above.
+    const dateOnly = scheduleForTask(
+      makeTask({ id: "date-only", allDay: false, dueDate: "2026-07-15", dueAt: null }),
+    );
+    expect(dateOnly.allDay).toBe(true);
+    expect(dateOnly.dateLocal).toBe("2026-07-15");
+    expect(dateOnly.dateTimeLocal).toBe("");
+
+    // Recurring date-only series missing the flag: next occurrence is a
+    // plain wall date, so the editor date follows it, not the DTSTART.
+    const recurring = scheduleForTask(
+      makeTask({
+        id: "date-only-recurring",
+        allDay: false,
+        dueDate: "2026-07-10",
+        nextOccurrenceAt: "2026-07-17T09:00:00.000Z",
+        nextOccurrenceLocal: "2026-07-17",
+        rrule: "RRULE:FREQ=DAILY",
+      }),
+    );
+    expect(recurring.allDay).toBe(true);
+    expect(recurring.dateLocal).toBe("2026-07-17");
+    expect(recurring.dateTimeLocal).toBe("");
+  });
 });
 
 describe("DST edges", () => {
@@ -521,6 +557,7 @@ describe("DST edges", () => {
     expect(fields.dueDate).toBe("2026-03-08");
     expect(fields.dtstartLocal).toBe("2026-03-08");
     expect(fields.dueAt).toBeNull();
+    expect(fields).not.toHaveProperty("timezone");
   });
 });
 

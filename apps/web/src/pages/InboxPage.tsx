@@ -26,7 +26,11 @@ export function InboxPage() {
     <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
         eyebrow={<span className="label-caps">No date, no pressure</span>}
-        title="Inbox"
+        title={
+          <span data-page-focus-target tabIndex={-1}>
+            Inbox
+          </span>
+        }
         description={
           unscheduled.length > 0
             ? `${unscheduled.length} ${plural(

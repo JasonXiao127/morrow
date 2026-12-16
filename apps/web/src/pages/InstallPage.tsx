@@ -247,6 +247,24 @@ export function InstallPage() {
               gets pushes; a Safari tab never will.
             </p>
           </div>
+          {install.iosThirdParty && !installed ? (
+            <div
+              className="mt-3 rounded-md border border-warning/30 bg-warning-soft px-3 py-2.5 text-12 leading-relaxed text-warning"
+              role="note"
+            >
+              <p className="font-semibold">
+                This browser can&rsquo;t install Morrow — open it in Safari.
+              </p>
+              <p className="mt-0.5">
+                You&rsquo;re in Chrome or Firefox on iPhone/iPad. There,
+                &ldquo;Add to Home Screen&rdquo; only bookmarks this page: no
+                standalone app window and no Web Push, however the steps
+                below are followed. Open this exact address in{" "}
+                <span className="font-semibold">Safari</span> and sign in,
+                then follow the steps below there.
+              </p>
+            </div>
+          ) : null}
           <IosSteps />
           {install.ios && installed ? (
             <Link

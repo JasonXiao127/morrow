@@ -230,13 +230,43 @@ export function deliveryNextLabel(
 }
 
 
+/**
+ * True for tasks presented as all-day: the explicit `allDay` flag, plus
+ * date-only rows created with only a `dueDate` (`{ dueDate }`, no timed
+ * instant). The server keys those by wall date regardless of the flag
+ * (the `sort_day_key` date-only branch in `packages/db/src/schema.ts`),
+ * the agent's plan-my-day recounts them the same way
+ * (`packages/agent/src/plan.ts`), and the capture/quick-add paths already
+ * treat `dueDate && !dueAt` as all-day. Without this, such a row fell
+ * through to the timed path: `taskInstant` fabricated a browser-local
+ * midnight from `dueDate`, rendering a fake clock time (12:00 AM when
+ * browser and account zones match) and flipping to Overdue as soon as
+ * that browser-zone midnight passed, instead of at the end of the
+ * account-zone due date.
+ */
+export function isDateOnlyTask(task: Task): boolean {
+  if (task.allDay) return true;
+  if (!task.dueDate || !/^\d{4}-\d{2}-\d{2}/.test(task.dueDate)) return false;
+  if (task.nextOccurrenceAt || task.dueAt) {
+    // A timed instant normally means a timed task. The one exception is a
+    // recurring all-day series whose flag was never set: its next local
+    // occurrence is a plain wall date (timed series carry a wall
+    // datetime) and its instant is only the resolved reminder boundary.
+    const local = task.nextOccurrenceLocal;
+    return Boolean(local && !local.includes("T"));
+  }
+  return true;
+}
+
 export function taskDayKey(task: Task, timeZone?: string): string | null {
   // All-day recurrence advances `nextOccurrenceLocal` as a wall date. Prefer
   // it over the original DTSTART so the task moves to its next date.
-  if (task.allDay && task.nextOccurrenceLocal) {
+  if (isDateOnlyTask(task) && task.nextOccurrenceLocal) {
     return task.nextOccurrenceLocal.slice(0, 10);
   }
-  if (task.allDay && task.dueDate) return task.dueDate.slice(0, 10);
+  if (isDateOnlyTask(task) && task.dueDate) {
+    return task.dueDate.slice(0, 10);
+  }
   const iso = task.nextOccurrenceAt || task.dueAt;
   if (iso) {
     const date = new Date(iso);
@@ -248,7 +278,7 @@ export function taskDayKey(task: Task, timeZone?: string): string | null {
 }
 
 export function taskInstant(task: Task): Date | null {
-  if (task.allDay && task.nextOccurrenceLocal) {
+  if (isDateOnlyTask(task) && task.nextOccurrenceLocal) {
     const parsed = parseDateKey(task.nextOccurrenceLocal.slice(0, 10));
     if (parsed) return parsed;
   }
@@ -269,11 +299,13 @@ export function taskInstant(task: Task): Date | null {
 }
 
 export function taskHasTime(task: Task): boolean {
-  return Boolean(!task.allDay && (task.nextOccurrenceAt || task.dueAt));
+  return Boolean(
+    !isDateOnlyTask(task) && (task.nextOccurrenceAt || task.dueAt),
+  );
 }
 
 export function taskTimeLabel(task: Task, timeZone?: string): string | null {
-  if (task.allDay) return "All day";
+  if (isDateOnlyTask(task)) return "All day";
   const instant = taskInstant(task);
   return instant ? formatTime(instant, timeZone) : null;
 }
@@ -355,7 +387,7 @@ export function isTaskOverdue(
   const key = taskDayKey(task, timeZone);
   const today = todayKeyInZone(timeZone, now);
   if (key && key < today) return true;
-  if (key === today && !task.allDay) {
+  if (key === today && !isDateOnlyTask(task)) {
     const instant = taskInstant(task);
     return Boolean(instant && instant.getTime() < now.getTime());
   }
@@ -388,15 +420,36 @@ export function isTaskAfterToday(
   return Boolean(key && key > todayKeyInZone(timeZone, now));
 }
 
+/**
+ * Sort instant matching the server's generated `sort_ts`: all-day /
+ * date-only tasks order by UTC midnight of their wall date
+ * (`Date.parse(dueDate + "T00:00:00Z")`, or of the next all-day
+ * occurrence date when one is present), timed tasks by their instant.
+ * Using `taskInstant` here would substitute browser-local midnight for
+ * date-only tasks, flipping timed-vs-all-day order with the browser
+ * zone. Display derivations (`taskInstant`, labels) are untouched.
+ */
+function taskSortTime(task: Task): number | null {
+  if (isDateOnlyTask(task)) {
+    const date = (task.nextOccurrenceLocal ?? task.dueDate)?.slice(0, 10);
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const time = Date.parse(`${date}T00:00:00Z`);
+      if (!Number.isNaN(time)) return time;
+    }
+  }
+  const instant = taskInstant(task);
+  return instant ? instant.getTime() : null;
+}
+
 export function sortTasks(a: Task, b: Task): number {
-  const aInstant = taskInstant(a);
-  const bInstant = taskInstant(b);
-  if (aInstant && bInstant) {
-    const diff = aInstant.getTime() - bInstant.getTime();
+  const aTime = taskSortTime(a);
+  const bTime = taskSortTime(b);
+  if (aTime != null && bTime != null) {
+    const diff = aTime - bTime;
     if (diff !== 0) return diff;
-  } else if (aInstant) {
+  } else if (aTime != null) {
     return -1;
-  } else if (bInstant) {
+  } else if (bTime != null) {
     return 1;
   }
   const aDone = isDoneTask(a) ? 1 : 0;
@@ -524,7 +577,7 @@ export function formatGroupDate(
 }
 
 export function formatTaskDate(task: Task, timeZone?: string): string {
-  if (task.allDay) {
+  if (isDateOnlyTask(task)) {
     // An all-day task carries a wall date, not an instant. Formatting a
     // browser-local midnight in the account zone shifts it a day for any
     // browser east of that zone (and the reverse west of it). Render the

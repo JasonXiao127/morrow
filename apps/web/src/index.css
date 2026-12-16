@@ -162,6 +162,9 @@ html {
   background: var(--canvas);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  /* Stop scroll chaining / rubber-banding into browser chrome; inner
+     scrollers own their scroll (dialogs/sheets also set contain). */
+  overscroll-behavior: contain;
 }
 
 body {
@@ -176,6 +179,11 @@ body {
   -moz-osx-font-smoothing: grayscale;
   font-feature-settings: "cv05" 1, "cv11" 1;
   text-rendering: optimizeLegibility;
+  overscroll-behavior: contain;
+}
+
+main {
+  overscroll-behavior: contain;
 }
 
 ::selection {
@@ -189,12 +197,53 @@ body {
   border-radius: 4px;
 }
 
+/* Sonner's own stylesheet sets `outline: 0` on toast buttons (and a
+   faint box-shadow on :focus-visible), which beat the zero-specificity
+   :where() rule above and left focused Undo/Close buttons with no
+   visible outline. Restore the standard focus outline; this selector
+   out-specifies Sonner's `[data-sonner-toast][data-styled=true]
+   [data-button]` rules regardless of stylesheet order. */
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"]
+  [data-button]:focus-visible,
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"]
+  [data-cancel]:focus-visible,
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"]
+  [data-close-button]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Fine-pointer floor for Sonner toast buttons. Sonner 2.x renders the
+   close badge at 20px and the action/cancel buttons 24px tall (action:
+   data-button + data-action; cancel: data-button + data-cancel), below
+   the 24px WCAG target floor for mouse users. This unlayered base rule
+   out-specifies Sonner's selectors (extra [data-sonner-toaster]
+   ancestor) and sets a 24px minimum box at every pointer type. The
+   pointer: coarse block near the end of this file repeats the same
+   selectors at 44px; equal specificity and later source order mean
+   the coarse rule still wins on touch devices. */
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"]
+  [data-close-button],
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button],
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-action],
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-cancel] {
+  min-width: 24px;
+  min-height: 24px;
+}
+
 button,
 [role="button"] {
   -webkit-tap-highlight-color: transparent;
 }
 
 button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+/* Focusable pending actions (aria-disabled instead of disabled) keep the
+   disabled look while staying in the tab order. */
+button[aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 0.55;
 }
@@ -730,9 +779,32 @@ hr {
     border-radius: 16px 16px 0 0;
     border-bottom: 0;
     overflow: hidden;
+    overscroll-behavior: contain;
   }
   .sheet-content[data-state="open"] {
     animation: morrow-slide-up 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Drawer safe areas: the panels are inset-y-0 edge-to-edge, so the
+     header's safe-top alone leaves the landscape notch (left panel) and
+     the home indicator (bottom, over the account footer) uncovered.
+     env() is 0 on desktop, so these are no-ops there. The right rail
+     mirrors with inset-right at its own screen edge. */
+  .slideover-panel[data-side="left"] {
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .slideover-panel[data-side="right"] {
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* SlideOver drawer/rail panels slide in from their edge (drawer-scoped). */
+  .slideover-panel[data-state="open"][data-side="left"] {
+    animation: morrow-slide-in-left 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .slideover-panel[data-state="open"][data-side="right"] {
+    animation: morrow-slide-in-right 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .full-sheet {
@@ -819,6 +891,24 @@ hr {
   }
 }
 
+@keyframes morrow-slide-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes morrow-slide-in-right {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
 @keyframes morrow-skeleton {
   0%,
   100% {
@@ -878,6 +968,96 @@ hr {
     right: 12px !important;
     left: 12px !important;
     width: auto !important;
+  }
+
+  /* With a dialog open, bottom toasts hide behind the sheet, so move them
+     to the top. Older Safari without :has keeps bottom toasts (safe
+     degradation - the rule simply does not match). */
+  body:has([role="dialog"][data-state="open"]) [data-sonner-toaster] {
+    top: calc(env(safe-area-inset-top, 0px) + 12px) !important;
+    bottom: auto !important;
+  }
+
+  /* The toaster above is physically at the top while Sonner still thinks
+     it is bottom-placed, so entry/lift ran the wrong way. Mirror
+     Sonner's own data-y-position="top" custom-property values
+     (--y/--lift/--lift-amount signs) so toasts enter and lift from the
+     top. Desktop is deliberately excluded: there the transient overlap
+     of a bottom toast with an open composer is accepted, and this fix
+     is mobile-only. */
+  body:has([role="dialog"][data-state="open"]) [data-sonner-toast] {
+    --y: translateY(-100%);
+    --lift: 1;
+    --lift-amount: calc(1 * var(--gap));
+  }
+}
+
+/* Bare <textarea>s styled with Tailwind text-* utilities (quick-add
+   note, Hermes composer, scratchpad editor…) instead of .textarea
+   still zoom on iOS below 16px; the element rule (unlayered) beats
+   the layered utilities at phone widths. */
+@media (max-width: 640px) {
+  textarea {
+    font-size: 16px;
+  }
+}
+
+/* Coarse-pointer touch targets: bump the primary controls that measure
+   below 44px (quick-add chips + submit, segmented toggle, task titles, the Today
+   date button, TaskDetail notes-header actions, rail tabs, mini-calendar
+   nav, and Sonner toast buttons) to a 44px touch target. Scoped to
+   pointer: coarse rather than a width breakpoint so fine-pointer desktop
+   density is unchanged at any width — the rail tabs only exist at desktop
+   widths, where a max-width rule would never reach them — while tablets
+   and touch laptops get the larger targets regardless of viewport. This
+   block is unlayered, so it beats the layered Tailwind utilities
+   (h-9/min-h-9) that deliberately keep these controls compact for a
+   mouse. Calendar day cells are excluded: their width is constrained by
+   the 7-column grid cell, not by the control. */
+@media (pointer: coarse) {
+  .chip,
+  .segmented-item,
+  .today-date-btn,
+  .notes-action-btn,
+  .quick-add-submit-btn,
+  .rail-tab-btn {
+    min-height: 44px;
+  }
+
+  .task-title-btn {
+    display: flex;
+    min-height: 44px;
+    align-items: center;
+  }
+  .task-title-btn > span {
+    min-width: 0;
+  }
+
+  .today-date-btn {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .touch-icon-44 {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* Sonner renders its own 20px close badge and 24px-tall action button;
+     grow both boxes to 44px. The close badge keeps its corner-straddling
+     look but shifts less far off-corner so the larger box stays on-screen
+     inside the 12px mobile toaster inset. */
+  [data-sonner-toaster] [data-sonner-toast][data-styled="true"]
+    [data-close-button] {
+    min-width: 44px;
+    min-height: 44px;
+    transform: translate(-15%, -35%);
+  }
+  [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button],
+  [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-cancel] {
+    min-width: 44px;
+    min-height: 44px;
+    padding-inline: 0.75rem;
   }
 }
 

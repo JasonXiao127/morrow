@@ -21,7 +21,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiErrorMessage, authApi, backupApi, userApi } from "@/api";
+import { apiErrorMessage, authApi, backupApi } from "@/api";
 import { DialogFrame } from "@/components/DialogFrame";
 import { announce } from "@/lib/announce";
 import { InstallHelp } from "@/components/InstallHelp";
@@ -48,7 +48,20 @@ import {
 import { statusToneForPermission } from "@/lib/status";
 import { useOnline } from "@/lib/hooks";
 import { isLocalhostOrigin, usePushStatus } from "@/lib/push";
-import { useAppData, useUpdateSettings } from "@/lib/queries";
+import {
+  formatStorageBytes,
+  getPersistedSnapshotTimestamp,
+  getSnapshotPersistStatus,
+  getStoragePersistenceState,
+  requestPersistentStorage,
+  type SnapshotPersistStatus,
+  type StoragePersistenceState,
+} from "@/lib/storage";
+import {
+  useAppData,
+  useUpdateAccountTimezone,
+  useUpdateSettings,
+} from "@/lib/queries";
 import { queryKeys } from "@/lib/query";
 import { endSession } from "@/lib/session";
 import { useTheme, type ThemePreference } from "@/lib/theme";
@@ -122,6 +135,31 @@ export function SettingsPage() {
   const updateSettings = useUpdateSettings();
   const push = usePushStatus();
   const online = useOnline();
+  const [storageState, setStorageState] =
+    useState<StoragePersistenceState | null>(null);
+  const [snapshotPersistStatus, setSnapshotPersistStatus] =
+    useState<SnapshotPersistStatus | null>(null);
+  const [snapshotSavedAt, setSnapshotSavedAt] = useState<number | null>(null);
+
+  // Refresh the offline-storage readout whenever Devices opens; the
+  // persist() retry is silent (it never prompts) and protects the
+  // IndexedDB outbox/bootstrap from eviction under storage pressure.
+  useEffect(() => {
+    if (section !== "devices") return;
+    let cancelled = false;
+    void (async () => {
+      await requestPersistentStorage();
+      const state = await getStoragePersistenceState();
+      if (!cancelled) {
+        setStorageState(state);
+        setSnapshotPersistStatus(getSnapshotPersistStatus());
+        setSnapshotSavedAt(getPersistedSnapshotTimestamp());
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [section]);
   const [isLocalhost] = useState(isLocalhostOrigin);
   const { preference, setPreference } = useTheme();
   const zones = useMemo(timezoneList, []);
@@ -160,16 +198,9 @@ export function SettingsPage() {
     );
   }, [settings]);
 
-  const updateMyTimezone = useMutation({
-    mutationFn: (next: string) => userApi.updateTimezone(next),
-    onSuccess: async () => {
-      toast.success("Account timezone saved.");
-      await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
-    },
-    onError: (error: unknown) => {
-      toast.error(apiErrorMessage(error));
-    },
-  });
+  // Account timezone queues offline (settings.patch target "me") via the
+  // shared hook; online behavior (toast + bootstrap refresh) is unchanged.
+  const updateMyTimezone = useUpdateAccountTimezone();
 
   const goToSection = (next: SettingsSection) => {
     void navigate({
@@ -226,7 +257,7 @@ export function SettingsPage() {
   const downloadBackup = async () => {
     if (!snapshotPassword) {
       toast.error("Confirm your password first.", {
-        description: "Downloads need a fresh step-up. Enter your password below.",
+        description: "Downloads need a fresh step-up. Enter your password above, then Download JSON.",
       });
       return;
     }
@@ -244,6 +275,25 @@ export function SettingsPage() {
         } | null;
         throw new Error(
           problem?.detail ?? `Export failed (HTTP ${response.status}).`,
+        );
+      }
+      // The export succeeds even when it exceeds the restore caps; surface
+      // that loudly instead of letting the user file away an unrestorable
+      // backup. The download still proceeds (the file restores once the
+      // server caps are raised).
+      const restorabilityHeader = response.headers.get(
+        "x-morrow-backup-restorable",
+      );
+      if (restorabilityHeader === "false") {
+        toast.error("Backup downloaded, but it exceeds the restore limits", {
+          description:
+            "This export is larger than the server's BACKUP_MAX_MB / BACKUP_MAX_NODES restore caps, so it cannot be restored as-is. Raise the caps or archive older data, then export again (see docs/SECURITY.md).",
+        });
+      } else if (restorabilityHeader === "unknown") {
+        // Encrypted file the server cannot judge against the restore caps
+        // (no restore identity on the server). Download still proceeds.
+        toast.warning(
+          "Downloaded, but Morrow could not check it against restore caps (encrypted file, no restore identity on the server). Keep the file and your identity together.",
         );
       }
       const blob = await response.blob();
@@ -267,8 +317,9 @@ export function SettingsPage() {
     if (snapshotBusy) return;
     setSnapshotBusy(true);
     try {
+      let runResult: unknown;
       try {
-        await backupApi.run();
+        runResult = await backupApi.run();
       } catch (error) {
         if (
           error instanceof Error &&
@@ -277,22 +328,36 @@ export function SettingsPage() {
         ) {
           if (!snapshotPassword) {
             toast.error("Confirm your password first.", {
-              description: "Enter your Morrow password below, then Snapshot now.",
+              description: "Enter your Morrow password above, then Snapshot now.",
             });
             return;
           }
           await authApi.stepUp(snapshotPassword);
           setSnapshotPassword("");
-          await backupApi.run();
+          runResult = await backupApi.run();
         } else {
           throw error;
         }
       }
       await Promise.all([queryClient.invalidateQueries(), refreshBackupRuns()]);
-      toast.success("Snapshot saved.", {
-        description: "A fresh backup is recorded below.",
-      });
-      announce("Backup snapshot saved.");
+      // The server reports whether the snapshot is restorable at the current
+      // caps; warn only on an explicit `restorable: false` (older servers
+      // omit the field entirely and keep today's success path).
+      const restorability = (
+        runResult as { restorability?: { restorable?: unknown } } | null
+      )?.restorability;
+      if (restorability?.restorable === false) {
+        toast.error("Snapshot saved, but it cannot be restored at current limits", {
+          description:
+            "This snapshot exceeds the server's restore caps (BACKUP_MAX_MB / BACKUP_MAX_NODES), so it is unrestorable as-is. Raise the caps or archive older data, then snapshot again (see docs/SECURITY.md).",
+        });
+        announce("Backup snapshot saved, but it cannot be restored at current limits.");
+      } else {
+        toast.success("Snapshot saved.", {
+          description: "Backup recorded.",
+        });
+        announce("Backup snapshot saved.");
+      }
     } catch (error) {
       toast.error(apiErrorMessage(error));
     } finally {
@@ -399,6 +464,8 @@ export function SettingsPage() {
   };
 
   const lastBackup = backupRuns.length > 0 ? backupRuns[0]?.createdAt ?? null : null;
+  const lastBackupEncrypted =
+    backupRuns[0]?.name.endsWith(".json.age") ?? false;
 
   const themeOptions: Array<{
     id: ThemePreference;
@@ -737,11 +804,21 @@ export function SettingsPage() {
                   />
                   <Row
                     label="Push subscription"
-                    value={push.subscribed ? "Registered" : "Not registered"}
+                    value={
+                      push.unconfigured
+                        ? "Not registered"
+                        : push.subscribed
+                          ? "Registered"
+                          : "Not registered"
+                    }
                     status={
-                      <StatusPill tone={push.subscribed ? "success" : "warning"}>
-                        {push.subscribed ? "subscribed" : "missing"}
-                      </StatusPill>
+                      push.unconfigured ? (
+                        <StatusPill tone="warning">unconfigured</StatusPill>
+                      ) : (
+                        <StatusPill tone={push.subscribed ? "success" : "warning"}>
+                          {push.subscribed ? "subscribed" : "missing"}
+                        </StatusPill>
+                      )
                     }
                   />
                   <Row
@@ -770,6 +847,75 @@ export function SettingsPage() {
                       </StatusPill>
                     }
                   />
+                  <Row
+                    label="Offline storage"
+                    value={
+                      !storageState || storageState.persisted === null
+                        ? "Unavailable in this browser"
+                        : storageState.persisted
+                          ? "Protected from automatic clearing"
+                          : "May be cleared by the browser"
+                    }
+                    status={
+                      <StatusPill
+                        tone={
+                          storageState?.persisted
+                            ? "success"
+                            : storageState?.persisted === false
+                              ? "warning"
+                              : "muted"
+                        }
+                      >
+                        {storageState?.persisted === null || !storageState
+                          ? "unavailable"
+                          : storageState.persisted
+                            ? "persisted"
+                            : "not persisted"}
+                      </StatusPill>
+                    }
+                  />
+                  <Row
+                    label="Offline snapshot"
+                    value={
+                      !snapshotPersistStatus
+                        ? "Checking…"
+                        : snapshotPersistStatus.status === "cap"
+                          ? `Snapshot too large — offline copy may be stale${snapshotSavedAt ? ` (last saved ${new Date(snapshotSavedAt).toLocaleString()})` : ""}`
+                          : snapshotPersistStatus.status === "error"
+                            ? `Snapshot save failed — offline copy may be stale${snapshotSavedAt ? ` (last saved ${new Date(snapshotSavedAt).toLocaleString()})` : ""}`
+                            : snapshotSavedAt
+                              ? `Last saved ${new Date(snapshotSavedAt).toLocaleString()}`
+                              : "No offline snapshot saved yet"
+                    }
+                    status={
+                      !snapshotPersistStatus ? (
+                        <StatusPill tone="muted">checking</StatusPill>
+                      ) : snapshotPersistStatus.status === "cap" ? (
+                        <StatusPill tone="warning">too large</StatusPill>
+                      ) : snapshotPersistStatus.status === "error" ? (
+                        <StatusPill tone="danger">save failed</StatusPill>
+                      ) : (
+                        <StatusPill tone="success">saved</StatusPill>
+                      )
+                    }
+                  />
+                  <Row
+                    label="Storage used"
+                    value={
+                      storageState
+                        ? `${formatStorageBytes(storageState.usage)} of ${formatStorageBytes(storageState.quota)}`
+                        : "Checking…"
+                    }
+                  />
+                  {bootstrap?.tasksTruncated ? (
+                    <p className="mt-2 text-12 leading-relaxed text-warning">
+                      Offline snapshot includes first 5,000 of{" "}
+                      {(
+                        bootstrap.tasksTotal ?? bootstrap.tasks?.length ?? 0
+                      ).toLocaleString("en-US")}{" "}
+                      tasks
+                    </p>
+                  ) : null}
                 </div>
 
                 {push.error ? (
@@ -784,8 +930,18 @@ export function SettingsPage() {
                       type="button"
                       className="btn btn-primary"
                       onClick={() => void enableNotifications()}
-                      disabled={!push.supported || !push.secureContext || push.busy}
+                      disabled={
+                        !push.supported ||
+                        !push.secureContext ||
+                        push.busy ||
+                        push.unconfigured
+                      }
                       aria-busy={push.busy}
+                      title={
+                        push.unconfigured
+                          ? "Web Push is not configured on this server"
+                          : undefined
+                      }
                     >
                       <Bell className="h-4 w-4" aria-hidden="true" />
                       {push.busy ? "Enabling…" : "Enable notifications"}
@@ -796,8 +952,13 @@ export function SettingsPage() {
                       type="button"
                       className="btn btn-primary"
                       onClick={() => void finishRegistration()}
-                      disabled={!push.secureContext || push.busy}
+                      disabled={!push.secureContext || push.busy || push.unconfigured}
                       aria-busy={push.busy}
+                      title={
+                        push.unconfigured
+                          ? "Web Push is not configured on this server"
+                          : undefined
+                      }
                     >
                       <Bell className="h-4 w-4" aria-hidden="true" />
                       {push.busy ? "Registering…" : "Finish device registration"}
@@ -807,12 +968,14 @@ export function SettingsPage() {
                     type="button"
                     className="btn btn-secondary"
                     onClick={() => void sendTestPing()}
-                    disabled={!push.subscribed || push.busy || testBusy}
+                    disabled={!push.subscribed || push.busy || testBusy || push.unconfigured}
                     aria-busy={testBusy}
                     title={
-                      push.subscribed
-                        ? "Send an immediate TTL-0 test push"
-                        : "Register this device first"
+                      push.unconfigured
+                        ? "Web Push is not configured on this server"
+                        : push.subscribed
+                          ? "Send an immediate TTL-0 test push"
+                          : "Register this device first"
                     }
                   >
                     <Bell className="h-4 w-4" aria-hidden="true" />
@@ -829,6 +992,25 @@ export function SettingsPage() {
                     </button>
                   ) : null}
                 </div>
+                {push.unconfigured ? (
+                  <div
+                    className="mt-3 rounded-md border border-warning/30 bg-warning-soft px-3 py-2.5 text-12 leading-relaxed text-warning"
+                    role="note"
+                  >
+                    <p className="font-semibold">
+                      Not registered — Web Push is not configured on this server.
+                    </p>
+                    <p className="mt-1">
+                      Any subscription this browser already holds cannot receive
+                      pushes until the server is configured with VAPID keys.
+                      Reminders will wait inside the app. Once the server
+                      reports a key, launch resync registers this device again.
+                    </p>
+                  </div>
+                ) : null}
+
+                {/* Denied guidance composes with the unconfigured note above
+                    rather than being replaced by it: both fixes are the user's. */}
                 {push.permission === "denied" ? (
                   <div
                     className="mt-3 rounded-md border border-danger/30 bg-danger-soft px-3 py-2.5 text-12 leading-relaxed text-danger"
@@ -844,7 +1026,7 @@ export function SettingsPage() {
                       again on its own.
                     </p>
                   </div>
-                ) : push.permission === "granted" && !push.subscribed ? (
+                ) : push.unconfigured ? null : push.permission === "granted" && !push.subscribed ? (
                   <p className="mt-3 text-12 leading-relaxed text-muted">
                     Permission is granted but no subscription was found (iOS never
                     reports replacements). Registration repairs itself at launch;
@@ -939,7 +1121,7 @@ export function SettingsPage() {
               >
                 <div>
                   <Row
-                    label="Last backup"
+                    label="Last server-side backup"
                     value={
                       backupRunsPending
                         ? "Checking…"
@@ -958,7 +1140,34 @@ export function SettingsPage() {
                     }
                   />
                   <Row label="Retention" value="14 daily · 8 weekly · 6 monthly" />
-                  <Row label="Format" value="morrow.backup · schema 3 · SHA-256 / age" />
+                  <Row
+                    label="Format"
+                    value={
+                      backupRuns.length === 0
+                        ? "JSON"
+                        : lastBackupEncrypted
+                          ? "JSON (encrypted)"
+                          : "JSON (plain text)"
+                    }
+                  />
+                </div>
+                <div className="mt-4">
+                  <label htmlFor="snapshot-password" className="field-label">
+                    Password
+                  </label>
+                  <input
+                    id="snapshot-password"
+                    type="password"
+                    className="input"
+                    value={snapshotPassword}
+                    onChange={(event) => setSnapshotPassword(event.target.value)}
+                    autoComplete="current-password"
+                    placeholder="Your Morrow password"
+                  />
+                  <p className="field-help">
+                    Snapshots need a fresh confirmation. Enter your password once, then Snapshot now.
+                    Downloads use the same confirmation.
+                  </p>
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2">
                   <button
@@ -980,24 +1189,10 @@ export function SettingsPage() {
                     {snapshotBusy ? "Saving…" : "Snapshot now"}
                   </button>
                 </div>
-                <div className="mt-3">
-                  <label htmlFor="snapshot-password" className="field-label">
-                    Password (for Snapshot now)
-                  </label>
-                  <input
-                    id="snapshot-password"
-                    type="password"
-                    className="input"
-                    value={snapshotPassword}
-                    onChange={(event) => setSnapshotPassword(event.target.value)}
-                    autoComplete="current-password"
-                    placeholder="Your Morrow password"
-                  />
-                  <p className="field-help">
-                    Snapshots need a fresh confirmation. Enter your password once, then Snapshot now.
-                    Downloads use the same confirmation.
-                  </p>
-                </div>
+                <p className="mt-3 text-12 leading-relaxed text-muted">
+                  Downloads are plain JSON unless BACKUP_AGE_RECIPIENT is
+                  set on the server.
+                </p>
                 <p className="mt-3 text-12 leading-relaxed text-muted">
                   Restore replaces current tasks. Morrow keeps a copy first and
                   requires a typed confirmation.

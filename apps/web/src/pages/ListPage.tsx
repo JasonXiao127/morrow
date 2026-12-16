@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
@@ -52,6 +52,7 @@ export function ListPage() {
   const deleteList = useDeleteList();
   const clearChecked = useClearCheckedList();
   const { complete, reopen } = useTaskActions();
+  const titleRef = useRef<HTMLSpanElement>(null);
 
   const list = lists.find((candidate) => candidate.id === listId);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -153,7 +154,19 @@ export function ListPage() {
           <EmptyState
             icon={<ListIcon className="h-5 w-5" aria-hidden="true" />}
             title="This list slipped away."
-            description="Recently deleted keeps a copy for 30 days. Restore it from the trash."
+            description={
+              <>
+                Recently deleted keeps a copy for 30 days. Restore it from
+                the{" "}
+                <Link
+                  to="/trash"
+                  className="underline underline-offset-2 hover:text-ink"
+                >
+                  trash
+                </Link>
+                .
+              </>
+            }
           />
         </div>
       </div>
@@ -206,7 +219,12 @@ export function ListPage() {
           </Link>
         }
         title={
-          <span className="flex items-center gap-2.5">
+          <span
+            ref={titleRef}
+            tabIndex={-1}
+            data-list-focus-target
+            className="flex items-center gap-2.5"
+          >
             <span className="list-dot h-3 w-3" aria-hidden="true" />
             {listDisplayName(list)}
           </span>
@@ -298,7 +316,30 @@ export function ListPage() {
             </DropdownMenu.Root>
           </>
         }
-      />
+      >
+        {list.mode === "checklist" && completed.length > 0 ? (
+          <div className="mt-2 flex">
+            <button
+              type="button"
+              className="btn btn-ghost min-h-11 px-2 text-12"
+              disabled={clearChecked.isPending}
+              aria-busy={clearChecked.isPending}
+              onClick={() => {
+                // Clearing unmounts this button as soon as the optimistic
+                // update lands, which would drop focus to <body>. Move
+                // focus to the list title first (tabIndex -1) so keyboard
+                // users land somewhere stable.
+                titleRef.current?.focus();
+                clearChecked.mutate(list);
+              }}
+            >
+              {clearChecked.isPending
+                ? "Clearing…"
+                : `Clear checked (${completed.length})`}
+            </button>
+          </div>
+        ) : null}
+      </PageHeader>
 
       <ListHeaderNote list={list} openCount={open.length} />
 
@@ -372,17 +413,6 @@ export function ListPage() {
                   </li>
                 ))}
               </ul>
-              <div className="flex justify-end border-t border-hairline p-2">
-                <button
-                  type="button"
-                  className="btn btn-ghost min-h-9 px-2 text-12"
-                  disabled={clearChecked.isPending}
-                  aria-busy={clearChecked.isPending}
-                  onClick={() => clearChecked.mutate(list)}
-                >
-                  {clearChecked.isPending ? "Clearing…" : "Clear checked"}
-                </button>
-              </div>
             </details>
           ) : null}
         </div>
@@ -605,6 +635,8 @@ export function ListPage() {
                   autoComplete="current-password"
                   value={sharePassword}
                   onChange={(event) => setSharePassword(event.target.value)}
+                  aria-invalid={shareError ? true : undefined}
+                  aria-describedby={shareError ? "list-share-error" : undefined}
                 />
               </label>
               <div className="flex justify-end sm:col-span-2">
@@ -621,7 +653,11 @@ export function ListPage() {
           ) : null}
 
           {shareError ? (
-            <p role="alert" className="mt-3 text-13 text-danger">
+            <p
+              id="list-share-error"
+              role="alert"
+              className="mt-3 text-13 text-danger"
+            >
               {shareError}
             </p>
           ) : null}

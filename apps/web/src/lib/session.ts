@@ -1,6 +1,6 @@
 import { api } from "@/api";
 import { clearAppBadge } from "./badge";
-import { getDb } from "./idb";
+import { IDB_PURGE_TIMEOUT_MS, getDb, withIdbTimeout } from "./idb";
 import { queryClient } from "./query";
 import {
   queryPersister,
@@ -30,7 +30,11 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
   }
   if (!options.expired) {
     try {
-      await api.logout();
+      // Bounded like the push cleanup above: apiFetch has no timeout of
+      // its own, and a hung logout request must not strand the purge (and
+      // the redirect that waits on this function). A logout that settles
+      // within the budget is awaited exactly as before.
+      await withTimeout(api.logout(), 2_000);
     } catch {
       // Offline or already revoked: local purge still matters.
     }
@@ -38,7 +42,16 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
   clearUndo();
   resetLaunchOutboxState();
   resetPushLaunchState();
-  await clearAppBadge();
+  try {
+    // Bounded for the same reason: a pending badge call must not strand
+    // the purge or the navigation after it.
+    await withTimeout(clearAppBadge(), 2_000);
+  } catch {
+    // Badging is best-effort; never let it strand the session end.
+  }
+  // purgeLocalData is itself deadline-bounded (IDB_PURGE_TIMEOUT_MS), so
+  // a blocked IDB open can no longer pend this await — and with it the
+  // login/session-expired redirect — forever.
   await purgeLocalData();
   queryClient.clear();
 }
@@ -57,16 +70,29 @@ export async function prepareFreshSession(): Promise<void> {
   resetLaunchOutboxState();
   resetPushLaunchState();
   const cleanup = (async () => {
+    // One overall deadline shared by both steps (the outer withTimeout
+    // below remains as a backstop): a blocked IDB open times out here
+    // instead of continuing in the background past the bound.
+    const deadline = Date.now() + IDB_PURGE_TIMEOUT_MS;
+    const remaining = (): number => Math.max(0, deadline - Date.now());
     try {
-      await queryPersister.removeClient();
+      await queryPersister.removeClient(remaining());
     } catch {
       // A missing DB is expected on first setup.
     }
     try {
       // A prior account may have left an outbox. Never replay it under the
       // new session.
-      const db = await getDb();
-      await db.clear("outbox");
+      const db = await withIdbTimeout(
+        getDb(),
+        remaining(),
+        "prepareFreshSession:getDb",
+      );
+      await withIdbTimeout(
+        db.clear("outbox"),
+        remaining(),
+        "prepareFreshSession:clear-outbox",
+      );
     } catch {
       // Best effort; the sign-out purge usually removed the database already.
     }

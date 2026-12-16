@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   Download,
@@ -14,6 +15,7 @@ import {
 import type { Attachment, Subtask, Tag, Task } from "@/api";
 import { cn } from "@/lib/utils";
 import {
+  fetchFreshTaskTags,
   useAttachments,
   useAttachmentMutations,
   useCreateTag,
@@ -27,16 +29,19 @@ import {
 function Chip({
   tag,
   selected,
+  disabled,
   onClick,
 }: {
   tag: Tag;
   selected: boolean;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
       aria-pressed={selected}
+      disabled={disabled}
       onClick={onClick}
       className={cn(
         "inline-flex min-h-11 items-center gap-1.5 rounded-full border px-2.5 text-12 transition-colors",
@@ -55,19 +60,45 @@ function Chip({
 }
 
 export function TaskTagsSection({ task }: { task: Task }) {
+  const queryClient = useQueryClient();
   const allTags = useTags();
   const selected = useTaskTags(task.id);
   const setTaskTags = useSetTaskTags();
   const createTag = useCreateTag();
   const [newTag, setNewTag] = useState("");
   const [adding, setAdding] = useState(false);
+  const [toggling, setToggling] = useState(false);
   const selectedIds = new Set(selected.map((tag) => tag.id));
 
-  const toggle = (tag: Tag) => {
-    const next = new Set(selectedIds);
-    if (next.has(tag.id)) next.delete(tag.id);
-    else next.add(tag.id);
-    setTaskTags.mutate({ taskId: task.id, tagIds: [...next] });
+  // The PUT replaces the whole membership set, so it must be computed from
+  // server-current membership, not the selection captured at render time:
+  // a tag assigned on another client after this section rendered would
+  // otherwise be silently dropped. Re-read fresh (online only — the PUT
+  // cannot succeed offline anyway) and fall back to the rendered selection
+  // if the read fails.
+  const freshSelectedIds = async (): Promise<Set<string>> => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) return selectedIds;
+    try {
+      const fresh = await fetchFreshTaskTags(queryClient, task.id);
+      return new Set(fresh.map((tag) => tag.id));
+    } catch {
+      return selectedIds;
+    }
+  };
+
+  const toggle = async (tag: Tag) => {
+    if (toggling || setTaskTags.isPending) return;
+    setToggling(true);
+    try {
+      const next = await freshSelectedIds();
+      if (next.has(tag.id)) next.delete(tag.id);
+      else next.add(tag.id);
+      await setTaskTags.mutateAsync({ taskId: task.id, tagIds: [...next] });
+    } catch {
+      // Toast is handled by the mutation.
+    } finally {
+      setToggling(false);
+    }
   };
 
   const submitNew = async () => {
@@ -75,9 +106,10 @@ export function TaskTagsSection({ task }: { task: Task }) {
     if (!name) return;
     try {
       const tag = await createTag.mutateAsync({ name });
+      const baseIds = await freshSelectedIds();
       await setTaskTags.mutateAsync({
         taskId: task.id,
-        tagIds: [...selectedIds, tag.id],
+        tagIds: [...new Set([...baseIds, tag.id])],
       });
       setNewTag("");
       setAdding(false);
@@ -111,7 +143,8 @@ export function TaskTagsSection({ task }: { task: Task }) {
               key={tag.id}
               tag={tag}
               selected={selectedIds.has(tag.id)}
-              onClick={() => toggle(tag)}
+              disabled={toggling || setTaskTags.isPending}
+              onClick={() => void toggle(tag)}
             />
           ))}
         </div>
@@ -146,11 +179,13 @@ export function TaskTagsSection({ task }: { task: Task }) {
 }
 
 export function SubtaskSection({ task }: { task: Task }) {
+  const queryClient = useQueryClient();
   const query = useSubtasks(task.id);
   const { create, update, remove } = useSubtaskMutations(task.id);
   const [title, setTitle] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [toggling, setToggling] = useState(false);
   const subtasks = query.data ?? [];
   const done = subtasks.filter((subtask) => subtask.done).length;
 
@@ -173,6 +208,29 @@ export function SubtaskSection({ task }: { task: Task }) {
   const cancelRename = () => {
     setEditingId(null);
     setDraft("");
+  };
+
+  // Toggle from the LATEST cached subtask, and ignore further toggles while
+  // one is in flight (mirrors the tag chips above). Computing `!done` from
+  // the render-time object let a rapid double-click send the same patch
+  // twice, collapsing two intended flips into one. Semantics pinned here:
+  // a second click while pending is a no-op — the first flip still applies.
+  const toggleDone = async (subtask: Subtask) => {
+    if (toggling || update.isPending) return;
+    const cached =
+      queryClient.getQueryData<Subtask[]>(["subtasks", task.id]) ?? subtasks;
+    const latest = cached.find((candidate) => candidate.id === subtask.id) ?? subtask;
+    setToggling(true);
+    try {
+      await update.mutateAsync({
+        subtask: latest,
+        patch: { done: !latest.done },
+      });
+    } catch {
+      // Handled by toast.
+    } finally {
+      setToggling(false);
+    }
   };
 
   const saveRename = async (subtask: Subtask) => {
@@ -223,12 +281,8 @@ export function SubtaskSection({ task }: { task: Task }) {
                 className="flex h-11 w-11 shrink-0 items-center justify-center rounded"
                 aria-label={subtask.done ? `Reopen ${subtask.title}` : `Complete ${subtask.title}`}
                 aria-pressed={subtask.done}
-                onClick={() =>
-                  update.mutate({
-                    subtask,
-                    patch: { done: !subtask.done },
-                  })
-                }
+                disabled={toggling || update.isPending}
+                onClick={() => void toggleDone(subtask)}
               >
                 <span
                   className={cn(
@@ -322,6 +376,7 @@ export function SubtaskSection({ task }: { task: Task }) {
           value={title}
           maxLength={500}
           placeholder="Add a subtask"
+          aria-label="New subtask title"
           onChange={(event) => setTitle(event.target.value)}
         />
         <button
@@ -369,6 +424,7 @@ export function AttachmentSection({ task }: { task: Task }) {
         <input
           ref={inputRef}
           type="file"
+          tabIndex={-1}
           className="sr-only"
           onChange={(event) => {
             const file = event.target.files?.[0];
@@ -387,24 +443,35 @@ export function AttachmentSection({ task }: { task: Task }) {
               className="group flex min-h-11 items-center gap-2 border-b border-hairline bg-canvas px-2.5 py-1.5 last:border-b-0"
             >
               <FileText className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
-              <a
-                href={attachment.url}
-                className="min-w-0 flex-1 truncate text-13 text-ink-soft underline-offset-2 hover:underline"
-                download={attachment.filename}
-              >
-                {attachment.filename}
-              </a>
+              {attachment.url ? (
+                <a
+                  href={attachment.url}
+                  className="min-w-0 flex-1 truncate text-13 text-ink-soft underline-offset-2 hover:underline"
+                  download={attachment.filename}
+                >
+                  {attachment.filename}
+                </a>
+              ) : (
+                // Url failed the http(s)/relative allowlist in
+                // normalizeAttachment: show the file (and its delete
+                // action) but render no link to follow.
+                <span className="min-w-0 flex-1 truncate text-13 text-ink-soft">
+                  {attachment.filename}
+                </span>
+              )}
               <span className="mono shrink-0 text-11 text-faint">
                 {formatBytes(attachment.bytes)}
               </span>
-              <a
-                href={attachment.url}
-                className="icon-btn h-11 w-11 text-faint"
-                aria-label={`Download ${attachment.filename}`}
-                download={attachment.filename}
-              >
-                <Download className="h-3.5 w-3.5" />
-              </a>
+              {attachment.url ? (
+                <a
+                  href={attachment.url}
+                  className="icon-btn h-11 w-11 text-faint"
+                  aria-label={`Download ${attachment.filename}`}
+                  download={attachment.filename}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                </a>
+              ) : null}
               <button
                 type="button"
                 className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"

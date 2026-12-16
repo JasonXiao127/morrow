@@ -7,9 +7,9 @@ import {
   Plus,
   X,
 } from "lucide-react";
-import { captureApi, type ParsedCapture } from "@/api";
+import { captureApi, type ParsedCapture, type TaskList } from "@/api";
 import { useAppData, useCreateTask } from "@/lib/queries";
-import { scheduleFields, toDateTimeLocalInZone } from "@/lib/schedule";
+import { scheduleFields } from "@/lib/schedule";
 import { listDisplayName, todayKeyInZone } from "@/lib/format";
 import { uuidv7, cn } from "@/lib/utils";
 
@@ -39,16 +39,25 @@ function hasExplicitDateText(raw: string): boolean {
   );
 }
 
-/** Parsed clock time in the account zone, without the date. */
-function parsedClockTime(
+/**
+ * Resolve a parsed `@list` marker to a list id, mirroring CaptureSheet:
+ * an explicit parsed `listId` wins, otherwise match the display name
+ * case-insensitively. Unknown names resolve to null (create unfiled; the
+ * parser has already stripped `@name` from the title).
+ */
+function resolveParsedListId(
   parsed: ParsedCapture | null,
-  timezone: string,
+  lists: TaskList[],
 ): string | null {
-  // `dtstartLocal` is also set for all-day series (with a default 09:00
-  // clock), so only a parsed dueAt proves the user typed a time.
-  if (!parsed?.dueAt || parsed.allDay) return null;
-  const local = toDateTimeLocalInZone(parsed.dueAt, timezone);
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(local) ? local.slice(11, 16) : null;
+  if (!parsed) return null;
+  if (parsed.listId) return parsed.listId;
+  const name = parsed.listName?.trim().toLowerCase();
+  if (!name) return null;
+  return (
+    lists.find(
+      (list) => listDisplayName(list).trim().toLowerCase() === name,
+    )?.id ?? null
+  );
 }
 
 /**
@@ -99,6 +108,10 @@ export function InlineQuickAdd({
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [selectedList, setSelectedList] = useState<string | null>(listId);
+  // True once the user picks a list (or Inbox) in the chip; like
+  // CaptureSheet's `manualList`, that explicit choice outranks a parsed
+  // `@list` marker for this submission.
+  const [listManuallySet, setListManuallySet] = useState(false);
   const [chipsOpen, setChipsOpen] = useState<
     "date" | "remind" | "list" | null
   >(null);
@@ -110,6 +123,7 @@ export function InlineQuickAdd({
 
   useEffect(() => {
     setSelectedList(listId);
+    setListManuallySet(false);
   }, [listId]);
 
   useEffect(() => {
@@ -124,15 +138,47 @@ export function InlineQuickAdd({
     window.requestAnimationFrame(() => inputRef.current?.focus());
   }, [autoFocusOnMount]);
 
-  const resetSchedule = () => {
-    setDate("");
-    setDateCleared(false);
-    setTime("");
-    setChipsOpen(null);
-    setNotesOpen(false);
-    setNote("");
+  interface QuickAddSnapshot {
+    note: string;
+    date: string;
+    dateCleared: boolean;
+    time: string;
+    selectedList: string | null;
+    listManuallySet: boolean;
+    chipsOpen: "date" | "remind" | "list" | null;
+    notesOpen: boolean;
+  }
+
+  const resetSchedule = (snapshot?: QuickAddSnapshot) => {
     setError(null);
-    // Keep the chosen list: continuous capture usually targets one list.
+    if (!snapshot) {
+      setDate("");
+      setDateCleared(false);
+      setTime("");
+      setChipsOpen(null);
+      setNotesOpen(false);
+      setNote("");
+      // Keep the chosen list: continuous capture usually targets one list.
+      return;
+    }
+    // Only reset fields the user did not touch while this submission was in
+    // flight. Functional updates compare against the snapshot taken at
+    // submit start, so a note/date/time edited for the *next* item survives
+    // this item's success cleanup instead of being silently cleared. The
+    // chosen list is kept either way (continuous capture targets one list),
+    // so a list edited during flight is likewise preserved.
+    setDate((current) => (current === snapshot.date ? "" : current));
+    setDateCleared((current) =>
+      current === snapshot.dateCleared ? false : current,
+    );
+    setTime((current) => (current === snapshot.time ? "" : current));
+    setChipsOpen((current) =>
+      current === snapshot.chipsOpen ? null : current,
+    );
+    setNotesOpen((current) =>
+      current === snapshot.notesOpen ? false : current,
+    );
+    setNote((current) => (current === snapshot.note ? "" : current));
   };
 
   const isEmptyDraft = () =>
@@ -149,6 +195,21 @@ export function InlineQuickAdd({
   const submit = async () => {
     const raw = title.trim();
     if (!raw || submittingRef.current) return;
+    // Snapshot every schedule field this submission owns. The submitted task
+    // is built from the snapshot, and resetSchedule(snapshot) on success
+    // only clears fields still equal to it — edits made for the next item
+    // while this one is in flight are preserved. (Title already behaved
+    // this way: cleared up front, never touched by the success path.)
+    const snapshot: QuickAddSnapshot = {
+      note,
+      date,
+      dateCleared,
+      time,
+      selectedList,
+      listManuallySet,
+      chipsOpen,
+      notesOpen,
+    };
     // Claim the submission and clear the input before awaiting so a double
     // Enter cannot create two tasks and the next item can be typed while the
     // first request is still in flight.
@@ -168,48 +229,71 @@ export function InlineQuickAdd({
     // the page's default date (Today) anchors the initial occurrence.
     const fallbackDate =
       explicitDate || !defaultDate ? (parsedDate ?? defaultDate) : defaultDate;
-    const chosenDate = date || (dateCleared ? null : fallbackDate);
+    const chosenDate =
+      snapshot.date || (snapshot.dateCleared ? null : fallbackDate);
     const recurrence = parsed?.rrule ?? null;
-    // The parser rolls a time that already passed to tomorrow. On a page with
-    // a default date, a time with no explicit date belongs to that date,
-    // re-resolved in the account timezone.
-    const parsedTime =
-      !date && !time && !dateCleared && !explicitDate && defaultDate
-        ? parsedClockTime(parsed, timezone)
-        : null;
+    // A parsed absolute instant (dueAt) already encodes the parser's
+    // today/tomorrow roll for a time-only phrase ("at midnight" after
+    // midnight has passed resolves to tomorrow 00:00). It must win over
+    // the page `defaultDate` anchoring below — re-anchoring its clock time
+    // on `defaultDate` would move it into the past. The G1 all-day anchor
+    // further down applies only when the parse yields no absolute instant
+    // and no parsed date. (CaptureSheet preserves parsed.dueAt the same
+    // way.)
+    const parsedListId = resolveParsedListId(parsed, lists);
+    const effectiveListId =
+      snapshot.selectedList ?? (snapshot.listManuallySet ? null : parsedListId);
 
     let schedule: ReturnType<typeof scheduleFields>;
-    if (time) {
+    if (snapshot.time) {
       schedule = scheduleFields({
-        dateTimeLocal: `${chosenDate || todayKeyInZone(timezone)}T${time}`,
+        dateTimeLocal: `${chosenDate || todayKeyInZone(timezone)}T${snapshot.time}`,
         allDay: false,
         rrule: recurrence,
         timezone,
       });
-    } else if (date) {
+    } else if (snapshot.date) {
       schedule = scheduleFields({
-        dateLocal: date,
+        dateLocal: snapshot.date,
         allDay: true,
         rrule: recurrence,
         timezone,
       });
-    } else if (parsedTime && defaultDate) {
-      schedule = scheduleFields({
-        dateTimeLocal: `${defaultDate}T${parsedTime}`,
-        allDay: false,
-        rrule: recurrence,
-        timezone,
-      });
-    } else if (!dateCleared && (parsed?.dueDate || parsed?.dueAt)) {
+    } else if (!snapshot.dateCleared && (parsed?.dueDate || parsed?.dueAt)) {
       // Preserve exactly what the parser understood when no chip overrides it.
+      // All-day parses omit `timezone` like scheduleFields does: the server
+      // stores null and inherits the account zone, so a later account
+      // timezone change rebases the wall date instead of pinning the task
+      // to the creation zone. Timed parses keep an explicit timezone.
+      const preservedAllDay = Boolean(parsed.dueDate && !parsed.dueAt);
       schedule = {
         dueAt: parsed.dueAt ?? null,
         dueDate: parsed.dueDate ? parsed.dueDate.slice(0, 10) : null,
-        allDay: Boolean(parsed.allDay || (parsed.dueDate && !parsed.dueAt)),
-        timezone: parsed.timezone ?? timezone,
+        allDay: Boolean(parsed.allDay || preservedAllDay),
+        ...(preservedAllDay
+          ? {}
+          : { timezone: parsed.timezone ?? timezone }),
         rrule: parsed.rrule ?? null,
         dtstartLocal: parsed.dtstartLocal ?? null,
       };
+    } else if (
+      defaultDate &&
+      !snapshot.dateCleared &&
+      !explicitDate &&
+      !parsed?.dueDate &&
+      !parsed?.dueAt
+    ) {
+      // Plain title on a dated page (Today/Day/Upcoming): the page date is
+      // the schedule, matching the "for today / for <date>" placeholder. An
+      // explicit parsed date/time (handled above) and the "No date" chip
+      // (`dateCleared`) remain the escape hatches; undated pages
+      // (Inbox/List, `defaultDate` null) never reach this branch.
+      schedule = scheduleFields({
+        dateLocal: defaultDate,
+        allDay: true,
+        rrule: recurrence,
+        timezone,
+      });
     } else {
       schedule = scheduleFields({ timezone });
     }
@@ -218,11 +302,22 @@ export function InlineQuickAdd({
       await createTask.mutateAsync({
         id: uuidv7(),
         title: parsed?.title?.trim() || raw,
-        notes: note.trim() ? note : null,
-        listId: selectedList ?? null,
+        notes: snapshot.note.trim() ? snapshot.note : null,
+        listId: effectiveListId ?? null,
+        // `#p1`–`#p4` from the capture text (#p1 = most urgent). Absent/null
+        // keeps the server default (0) instead of forcing a value.
+        priority: parsed?.priority ?? undefined,
+        // Parser reminder offset (`remind me 15m before` → -15). Sent as a
+        // relative offset only — no parsed absolute `remindAt` — so the
+        // server derives `dueAt + offset` for the (possibly chip-adjusted)
+        // due instant with no double-shift, and recurrence re-arming keeps
+        // the offset for later occurrences.
+        ...(parsed?.remindOffsetMinutes != null
+          ? { remindOffsetMinutes: parsed.remindOffsetMinutes }
+          : {}),
         ...schedule,
       });
-      resetSchedule();
+      resetSchedule(snapshot);
     } catch (submitError) {
       // Keep anything the user typed while the request was in flight; only
       // put the failed title back into an otherwise empty input.
@@ -286,7 +381,7 @@ export function InlineQuickAdd({
         {expanded ? (
           <button
             type="submit"
-            className="btn btn-primary min-h-9 px-3 text-12"
+            className="quick-add-submit-btn btn btn-primary min-h-9 px-3 text-12"
             disabled={submitting || createTask.isPending || !title.trim()}
             aria-busy={submitting || createTask.isPending}
           >
@@ -296,6 +391,13 @@ export function InlineQuickAdd({
           <kbd className="kbd mr-2 hidden md:inline-flex">↵</kbd>
         )}
       </div>
+
+      {expanded ? (
+        <p className="px-2 pt-1 text-12 leading-relaxed text-muted">
+          For example: “Read #p1 @home every Monday” - #p1 is most urgent
+          and @home names one list.
+        </p>
+      ) : null}
 
       {notesOpen ? (
         <textarea
@@ -381,6 +483,7 @@ export function InlineQuickAdd({
                 setDateCleared(false);
                 setTime("");
                 setSelectedList(listId);
+                setListManuallySet(false);
               }}
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" /> Clear
@@ -455,9 +558,10 @@ export function InlineQuickAdd({
           <select
             className="select min-h-10 text-13"
             value={selectedList ?? ""}
-            onChange={(event) =>
-              setSelectedList(event.target.value || null)
-            }
+            onChange={(event) => {
+              setSelectedList(event.target.value || null);
+              setListManuallySet(true);
+            }}
             aria-label="List"
           >
             <option value="">Inbox (no list)</option>

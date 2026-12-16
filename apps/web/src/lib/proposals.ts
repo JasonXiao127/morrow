@@ -14,8 +14,27 @@ export const proposalKeys = {
   all: ["proposals"] as const,
 };
 
+/**
+ * Offline reads: when a persisted/live copy exists, a failed refetch (e.g.
+ * offline) must not replace it with an error state — the page renders the
+ * last-known proposals and the offline banner carries the explanation.
+ * Masking is limited to queries that actually hold data, so a genuine
+ * first-load failure with nothing cached still surfaces its error.
+ */
+function maskErrorWhenDataPresent<T extends { data: unknown; isError: boolean }>(
+  query: T,
+): T {
+  if (query.data === undefined || !query.isError) return query;
+  return {
+    ...query,
+    isError: false,
+    error: null,
+    status: "success",
+  } as T;
+}
+
 export function useProposals(status = "pending", enabled = true) {
-  return useQuery({
+  const query = useQuery({
     queryKey: proposalKeys.list(status),
     queryFn: () => proposalsApi.list({ status, limit: 50 }),
     staleTime: 10_000,
@@ -25,6 +44,7 @@ export function useProposals(status = "pending", enabled = true) {
     // 403 on every Today load. Per-user mode enables the member's own inbox.
     enabled,
   });
+  return maskErrorWhenDataPresent(query);
 }
 
 export function usePendingProposals(enabled = true) {
@@ -32,13 +52,14 @@ export function usePendingProposals(enabled = true) {
 }
 
 export function useProposal(id: string | null | undefined, enabled = true) {
-  return useQuery({
+  const query = useQuery({
     queryKey: proposalKeys.detail(id ?? ""),
     queryFn: () => proposalsApi.get(id as string),
     staleTime: 10_000,
     retry: false,
     enabled: Boolean(id) && enabled,
   });
+  return maskErrorWhenDataPresent(query);
 }
 
 export function useApplyProposal() {

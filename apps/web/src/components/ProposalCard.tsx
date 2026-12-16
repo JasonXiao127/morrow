@@ -41,9 +41,13 @@ export function ProposalCard({
   );
   const [announcement, setAnnouncement] = useState("");
 
+  // Reset only when a different proposal (or a new revision of it) arrives.
+  // A background refetch returns a fresh `preview` array identity for the
+  // same rev; keying on that would silently re-select items the user just
+  // deselected (mirrors ProposalReviewPanel's [id, rev] reset).
   useEffect(() => {
     setSelected(new Set(proposal.preview.map((_, index) => index)));
-  }, [proposal.id, proposal.preview]);
+  }, [proposal.id, proposal.rev]);
 
   const pending = proposal.status === "pending";
   const applied = proposal.status === "applied";
@@ -154,7 +158,16 @@ export function ProposalCard({
         </div>
       </div>
 
-      <div className="sticky bottom-0 mt-3 flex flex-wrap items-center gap-2 bg-canvas/95 py-2 backdrop-blur-sm">
+      <div
+        className={cn(
+          "mt-3 flex flex-wrap items-center gap-2 py-2",
+          // Compact cards sit in scrolling lists (inbox, Hermes pocket):
+          // a sticky footer covers operation text mid-scroll there. The
+          // full-size card keeps the sticky footer on the detail page,
+          // where it stays reachable without covering a list.
+          !compact && "sticky bottom-0 bg-canvas/95 backdrop-blur-sm",
+        )}
+      >
         {pending ? (
           <>
             <button

@@ -6,6 +6,10 @@ import { apiErrorMessage } from "@/api";
 import { announce } from "@/lib/announce";
 import { useOnline, useOutboxState } from "@/lib/hooks";
 import { replayOutbox } from "@/lib/outbox";
+import {
+  getPersistedSnapshotTimestamp,
+  getSnapshotPersistStatus,
+} from "@/lib/query-persistence";
 import { invalidateTaskQueries } from "@/lib/query";
 import { plural } from "@/lib/utils";
 import { OutboxPanel } from "./OutboxPanel";
@@ -53,12 +57,30 @@ export function OfflineBanner() {
   const syncing = busy || outbox.syncing;
   const conflicts = outbox.conflicts;
 
+  // When offline on a restored snapshot, say when it was saved (24h HH:MM).
+  const snapshotTimestamp = !online ? getPersistedSnapshotTimestamp() : null;
+  const savedLabel = snapshotTimestamp
+    ? ` Saved ${new Date(snapshotTimestamp).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })} · offline.`
+    : "";
+
+  // Only promise new changes persist locally when the last snapshot write
+  // landed whole; on cap/error the offline copy may be stale, so say when
+  // it was last saved instead of claiming fresh saves.
+  const persistStale = getSnapshotPersistStatus().status !== "ok";
+  const staleLabel = persistStale ? " Offline snapshot may be stale." : "";
+
   let message: string;
   if (!online) {
     message =
       outbox.count > 0
-        ? `Offline — ${outbox.count} ${plural(outbox.count, "change")} saved on this device.`
-        : "Offline — showing saved data. New changes save on this device.";
+        ? `Offline — ${outbox.count} ${plural(outbox.count, "change")} saved on this device.${savedLabel}${staleLabel}`
+        : persistStale
+          ? `Offline — showing saved data.${savedLabel}${staleLabel}`
+          : `Offline — showing saved data. New changes save on this device.${savedLabel}`;
   } else if (syncing) {
     message = `Syncing ${outbox.count} ${plural(outbox.count, "change")}…`;
   } else if (conflicts > 0) {

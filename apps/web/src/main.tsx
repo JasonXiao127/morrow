@@ -14,6 +14,7 @@ import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client
 import { RouterProvider } from "@tanstack/react-router";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import {
+  attachBootstrapPersistence,
   markQueryCacheRestored,
   persistOptions,
 } from "@/lib/query-persistence";
@@ -25,7 +26,21 @@ import { router } from "@/router";
 
 initInstallPrompt();
 registerServiceWorker();
+// Persist a merged bootstrap snapshot (debounced) whenever any
+// bootstrap-feeding cache changes — including tasks-query-only updates
+// from SSE refetches or other clients — not only on UI-mutation paths.
+attachBootstrapPersistence(queryClient);
 void requestPersistentStorage();
+// Retry persistence when the app returns to the foreground — a return
+// visit is engagement browsers reward, and persist() is silent. This also
+// covers the first-outbox-enqueue case without coupling the outbox to it:
+// queued work is durable in IndexedDB, and the next visible return (or
+// install / push subscribe, see install.ts/push.ts) re-asks.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    void requestPersistentStorage();
+  }
+});
 
 const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("Morrow root element is missing");

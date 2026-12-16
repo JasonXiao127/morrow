@@ -9,7 +9,10 @@ import {
 } from "@/api";
 import { announce } from "./announce";
 import { reportConflict } from "./conflict";
+import type { OutboxKind, OutboxRecord } from "./idb";
 import { invalidateTaskQueries, queryClient } from "./query";
+import { applyQueuedOp, rollbackQueuedOp } from "./task-cache";
+import { uuidv7 } from "./utils";
 
 /**
  * Undo stack (plan §9).
@@ -29,6 +32,23 @@ export interface UndoRegistration {
   entityId?: string;
   action?: string;
   fallback?: () => Promise<void>;
+  /**
+   * Pending-sync (outbox v3) undo. `pendingOpId` is the queued op that
+   * produced the optimistic change; `queuedOp` is its serializable inverse.
+   * Execution NEVER fakes a server-activity undo for a queued op:
+   * - still-queued source (and no later op depends on it) → the source is
+   *   cancelled outright and its optimistic effect rolled back locally;
+   * - source already drained → the inverse is enqueued (FIFO after the
+   *   source, revs propagate) and applied optimistically.
+   * Both fields are plain data, so the entry survives reload via
+   * sessionStorage cleanup paths that persist the undo stack.
+   */
+  pendingOpId?: string;
+  queuedOp?: {
+    kind: OutboxKind;
+    entityId: string;
+    payload: Record<string, unknown>;
+  };
 }
 
 interface UndoEntry extends UndoRegistration {
@@ -75,14 +95,18 @@ function persist(): void {
     window.sessionStorage.setItem(
       STORAGE_KEY,
       JSON.stringify(
-        stack.map(({ id, label, activityId, entityId, action, at }) => ({
-          id,
-          label,
-          activityId,
-          entityId,
-          action,
-          at,
-        })),
+        stack.map(
+          ({ id, label, activityId, entityId, action, pendingOpId, queuedOp, at }) => ({
+            id,
+            label,
+            activityId,
+            entityId,
+            action,
+            pendingOpId,
+            queuedOp,
+            at,
+          }),
+        ),
       ),
     );
   } catch {
@@ -114,8 +138,46 @@ export function clearUndo(): void {
   emit();
 }
 
+/**
+ * Register undo for an offline-queued op (outbox v3). `queuedOp` is the
+ * inverse to enqueue when the source op has already drained; it may be
+ * omitted for inverses that are only safe while the source is still queued
+ * (delete → recreate hits the server tombstone once drained), in which case
+ * post-drain undo honestly reports unavailable instead of faking it.
+ */
+export function pushPendingUndo(
+  label: string,
+  queuedOp: UndoRegistration["queuedOp"],
+  pendingOpId?: string,
+): string {
+  return pushUndo({ label, queuedOp, pendingOpId });
+}
+
 export function peekUndo(): UndoEntry | undefined {
   return stack[0];
+}
+
+/**
+ * Poll `isReplaying` until the outbox replay settles (or `timeoutMs`
+ * elapses). Queued undo uses this before its cancel-in-place decision: while
+ * a replay is in flight the source op may be about to be applied and
+ * deleted, and cancelling + rolling back optimistically in that window
+ * would diverge from the server. Resolves true when settled in time.
+ */
+export async function waitForOutboxReplayToSettle(
+  isReplaying: () => boolean,
+  timeoutMs = 3_000,
+  pollMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + Math.max(timeoutMs, 0);
+  while (isReplaying()) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.min(Math.max(pollMs, 1), remaining));
+    });
+  }
+  return true;
 }
 
 export async function undoLast(): Promise<boolean> {
@@ -190,6 +252,158 @@ async function undoEntry(entry: UndoEntry): Promise<boolean> {
       return false;
     }
   };
+
+  // Pending-sync ops short-circuit before any activity lookup: the server
+  // has not seen (or has only just seen) the change, so an activity-seq undo
+  // would target the wrong row — or none at all.
+  if (entry.pendingOpId !== undefined || entry.queuedOp) {
+    try {
+      // Dynamic import: outbox is a heavy module (IDB/locks) and several
+      // test harnesses mock it partially; only queued undo needs it.
+      const outbox = await import("./outbox");
+      const listRecords = async (): Promise<OutboxRecord[]> =>
+        typeof outbox.listOutbox === "function" ? await outbox.listOutbox() : [];
+      const isReplaying = (): boolean =>
+        typeof outbox.outboxIsReplaying === "function"
+          ? outbox.outboxIsReplaying()
+          : false;
+      const findSource = (records: OutboxRecord[]): OutboxRecord | undefined =>
+        entry.pendingOpId
+          ? records.find((record) => record.opId === entry.pendingOpId)
+          : undefined;
+      const hasDependentsOf = (
+        records: OutboxRecord[],
+        source: OutboxRecord,
+      ): boolean => {
+        const sourceIndex = records.findIndex(
+          (record) => record.opId === source.opId,
+        );
+        if (sourceIndex < 0) return false;
+        return records
+          .slice(sourceIndex + 1)
+          .some(
+            (record) =>
+              record.entityId === source.entityId ||
+              JSON.stringify(record.payload).includes(source.entityId),
+          );
+      };
+      let records = await listRecords();
+      let source = findSource(records);
+      // Queued-undo race: a replay in flight may be applying this very op.
+      // Defer (bounded settle poll) and re-read before deciding — cancelling
+      // + rolling back an op the server is about to apply would diverge.
+      // After the poll: still queued → cancel as before; gone (applied) →
+      // fall through to the FIFO inverse enqueue instead of rollback.
+      if (source && isReplaying()) {
+        await waitForOutboxReplayToSettle(isReplaying, 3_000);
+        records = await listRecords();
+        source = findSource(records);
+      }
+      if (source) {
+        // Cancel-in-place is only sound when no later queued op depends on
+        // this one's effect (e.g. a task created in a queued list). With
+        // dependents, fall through to the FIFO inverse enqueue below.
+        if (!hasDependentsOf(records, source)) {
+          // Re-read existence (and dependents) immediately before deleting,
+          // under the shared morrow-outbox WebLock when available: the lock
+          // helper is exported by outbox.ts and reached via this same
+          // dynamic import, so taking it here adds no static cycle and
+          // makes check+delete atomic against a concurrent drain. Where a
+          // harness provides no lock helper, the settle poll + this fresh
+          // re-read under the replay flag is the fallback.
+          let cancelled: OutboxRecord | undefined;
+          const cancelIfStillQueued = async (): Promise<void> => {
+            const freshRecords = await listRecords();
+            const fresh = findSource(freshRecords);
+            if (!fresh || hasDependentsOf(freshRecords, fresh)) return;
+            if (typeof outbox.deleteOutbox === "function") {
+              await outbox.deleteOutbox(fresh.opId);
+            }
+            cancelled = fresh;
+          };
+          if (typeof outbox.withOutboxLock === "function") {
+            await outbox.withOutboxLock(cancelIfStillQueued);
+          } else {
+            await cancelIfStillQueued();
+          }
+          if (cancelled) {
+            rollbackQueuedOp(queryClient, cancelled);
+            return succeed();
+          }
+          // Applied (or gained dependents) between the reads: fall through
+          // to the inverse enqueue below rather than rolling back locally.
+        }
+      }
+      if (entry.queuedOp) {
+        let inverse = entry.queuedOp;
+        if (inverse.kind === "settings.patch") {
+          // A before-value may be absent (key was unset pre-edit); dropping
+          // undefined entries keeps the inverse queueable. With nothing
+          // left, the prior state cannot be expressed as a patch.
+          const patch =
+            inverse.payload["patch"] &&
+            typeof inverse.payload["patch"] === "object"
+              ? (inverse.payload["patch"] as Record<string, unknown>)
+              : {};
+          const cleanPatch = Object.fromEntries(
+            Object.entries(patch).filter(([, value]) => typeof value === "string"),
+          );
+          if (Object.keys(cleanPatch).length === 0) {
+            toast("Undo isn’t available for that queued change anymore", {
+              description:
+                "It already synced, and this change has no safe inverse to queue.",
+            });
+            return false;
+          }
+          inverse = {
+            ...inverse,
+            payload: { ...inverse.payload, patch: cleanPatch },
+          };
+        }
+        if (inverse.kind === "subtask.create") {
+          // Post-drain inverse of a subtask delete: the original id is
+          // tombstoned server-side, so recreate under a fresh id (a subtask
+          // has no inbound references, unlike tags/lists/tasks).
+          const freshId = uuidv7();
+          const subtask =
+            inverse.payload["subtask"] &&
+            typeof inverse.payload["subtask"] === "object"
+              ? (inverse.payload["subtask"] as Record<string, unknown>)
+              : {};
+          inverse = {
+            kind: inverse.kind,
+            entityId: freshId,
+            payload: {
+              ...inverse.payload,
+              subtaskId: freshId,
+              subtask: { ...subtask, id: freshId },
+            },
+          };
+        }
+        const record =
+          typeof outbox.enqueueOutbox === "function"
+            ? await outbox.enqueueOutbox(inverse)
+            : null;
+        if (record) applyQueuedOp(queryClient, record);
+        // Kick a drain when online; offline this is a queued no-op and the
+        // inverse rides the next online/visibility replay (FIFO rev
+        // propagation still applies). Deliberately no cache invalidation:
+        // a refetch now would overwrite the optimistic inverse.
+        if (typeof outbox.replayOutbox === "function") {
+          void outbox.replayOutbox().catch(() => undefined);
+        }
+        return succeed();
+      }
+      toast("Undo isn’t available for that queued change anymore", {
+        description:
+          "It already synced, and this change has no safe inverse to queue.",
+      });
+      return false;
+    } catch (error) {
+      toast.error(apiErrorMessage(error));
+      return false;
+    }
+  }
 
   if (entry.activityId !== null && entry.activityId !== undefined) {
     try {

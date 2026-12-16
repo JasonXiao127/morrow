@@ -32,6 +32,8 @@ export interface ShellActions {
   closePanel: () => void;
   toggleRail: () => void;
   sidebarCollapsed: boolean;
+  /** Mobile nav drawer open state (drives the hamburger's aria-expanded). */
+  sidebarOpen: boolean;
   toggleSidebar: () => void;
   openSidebar: () => void;
 }

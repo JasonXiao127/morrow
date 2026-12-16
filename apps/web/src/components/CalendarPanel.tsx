@@ -3,8 +3,10 @@ import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { CalendarDays, FileText } from "lucide-react";
 import type { Task } from "@/api";
 import {
+  dateKey,
   formatGroupDate,
   isOpenTask,
+  parseDateKey,
   sortTasks,
   taskDayKey,
   todayKeyInZone,
@@ -13,7 +15,20 @@ import { useAppData } from "@/lib/queries";
 import { MiniCalendar } from "./MiniCalendar";
 import { useShell } from "./shell-context";
 
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+/**
+ * Strict `/day/<date>` route date: the shared parser plus a round-trip
+ * equality check, so impossible calendar dates the parser rolls over
+ * (2026-02-30) and partial shapes are rejected, not shape-matched. No
+ * trailing-slash tolerance: the router treats a trailing slash as an
+ * index path and does not match `/day/$date`, so accepting it here would
+ * show an agenda for a route the router 404s.
+ */
+export function strictDayRouteDate(pathname: string): string | null {
+  if (!pathname.startsWith("/day/")) return null;
+  const raw = pathname.slice("/day/".length);
+  const parsed = parseDateKey(raw);
+  return parsed && dateKey(parsed) === raw ? raw : null;
+}
 
 /**
  * Calendar tab: the month grid plus an "On this day" preview. Selecting a day
@@ -26,11 +41,13 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
   const { dailyNotes, user } = useAppData();
   const { selectTask } = useShell();
   const zone = user?.timezone ?? undefined;
-  const routeDate = pathname.startsWith("/day/")
-    ? pathname.slice("/day/".length)
-    : null;
-  const selectedDate =
-    routeDate && DATE_RE.test(routeDate) ? routeDate : todayKeyInZone(zone);
+  const routeDate = strictDayRouteDate(pathname);
+  const selectedDate = routeDate ?? todayKeyInZone(zone);
+  // Agenda gate: the "On this day" preview only belongs on a strict
+  // /day/<date> route. A manually opened rail elsewhere shows the
+  // mini-calendar only (the fallback-today agenda would otherwise always
+  // ride along).
+  const showAgenda = routeDate !== null;
   const note = dailyNotes.find((candidate) => candidate.date === selectedDate);
   const dayTasks = useMemo(
     () =>
@@ -47,12 +64,18 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="shrink-0 px-2 pb-2 pt-3">
         <MiniCalendar
+          // Remount keyed by the routed month so the grid anchor follows
+          // /day/* navigation; browsing inside one routed month keeps its
+          // anchor because the key does not change.
+          key={showAgenda ? selectedDate.slice(0, 7) : "default-month"}
+          anchorDateKey={showAgenda ? selectedDate : null}
           tasks={tasks}
           onSelectDate={(date) => {
             void navigate({ to: "/day/$date", params: { date } });
           }}
         />
       </div>
+      {showAgenda ? (
       <div className="min-h-0 flex-1 overflow-y-auto border-t border-hairline px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <p className="label-caps">On this day</p>
@@ -110,6 +133,7 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
           </ul>
         )}
       </div>
+      ) : null}
     </div>
   );
 }

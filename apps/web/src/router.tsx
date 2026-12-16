@@ -38,6 +38,9 @@ export interface RouterContext {
   queryClient: QueryClient;
 }
 
+/** Max time the pre-bootstrap replay may pend before bootstrap proceeds. */
+export const BOOTSTRAP_REPLAY_TIMEOUT_MS = 4_000;
+
 function RootComponent() {
   const { resolved } = useTheme();
 
@@ -198,8 +201,24 @@ const appRoute = createRoute({
     // outbox banner keeps the queued work visible.
     let workspaceReset = false;
     try {
-      const replay = await replayOutboxBeforeBootstrap();
-      workspaceReset = replay.workspaceReset === true;
+      // Blocked-open escape: a stale tab holding an older IndexedDB version
+      // can pend the replay forever (its connection never closes). Race the
+      // replay against a timeout and proceed to bootstrap on timeout — the
+      // queued ops remain and the background replay continues under the
+      // morrow-outbox WebLock; the shell must never pend forever on IDB.
+      const replay = await Promise.race([
+        replayOutboxBeforeBootstrap(),
+        new Promise<null>((resolve) => {
+          setTimeout(() => resolve(null), BOOTSTRAP_REPLAY_TIMEOUT_MS);
+        }),
+      ]);
+      if (replay === null) {
+        console.warn(
+          "[morrow] timed out waiting for outbox replay before bootstrap; proceeding (queued changes remain and background sync continues)",
+        );
+      } else {
+        workspaceReset = replay.workspaceReset === true;
+      }
     } catch {
       // IndexedDB/Lock failures fall through to bootstrap.
     }

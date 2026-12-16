@@ -86,6 +86,7 @@ function McpTokenList({
               onClick={() => onRevoke(token)}
               disabled={revokingId !== null}
               aria-busy={revokingId === token.id}
+              aria-label={`Revoke MCP token ${token.name}`}
             >
               Revoke
             </button>
@@ -121,6 +122,12 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
       ? (settings["hermesGatewayUrl"] as string)
       : "",
   );
+  // Absent on older servers/workspace settings means ON (effective default).
+  const [notifyProposals, setNotifyProposals] = useState(
+    typeof settings["hermesNotifyProposals"] === "boolean"
+      ? (settings["hermesNotifyProposals"] as boolean)
+      : true,
+  );
 
   const status = statusQuery.data;
   const tokens = status?.tokens ?? [];
@@ -130,7 +137,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   const confirmStepUp = async (): Promise<boolean> => {
     if (!password) {
       toast.error("Enter your Morrow password first.", {
-        description: "MCP changes need a fresh step-up confirmation.",
+        description: "This change needs a fresh step-up confirmation.",
       });
       return false;
     }
@@ -161,6 +168,48 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   const revokeToken = async (token: McpToken): Promise<void> => {
     if (!(await confirmStepUp())) return;
     revoke.mutate(token.id);
+  };
+
+  const saveHermesSettings = async (): Promise<void> => {
+    // Absent means ON (effective default), so compare against that when the
+    // stored setting is missing, and only include the key when the user
+    // actually changed it: an untouched absent setting stays absent.
+    const currentNotifyProposals =
+      typeof settings["hermesNotifyProposals"] === "boolean"
+        ? (settings["hermesNotifyProposals"] as boolean)
+        : true;
+    const next = {
+      hermesMode: mode,
+      hermesApprovalPolicy: approvalPolicy,
+      hermesGatewayUrl: gatewayUrl.trim(),
+      ...(notifyProposals !== currentNotifyProposals
+        ? { hermesNotifyProposals: notifyProposals }
+        : {}),
+    };
+    const current = {
+      hermesMode:
+        typeof settings["hermesMode"] === "string"
+          ? (settings["hermesMode"] as string)
+          : "off",
+      hermesApprovalPolicy:
+        typeof settings["hermesApprovalPolicy"] === "string"
+          ? (settings["hermesApprovalPolicy"] as string)
+          : "always_review",
+      hermesGatewayUrl:
+        typeof settings["hermesGatewayUrl"] === "string"
+          ? (settings["hermesGatewayUrl"] as string)
+          : "",
+      hermesNotifyProposals: currentNotifyProposals,
+    };
+    const hermesChanged =
+      next.hermesMode !== current.hermesMode ||
+      next.hermesApprovalPolicy !== current.hermesApprovalPolicy ||
+      next.hermesGatewayUrl !== current.hermesGatewayUrl ||
+      notifyProposals !== current.hermesNotifyProposals;
+    // Changing Hermes configuration needs a fresh step-up, like the MCP
+    // actions above; a same-value save is a server no-op and must not prompt.
+    if (hermesChanged && !(await confirmStepUp())) return;
+    updateSettings.mutate(next);
   };
 
   const copy = async (value: string, field: string): Promise<void> => {
@@ -262,19 +311,34 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                   </span>
                 </label>
               ) : null}
+              <div className="mt-3 flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-13 font-medium text-ink">
+                    Notify me about Hermes proposals
+                  </p>
+                  <p className="mt-0.5 text-12 leading-relaxed text-muted">
+                    Push notification when Hermes creates a proposal for your
+                    review. Only takes effect when Hermes is enabled and Web
+                    Push is configured on this server.
+                  </p>
+                </div>
+                <Switch.Root
+                  checked={notifyProposals}
+                  disabled={mode === "off"}
+                  onCheckedChange={setNotifyProposals}
+                  aria-label="Notify me about Hermes proposals"
+                  className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
+                >
+                  <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
+                </Switch.Root>
+              </div>
               <div className="mt-3 flex justify-end">
                 <button
                   type="button"
                   className="btn btn-secondary"
                   disabled={updateSettings.isPending}
                   aria-busy={updateSettings.isPending}
-                  onClick={() =>
-                    updateSettings.mutate({
-                      hermesMode: mode,
-                      hermesApprovalPolicy: approvalPolicy,
-                      hermesGatewayUrl: gatewayUrl.trim(),
-                    })
-                  }
+                  onClick={() => void saveHermesSettings()}
                 >
                   {updateSettings.isPending ? "Saving…" : "Save Hermes settings"}
                 </button>
@@ -349,8 +413,9 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
               placeholder="Your Morrow password"
             />
             <p className="field-help">
-              Minting, rotating, revoking, and the kill switch need a fresh
-              step-up confirmation. The password stays in this page only.
+              Minting, rotating, revoking, the kill switch, and changing
+              Hermes settings need a fresh step-up confirmation. The password
+              stays in this page only.
             </p>
           </div>
 

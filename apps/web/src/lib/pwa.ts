@@ -15,6 +15,159 @@ export interface ServiceWorkerUpdateDetail {
 let updateNotified = false;
 let reloadWhenActivated = false;
 
+/* -------------------------------------------------------------------------- */
+/* Forced-reload loop guard                                                   */
+/* -------------------------------------------------------------------------- */
+// The activation fallback below force-reloads the page when a waiting
+// worker never activates. If activation still cannot proceed (e.g. another
+// client holds the incumbent), that reload lands on the same waiting+active
+// pair and would loop reload-after-reload. Persist the attempted pair in
+// sessionStorage (survives the forced reload, scoped to this tab session)
+// and skip the forced reload the next time for the same pair. The update
+// toast still shows; only the forced reload is suppressed.
+export const SW_RELOAD_ATTEMPT_KEY_PREFIX = "morrow.sw-reload-attempt:";
+export const SW_ACTIVATION_GRACE_MS = 6_000;
+
+export interface SwWorkerPair {
+  waitingUrl: string;
+  activeUrl: string;
+}
+
+export function swWorkerPairKey(pair: SwWorkerPair): string {
+  return `${SW_RELOAD_ATTEMPT_KEY_PREFIX}${pair.waitingUrl}|${pair.activeUrl}`;
+}
+
+function defaultSessionStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasAttemptedSwReload(
+  pair: SwWorkerPair,
+  storage: Storage | null = defaultSessionStorage(),
+): boolean {
+  try {
+    return storage?.getItem(swWorkerPairKey(pair)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markSwReloadAttempted(
+  pair: SwWorkerPair,
+  storage: Storage | null = defaultSessionStorage(),
+): void {
+  try {
+    storage?.setItem(swWorkerPairKey(pair), "1");
+  } catch {
+    // Storage unavailable: the guard degrades to the old always-reload path.
+  }
+}
+
+function workerPairOf(registration: ServiceWorkerRegistration): SwWorkerPair {
+  return {
+    waitingUrl: registration.waiting?.scriptURL ?? "",
+    activeUrl: registration.active?.scriptURL ?? "",
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* EventSource tracking (activation drain)                                    */
+/* -------------------------------------------------------------------------- */
+// Chromium defers a waiting worker's activation while the incumbent worker
+// still has a long-lived fetch event in flight — our SSE stream
+// (`/api/events`, NetworkOnly through the incumbent). Closing the page's
+// EventSources when the user accepts an update lets the incumbent drain so
+// activation proceeds in this page, and the controllerchange listener then
+// reloads into the new shell. The stream module keeps its handle private,
+// so instances are tracked here via a subclass installed before the app
+// creates its stream (main.tsx calls registerServiceWorker() pre-render).
+const trackedEventSources = new Set<EventSource>();
+let eventSourceTrackingInstalled = false;
+
+export function trackEventSources(): void {
+  if (eventSourceTrackingInstalled) return;
+  if (typeof window === "undefined" || !("EventSource" in window)) return;
+  const NativeEventSource = window.EventSource;
+  class TrackedEventSource extends NativeEventSource {
+    constructor(...args: ConstructorParameters<typeof EventSource>) {
+      super(...args);
+      trackedEventSources.add(this);
+    }
+
+    close(): void {
+      trackedEventSources.delete(this);
+      super.close();
+    }
+  }
+  try {
+    window.EventSource = TrackedEventSource;
+    eventSourceTrackingInstalled = true;
+  } catch {
+    // Frozen global (embedded/test contexts): draining is best-effort.
+  }
+}
+
+function closeTrackedEventSources(): void {
+  for (const source of [...trackedEventSources]) {
+    try {
+      source.close();
+    } catch {
+      // Already closed; nothing to drain.
+    }
+  }
+  trackedEventSources.clear();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Activation watch                                                           */
+/* -------------------------------------------------------------------------- */
+// After SKIP_WAITING the stream module may auto-reconnect its EventSource
+// (backoff), which would re-block activation. Keep draining tracked streams
+// until the waiting worker leaves the registration; if activation still has
+// not started after a grace period, re-post and reload as a last resort
+// (the reload kills the client and its fetches, unblocking activation).
+let activationWatchTimer: ReturnType<typeof setInterval> | null = null;
+let activationFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+function stopActivationWatch(): void {
+  if (activationWatchTimer) {
+    clearInterval(activationWatchTimer);
+    activationWatchTimer = null;
+  }
+  if (activationFallbackTimer) {
+    clearTimeout(activationFallbackTimer);
+    activationFallbackTimer = null;
+  }
+}
+
+function armActivationWatch(registration: ServiceWorkerRegistration): void {
+  stopActivationWatch();
+  activationWatchTimer = setInterval(() => {
+    if (!registration.waiting) {
+      stopActivationWatch();
+      return;
+    }
+    closeTrackedEventSources();
+  }, 400);
+  activationFallbackTimer = setTimeout(() => {
+    stopActivationWatch();
+    if (!registration.waiting) return;
+    registration.waiting.postMessage({ type: "SKIP_WAITING" });
+    closeTrackedEventSources();
+    // Already force-reloaded once for this waiting+active pair in this tab
+    // session: reloading again would loop. The update toast remains the
+    // user's explicit path (applyServiceWorkerUpdate re-posts SKIP_WAITING).
+    const pair = workerPairOf(registration);
+    if (hasAttemptedSwReload(pair)) return;
+    markSwReloadAttempted(pair);
+    if (typeof window !== "undefined") window.location.reload();
+  }, SW_ACTIVATION_GRACE_MS);
+}
+
 function dispatchUpdate(registration: ServiceWorkerRegistration): void {
   if (updateNotified || !navigator.serviceWorker.controller) return;
   updateNotified = true;
@@ -38,11 +191,16 @@ export function onServiceWorkerUpdate(
 
 export async function applyServiceWorkerUpdate(): Promise<boolean> {
   if (!("serviceWorker" in navigator)) return false;
+  trackEventSources();
   const registration = await navigator.serviceWorker.getRegistration();
   const waiting = registration?.waiting;
-  if (!waiting) return false;
+  if (!waiting || !registration) return false;
   reloadWhenActivated = true;
   waiting.postMessage({ type: "SKIP_WAITING" });
+  // Drain long-lived fetches (SSE) held by the incumbent worker so Chromium
+  // can start activation; see "EventSource tracking" above.
+  closeTrackedEventSources();
+  armActivationWatch(registration);
   return true;
 }
 
@@ -58,6 +216,9 @@ export async function waitingServiceWorker(): Promise<ServiceWorker | null> {
 }
 
 export function registerServiceWorker(): void {
+  // Install stream tracking before the app mounts its EventSource (main.tsx
+  // calls this pre-render); a no-op outside browsers/without EventSource.
+  trackEventSources();
   if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
 
   navigator.serviceWorker.addEventListener("controllerchange", () => {

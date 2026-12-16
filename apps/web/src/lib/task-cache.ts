@@ -1,5 +1,12 @@
 import type { InfiniteData, QueryClient, QueryKey } from "@tanstack/react-query";
-import type { BootstrapData, Task, TaskPage } from "@/api";
+import type {
+  BootstrapData,
+  Subtask,
+  Tag,
+  Task,
+  TaskList,
+  TaskPage,
+} from "@/api";
 import { isOpenTask, taskDayKey, todayKeyInZone } from "./format";
 import { queryKeys, type TaskListKey } from "./query";
 
@@ -61,10 +68,23 @@ export function taskCacheQueries(client: QueryClient) {
     });
 }
 
+/** Query-key heads owned by the product (subtask/tag) caches (outbox v3). */
+function isProductCacheKey(key: QueryKey): boolean {
+  return key[0] === "subtasks" || key[0] === "tags" || key[0] === "task-tags";
+}
+
 export function snapshotTaskCaches(client: QueryClient): TaskCacheSnapshot {
   const entries: Array<[QueryKey, unknown]> = [];
   for (const query of taskCacheQueries(client)) {
     entries.push([query.queryKey, query.state.data]);
+  }
+  // Outbox-v3 optimistic patches also touch the subtask/tag/task-tag caches;
+  // snapshot them alongside so a failed mutation rolls every representation
+  // back, not only task/bootstrap copies.
+  for (const query of client.getQueryCache().getAll()) {
+    if (isProductCacheKey(query.queryKey)) {
+      entries.push([query.queryKey, query.state.data]);
+    }
   }
   const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
   if (bootstrap) entries.push([queryKeys.bootstrap, bootstrap]);
@@ -204,6 +224,617 @@ export function upsertTaskInCaches(client: QueryClient, task: Task): void {
 export function removeTaskFromCaches(client: QueryClient, id: string): void {
   mapTaskInCaches(client, id, () => null);
   client.removeQueries({ queryKey: queryKeys.task(id), exact: true });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Outbox-v3 product caches: subtasks, tags, lists, daily notes, settings    */
+/* -------------------------------------------------------------------------- */
+
+export const subtasksQueryKey = (taskId: string) => ["subtasks", taskId] as const;
+export const tagsCacheQueryKey = ["tags"] as const;
+export const taskTagsCacheQueryKey = (taskId: string) =>
+  ["task-tags", taskId] as const;
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object"
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function stringField(record: Record<string, unknown> | null, key: string): string | undefined {
+  const value = record?.[key];
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+function patchBootstrap(
+  client: QueryClient,
+  updater: (bootstrap: BootstrapData) => BootstrapData | null,
+): void {
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  if (!bootstrap) return;
+  const next = updater(bootstrap);
+  if (next && next !== bootstrap) {
+    client.setQueryData(queryKeys.bootstrap, next);
+  }
+}
+
+/** Upsert (or remove, with null) one subtask in its per-task list cache. */
+export function mapSubtasksInCaches(
+  client: QueryClient,
+  taskId: string,
+  updater: (subtasks: Subtask[]) => Subtask[],
+): void {
+  const key = subtasksQueryKey(taskId);
+  const current = client.getQueryData<Subtask[]>(key);
+  if (!Array.isArray(current)) return;
+  client.setQueryData(key, updater(current));
+}
+
+export function upsertSubtaskInCaches(client: QueryClient, subtask: Subtask): void {
+  mapSubtasksInCaches(client, subtask.taskId, (list) => {
+    const index = list.findIndex((candidate) => candidate.id === subtask.id);
+    if (index < 0) return [...list, subtask];
+    const next = [...list];
+    next[index] = subtask;
+    return next;
+  });
+}
+
+export function removeSubtaskFromCaches(
+  client: QueryClient,
+  taskId: string,
+  subtaskId: string,
+): void {
+  mapSubtasksInCaches(client, taskId, (list) =>
+    list.filter((candidate) => candidate.id !== subtaskId),
+  );
+}
+
+export function getCachedTag(client: QueryClient, tagId: string): Tag | undefined {
+  const fromQuery = client.getQueryData<Tag[]>(tagsCacheQueryKey);
+  const hit = fromQuery?.find((candidate) => candidate.id === tagId);
+  if (hit) return hit;
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  return bootstrap?.tags?.find((candidate) => candidate.id === tagId);
+}
+
+/** Upsert a tag definition in the tags query and the bootstrap snapshot. */
+export function patchTagCaches(client: QueryClient, tag: Tag): void {
+  const current = client.getQueryData<Tag[]>(tagsCacheQueryKey);
+  if (Array.isArray(current)) {
+    const index = current.findIndex((candidate) => candidate.id === tag.id);
+    client.setQueryData(
+      tagsCacheQueryKey,
+      index < 0
+        ? [...current, tag]
+        : current.map((candidate) => (candidate.id === tag.id ? tag : candidate)),
+    );
+  }
+  patchBootstrap(client, (bootstrap) => {
+    const tags = bootstrap.tags ?? [];
+    const index = tags.findIndex((candidate) => candidate.id === tag.id);
+    return {
+      ...bootstrap,
+      tags:
+        index < 0
+          ? [...tags, tag]
+          : tags.map((candidate) => (candidate.id === tag.id ? tag : candidate)),
+    };
+  });
+}
+
+export function removeTagFromCaches(client: QueryClient, tagId: string): void {
+  const current = client.getQueryData<Tag[]>(tagsCacheQueryKey);
+  if (Array.isArray(current)) {
+    client.setQueryData(
+      tagsCacheQueryKey,
+      current.filter((candidate) => candidate.id !== tagId),
+    );
+  }
+  patchBootstrap(client, (bootstrap) => ({
+    ...bootstrap,
+    tags: (bootstrap.tags ?? []).filter((candidate) => candidate.id !== tagId),
+    taskTags: (bootstrap.taskTags ?? []).filter(
+      (entry) => entry.tagId !== tagId,
+    ),
+  }));
+}
+
+/**
+ * Replace one task's tag membership everywhere. Tag definitions are upserted
+ * into bootstrap first so membership never references an unknown definition.
+ */
+export function setTaskTagsInCaches(
+  client: QueryClient,
+  taskId: string,
+  tags: Tag[],
+): void {
+  client.setQueryData(taskTagsCacheQueryKey(taskId), tags);
+  patchBootstrap(client, (bootstrap) => {
+    const definitions = new Map((bootstrap.tags ?? []).map((tag) => [tag.id, tag]));
+    for (const tag of tags) definitions.set(tag.id, tag);
+    return {
+      ...bootstrap,
+      tags: [...definitions.values()],
+      taskTags: [
+        ...(bootstrap.taskTags ?? []).filter((entry) => entry.taskId !== taskId),
+        ...tags.map((tag) => ({ taskId, tagId: tag.id })),
+      ],
+    };
+  });
+}
+
+/**
+ * Resolve tag objects for ids from the live caches. Unknown ids (e.g. a tag
+ * created on another client that this device has no definition for) resolve
+ * to a placeholder so membership counts stay honest; replay only needs ids.
+ */
+export function resolveTags(client: QueryClient, tagIds: string[]): Tag[] {
+  return tagIds.map(
+    (id) => getCachedTag(client, id) ?? ({ id, name: "", color: null } as Tag),
+  );
+}
+
+/** Upsert a list definition in the bootstrap snapshot (lists live there). */
+export function patchListInCaches(client: QueryClient, list: TaskList): void {
+  patchBootstrap(client, (bootstrap) => ({
+    ...bootstrap,
+    lists: bootstrap.lists.some((candidate) => candidate.id === list.id)
+      ? bootstrap.lists.map((candidate) =>
+          candidate.id === list.id ? list : candidate,
+        )
+      : [...bootstrap.lists, list],
+  }));
+}
+
+export function removeListFromCaches(client: QueryClient, listId: string): void {
+  patchBootstrap(client, (bootstrap) => ({
+    ...bootstrap,
+    lists: bootstrap.lists.filter((candidate) => candidate.id !== listId),
+  }));
+}
+
+export function getCachedList(client: QueryClient, listId: string): TaskList | undefined {
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  return bootstrap?.lists.find((candidate) => candidate.id === listId);
+}
+
+/** Set (or, for blank content, clear) one daily note in bootstrap. */
+export function setDailyNoteInCaches(
+  client: QueryClient,
+  date: string,
+  content: string,
+): void {
+  patchBootstrap(client, (bootstrap) => {
+    const existing = bootstrap.dailyNotes ?? [];
+    if (!content.trim()) {
+      return {
+        ...bootstrap,
+        dailyNotes: existing.filter((candidate) => candidate.date !== date),
+      };
+    }
+    const previous = existing.find((candidate) => candidate.date === date);
+    const note = {
+      ...previous,
+      date,
+      content,
+      rev: previous?.rev ?? 0,
+    };
+    return {
+      ...bootstrap,
+      dailyNotes: [
+        ...existing.filter((candidate) => candidate.date !== date),
+        note,
+      ].sort((left, right) => left.date.localeCompare(right.date)),
+    };
+  });
+}
+
+/**
+ * Patch scalar preferences optimistically. `target: "me"` is the account
+ * timezone (bootstrap.user.timezone); otherwise keys land in
+ * bootstrap.settings (workspace settings / per-user prefs).
+ */
+export function patchSettingsInCaches(
+  client: QueryClient,
+  patch: Record<string, unknown>,
+  target: "settings" | "me" = "settings",
+): void {
+  patchBootstrap(client, (bootstrap) => {
+    if (target === "me") {
+      const timezone = patch["timezone"];
+      if (typeof timezone !== "string" || !bootstrap.user) return bootstrap;
+      return { ...bootstrap, user: { ...bootstrap.user, timezone } };
+    }
+    return { ...bootstrap, settings: { ...(bootstrap.settings ?? {}), ...patch } };
+  });
+}
+
+/** Drop done tasks of one list from every task cache (clear-checked). */
+export function removeDoneTasksForList(client: QueryClient, listId: string): void {
+  for (const query of taskCacheQueries(client)) {
+    const key = query.queryKey;
+    if (key[1] !== "list") continue;
+    const data = query.state.data;
+    if (!isTaskPages(data)) continue;
+    client.setQueryData(key, {
+      ...data,
+      pages: data.pages.map((page) => ({
+        ...page,
+        tasks: page.tasks.filter(
+          (task) => !(task.listId === listId && !isOpenTask(task)),
+        ),
+      })),
+    });
+  }
+  patchBootstrap(client, (bootstrap) => ({
+    ...bootstrap,
+    tasks: bootstrap.tasks.filter(
+      (task) => !(task.listId === listId && !isOpenTask(task)),
+    ),
+  }));
+}
+
+/** Strip the transient pendingOpId a queued mutation result carries. */
+export function withoutPendingOpId<T extends Record<string, unknown>>(value: T): T {
+  const { pendingOpId: _pendingOpId, ...rest } = value;
+  return rest as T;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Queued-op optimistic apply / discard rollback (outbox v3)                  */
+/* -------------------------------------------------------------------------- */
+
+export interface QueuedOpLike {
+  kind: string;
+  entityId: string;
+  payload: Record<string, unknown>;
+}
+
+function pending<T extends Record<string, unknown>>(value: T): T {
+  return { ...value, pendingSync: true } as T;
+}
+
+function unpending<T extends Record<string, unknown>>(value: T): T {
+  return { ...value, pendingSync: undefined } as T;
+}
+
+function optimisticTaskFromPayload(record: QueuedOpLike): Task {
+  const payload = record.payload;
+  const pick = (key: string) => payload[key];
+  return {
+    id: (pick("id") as string | undefined) ?? record.entityId,
+    title: (pick("title") as string | undefined) ?? "",
+    notes: (pick("notes") as string | null | undefined) ?? null,
+    status: "open",
+    listId: (pick("listId") as string | null | undefined) ?? null,
+    priority: (pick("priority") as number | null | undefined) ?? 0,
+    dueAt: (pick("dueAt") as string | null | undefined) ?? null,
+    dueDate: (pick("dueDate") as string | null | undefined) ?? null,
+    allDay: Boolean(pick("allDay")),
+    timezone: (pick("timezone") as string | null | undefined) ?? null,
+    remindAt: (pick("remindAt") as string | null | undefined) ?? null,
+    reminderTimeLocal:
+      (pick("reminderTimeLocal") as string | null | undefined) ?? null,
+    remindOffsetMinutes:
+      (pick("remindOffsetMinutes") as number | null | undefined) ?? null,
+    rrule: (pick("rrule") as string | null | undefined) ?? null,
+    dtstartLocal: (pick("dtstartLocal") as string | null | undefined) ?? null,
+    nextOccurrenceAt: (pick("dueAt") as string | null | undefined) ?? null,
+    nextOccurrenceLocal: (pick("dtstartLocal") as string | null | undefined) ?? null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    rev: typeof payload["rev"] === "number" ? (payload["rev"] as number) : undefined,
+    pendingSync: true,
+  } as Task;
+}
+
+/**
+ * Apply a queued op's effect to the caches immediately. Used for pending
+ * undo inverses (the original mutation already patched on its own path).
+ * `pendingSync: true` mirrors the task-op optimistic convention.
+ */
+export function applyQueuedOp(client: QueryClient, record: QueuedOpLike): void {
+  const payload = record.payload;
+  switch (record.kind) {
+    case "create": {
+      upsertTaskInCaches(client, optimisticTaskFromPayload(record));
+      return;
+    }
+    case "update": {
+      const patch = asRecord(payload["patch"]) ?? {};
+      mapTaskInCaches(client, record.entityId, (task) =>
+        pending({ ...task, ...patch, updatedAt: new Date().toISOString() }) as Task,
+      );
+      return;
+    }
+    case "complete":
+      mapTaskInCaches(client, record.entityId, (task) =>
+        pending({
+          ...task,
+          status: task.rrule ? task.status : "done",
+          completedAt: new Date().toISOString(),
+        }) as Task,
+      );
+      return;
+    case "snooze":
+      mapTaskInCaches(client, record.entityId, (task) =>
+        pending({ ...task, snoozedUntil: payload["until"] as string }) as Task,
+      );
+      return;
+    case "skip":
+      mapTaskInCaches(client, record.entityId, (task) => pending({ ...task }) as Task);
+      return;
+    case "delete":
+      removeTaskFromCaches(client, record.entityId);
+      return;
+    case "subtask.create": {
+      const subtask = asRecord(payload["subtask"]);
+      const taskId =
+        stringField(asRecord(payload["subtask"]), "taskId") ??
+        stringField(payload, "taskId") ??
+        "";
+      upsertSubtaskInCaches(client, {
+        id: stringField(subtask, "id") ?? record.entityId,
+        taskId,
+        title:
+          stringField(subtask, "title") ?? stringField(payload, "title") ?? "",
+        done: Boolean(subtask?.["done"] ?? payload["done"] ?? false),
+        pendingSync: true,
+      } as Subtask);
+      return;
+    }
+    case "subtask.update": {
+      const patch = asRecord(payload["patch"]) ?? {};
+      const taskId = stringField(payload, "taskId") ?? "";
+      mapSubtasksInCaches(client, taskId, (list) =>
+        list.map((subtask) =>
+          subtask.id === record.entityId
+            ? (pending({ ...subtask, ...patch }) as Subtask)
+            : subtask,
+        ),
+      );
+      return;
+    }
+    case "subtask.delete":
+      removeSubtaskFromCaches(
+        client,
+        stringField(payload, "taskId") ?? "",
+        record.entityId,
+      );
+      return;
+    case "tag.create": {
+      const tag = asRecord(payload["tag"]);
+      patchTagCaches(client, {
+        id: stringField(tag, "id") ?? record.entityId,
+        name: stringField(tag, "name") ?? stringField(payload, "name") ?? "",
+        color: (tag?.["color"] ?? payload["color"] ?? null) as string | null,
+        rev: tag?.["rev"] as number | undefined,
+        pendingSync: true,
+      } as Tag);
+      return;
+    }
+    case "tag.update": {
+      const patch = asRecord(payload["patch"]) ?? {};
+      const current =
+        getCachedTag(client, record.entityId) ??
+        ({ id: record.entityId, ...(asRecord(payload["before"]) ?? {}) } as Tag);
+      patchTagCaches(client, pending({ ...current, ...patch }) as Tag);
+      return;
+    }
+    case "tag.delete":
+      removeTagFromCaches(client, record.entityId);
+      return;
+    case "task-tags.set": {
+      const taskId = stringField(payload, "taskId") ?? record.entityId;
+      const tagsPayload = payload["tags"];
+      const tags = Array.isArray(tagsPayload)
+        ? (tagsPayload.filter((entry) => asRecord(entry)) as unknown as Tag[])
+        : resolveTags(
+            client,
+            Array.isArray(payload["tagIds"])
+              ? (payload["tagIds"] as string[])
+              : [],
+          );
+      setTaskTagsInCaches(client, taskId, tags);
+      return;
+    }
+    case "list.create": {
+      const list = asRecord(payload["list"]) ?? payload;
+      patchListInCaches(client, {
+        id: stringField(list, "id") ?? record.entityId,
+        name: stringField(list, "name") ?? "",
+        color: (list["color"] ?? null) as string | null,
+        mode: (list["mode"] as TaskList["mode"] | undefined) ?? "tasks",
+        pinned: Boolean(list["pinned"]),
+        pinnedOrder: (list["pinnedOrder"] ?? null) as number | null,
+        headerNote: (list["headerNote"] ?? null) as string | null,
+        headerNoteCollapsed: Boolean(list["headerNoteCollapsed"]),
+        pendingSync: true,
+      } as TaskList);
+      return;
+    }
+    case "list.update": {
+      const patch = asRecord(payload["patch"]) ?? {};
+      const current = getCachedList(client, record.entityId);
+      if (current) {
+        patchListInCaches(client, pending({ ...current, ...patch }) as TaskList);
+      }
+      return;
+    }
+    case "list.delete":
+      removeListFromCaches(client, record.entityId);
+      return;
+    case "list.clear-checked":
+      removeDoneTasksForList(client, record.entityId);
+      return;
+    case "daily-note.put":
+      setDailyNoteInCaches(
+        client,
+        stringField(payload, "date") ?? record.entityId,
+        typeof payload["content"] === "string" ? payload["content"] : "",
+      );
+      return;
+    case "settings.patch": {
+      const patch = asRecord(payload["patch"]) ?? {};
+      const target =
+        payload["target"] === "me" || record.entityId === "me" ? "me" : "settings";
+      patchSettingsInCaches(client, patch, target);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/**
+ * Undo a queued op's optimistic effect after the user discards it (conflict
+ * panel). Uses the `before` snapshots the enqueueing mutation parked in the
+ * payload; ops without one (legacy rows, clear-checked) are left for the
+ * caller's server refetch to reconcile.
+ */
+export function rollbackQueuedOp(client: QueryClient, record: QueuedOpLike): void {
+  const payload = record.payload;
+  const before = asRecord(payload["before"]);
+  switch (record.kind) {
+    case "create":
+      removeTaskFromCaches(client, record.entityId);
+      return;
+    case "update":
+      if (before) {
+        mapTaskInCaches(client, record.entityId, (task) =>
+          unpending({ ...task, ...before }) as Task,
+        );
+      }
+      return;
+    case "complete":
+      mapTaskInCaches(client, record.entityId, (task) =>
+        unpending({
+          ...task,
+          ...(before ?? { status: task.status, completedAt: task.completedAt }),
+        }) as Task,
+      );
+      return;
+    case "snooze":
+      if (before) {
+        mapTaskInCaches(client, record.entityId, (task) =>
+          unpending({ ...task, ...before }) as Task,
+        );
+      }
+      return;
+    case "skip":
+      mapTaskInCaches(client, record.entityId, (task) =>
+        unpending({ ...task }) as Task,
+      );
+      return;
+    case "delete": {
+      const task = asRecord(payload["beforeTask"]) ?? asRecord(payload["before"]);
+      if (task && typeof task["id"] === "string" && typeof task["title"] === "string") {
+        upsertTaskInCaches(client, unpending(task) as unknown as Task);
+      }
+      return;
+    }
+    case "subtask.create":
+      removeSubtaskFromCaches(
+        client,
+        stringField(payload, "taskId") ?? "",
+        record.entityId,
+      );
+      return;
+    case "subtask.update":
+      if (before) {
+        mapSubtasksInCaches(
+          client,
+          stringField(payload, "taskId") ?? "",
+          (list) =>
+            list.map((subtask) =>
+              subtask.id === record.entityId
+                ? (unpending({ ...subtask, ...before }) as Subtask)
+                : subtask,
+            ),
+        );
+      }
+      return;
+    case "subtask.delete":
+      if (before && typeof before["id"] === "string") {
+        const taskId =
+          stringField(before, "taskId") ?? stringField(payload, "taskId") ?? "";
+        upsertSubtaskInCaches(
+          client,
+          unpending({ ...before, taskId }) as unknown as Subtask,
+        );
+      }
+      return;
+    case "tag.create":
+      removeTagFromCaches(client, record.entityId);
+      return;
+    case "tag.update": {
+      const current = getCachedTag(client, record.entityId);
+      if (current && before) {
+        patchTagCaches(client, unpending({ ...current, ...before }) as Tag);
+      }
+      return;
+    }
+    case "tag.delete":
+      if (before && typeof before["id"] === "string") {
+        patchTagCaches(client, unpending(before) as unknown as Tag);
+      }
+      return;
+    case "task-tags.set": {
+      const taskId = stringField(payload, "taskId") ?? record.entityId;
+      const beforeTags = payload["beforeTags"];
+      if (Array.isArray(beforeTags)) {
+        setTaskTagsInCaches(
+          client,
+          taskId,
+          beforeTags.filter((entry) => asRecord(entry)) as unknown as Tag[],
+        );
+      } else if (Array.isArray(payload["beforeTagIds"])) {
+        setTaskTagsInCaches(
+          client,
+          taskId,
+          resolveTags(client, payload["beforeTagIds"] as string[]),
+        );
+      }
+      return;
+    }
+    case "list.create":
+      removeListFromCaches(client, record.entityId);
+      return;
+    case "list.update": {
+      const current = getCachedList(client, record.entityId);
+      if (current && before) {
+        patchListInCaches(client, unpending({ ...current, ...before }) as TaskList);
+      }
+      return;
+    }
+    case "list.delete":
+      if (before && typeof before["id"] === "string") {
+        patchListInCaches(client, unpending(before) as unknown as TaskList);
+      }
+      return;
+    case "list.clear-checked":
+      // The cleared set is server-derived; the discard caller's refetch
+      // reconciles it. Nothing safe to restore locally.
+      return;
+    case "daily-note.put":
+      setDailyNoteInCaches(
+        client,
+        stringField(payload, "date") ?? record.entityId,
+        typeof payload["beforeContent"] === "string"
+          ? payload["beforeContent"]
+          : "",
+      );
+      return;
+    case "settings.patch": {
+      const target =
+        payload["target"] === "me" || record.entityId === "me" ? "me" : "settings";
+      patchSettingsInCaches(client, before ?? {}, target);
+      return;
+    }
+    default:
+      return;
+  }
 }
 
 /** Extract the activity cursor a mutation response attached, if any. */
