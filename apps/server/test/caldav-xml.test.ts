@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   componentFilters,
   extractHrefs,
+  isWellFormedXml,
   reportKind,
   syncTokenFromBody,
+  timeRangeFromBody,
+  unsupportedFilterPrecondition,
   xmlEmptyProperty,
   xmlTextProperty,
 } from "../src/caldavXml.js";
@@ -57,6 +60,45 @@ describe("CalDAV XML scanner", () => {
   });
 });
 
+
+describe("CalDAV XML well-formedness and time-range", () => {
+  it("accepts balanced single-root documents and rejects malformed ones", () => {
+    expect(
+      isWellFormedXml(
+        '<?xml version="1.0"?><cal:calendar-query xmlns:cal="urn:x"><cal:filter/></cal:calendar-query>',
+      ),
+    ).toBe(true);
+    expect(isWellFormedXml("<d:mkcalendar><d:set>")).toBe(false);
+    expect(isWellFormedXml("<a></b>")).toBe(false);
+    expect(isWellFormedXml("<a/><b/>")).toBe(false);
+    expect(isWellFormedXml("not xml at all")).toBe(false);
+    expect(isWellFormedXml("")).toBe(false);
+    expect(isWellFormedXml("<a>text")).toBe(false);
+  });
+
+  it("parses time-range bounds with open ends, and no longer flags it unsupported", () => {
+    const body =
+      '<cal:filter><cal:comp-filter name="VTODO"><cal:time-range start="20260110T093000Z"/></cal:comp-filter></cal:filter>';
+    expect(timeRangeFromBody(body)).toEqual({
+      startMs: Date.UTC(2026, 0, 10, 9, 30, 0),
+      endMs: null,
+    });
+    expect(unsupportedFilterPrecondition(body)).toBeNull();
+    expect(timeRangeFromBody("<cal:filter/>")).toBeNull();
+    expect(
+      timeRangeFromBody('<cal:time-range start="20260115" end="20260116T000000Z"/>'),
+    ).toEqual({
+      startMs: Date.UTC(2026, 0, 15),
+      endMs: Date.UTC(2026, 0, 16),
+    });
+    // prop-filter stays unsupported.
+    expect(
+      unsupportedFilterPrecondition(
+        '<cal:prop-filter name="SUMMARY"><cal:text-match>x</cal:text-match></cal:prop-filter>',
+      ),
+    ).toBe("supported-filter");
+  });
+});
 
 describe("CalDAV RRULE normalization", () => {
   it("moves COUNT and UNTIL into first-class columns", () => {

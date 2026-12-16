@@ -269,6 +269,63 @@ describe("per-user MCP tenancy", () => {
     expect((adminRevoke.json() as { revoked: boolean }).revoked).toBe(true);
   });
 
+  it("nulls gatewayUrl and model for a non-owner member on Hermes settings (S3)", async () => {
+    const savedModel = process.env["HERMES_LLM_MODEL"];
+    const savedKey = process.env["HERMES_LLM_API_KEY"];
+    process.env["HERMES_LLM_MODEL"] = "owner-model-x";
+    process.env["HERMES_LLM_API_KEY"] = "owner-llm-key-x";
+    const db = getDb();
+    const stamp = new Date().toISOString();
+    db.prepare(
+      "DELETE FROM settings WHERE key IN ('hermesMode', 'hermesGatewayUrl')",
+    ).run();
+    db.prepare(
+      `INSERT INTO settings (key, value, rev, updated_at) VALUES
+         ('hermesMode', ?, 1, ?),
+         ('hermesGatewayUrl', ?, 1, ?)`,
+    ).run(
+      JSON.stringify("hermes_gateway"),
+      stamp,
+      JSON.stringify("https://owner-gateway.example/ask"),
+      stamp,
+    );
+    try {
+      const member = await api("GET", "/api/hermes/settings", {
+        cookie: memberCookie,
+      });
+      expect(member.statusCode).toBe(200);
+      const memberBody = member.json() as {
+        mode: string;
+        available: boolean;
+        llmConfigured: boolean;
+        gatewayUrl: string | null;
+        model: string | null;
+      };
+      expect(memberBody.gatewayUrl).toBeNull();
+      expect(memberBody.model).toBeNull();
+      expect(memberBody.mode).toBe("hermes_gateway");
+      expect(memberBody.available).toBe(true);
+      expect(memberBody.llmConfigured).toBe(true);
+
+      const owner = await api("GET", "/api/hermes/settings");
+      expect(owner.statusCode).toBe(200);
+      const ownerBody = owner.json() as {
+        gatewayUrl: string | null;
+        model: string | null;
+      };
+      expect(ownerBody.gatewayUrl).toBe("https://owner-gateway.example/ask");
+      expect(ownerBody.model).toBe("owner-model-x");
+    } finally {
+      if (savedModel === undefined) delete process.env["HERMES_LLM_MODEL"];
+      else process.env["HERMES_LLM_MODEL"] = savedModel;
+      if (savedKey === undefined) delete process.env["HERMES_LLM_API_KEY"];
+      else process.env["HERMES_LLM_API_KEY"] = savedKey;
+      db.prepare(
+        "DELETE FROM settings WHERE key IN ('hermesMode', 'hermesGatewayUrl')",
+      ).run();
+    }
+  });
+
   it("acts as the token's own user on every MCP tool call", async () => {
     const memberToken = await mintToken(memberCookie, MEMBER_PASSWORD);
     const ownerToken = await mintToken(ownerCookie, OWNER_PASSWORD);

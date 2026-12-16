@@ -19,6 +19,7 @@ import {
   stopMcpServer,
   type McpServerOptions,
 } from "../src/mcp.js";
+import { invalidateRestoredCredentials } from "../src/restore.js";
 
 const USER_ID = "01900000-0000-7000-8000-000000000001";
 
@@ -104,6 +105,65 @@ describe("MCP token lifecycle", () => {
       ensureMcpTokenFromEnv(db);
       expect(authenticateMcpToken(db, "env-bootstrap-token").ok).toBe(false);
       expect(revokeAllMcpTokens(db)).toBe(0);
+    } finally {
+      if (previous === undefined) delete process.env["REMINDERS_MCP_TOKEN"];
+      else process.env["REMINDERS_MCP_TOKEN"] = previous;
+    }
+  });
+
+  it("restore tombstones a revoked env primary instead of deleting it", () => {
+    const previous = process.env["REMINDERS_MCP_TOKEN"];
+    process.env["REMINDERS_MCP_TOKEN"] = "restore-tombstone-token";
+    try {
+      ensureMcpTokenFromEnv(db);
+      expect(authenticateMcpToken(db, "restore-tombstone-token").ok).toBe(true);
+      expect(revokeMcpToken(db, "primary")).toBe(true);
+      const revokedAtBefore = mcpStatus(db).tokens.find(
+        (row) => row.id === "primary",
+      )?.revokedAt;
+      expect(revokedAtBefore).toBeTruthy();
+
+      // Restore credential invalidation must keep the tombstone (with its
+      // original revocation time) rather than deleting the primary row.
+      invalidateRestoredCredentials(
+        db as unknown as Parameters<typeof invalidateRestoredCredentials>[0],
+      );
+      const primary = mcpStatus(db).tokens.find((row) => row.id === "primary");
+      expect(primary).toBeTruthy();
+      expect(primary?.revokedAt).toBe(revokedAtBefore);
+
+      // A next-boot env bootstrap must not resurrect the revoked token.
+      ensureMcpTokenFromEnv(db);
+      expect(authenticateMcpToken(db, "restore-tombstone-token").ok).toBe(false);
+
+      // Explicit operator reissue via rotation works and stays distinct
+      // from the env token.
+      const rotated = rotateMcpToken(db);
+      expect(authenticateMcpToken(db, rotated.token).ok).toBe(true);
+      expect(authenticateMcpToken(db, "restore-tombstone-token").ok).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env["REMINDERS_MCP_TOKEN"];
+      else process.env["REMINDERS_MCP_TOKEN"] = previous;
+    }
+  });
+
+  it("restore tombstones an active env primary so restart cannot revive it", () => {
+    const previous = process.env["REMINDERS_MCP_TOKEN"];
+    process.env["REMINDERS_MCP_TOKEN"] = "restore-active-token";
+    try {
+      ensureMcpTokenFromEnv(db);
+      expect(authenticateMcpToken(db, "restore-active-token").ok).toBe(true);
+
+      invalidateRestoredCredentials(
+        db as unknown as Parameters<typeof invalidateRestoredCredentials>[0],
+      );
+      const primary = mcpStatus(db).tokens.find((row) => row.id === "primary");
+      expect(primary?.revokedAt).toBeTruthy();
+      // Non-primary rows are still deleted by restore invalidation.
+      expect(mcpStatus(db).tokens.map((row) => row.id)).toEqual(["primary"]);
+
+      ensureMcpTokenFromEnv(db);
+      expect(authenticateMcpToken(db, "restore-active-token").ok).toBe(false);
     } finally {
       if (previous === undefined) delete process.env["REMINDERS_MCP_TOKEN"];
       else process.env["REMINDERS_MCP_TOKEN"] = previous;

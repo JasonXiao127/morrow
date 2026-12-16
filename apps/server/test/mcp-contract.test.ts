@@ -60,6 +60,50 @@ async function rpc(payload: Record<string, unknown>) {
   return { status: response.statusCode, body: parseRpc(response) };
 }
 
+async function rpcRaw(payload: unknown) {
+  const response = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: {
+      host: "localhost",
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${token}`,
+    },
+    payload: JSON.stringify(payload),
+  });
+  return {
+    status: response.statusCode,
+    bodyText: response.body,
+    contentType: String(response.headers["content-type"] ?? ""),
+  };
+}
+
+const validInitialize = (id: unknown) => ({
+  jsonrpc: "2.0",
+  id,
+  method: "initialize",
+  params: {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" },
+  },
+});
+
+const invalidInitialize = (id: unknown) => ({
+  jsonrpc: "2.0",
+  id,
+  method: "initialize",
+  params: { protocolVersion: "2024-11-05", capabilities: {} },
+});
+
+const pingRequest = (id: unknown) => ({
+  jsonrpc: "2.0",
+  id,
+  method: "ping",
+  params: {},
+});
+
 function untrustedJson(text: string): Record<string, unknown> {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
@@ -285,6 +329,290 @@ describe("MCP contract", () => {
     });
     expect(conflicting.isError).toBe(true);
     expect(conflicting.content[0]?.text).toContain("idempotency_conflict");
+  });
+
+  it("maps invalid JSON to a 400 JSON-RPC parse error envelope", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: {
+        host: "localhost",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+      },
+      payload: "{not valid json",
+    });
+    expect(response.statusCode).toBe(400);
+    const body = JSON.parse(response.body) as {
+      jsonrpc: string;
+      id: unknown;
+      error: { code: number; message: string };
+    };
+    expect(body.jsonrpc).toBe("2.0");
+    expect(body.id).toBeNull();
+    expect(body.error.code).toBe(-32700);
+    expect(body.error.message).toContain("Parse error");
+    expect(response.body).not.toContain("FST_ERR_CTP_INVALID_JSON_BODY");
+
+    // The parse failure must not poison the app: valid calls still work.
+    const listed = await rpc({ method: "tools/list", params: {} });
+    expect(listed.status).toBe(200);
+  });
+
+  it("maps invalid JSON on the encoded /%6dcp path to the same parse error", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/%6dcp",
+      headers: {
+        host: "localhost",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+      },
+      payload: "{not valid json",
+    });
+    expect(response.statusCode).toBe(400);
+    const body = JSON.parse(response.body) as {
+      jsonrpc: string;
+      id: unknown;
+      error: { code: number; message: string };
+    };
+    expect(body.jsonrpc).toBe("2.0");
+    expect(body.id).toBeNull();
+    expect(body.error.code).toBe(-32700);
+    expect(body.error.message).toContain("Parse error");
+    expect(response.body).not.toContain("FST_ERR_CTP_INVALID_JSON_BODY");
+  });
+
+  it("maps an oversized body to a 413 JSON-RPC parse error envelope", async () => {
+    const payload = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"${"x".repeat(2 * 1024 * 1024)}"}}`;
+    const response = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: {
+        host: "localhost",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+      },
+      payload,
+    });
+    expect(response.statusCode).toBe(413);
+    const body = JSON.parse(response.body) as {
+      jsonrpc: string;
+      id: unknown;
+      error: { code: number; message: string };
+    };
+    expect(body.jsonrpc).toBe("2.0");
+    expect(body.id).toBeNull();
+    expect(body.error.code).toBe(-32700);
+    expect(body.error.message).toContain("Parse error");
+    expect(response.body).not.toContain("FST_ERR_CTP_BODY_TOO_LARGE");
+  });
+
+  it("keeps the 401 auth envelope for unauthenticated invalid JSON", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: {
+        host: "localhost",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      payload: "{not valid json",
+    });
+    expect(response.statusCode).toBe(401);
+    const body = JSON.parse(response.body) as {
+      jsonrpc: string;
+      id: unknown;
+      error: { code: number };
+    };
+    expect(body.jsonrpc).toBe("2.0");
+    expect(body.id).toBeNull();
+    expect(body.error.code).toBe(-32001);
+  });
+
+  it("maps an initialize without clientInfo to a sanitized -32602", async () => {
+    const missing = await rpc({
+      method: "initialize",
+      params: { protocolVersion: "2024-11-05", capabilities: {} },
+    });
+    expect(missing.status).toBe(400);
+    const missingError = missing.body["error"] as {
+      code: number;
+      message: string;
+    };
+    expect(missing.body["id"]).toBe(1);
+    expect(missingError.code).toBe(-32602);
+    expect(missingError.message).toBe(
+      "Invalid params: clientInfo is required.",
+    );
+    expect(JSON.stringify(missing.body)).not.toContain("ZodError");
+    expect(JSON.stringify(missing.body)).not.toContain('"issues"');
+
+    const incomplete = await rpc({
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client" },
+      },
+    });
+    const incompleteError = incomplete.body["error"] as {
+      code: number;
+      message: string;
+    };
+    expect(incompleteError.code).toBe(-32602);
+    expect(incompleteError.message).toBe(
+      "Invalid params: clientInfo.version is required.",
+    );
+    expect(JSON.stringify(incomplete.body)).not.toContain("ZodError");
+  });
+
+  it("maps an initialize without params to a sanitized -32602", async () => {
+    const response = await rpc({ method: "initialize" });
+    expect(response.status).toBe(400);
+    const error = response.body["error"] as { code: number; message: string };
+    expect(error.code).toBe(-32602);
+    expect(error.message).toContain("Invalid params:");
+    expect(JSON.stringify(response.body)).not.toContain("ZodError");
+    expect(JSON.stringify(response.body)).not.toContain('"issues"');
+  });
+
+  it("keeps valid initialize negotiation unchanged", async () => {
+    const valid = await rpc({
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
+    });
+    expect(valid.status).toBe(200);
+    const result = valid.body["result"] as Record<string, unknown>;
+    expect(result["protocolVersion"]).toBe("2024-11-05");
+
+    const future = await rpc({
+      method: "initialize",
+      params: {
+        protocolVersion: "2099-01-01",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
+    });
+    expect(future.status).toBe(200);
+    const futureResult = future.body["result"] as Record<string, unknown>;
+    expect(futureResult["protocolVersion"]).toBe("2025-11-25");
+  });
+
+  it("sanitizes a single-element batch bad initialize to -32602 without a Zod dump", async () => {
+    const response = await rpcRaw([invalidInitialize(7)]);
+    expect(response.status).toBe(200);
+    const body = JSON.parse(response.bodyText) as Array<
+      Record<string, unknown>
+    >;
+    expect(Array.isArray(body)).toBe(true);
+    expect(body).toHaveLength(1);
+    expect(body[0]?.["id"]).toBe(7);
+    const error = body[0]?.["error"] as { code: number; message: string };
+    expect(error.code).toBe(-32602);
+    expect(error.message).toBe("Invalid params: clientInfo is required.");
+    expect(response.bodyText).not.toContain("ZodError");
+    expect(response.bodyText).not.toContain('"issues"');
+    expect(response.bodyText).not.toContain("-32603");
+  });
+
+  it("keeps mixed batch order: bad initialize synthesized, ping still dispatched", async () => {
+    const response = await rpcRaw([invalidInitialize(7), pingRequest(2)]);
+    expect(response.status).toBe(200);
+    const body = JSON.parse(response.bodyText) as Array<
+      Record<string, unknown>
+    >;
+    expect(body).toHaveLength(2);
+    expect(body[0]?.["id"]).toBe(7);
+    expect(
+      (body[0]?.["error"] as { code: number }).code,
+    ).toBe(-32602);
+    expect(body[1]?.["id"]).toBe(2);
+    expect(body[1]?.["result"]).toEqual({});
+    expect(response.bodyText).not.toContain("ZodError");
+
+    const reversed = await rpcRaw([pingRequest(2), invalidInitialize(7)]);
+    const reversedBody = JSON.parse(reversed.bodyText) as Array<
+      Record<string, unknown>
+    >;
+    expect(reversedBody.map((entry) => entry["id"])).toEqual([2, 7]);
+    expect(reversedBody[0]?.["result"]).toEqual({});
+    expect(
+      (reversedBody[1]?.["error"] as { code: number }).code,
+    ).toBe(-32602);
+  });
+
+  it("serves a valid initialize+ping batch with both results", async () => {
+    const response = await rpcRaw([validInitialize(1), pingRequest(2)]);
+    expect(response.status).toBe(200);
+    const body = JSON.parse(response.bodyText) as Array<
+      Record<string, unknown>
+    >;
+    expect(body.map((entry) => entry["id"])).toEqual([1, 2]);
+    const result = body[0]?.["result"] as Record<string, unknown>;
+    expect(result["protocolVersion"]).toBe("2024-11-05");
+    expect(body[1]?.["result"]).toEqual({});
+  });
+
+  it("rejects object/array ids with -32600 and a null id", async () => {
+    const arrayIdBatch = await rpcRaw([pingRequest([1]), pingRequest(2)]);
+    expect(arrayIdBatch.status).toBe(200);
+    const batchBody = JSON.parse(arrayIdBatch.bodyText) as Array<
+      Record<string, unknown>
+    >;
+    expect(batchBody[0]?.["id"]).toBeNull();
+    expect(
+      (batchBody[0]?.["error"] as { code: number; message: string }).code,
+    ).toBe(-32600);
+    expect(batchBody[1]?.["id"]).toBe(2);
+    expect(batchBody[1]?.["result"]).toEqual({});
+
+    const objectIdBatch = await rpcRaw([pingRequest({ bad: 1 })]);
+    const objectBody = JSON.parse(objectIdBatch.bodyText) as Array<
+      Record<string, unknown>
+    >;
+    expect(objectBody[0]?.["id"]).toBeNull();
+    expect(
+      (objectBody[0]?.["error"] as { code: number }).code,
+    ).toBe(-32600);
+
+    const objectIdSingle = await rpcRaw(pingRequest({ bad: 1 }));
+    expect(objectIdSingle.status).toBe(400);
+    const singleBody = JSON.parse(objectIdSingle.bodyText) as Record<
+      string,
+      unknown
+    >;
+    expect(singleBody["id"]).toBeNull();
+    expect(
+      (singleBody["error"] as { code: number }).code,
+    ).toBe(-32600);
+    expect(objectIdSingle.bodyText).not.toContain("ZodError");
+
+    const arrayIdSingle = await rpcRaw(pingRequest([1, 2]));
+    expect(arrayIdSingle.status).toBe(400);
+    const arraySingleBody = JSON.parse(arrayIdSingle.bodyText) as Record<
+      string,
+      unknown
+    >;
+    expect(arraySingleBody["id"]).toBeNull();
+    expect(
+      (arraySingleBody["error"] as { code: number }).code,
+    ).toBe(-32600);
+  });
+
+  it("passes a valid ping+ping batch through unchanged", async () => {
+    const response = await rpcRaw([pingRequest(1), pingRequest(2)]);
+    expect(response.status).toBe(200);
+    expect(response.contentType).toContain("text/event-stream");
+    expect(response.bodyText).toContain('"id":1');
+    expect(response.bodyText).toContain('"id":2');
   });
 
   it("lists pending proposals through morrow_get_proposals", async () => {

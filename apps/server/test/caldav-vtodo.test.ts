@@ -13,6 +13,7 @@ import {
   entityTagMatches,
   icalUidFor,
   parseCalDavIcs,
+  parseDurationMinutes,
   parseEntityTagHeader,
   priorityFromIcal,
   taskToVtodo,
@@ -488,6 +489,90 @@ describe("VTODO parser", () => {
     );
     expect(parsed.alarms[0]?.triggerAt).toBe("2026-11-10T08:55:00.000Z");
     expect(parsed.alarms[0]?.triggerMinutes).toBeNull();
+  });
+
+  it("accepts TRIGGER durations at exactly ±43200 minutes", () => {
+    const trigger = (value: string) =>
+      parseCalDavIcs(
+        [
+          "BEGIN:VCALENDAR",
+          "BEGIN:VTODO",
+          "UID:trigger-bound",
+          "DUE:20261110T090000Z",
+          "BEGIN:VALARM",
+          "ACTION:DISPLAY",
+          `TRIGGER:${value}`,
+          "END:VALARM",
+          "END:VTODO",
+          "END:VCALENDAR",
+        ].join("\r\n"),
+      ).alarms[0]?.triggerMinutes;
+    expect(trigger("-PT43200M")).toBe(-43200);
+    expect(trigger("+PT43200M")).toBe(43200);
+    expect(trigger("-P30D")).toBe(-43200);
+    expect(trigger("-PT720H")).toBe(-43200);
+  });
+
+  it("rejects TRIGGER durations beyond ±43200 minutes as invalid calendar data", () => {
+    for (const value of ["-P31D", "+PT43201M", "-P9999D", "-PT999999M"]) {
+      try {
+        parseCalDavIcs(
+          [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTODO",
+            "UID:trigger-too-far",
+            "DUE:20261110T090000Z",
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            `TRIGGER:${value}`,
+            "END:VALARM",
+            "END:VTODO",
+            "END:VCALENDAR",
+          ].join("\r\n"),
+        );
+        throw new Error(`expected rejection for ${value}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CalDavIcsError);
+        const caldav = err as CalDavIcsError;
+        expect(caldav.code).toBe("invalid_calendar_data");
+        expect(caldav.status).toBe(400);
+        expect(caldav.precondition).toBe("valid-calendar-data");
+      }
+    }
+  });
+
+  it("still ignores a malformed TRIGGER duration instead of rejecting", () => {
+    const parsed = parseCalDavIcs(
+      [
+        "BEGIN:VCALENDAR",
+        "BEGIN:VTODO",
+        "UID:trigger-malformed",
+        "DUE:20261110T090000Z",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "TRIGGER:not-a-duration",
+        "END:VALARM",
+        "END:VTODO",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    );
+    expect(parsed.alarms[0]?.triggerMinutes).toBeNull();
+  });
+
+  it("does not cap VTODO DURATION values (the cap is TRIGGER-only)", () => {
+    expect(parseDurationMinutes("P60D")).toBe(86_400);
+    const parsed = parseCalDavIcs(
+      [
+        "BEGIN:VCALENDAR",
+        "BEGIN:VTODO",
+        "UID:duration-long",
+        "DTSTART:20261110T090000Z",
+        "DURATION:P60D",
+        "END:VTODO",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    );
+    expect(parsed.duration).toBe("P60D");
   });
 
   it("leaves a missing UID for the route to reject on create", () => {
