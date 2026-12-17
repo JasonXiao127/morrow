@@ -2,6 +2,7 @@
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
 } from "@testing-library/react";
@@ -110,6 +111,26 @@ function sheetBody() {
     </>
   );
 }
+
+describe("BottomSheet inner editor Escape handling", () => {
+  it("keeps the dialog open for editors that handle Escape themselves", async () => {
+    const onOpenChange = vi.fn();
+    render(
+      <BottomSheet open onOpenChange={onOpenChange} title="Details">
+        <textarea data-escape-handled="true" aria-label="Inner editor" />
+        <button type="button">Plain control</button>
+      </BottomSheet>,
+    );
+    const editor = await screen.findByLabelText("Inner editor");
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(screen.getByRole("button", { name: "Plain control" }), {
+      key: "Escape",
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
 
 describe("BottomSheet scroll containment", () => {
   it("marks the inner scroller overscroll-contain (like SlideOver/Sidebar)", async () => {

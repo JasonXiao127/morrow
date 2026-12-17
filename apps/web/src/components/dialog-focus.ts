@@ -37,6 +37,23 @@ export function trackOutsideDialogFocus(): void {
 
 trackOutsideDialogFocus();
 
+/**
+ * Escape handling for inner editors (task edit form, note textarea, inline
+ * subtask rename): Radix Dialog's document capture listener runs before React
+ * keydown handlers, so the dialog must yield when the event targets an editor
+ * marked data-escape-handled or the sheet would unmount before the editor
+ * can cancel/persist its edit.
+ */
+export function isInnerEscapeEditorTarget(
+  target: EventTarget | null,
+): boolean {
+  return (
+    typeof Element !== "undefined" &&
+    target instanceof Element &&
+    target.closest("[data-escape-handled]") !== null
+  );
+}
+
 /** The element to return focus to when a dialog opens right now. */
 export function captureDialogOpener(
   ownerDocument: Document = document,

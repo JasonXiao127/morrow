@@ -160,8 +160,15 @@ describe("subtask inline rename", () => {
     renderSection();
     const input = beginRename();
     fireEvent.change(input, { target: { value: "Never saved" } });
-    fireEvent.keyDown(input, { key: "Escape" });
+    const onDocumentKeyDown = vi.fn();
+    document.addEventListener("keydown", onDocumentKeyDown);
+    try {
+      fireEvent.keyDown(input, { key: "Escape" });
+    } finally {
+      document.removeEventListener("keydown", onDocumentKeyDown);
+    }
 
+    expect(onDocumentKeyDown).not.toHaveBeenCalled();
     expect(mocks.update.mutateAsync).not.toHaveBeenCalled();
     expect(screen.queryByRole("textbox", { name: "Subtask title" })).toBeNull();
     expect(screen.getByText("Draft subtask")).toBeTruthy();

@@ -499,6 +499,7 @@ export function TaskDetailNotesSection({
               variant === "inspector" ? "min-h-40" : "min-h-24",
             )}
             aria-label={`Note for ${task.title}`}
+            data-escape-handled="true"
             value={noteDraft}
             maxLength={100_000}
             autoFocus={noteEditing}
@@ -509,6 +510,7 @@ export function TaskDetailNotesSection({
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();
+                event.stopPropagation();
                 clearNoteTimer();
                 if (variant === "inspector" && onClose) {
                   // Close only once the note actually persisted; on

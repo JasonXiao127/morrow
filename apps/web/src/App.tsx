@@ -957,10 +957,12 @@ export function App() {
       if (paletteOpen || captureOpen) return;
 
       if (key === "escape") {
-        // Fallback only: a TaskDetail-internal Escape/edit-cancel stops
-        // propagation and handles itself first, so this handler never
-        // fights it. Restore focus only when it is still in the closing
-        // panel (or on <body>) - never steal a deliberate focus move.
+        // Fallback only: a TaskDetail-internal Escape/edit-cancel handles
+        // itself first (stopPropagation, and defaultPrevented for handlers
+        // that only cancel without stopping), so this never fights it.
+        // Restore focus only when it is still in the closing panel (or on
+        // <body>) - never steal a deliberate focus move.
+        if (event.defaultPrevented) return;
         const restoreEligible = isPanelEscapeFocusEligible(document);
         if (proposalId) {
           closePanel();

@@ -749,6 +749,45 @@ describe("TaskDetail inline note autosave races", () => {
     return { view, input };
   }
 
+  it("keeps the inspector open on note Escape until the save succeeds", async () => {
+    const task = makeTask({
+      id: "task-1",
+      title: "Call Sam",
+      notes: null,
+      rev: 1,
+    });
+    const { server, gates } = gatedNoteServer(task);
+    const onClose = vi.fn();
+    render(
+      <TaskDetail task={task} lists={[]} variant="inspector" onClose={onClose} />,
+    );
+    const input = screen.getByLabelText(
+      "Note for Call Sam",
+    ) as HTMLTextAreaElement;
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "persisted on escape" } });
+
+    const onDocumentKeyDown = vi.fn();
+    document.addEventListener("keydown", onDocumentKeyDown);
+    try {
+      fireEvent.keyDown(input, { key: "Escape" });
+    } finally {
+      document.removeEventListener("keydown", onDocumentKeyDown);
+    }
+
+    expect(onDocumentKeyDown).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(noteCalls()).toHaveLength(1);
+    await act(async () => {
+      gates[0]!.resolve();
+    });
+    expect(server.notes).toBe("persisted on escape");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("serializes overlapping note saves and persists the latest text with a fresh rev", async () => {
     const task = makeTask({
       id: "task-1",

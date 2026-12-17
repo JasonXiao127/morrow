@@ -300,6 +300,7 @@ export function SubtaskSection({ task }: { task: Task }) {
                   <input
                     className="input h-11 min-h-11 min-w-0 flex-1"
                     aria-label="Subtask title"
+                    data-escape-handled="true"
                     value={draft}
                     maxLength={500}
                     autoFocus
@@ -310,6 +311,7 @@ export function SubtaskSection({ task }: { task: Task }) {
                         void saveRename(subtask);
                       } else if (event.key === "Escape") {
                         event.preventDefault();
+                        event.stopPropagation();
                         cancelRename();
                       }
                     }}

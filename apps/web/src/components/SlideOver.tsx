@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import {
   captureDialogOpener,
   focusDialogOpener,
+  isInnerEscapeEditorTarget,
 } from "./dialog-focus";
 
 /**
@@ -73,6 +74,11 @@ export function SlideOver({
         <Dialog.Content
           id={id}
           data-side={side}
+          onEscapeKeyDown={(event) => {
+            if (isInnerEscapeEditorTarget(event.target)) {
+              event.preventDefault();
+            }
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             const opener = openerRef.current;

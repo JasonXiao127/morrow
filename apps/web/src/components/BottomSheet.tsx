@@ -3,7 +3,11 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { VisuallyHidden } from "@radix-ui/react-visually-hidden";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { captureDialogOpener, focusDialogOpener } from "./dialog-focus";
+import {
+  captureDialogOpener,
+  focusDialogOpener,
+  isInnerEscapeEditorTarget,
+} from "./dialog-focus";
 import { useVisualViewportKeyboard } from "@/lib/useVisualViewportKeyboard";
 
 /**
@@ -94,6 +98,11 @@ export function BottomSheet({
             inside them; z-[44] overrides .dialog-overlay's layered 50. */}
         <Dialog.Overlay className="dialog-overlay z-[44]" />
         <Dialog.Content
+          onEscapeKeyDown={(event) => {
+            if (isInnerEscapeEditorTarget(event.target)) {
+              event.preventDefault();
+            }
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             const opener = openerRef.current;

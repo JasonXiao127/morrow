@@ -188,6 +188,7 @@ export function TaskDetailEditForm({
         });
       }}
       aria-label="Edit task"
+      data-escape-handled="true"
     >
       {editingTask && task.rev !== editingTask.rev ? (
         <p className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-12 leading-relaxed text-warning">
