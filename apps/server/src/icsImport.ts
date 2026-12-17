@@ -27,7 +27,7 @@ import {
   type ParsedAlarm,
   type ParsedDateValue,
 } from "./caldavVtodo.js";
-import { taskTitleSchema } from "@morrow/shared";
+import { isValidTimeZone, taskTitleSchema } from "@morrow/shared";
 import { normalizeCalDavRrule } from "./caldavTaskWrites.js";
 
 export const MAX_ICS_BYTES = 1024 * 1024;
@@ -341,8 +341,16 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
       continue;
     }
 
-    if (name === "UID") uid = unescapeIcsText(value).trim() || null;
-    else if (name === "SUMMARY") summary = unescapeIcsText(value).trim();
+    if (name === "UID") {
+      const uidValue = unescapeIcsText(value).trim();
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(uidValue)) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "UID must not contain control or line-break characters.",
+        );
+      }
+      uid = uidValue || null;
+    } else if (name === "SUMMARY") summary = unescapeIcsText(value).trim();
     else if (name === "DESCRIPTION") {
       description = unescapeIcsText(value).trim();
     } else if (name === "DTSTART") {
@@ -423,7 +431,11 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
           "DURATION cannot be applied to DTSTART.",
         );
       }
-      dueDate = applied.date;
+      // VEVENT end/DURATION is exclusive for DATE values, matching the DTEND
+      // branch above: a one-day event on Mar 1 has DURATION:P1D and ends Mar 1
+      // in task terms, not Mar 2.
+      dueDate =
+        applied.date > startDate ? subtractDays(applied.date, 1) : startDate;
     }
     due = {
       date: dueDate,
@@ -487,13 +499,54 @@ function parseVtodoComponent(lines: string[]): ImportedIcsObject {
   ].join("\r\n");
   const parsed = parseCalDavIcs(wrapped);
   const alt = altDescription(lines);
+  // RFC 5545 VTODO DTSTART + DURATION is equivalent to a derived DUE. Resolve
+  // it here with the same rules as CalDAV PUT so the stored due and equal-
+  // SEQUENCE import fingerprint agree instead of collapsing DUE to DTSTART.
+  let due = parsed.due;
+  if (!due && parsed.duration && parsed.dtstart) {
+    const parts = parseIcsDurationParts(parsed.duration);
+    if (!parts || parts.negative) {
+      throw new CalDavIcsError(
+        "invalid_duration",
+        "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
+      );
+    }
+    const durationZone =
+      parsed.dtstart.tzid && isValidTimeZone(parsed.dtstart.tzid)
+        ? parsed.dtstart.tzid
+        : "UTC";
+    const applied = applyIcsDuration(
+      { date: parsed.dtstart.date, instant: parsed.dtstart.instant },
+      parts,
+      durationZone,
+    );
+    if (!applied) {
+      throw new CalDavIcsError(
+        "invalid_duration",
+        "DURATION cannot be applied to DTSTART.",
+      );
+    }
+    due = applied.date
+      ? {
+          date: applied.date,
+          instant: null,
+          tzid: parsed.dtstart.tzid,
+          floating: false,
+        }
+      : {
+          date: null,
+          instant: applied.instant,
+          tzid: parsed.dtstart.tzid,
+          floating: false,
+        };
+  }
   return {
     index: 0,
     kind: "VTODO",
     uid: parsed.uid,
     summary: parsed.summary,
     description: parsed.description ?? alt,
-    due: parsed.due,
+    due,
     dtstart: parsed.dtstart,
     status: parsed.status,
     completed: parsed.completed,
