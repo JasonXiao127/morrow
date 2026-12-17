@@ -39,8 +39,8 @@ function seedUserAndSession(hash: string): void {
   const now = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO users
-       (id, username, password_hash, timezone, rev, created_at, updated_at)
-     VALUES (?, 'owner', ?, 'UTC', 1, ?, ?)`,
+       (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+     VALUES (?, 'owner', ?, 'owner', 'UTC', 1, ?, ?)`,
   ).run(USER_ID, hash, now, now);
   db.prepare(
     `INSERT OR REPLACE INTO sessions
@@ -203,6 +203,88 @@ describe("reset-password CLI transports", () => {
       .prepare("SELECT value FROM settings WHERE key = 'login_reset_required'")
       .get() as { value: string } | undefined;
     expect(after).toBeUndefined();
+  });
+
+  it("keeps login_reset_required until the last restored stub is reset", async () => {
+    seedUserAndSession(await hashPassword("owner-old-password-10"));
+    seedMember("UNUSABLE-RESTORED-aaaaaaaaaaaaaaaa");
+    const db = getDb();
+    const now = new Date().toISOString();
+    const secondId = "01900000-0000-7000-8000-000000000003";
+    db.prepare(
+      `INSERT OR REPLACE INTO users
+         (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+       VALUES (?, 'restored-stub2', 'UNUSABLE-RESTORED-bbbbbbbb', 'member', 'UTC', 1, ?, ?)`,
+    ).run(secondId, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO settings (key, value, rev, updated_at) VALUES ('login_reset_required', 'true', 1, ?)",
+    ).run(now);
+
+    const first = await runResetPassword(
+      ["--user", "member", "member-new-password-10"],
+      {
+        stdin: Readable.from([]),
+        stdout: sink().stream,
+        stderr: sink().stream,
+      },
+    );
+    expect(first).toBe(0);
+    expect(await verifyPassword(hashFor(MEMBER_ID), "member-new-password-10")).toBe(
+      true,
+    );
+    // Another restored stub still cannot log in; keep the global advisory.
+    expect(
+      db
+        .prepare("SELECT value FROM settings WHERE key = 'login_reset_required'")
+        .get(),
+    ).toEqual({ value: "true" });
+
+    const second = await runResetPassword(
+      ["--user", "restored-stub2", "stub-new-password-10"],
+      {
+        stdin: Readable.from([]),
+        stdout: sink().stream,
+        stderr: sink().stream,
+      },
+    );
+    expect(second).toBe(0);
+    expect(
+      db
+        .prepare("SELECT value FROM settings WHERE key = 'login_reset_required'")
+        .get(),
+    ).toBeUndefined();
+    db.prepare("DELETE FROM users WHERE id = ?").run(secondId);
+  });
+
+  it("rejects passwords longer than the 256-character login limit", async () => {
+    seedUserAndSession(await hashPassword("old-password-12345"));
+    const before = userHash();
+    const stderr = sink();
+    const tooLongStdin = await runResetPassword(["-"], {
+      stdin: Readable.from(["a".repeat(257)]),
+      stdout: sink().stream,
+      stderr: stderr.stream,
+    });
+    expect(tooLongStdin).toBe(2);
+    expect(stderr.text()).toContain("usage:");
+    expect(userHash()).toBe(before);
+
+    const tooLongArgv = await runResetPassword(["b".repeat(257)], {
+      stdin: Readable.from([]),
+      stdout: sink().stream,
+      stderr: sink().stream,
+    });
+    expect(tooLongArgv).toBe(2);
+    expect(userHash()).toBe(before);
+
+    const atLimit = "c".repeat(256);
+    const ok = await runResetPassword(["-"], {
+      stdin: Readable.from([atLimit]),
+      stdout: sink().stream,
+      stderr: sink().stream,
+    });
+    expect(ok).toBe(0);
+    expect(await verifyPassword(userHash(), atLimit)).toBe(true);
   });
 
   it("rejects an empty stdin password without touching the hash", async () => {

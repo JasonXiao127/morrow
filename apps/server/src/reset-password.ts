@@ -25,6 +25,9 @@ import { revokeAllMcpTokens } from "./mcp.js";
 import { nowIso } from "@morrow/shared";
 
 const MIN_PASSWORD_LENGTH = 12;
+// Keep parity with loginRequestSchema/setupRequestSchema (max 256); a longer
+// password can never be submitted on /api/login, which would lock the account.
+const MAX_PASSWORD_LENGTH = 256;
 
 export interface ResetPasswordIo {
   stdin?: NodeJS.ReadableStream;
@@ -33,7 +36,7 @@ export interface ResetPasswordIo {
 }
 
 const USAGE =
-  "usage: reset-password [--user <username>] <new-password ≥12 chars> | reset-password [--user <username>] -\n";
+  "usage: reset-password [--user <username>] <new-password 12–256 chars> | reset-password [--user <username>] -\n";
 
 function readStdin(stream: NodeJS.ReadableStream): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -117,7 +120,11 @@ export async function runResetPassword(
     password = parsedArgs.passwordArg;
   }
 
-  if (!password || password.length < MIN_PASSWORD_LENGTH) {
+  if (
+    !password ||
+    password.length < MIN_PASSWORD_LENGTH ||
+    password.length > MAX_PASSWORD_LENGTH
+  ) {
     stderr.write(USAGE);
     return 2;
   }
@@ -171,9 +178,19 @@ export async function runResetPassword(
     // old bearer survive a password reset; other accounts are untouched.
     revokeAllMcpTokens(db, target!.id);
     // A successful CLI reset is the remedy for the restore advisory flag
-    // (workspace-global settings row set by restore.ts). Login alone must
-    // not clear it; deleting the row makes readSettings omit the flag.
-    db.prepare("DELETE FROM settings WHERE key = 'login_reset_required'").run();
+    // (workspace-global settings row set by restore.ts). Reset only clears it
+    // once no restored stub account remains with an unusable password, so
+    // resetting one of several `restored-…` members keeps the advisory alive
+    // for the accounts that still need resetting.
+    const remaining = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM users
+          WHERE deleted_at IS NULL AND password_hash LIKE 'UNUSABLE-RESTORED-%'`,
+      )
+      .get() as { n: number };
+    if (remaining.n === 0) {
+      db.prepare("DELETE FROM settings WHERE key = 'login_reset_required'").run();
+    }
   });
   tx();
   stdout.write(

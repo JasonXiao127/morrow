@@ -882,11 +882,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         typeof newPassword !== "string" ||
         currentPassword.length === 0 ||
         newPassword.length < 12 ||
-        newPassword.length > 200
+        newPassword.length > 256
       ) {
         return sendProblem(req, reply, 400, "Bad Request", {
           detail:
-            "currentPassword and a newPassword of 12–200 characters are required.",
+            "currentPassword and a newPassword of 12–256 characters are required.",
           code: "invalid_request",
         });
       }
@@ -1079,9 +1079,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           code: "invalid_username",
         });
       }
-      if (password.length < 12 || password.length > 200) {
+      if (password.length < 12 || password.length > 256) {
         return sendProblem(req, reply, 400, "Bad Request", {
-          detail: "password must be 12–200 characters.",
+          detail: "password must be 12–256 characters.",
           code: "invalid_password",
         });
       }
