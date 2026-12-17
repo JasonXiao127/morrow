@@ -91,6 +91,7 @@ export interface ActivityVisibilityRow {
   action?: string | null;
   entity_type?: string | null;
   entity_id?: string | null;
+  before_json?: string | null;
   after_json?: string | null;
   /** Computed in the light replay scan to avoid loading full snapshots. */
   private_sidecar?: number | boolean | null;
@@ -103,8 +104,12 @@ export interface ActivityVisibilityRow {
  */
 export function activityHasPrivateSidecar(
   afterJson: string | null | undefined,
+  beforeJson?: string | null,
 ): boolean {
-  return typeof afterJson === "string" && afterJson.includes('"__txWork"');
+  return (
+    (typeof afterJson === "string" && afterJson.includes('"__txWork"')) ||
+    (typeof beforeJson === "string" && beforeJson.includes('"__txWork"'))
+  );
 }
 
 type DbHandle = ReturnType<typeof getDb>;
@@ -166,7 +171,7 @@ export function activityVisibleTo(
   if (
     row.private_sidecar === 1 ||
     row.private_sidecar === true ||
-    activityHasPrivateSidecar(row.after_json)
+    activityHasPrivateSidecar(row.after_json, row.before_json)
   ) {
     return false;
   }
@@ -589,6 +594,7 @@ function loadActivityRowsLight(
     .prepare(
       `SELECT seq, actor_id, action, entity_type, entity_id,
               CASE WHEN instr(COALESCE(after_json, ''), '"__txWork"') > 0
+                     OR instr(COALESCE(before_json, ''), '"__txWork"') > 0
                    THEN 1 ELSE 0 END AS private_sidecar
        FROM activity WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
     )

@@ -30,7 +30,10 @@ import {
   exceptionResourceForId,
   taskForCollectionHref,
 } from "./caldavStore.js";
+import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
 import { utcTimezone } from "./vtimezone.js";
+
+export { canonicalStoredRecurrenceKey };
 
 export function canonicalRecurrenceId(
   value: ParsedDateValue | null,
@@ -50,30 +53,6 @@ export function canonicalRecurrenceId(
     ).slice(0, 10);
   }
   return value.instant;
-}
-
-/**
- * Canonical occurrence key for an already-stored exception recurrence_id.
- * Pre-upgrade all-day rows may hold a UTC instant instead of the date key;
- * reads/lookups compare via this helper so legacy rows still match.
- */
-export function canonicalStoredRecurrenceKey(
-  key: string,
-  options: { allDay?: boolean; timezone?: string | null } = {},
-): string {
-  if (
-    options.allDay &&
-    /^\d{4}-\d{2}-\d{2}T/.test(key) &&
-    /Z$/i.test(key)
-  ) {
-    return wallFor(
-      key,
-      options.timezone && isValidTimeZone(options.timezone)
-        ? options.timezone
-        : "UTC",
-    ).slice(0, 10);
-  }
-  return key;
 }
 
 function exceptionPatchFromParsed(

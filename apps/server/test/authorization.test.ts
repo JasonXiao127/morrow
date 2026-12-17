@@ -17,7 +17,10 @@ import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 import { startMcpServer, stopMcpServer } from "../src/mcp.js";
-import { activityVisibleTo } from "../src/sse.js";
+import {
+  activityVisibleTo,
+  visibleBacklogExceedsReplayMax,
+} from "../src/sse.js";
 
 const OWNER_PASSWORD = "owner-password-owner-password-01";
 const MEMBER_PASSWORD = "member-password-member-password-01";
@@ -872,6 +875,17 @@ describe("activity authorization", () => {
       after: { reason: "secret-push-reason" },
       summary: "secret push reason",
     });
+    const legacyUndoSeq = recordActivity(getDb(), {
+      actor: "member",
+      actorId: memberId,
+      userId: memberId,
+      action: "task.update.undo",
+      entityType: "task",
+      entityId: ownerSharedTaskId,
+      before: JSON.parse(sidecarJson),
+      after: { id: ownerSharedTaskId, title: "plain undo row" },
+      summary: "legacy undo sidecar secret",
+    });
 
     const ownerView = await api("GET", "/api/activity?cursor=0&limit=500");
     expect(ownerView.statusCode).toBe(200);
@@ -879,11 +893,25 @@ describe("activity authorization", () => {
     expect(ownerBody).not.toContain("secret-sidecar-tag");
     expect(ownerBody).not.toContain("sub-secret-id");
     expect(ownerBody).not.toContain("secret-push-reason");
+    expect(ownerBody).not.toContain("legacy undo sidecar secret");
     const ownerRows = (
       ownerView.json() as { activities: Array<{ seq: number }> }
     ).activities;
     expect(ownerRows.some((row) => row.seq === sidecarSeq)).toBe(false);
     expect(ownerRows.some((row) => row.seq === pushSeq)).toBe(false);
+    expect(ownerRows.some((row) => row.seq === legacyUndoSeq)).toBe(false);
+    expect(
+      visibleBacklogExceedsReplayMax(legacyUndoSeq - 1, ownerId, {
+        replayMax: 0,
+        scanCap: 10,
+      }),
+    ).toBe(false);
+    expect(
+      visibleBacklogExceedsReplayMax(legacyUndoSeq - 1, memberId, {
+        replayMax: 0,
+        scanCap: 10,
+      }),
+    ).toBe(true);
 
     expect(
       activityVisibleTo(
@@ -920,6 +948,32 @@ describe("activity authorization", () => {
         ownerId,
       ),
     ).toBe(false);
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: memberId,
+          action: "task.update.undo",
+          entity_type: "task",
+          entity_id: ownerSharedTaskId,
+          before_json: sidecarJson,
+          after_json: JSON.stringify({ id: ownerSharedTaskId, title: "plain" }),
+        },
+        ownerId,
+      ),
+    ).toBe(false);
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: memberId,
+          action: "task.update.undo",
+          entity_type: "task",
+          entity_id: ownerSharedTaskId,
+          before_json: sidecarJson,
+          after_json: JSON.stringify({ id: ownerSharedTaskId, title: "plain" }),
+        },
+        memberId,
+      ),
+    ).toBe(true);
   });
 
   it("blocks a member from undoing an owner action on a shared list", async () => {

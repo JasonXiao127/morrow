@@ -87,6 +87,7 @@ import {
   touchBaseForExdateChange,
   upsertException,
 } from "./caldavExceptions.js";
+import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
 import { importIcsInto, importTarget } from "./caldavImport.js";
 import { upsertTask } from "./caldavTaskWrites.js";
 import { resetExceptionSkippedDeliveriesForOccurrence } from "./deliveries.js";
@@ -928,7 +929,10 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
               resetExceptionSkippedDeliveriesForOccurrence(
                 db,
                 base.id,
-                exception.recurrence_id,
+                canonicalStoredRecurrenceKey(exception.recurrence_id, {
+                  allDay: base.all_day === 1 || base.all_day === true,
+                  timezone: base.timezone,
+                }),
                 new Date(now),
               );
             }

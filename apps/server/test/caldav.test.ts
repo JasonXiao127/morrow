@@ -5664,4 +5664,107 @@ describe("CalDAV review-wave regressions", () => {
     expect(rows[0]?.["recurrence_id"]).toBe("2026-01-16");
     expect(rows[0]?.["caldav_href"]).toBe("legacy-ex-new.ics");
   });
+
+  it("canonicalizes legacy all-day exception keys in serializer and DELETE reset", async () => {
+    const owner = getDb()
+      .prepare("SELECT id FROM users WHERE username = 'owner'")
+      .get() as { id: string };
+    const now = new Date().toISOString();
+    const taskId = newId();
+    const uid = "rw-legacy-allday-serializer@example.test";
+    const baseHref = "rw-legacy-allday-serializer-base.ics";
+    const overrideHref = "rw-legacy-allday-serializer-override.ics";
+    getDb()
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, status, priority, all_day, timezone,
+            due_date, dtstart_local, next_occurrence_at,
+            next_occurrence_local, occurrence_seq, rrule, recurrence_count,
+            recurrence_mode, clamp_policy, missed_count, sort_key, ical_uid,
+            caldav_href, created_by, updated_by, rev, created_at, updated_at)
+         VALUES (?, ?, 'Legacy all-day serializer', 'open', 0, 1,
+                 'America/New_York', ?, ?, ?, ?, 0, 'FREQ=DAILY', 3,
+                 'schedule', 'skip', 0, 'V00000000000000', ?, ?, 'user', 'user',
+                 1, ?, ?)`,
+      )
+      .run(
+        taskId,
+        owner.id,
+        "2026-01-15",
+        "2026-01-15",
+        "2026-01-15T14:00:00.000Z",
+        "2026-01-15T09:00:00",
+        uid,
+        baseHref,
+        now,
+        now,
+      );
+    const insertException = getDb().prepare(
+      `INSERT INTO task_recurrence_exceptions
+         (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+          patch_json, status, completed_at, ical_extra_json, rev, created_at,
+          updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, 'cancelled', NULL, NULL, 1, ?, ?, NULL)`,
+    );
+    // Two legacy keys that canonicalize to the same local all-day date; the
+    // bare cancelled rows render as one EXDATE on the base resource.
+    insertException.run(
+      newId(),
+      taskId,
+      owner.id,
+      "2026-01-16T02:00:00.000Z",
+      "legacy-exdate-a.ics",
+      "{}",
+      now,
+      now,
+    );
+    insertException.run(
+      newId(),
+      taskId,
+      owner.id,
+      "2026-01-15",
+      "legacy-exdate-b.ics",
+      "{}",
+      now,
+      now,
+    );
+    // An explicit override uses the same canonical date in RECURRENCE-ID.
+    insertException.run(
+      newId(),
+      taskId,
+      owner.id,
+      "2026-01-16T03:00:00.000Z",
+      overrideHref,
+      JSON.stringify({ title: "Moved legacy override" }),
+      now,
+      now,
+    );
+    const base = await dav("GET", `/calendars/inbox/${baseHref}`);
+    expect(base.statusCode).toBe(200);
+    expect(base.body.match(/EXDATE;VALUE=DATE:20260115/g) ?? []).toHaveLength(1);
+    expect(base.body).not.toContain("EXDATE;VALUE=DATE:20260116");
+
+    const override = await dav("GET", `/calendars/inbox/${overrideHref}`);
+    expect(override.statusCode).toBe(200);
+    expect(override.body).toContain("RECURRENCE-ID;VALUE=DATE:20260115");
+    expect(override.body).not.toContain("RECURRENCE-ID;VALUE=DATE:20260116");
+
+    const deliveryId = newId();
+    getDb()
+      .prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, subscription_id,
+            status, attempts, next_attempt_at, last_status, last_error,
+            created_at, updated_at, rev)
+         VALUES (?, ?, '2026-01-15', 'reminder', 'webpush', 'legacy-sub',
+                 'skipped', 0, NULL, NULL, 'occurrence cancelled', ?, ?, 1)`,
+      )
+      .run(deliveryId, taskId, now, now);
+    const deleted = await dav("DELETE", `/calendars/inbox/${overrideHref}`);
+    expect(deleted.statusCode).toBe(204);
+    const delivery = getDb()
+      .prepare("SELECT status, last_error FROM deliveries WHERE id = ?")
+      .get(deliveryId) as { status: string; last_error: string | null };
+    expect(delivery).toEqual({ status: "pending", last_error: null });
+  });
 });

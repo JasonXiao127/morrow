@@ -1021,6 +1021,60 @@ describe("TaskDetail inline note autosave races", () => {
     expect(screen.getByRole("button", { name: /Edit note/ })).toBeTruthy();
   });
 
+  it("clears a Save mousedown blur guard after the textarea was already blurred", async () => {
+    const task = makeTask({
+      id: "task-1",
+      title: "Call Sam",
+      notes: "old note",
+      rev: 1,
+    });
+    const server = { ...task };
+    mocks.update.mutateAsync.mockImplementation(async (input: unknown) => {
+      const vars = input as {
+        task: Task;
+        patch: { notes?: string | null };
+      };
+      server.notes = vars.patch.notes ?? null;
+      server.rev = (server.rev ?? 0) + 1;
+      return { ...server };
+    });
+    const { view, input } = openPageNoteEditor(task);
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "explicit words" } });
+    // Tab moved focus to Cancel before the pointer reaches Save; the textarea
+    // is already blurred, so Save's mousedown sets the guard with no blur to
+    // consume it.
+    fireEvent.blur(input, {
+      relatedTarget: screen.getByRole("button", { name: "Cancel" }),
+    });
+    expect(noteCalls()).toHaveLength(0);
+    const save = screen.getByRole("button", { name: "Save note" });
+    fireEvent.mouseDown(save);
+    await act(async () => {
+      fireEvent.click(save);
+    });
+    expect(noteCalls()).toHaveLength(1);
+    expect(server.notes).toBe("explicit words");
+
+    view.rerender(
+      <TaskDetail
+        task={{ ...task, notes: server.notes, rev: server.rev }}
+        lists={[]}
+        variant="page"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Edit note/ }));
+    const nextInput = screen.getByLabelText(
+      "Note for Call Sam",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(nextInput, { target: { value: "must flush on blur" } });
+    // Do not run timers: the guard must not survive save/open/close.
+    fireEvent.blur(nextInput, { relatedTarget: document.body });
+    await act(async () => {});
+    expect(noteCalls()).toHaveLength(2);
+    expect(noteCalls()[1]!.patch.notes).toBe("must flush on blur");
+  });
+
   it("preserves an inline inspector note across rev bumps and flushes on blur", async () => {
     const task = makeTask({
       id: "task-1",

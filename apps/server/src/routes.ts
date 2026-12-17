@@ -387,6 +387,7 @@ function canViewActivityRow(
     action: string;
     entity_type: string | null;
     entity_id: string | null;
+    before_json?: string | null;
     after_json?: string | null;
   },
   user: { id: string; role?: string | null },
@@ -397,7 +398,7 @@ function canViewActivityRow(
     return false;
   }
   if (row.actor_id === user.id) return true;
-  if (activityHasPrivateSidecar(row.after_json)) return false;
+  if (activityHasPrivateSidecar(row.after_json, row.before_json)) return false;
   if (!owner) return false;
   const type = row.entity_type?.toLowerCase() ?? "";
   const entityId = row.entity_id ?? "";

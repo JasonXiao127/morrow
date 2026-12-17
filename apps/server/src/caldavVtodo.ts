@@ -18,6 +18,7 @@ import {
   resolveWallTime,
   wallDateTimeInZone,
 } from "@morrow/shared";
+import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
 import { buildVtimezone, utcTimezone } from "./vtimezone.js";
 
 export const CALDAV_PRODID = "-//Morrow//Reminders//EN";
@@ -303,8 +304,14 @@ function exdateLines(task: CalDavTask): string[] {
   try {
     const parsed: unknown = JSON.parse(task.exdates_json);
     if (!Array.isArray(parsed)) return [];
+    const keyOptions = {
+      allDay: isAllDay(task),
+      timezone: task.timezone,
+    };
     const values = [...new Set(
-      parsed.filter((value): value is string => typeof value === "string" && value !== ""),
+      parsed
+        .filter((value): value is string => typeof value === "string" && value !== "")
+        .map((value) => canonicalStoredRecurrenceKey(value, keyOptions)),
     )].sort();
     return values.map((value) => exdateLine(task, value));
   } catch {
@@ -313,7 +320,10 @@ function exdateLines(task: CalDavTask): string[] {
 }
 
 function recurrenceIdLine(task: CalDavTask): string {
-  const canonical = task.recurrence_id as string;
+  const canonical = canonicalStoredRecurrenceKey(
+    task.recurrence_id as string,
+    { allDay: isAllDay(task), timezone: task.timezone },
+  );
   const range = task.recurrence_range
     ? `;RANGE=${task.recurrence_range}`
     : "";

@@ -47,6 +47,7 @@ export function useTaskNoteEditor({
   );
   const [noteFocused, setNoteFocused] = useState(false);
   const skipNextBlurFlushRef = useRef(false);
+  const blurSuppressionTimer = useRef<number | null>(null);
   const noteTimer = useRef<number | null>(null);
   const noteSavedRef = useRef(task.notes ?? "");
   const noteStateRef = useRef<NoteSaveState>({
@@ -72,6 +73,14 @@ export function useTaskNoteEditor({
     if (noteTimer.current !== null) {
       window.clearTimeout(noteTimer.current);
       noteTimer.current = null;
+    }
+  };
+
+  const clearBlurSuppression = () => {
+    skipNextBlurFlushRef.current = false;
+    if (blurSuppressionTimer.current !== null) {
+      window.clearTimeout(blurSuppressionTimer.current);
+      blurSuppressionTimer.current = null;
     }
   };
 
@@ -204,6 +213,7 @@ export function useTaskNoteEditor({
   useEffect(
     () => () => {
       clearNoteTimer();
+      clearBlurSuppression();
       const state = noteStateRef.current;
       state.detached = true;
       void flushNoteState(state);
@@ -235,6 +245,7 @@ export function useTaskNoteEditor({
     }
     setNoteEditing(false);
     setNoteFocused(false);
+    clearBlurSuppression();
     setNoteError(null);
     setNoteStatus("idle");
   }, [task.id]);
@@ -243,11 +254,13 @@ export function useTaskNoteEditor({
   // debounced note save; fire it now (serialized with any in-flight save).
   const leaveNoteForFullEdit = () => {
     clearNoteTimer();
+    clearBlurSuppression();
     void flushNoteState(noteStateRef.current);
     setNoteEditing(false);
   };
 
   const beginNoteEdit = () => {
+    clearBlurSuppression();
     const state = noteStateRef.current;
     state.task = task;
     state.draft = task.notes ?? "";
@@ -262,6 +275,7 @@ export function useTaskNoteEditor({
 
   const cancelNoteEdit = () => {
     clearNoteTimer();
+    clearBlurSuppression();
     const state = noteStateRef.current;
     // An in-flight pump owns the draft until it settles; resetting it here
     // would make the pump's next iteration save the pre-edit text back.
@@ -285,6 +299,7 @@ export function useTaskNoteEditor({
   };
 
   const saveNote = async () => {
+    clearBlurSuppression();
     const ok = await persistNote(noteStateRef.current.draft);
     // Only close on success. On failure the editor stays open with the
     // error visible and the draft intact for retry/cancel.
@@ -311,6 +326,16 @@ export function useTaskNoteEditor({
 
   const suppressNextBlurFlush = () => {
     skipNextBlurFlushRef.current = true;
+    if (blurSuppressionTimer.current !== null) {
+      window.clearTimeout(blurSuppressionTimer.current);
+    }
+    // If the textarea was already blurred (e.g. Tab to Cancel, then mouse
+    // Save), no blur event will consume the one-shot flag; clear it after
+    // the current pointer event so it cannot swallow a later real blur.
+    blurSuppressionTimer.current = window.setTimeout(() => {
+      blurSuppressionTimer.current = null;
+      skipNextBlurFlushRef.current = false;
+    }, 0);
   };
 
   const handleNoteBlur = (event?: {
@@ -319,7 +344,7 @@ export function useTaskNoteEditor({
     setNoteFocused(false);
     clearNoteTimer();
     const suppressed = skipNextBlurFlushRef.current;
-    skipNextBlurFlushRef.current = false;
+    clearBlurSuppression();
     const target = event?.relatedTarget;
     if (
       suppressed ||
