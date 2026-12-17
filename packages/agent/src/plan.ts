@@ -131,9 +131,12 @@ export function buildPlanMyDay(
       title: item.task.title,
       patch,
     });
-    // Advance 45 minutes for the next item; localWallAfterMinutes rolls over
-    // at 18:00 so the plan never proposes late-night work.
-    cursor = new Date(new Date(cursor).getTime() + 45 * 60_000).toISOString();
+    // Advance 45 minutes from the normalized slot, not the raw cursor:
+    // rolling the cursor from a pre-07:00 or post-18:00 raw quarter used to
+    // re-enter the fixed 09:00 fallback on every item, producing duplicate
+    // or backwards slots. Advancing from the resolved instant keeps the
+    // sequence ordered and distinct across the waking-window rollover.
+    cursor = new Date(new Date(slot.instant).getTime() + 45 * 60_000).toISOString();
   }
 
   const summary =

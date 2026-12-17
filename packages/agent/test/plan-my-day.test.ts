@@ -128,4 +128,80 @@ describe("plan-my-day classification", () => {
       database.close();
     }
   });
+
+  it("emits distinct ordered slots after the 18:00 rollover", () => {
+    const database = seed();
+    try {
+      const db = database.sqlite;
+      db.prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, due_at, due_date, all_day,
+            timezone, occurrence_seq, recurrence_mode, clamp_policy, missed_count,
+            sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, 'open', 0, NULL, NULL, 0, 'UTC', 0, 'schedule',
+           'skip', 0, ?, 1, ?, ?)`,
+      ).run(
+        "01900000-0000-7000-8000-000000000014",
+        USER_ID,
+        "Unscheduled evening work",
+        "V00000000000005",
+        NOW,
+        NOW,
+      );
+      const store = new TaskStore(db, USER_ID);
+      const plan = buildPlanMyDay(store, {
+        timezone: "UTC",
+        now: new Date("2026-12-10T18:10:00.000Z"),
+        limit: 3,
+      });
+      const dueAt = plan.operations.map((operation) =>
+        operation.kind === "update_task" ? operation.patch.dueAt : null,
+      );
+      expect(dueAt).toEqual([
+        "2026-12-11T09:00:00.000Z",
+        "2026-12-11T09:45:00.000Z",
+        "2026-12-11T10:30:00.000Z",
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("emits distinct ordered slots when the first quarter lands before 07:00", () => {
+    const database = seed();
+    try {
+      const db = database.sqlite;
+      db.prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, due_at, due_date, all_day,
+            timezone, occurrence_seq, recurrence_mode, clamp_policy, missed_count,
+            sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, 'open', 0, NULL, NULL, 0, 'UTC', 0, 'schedule',
+           'skip', 0, ?, 1, ?, ?)`,
+      ).run(
+        "01900000-0000-7000-8000-000000000015",
+        USER_ID,
+        "Unscheduled early work",
+        "V00000000000006",
+        NOW,
+        NOW,
+      );
+      const store = new TaskStore(db, USER_ID);
+      const plan = buildPlanMyDay(store, {
+        timezone: "UTC",
+        now: new Date("2026-12-10T06:00:00.000Z"),
+        limit: 3,
+      });
+      const dueAt = plan.operations.map((operation) =>
+        operation.kind === "update_task" ? operation.patch.dueAt : null,
+      );
+      expect(dueAt).toEqual([
+        "2026-12-10T09:00:00.000Z",
+        "2026-12-10T09:45:00.000Z",
+        "2026-12-10T10:30:00.000Z",
+      ]);
+    } finally {
+      database.close();
+    }
+  });
 });
