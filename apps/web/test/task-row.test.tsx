@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -112,11 +119,7 @@ import {
 import { addDays, dateKey, parseDateKey, todayKeyInZone } from "@/lib/format";
 import { makeTask } from "./helpers.js";
 
-afterEach(async () => {
-  // Drain one frame before unmounting so a deferred pick-commit focus
-  // callback scheduled by the finished test fires against its own DOM
-  // instead of leaking into the next test's document (where its
-  // fallback search would find that test's triggers).
+async function nextFrame(): Promise<void> {
   await new Promise<void>((resolve) => {
     if (typeof requestAnimationFrame === "function") {
       requestAnimationFrame(() => resolve());
@@ -124,6 +127,14 @@ afterEach(async () => {
       setTimeout(resolve, 0);
     }
   });
+}
+
+afterEach(async () => {
+  // Drain one frame before unmounting so a deferred pick-commit focus
+  // callback scheduled by the finished test fires against its own DOM
+  // instead of leaking into the next test's document (where its
+  // fallback search would find that test's triggers).
+  await nextFrame();
   // The pick-commit focus monitor is module-level (it must outlive a
   // triage row's unmount in the browser), so cancel any still-pending
   // retries here: left alone they would fire during the NEXT test and
@@ -405,7 +416,7 @@ describe("note indicator on reminders", () => {
     expect(
       screen.queryByRole("textbox", { name: "Note for Call Sam" }),
     ).toBeNull();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await nextFrame();
     expect(document.activeElement).toBe(checkbox);
   });
 
@@ -492,6 +503,14 @@ describe("inline quick rename", () => {
     ).toBeTruthy();
   });
 
+  it("gives the selected row a visible accent-soft background without the base canvas class", () => {
+    mocks.state.selectedTaskId = "task-1";
+    render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
+    const row = document.querySelector('[data-task-id="task-1"]');
+    expect(row?.className).toContain("bg-accent-soft/50");
+    expect(row?.className).not.toContain("bg-canvas");
+  });
+
   it("cancels quick rename on Escape without saving", () => {
     render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
 
@@ -543,7 +562,7 @@ describe("inline quick rename", () => {
     expect(
       screen.queryByRole("textbox", { name: "Rename Call Sam" }),
     ).toBeNull();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await nextFrame();
     expect(document.activeElement).toBe(checkbox);
   });
 
@@ -1068,6 +1087,11 @@ describe("overflow schedule menu and title clamp", () => {
       value: 390,
       configurable: true,
     });
+    // Freeze only Date so the menu's snooze timestamps and the assertion share
+    // one clock, leaving timers/rAF real for Radix menu interactions.
+    const fixedNow = Date.UTC(2026, 11, 16, 12, 0, 0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
     try {
       render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
       await openActions("Call Sam");
@@ -1086,7 +1110,6 @@ describe("overflow schedule menu and title clamp", () => {
       }
 
       const oneHour = screen.getByRole("menuitem", { name: /1 hour/ });
-      const before = Date.now();
       fireEvent.click(oneHour);
 
       expect(mocks.snooze).toHaveBeenCalledTimes(1);
@@ -1096,10 +1119,9 @@ describe("overflow schedule menu and title clamp", () => {
       ];
       expect(taskArg).toEqual(expect.objectContaining({ id: "task-1" }));
       expect(until).toBeInstanceOf(Date);
-      const diffMs = until.getTime() - before;
-      expect(diffMs).toBeGreaterThanOrEqual(59 * 60 * 1000);
-      expect(diffMs).toBeLessThanOrEqual(61 * 60 * 1000);
+      expect(until.getTime()).toBe(fixedNow + 60 * 60 * 1000);
     } finally {
+      vi.useRealTimers();
       Object.defineProperty(window, "innerWidth", {
         value: originalInnerWidth,
         configurable: true,
@@ -2017,21 +2039,23 @@ describe("pick-date inputs inside dropdown menus vs Radix typeahead", () => {
     // Spy only from now on: opening the menu may legitimately move
     // focus, but the close must not focus the trigger at all.
     const focusSpy = vi.spyOn(trigger, "focus");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       fireEvent.change(input, { target: { value: "2027-01-15" } });
       fireEvent.pointerDown(document.body);
 
       expect(mocks.update.mutate).toHaveBeenCalledTimes(1);
-      await waitFor(() =>
-        expect(screen.queryByLabelText("Pick date")).toBeNull(),
-      );
-      // FocusScope's unmount dispatch is a zero timer after unmount;
-      // give it room to (not) fire before asserting.
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      // Flush React's close and FocusScope's zero-timer unmount dispatch
+      // deterministically instead of racing a real setTimeout(0).
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+      expect(screen.queryByLabelText("Pick date")).toBeNull();
       expect(focusSpy).not.toHaveBeenCalled();
       expect(document.activeElement).not.toBe(trigger);
     } finally {
       focusSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 
@@ -2592,27 +2616,34 @@ describe("deferPickCommitFocus retry monitor", () => {
     const own = screen.getByRole("button", { name: "Own schedule" });
     const userTarget = screen.getByRole("button", { name: "User target" });
 
-    deferPickCommitFocus({ trigger: own, retryDelaysMs: SHORT_DELAYS });
+    vi.useFakeTimers();
+    try {
+      deferPickCommitFocus({ trigger: own, retryDelaysMs: SHORT_DELAYS });
+      // First attempt lands on the animation frame.
+      await vi.advanceTimersByTimeAsync(20);
+      expect(document.activeElement).toBe(own);
+      // The user moves focus themselves, then the optimistic removal
+      // detaches the own trigger: the next attempt must abort, not
+      // fall back and steal focus away from the user target.
+      userTarget.focus();
+      rerender(
+        <>
+          <button type="button" key="next" data-schedule-trigger="next-row">
+            Next schedule
+          </button>
+          <button type="button" key="user">
+            User target
+          </button>
+        </>,
+      );
 
-    await waitFor(() => expect(document.activeElement).toBe(own));
-    // The user moves focus themselves, then the optimistic removal
-    // detaches the own trigger: the next attempt must abort, not
-    // fall back and steal focus away from the user target.
-    userTarget.focus();
-    rerender(
-      <>
-        <button type="button" key="next" data-schedule-trigger="next-row">
-          Next schedule
-        </button>
-        <button type="button" key="user">
-          User target
-        </button>
-      </>,
-    );
-
-    // Outlast every retry (rAF + 30ms + 30ms) and confirm no steal.
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(document.activeElement).toBe(userTarget);
+      // Outlast every retry (rAF + 30ms + 30ms) and confirm no steal.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(document.activeElement).toBe(userTarget);
+    } finally {
+      cancelPendingPickCommitFocus();
+      vi.useRealTimers();
+    }
   });
 
   it("is superseded by a second commit so the first monitor never falls back", async () => {
@@ -2631,27 +2662,34 @@ describe("deferPickCommitFocus retry monitor", () => {
     );
     const ownB = screen.getByRole("button", { name: "Own B" });
 
-    deferPickCommitFocus({
-      trigger: screen.getByRole("button", { name: "Own A" }),
-      retryDelaysMs: [40, 40],
-    });
-    deferPickCommitFocus({ trigger: ownB, retryDelaysMs: [40, 40] });
+    vi.useFakeTimers();
+    try {
+      deferPickCommitFocus({
+        trigger: screen.getByRole("button", { name: "Own A" }),
+        retryDelaysMs: [40, 40],
+      });
+      deferPickCommitFocus({ trigger: ownB, retryDelaysMs: [40, 40] });
 
-    await waitFor(() => expect(document.activeElement).toBe(ownB));
-    // Detaching the superseded commit's trigger must do nothing now.
-    rerender(
-      <>
-        <button type="button" key="next-a" data-schedule-trigger="next-a">
-          Next A
-        </button>
-        <button type="button" key="b" data-schedule-trigger="own-b">
-          Own B
-        </button>
-      </>,
-    );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(document.activeElement).toBe(ownB);
+      // Detaching the superseded commit's trigger must do nothing now.
+      rerender(
+        <>
+          <button type="button" key="next-a" data-schedule-trigger="next-a">
+            Next A
+          </button>
+          <button type="button" key="b" data-schedule-trigger="own-b">
+            Own B
+          </button>
+        </>,
+      );
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(document.activeElement).toBe(ownB);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(document.activeElement).toBe(ownB);
+    } finally {
+      cancelPendingPickCommitFocus();
+      vi.useRealTimers();
+    }
   });
 
   it("falls back to the next triage row after a real Enter commit when the row is removed after the first focus", async () => {
@@ -2911,25 +2949,35 @@ describe("complete-toggle focus repair", () => {
     const scope = own.closest("section") as HTMLElement;
     const next = screen.getByRole("button", { name: "Next toggle" });
 
-    deferCompleteToggleFocus({
-      button: own,
-      nextToggle: next,
-      scope,
-      retryDelaysMs: [30, 30],
-    });
-    userTarget.focus();
-    rerender(
-      <section>
-        <button type="button" key="next" className="task-check" aria-label="Next toggle">
-          next
-        </button>
-        <button type="button" key="user" aria-label="User target">
-          user
-        </button>
-      </section>,
-    );
+    vi.useFakeTimers();
+    try {
+      deferCompleteToggleFocus({
+        button: own,
+        nextToggle: next,
+        scope,
+        retryDelaysMs: [30, 30],
+      });
+      userTarget.focus();
+      rerender(
+        <section>
+          <button type="button" key="next" className="task-check" aria-label="Next toggle">
+            next
+          </button>
+          <button type="button" key="user" aria-label="User target">
+            user
+          </button>
+        </section>,
+      );
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(document.activeElement).toBe(userTarget);
+      // First rAF attempt sees the deliberate focus move and aborts; run
+      // past every retry window to prove no later attempt steals focus.
+      await vi.advanceTimersByTimeAsync(20);
+      expect(document.activeElement).toBe(userTarget);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(document.activeElement).toBe(userTarget);
+    } finally {
+      cancelPendingCompleteToggleFocus();
+      vi.useRealTimers();
+    }
   });
 });

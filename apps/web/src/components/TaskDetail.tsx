@@ -1,51 +1,32 @@
 import {
-  createContext,
   useCallback,
   useContext,
   useEffect,
-  useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { QueryClientContext } from "@tanstack/react-query";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowLeft,
-  Bell,
-  CalendarClock,
   Check,
   ChevronRight,
-  Clock3,
   Cloud,
-  FileText,
-  Flag,
-  List as ListIcon,
-  MoreHorizontal,
   Paperclip,
   Pencil,
-  Repeat2,
   SkipForward,
-  Sparkles,
-  Trash2,
   Undo2,
-  Wand2,
   X,
 } from "lucide-react";
 import type { Task, TaskList, UpdateTaskInput } from "@/api";
 import {
   formatTaskDate,
-  formatTimestamp,
   isCompletedOccurrenceToday,
   isDoneTask,
   isPendingSyncTask,
   isTaskOverdue,
-  isTaskSnoozed,
   listColorSlug,
   listDisplayName,
-  recurrenceLabel,
-  snoozeUntilLabel,
   taskList,
   todayKeyInZone,
 } from "@/lib/format";
@@ -58,8 +39,6 @@ import {
 } from "@/lib/queries";
 import {
   customReminderOffset,
-  inMinutes,
-  RECURRENCE_OPTIONS,
   recurrenceValue,
   reminderFormChanged,
   reminderSelectValue,
@@ -67,10 +46,8 @@ import {
   savedEndFields,
   scheduleFields,
   scheduleForTask,
-  snoozeLabel,
   stripRruleBounds,
   toDateTimeLocalInZone,
-  tomorrowAtNine,
   wallDateTimeInZoneToIso,
 } from "@/lib/schedule";
 import { useUndoState } from "@/lib/undo";
@@ -81,93 +58,26 @@ import {
 import { cn } from "@/lib/utils";
 import { DeliveryLedger } from "./DeliveryLedger";
 import { DialogFrame } from "./DialogFrame";
-import { Markdown } from "./Markdown";
 import { useShell } from "./shell-context";
 import {
   AttachmentSection,
   SubtaskSection,
   TaskTagsSection,
 } from "./TaskExtras";
-
-/**
- * In-session edit draft for one task, lifted by `App` so it survives the
- * inspector panel remounting when the viewport crosses the 1100px breakpoint
- * (mobile BottomSheet <-> desktop inline rail are different React trees, so
- * `TaskDetail` unmounts/remounts there and its local form state would
- * otherwise be lost). Keyed by task id in `App`; in-memory only — never
- * persisted, so a fresh page load never resurrects a stale draft.
- *
- * Semantics: a draft is reported on every edit-form change while editing and
- * cleared (`null`) on Save success or Cancel. Closing the panel with an
- * unsaved draft deliberately retains it for the rest of the SPA session
- * (reopening the same task restores it); only Save/Cancel clear it.
- * `editingTask` is the revision snapshot taken at edit start, so a restored
- * draft still surfaces the "changed elsewhere" warning on save.
- */
-export interface TaskEditDraft {
-  editing: boolean;
-  editingTask: Task | null;
-  title: string;
-  notes: string;
-  listId: string;
-  allDay: boolean;
-  dateValue: string;
-  recurrenceValue: string;
-  customRrule: string;
-  priority: string;
-  repeatEndMode: "none" | "date" | "count";
-  repeatUntilDate: string;
-  repeatCount: string;
-  remindOffset: string;
-  customOffset: string;
-  reminderTime: string;
-  formError: string | null;
-}
-
-type TaskEditDraftStore = {
-  getDraft: (taskId: string) => TaskEditDraft | null;
-  setDraft: (taskId: string, draft: TaskEditDraft | null) => void;
-};
-
-/**
- * Fields `beginEdit` can enter the full edit form focused on. The
- * title/date/repeat subset also arrives via the D/R/title keyboard
- * shortcut event (`TaskFocusField` in lib/shortcuts); when, repeat, list,
- * priority, and reminder are entered from their summary-row edit buttons
- * in the read view. The recorded field drives focus restoration when
- * Escape cancels the edit form (see the form `onKeyDown` handler).
- */
-type TaskEditField =
-  | "title"
-  | "date"
-  | "repeat"
-  | "list"
-  | "priority"
-  | "reminder";
-
-/**
- * Per-task inline-note save state. Autosaves are serialized through
- * `pumping`: while one PATCH is in flight, further typing only updates
- * `draft`, and the pump loop re-reads it after the in-flight PATCH settles —
- * so saves coalesce to the latest text with the rev returned by the
- * previous success instead of firing concurrent PATCHes with a stale rev
- * (self-inflicted 412s, first-completion status overwriting "Saving…").
- * `seq` is monotonic per state; a response only applies to `saved` when it
- * is still the latest issued. The state object outlives a task switch
- * (the switch effect detaches and flushes it), so pending text always
- * lands on the task it was typed for while its callbacks can no longer
- * touch the new task's editor.
- */
-interface NoteSaveState {
-  id: string;
-  draft: string;
-  saved: string;
-  rev: number;
-  task: Task;
-  seq: number;
-  pumping: Promise<boolean> | null;
-  detached: boolean;
-}
+import { TaskEditDraftContext } from "./TaskDetailDraft";
+import type { TaskEditDraft } from "./TaskDetailDraft";
+import {
+  TaskDetailEditForm,
+  type TaskEditField,
+} from "./TaskDetailEditForm";
+import { TaskDetailFooter } from "./TaskDetailFooter";
+import {
+  TaskDetailNotesSection,
+  useTaskNoteEditor,
+} from "./TaskDetailNotes";
+import { TaskDetailSummary } from "./TaskDetailSummary";
+export { TaskEditDraftProvider } from "./TaskDetailDraft";
+export type { TaskEditDraft };
 
 /**
  * A live section query (attachments / delivery ledger) failed with no data
@@ -198,38 +108,6 @@ function isUnavailableOfflineQuery(
     return true;
   }
   return false;
-}
-
-const TaskEditDraftContext = createContext<TaskEditDraftStore | null>(null);
-
-/**
- * Provides the App-held draft map to inspector `TaskDetail`s without
- * prop-drilling through `ContextualPanelHost` (which remounts across
- * breakpoints). Explicit `draft`/`onDraftChange` props on `TaskDetail` take
- * precedence over this store; the standalone page variant ignores the store
- * and keeps its current behaviour unless a caller passes those props.
- */
-export function TaskEditDraftProvider({
-  drafts,
-  onDraftChange,
-  children,
-}: {
-  drafts: Record<string, TaskEditDraft>;
-  onDraftChange: (taskId: string, draft: TaskEditDraft | null) => void;
-  children: ReactNode;
-}) {
-  const store = useMemo<TaskEditDraftStore>(
-    () => ({
-      getDraft: (taskId) => drafts[taskId] ?? null,
-      setDraft: (taskId, draft) => onDraftChange(taskId, draft),
-    }),
-    [drafts, onDraftChange],
-  );
-  return (
-    <TaskEditDraftContext.Provider value={store}>
-      {children}
-    </TaskEditDraftContext.Provider>
-  );
 }
 
 export function TaskDetail({
@@ -319,10 +197,8 @@ export function TaskDetail({
     isDoneTask(task) ||
     isCompletedOccurrenceToday(task, accountTimezone);
   const overdue = isTaskOverdue(task, new Date(), accountTimezone);
-  const snoozed = isTaskSnoozed(task);
   const pendingSync = isPendingSyncTask(task);
   const list = taskList(task, lists);
-  const recurrence = recurrenceLabel(task.rrule);
   const Heading = variant === "page" ? "h1" : "h2";
 
   // Draft resolution: an explicit prop wins, then the App-held store
@@ -417,32 +293,7 @@ export function TaskDetail({
     restoredDraft?.formError ?? null,
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [noteEditing, setNoteEditing] = useState(false);
-  const [noteDraft, setNoteDraft] = useState(task.notes ?? "");
-  const [noteError, setNoteError] = useState<string | null>(null);
-  const [noteStatus, setNoteStatus] = useState<"idle" | "saving" | "saved">(
-    "idle",
-  );
-  const [noteFocused, setNoteFocused] = useState(false);
-  const noteTimer = useRef<number | null>(null);
-  const noteSavedRef = useRef(task.notes ?? "");
-  const noteStateRef = useRef<NoteSaveState>({
-    id: task.id,
-    draft: task.notes ?? "",
-    saved: task.notes ?? "",
-    rev: typeof task.rev === "number" ? task.rev : 0,
-    task,
-    seq: 0,
-    pumping: null,
-    detached: false,
-  });
-  const updateTaskRef = useRef(updateTask);
-  updateTaskRef.current = updateTask;
-  // Latest same-task prop snapshot for the save pump; a different task's
-  // prop never overwrites the outgoing state (switch effect owns handoff).
-  if (noteStateRef.current.id === task.id) {
-    noteStateRef.current.task = task;
-  }
+  const noteEditor = useTaskNoteEditor({ task, updateTask, shell });
 
   const titleRef = useRef<HTMLInputElement>(null);
   const dateRef = useRef<HTMLInputElement>(null);
@@ -450,7 +301,6 @@ export function TaskDetail({
   const listRef = useRef<HTMLSelectElement>(null);
   const priorityRef = useRef<HTMLSelectElement>(null);
   const reminderRef = useRef<HTMLSelectElement>(null);
-  const noteRef = useRef<HTMLTextAreaElement>(null);
   // Summary-row edit buttons (read view) and the "Edit task" fallback
   // target: Escape-cancelled edits restore focus to whichever of these
   // matches the field that was being edited.
@@ -461,173 +311,6 @@ export function TaskDetail({
   const reminderEditButtonRef = useRef<HTMLButtonElement>(null);
   const editTaskButtonRef = useRef<HTMLButtonElement>(null);
   const editFieldRef = useRef<TaskEditField>("title");
-
-  const clearNoteTimer = () => {
-    if (noteTimer.current !== null) {
-      window.clearTimeout(noteTimer.current);
-      noteTimer.current = null;
-    }
-  };
-
-  const isCurrentNoteState = (state: NoteSaveState) =>
-    noteStateRef.current === state && !state.detached;
-
-  // Base task for a note PATCH: when the latest prop's notes still match
-  // what the server last acknowledged for us, its rev is fresh and safe to
-  // use — except the prop can be the mutation's optimistic echo (new
-  // notes, pre-save rev) rendered before the first PATCH settled, so the
-  // tracked rev from our last success always wins when it is newer. When
-  // the notes have diverged (a genuine external edit, or a prop that has
-  // not caught up with our own save yet), fall back to the tracked rev —
-  // still our base rev, so a real conflict 412s and surfaces as an error
-  // instead of being silently overwritten.
-  const resolveNoteBaseTask = (state: NoteSaveState): Task => {
-    const latest = state.task;
-    if ((latest.notes ?? "") === state.saved) {
-      if (typeof latest.rev === "number") {
-        state.rev = Math.max(state.rev, latest.rev);
-      }
-      return state.rev === latest.rev
-        ? latest
-        : { ...latest, rev: state.rev };
-    }
-    return { ...latest, rev: state.rev };
-  };
-
-  // Serialized, coalescing save loop for one task's note state. Returns the
-  // in-flight promise when a save is already running: that loop re-reads
-  // the state's latest draft after each PATCH settles. Resolves `false`
-  // (with the error already surfaced, draft intact) when a PATCH fails.
-  const pumpNoteState = (state: NoteSaveState): Promise<boolean> => {
-    if (state.pumping) return state.pumping;
-    const run = async (): Promise<boolean> => {
-      let ok = true;
-      for (;;) {
-        const content = state.draft;
-        const trimmed = content.trim() ? content : null;
-        if (trimmed === (state.saved || null)) break;
-        const seq = ++state.seq;
-        if (isCurrentNoteState(state)) {
-          setNoteError(null);
-          setNoteStatus("saving");
-        }
-        try {
-          const result = await updateTaskRef.current.mutateAsync({
-            task: resolveNoteBaseTask(state),
-            patch: { notes: trimmed },
-            silent: true,
-          });
-          if (seq === state.seq) {
-            state.saved = trimmed ?? "";
-            const rev = (result as { rev?: unknown } | undefined)?.rev;
-            if (typeof rev === "number") state.rev = rev;
-            if (noteStateRef.current === state) {
-              noteSavedRef.current = state.saved;
-            }
-          }
-        } catch (err) {
-          ok = false;
-          if (isCurrentNoteState(state)) {
-            setNoteStatus("idle");
-            setNoteError(
-              err instanceof Error ? err.message : "Could not save the note.",
-            );
-          }
-          break;
-        }
-      }
-      if (
-        ok &&
-        isCurrentNoteState(state) &&
-        (state.draft.trim() ? state.draft : null) === (state.saved || null)
-      ) {
-        setNoteStatus("saved");
-      }
-      return ok;
-    };
-    state.pumping = run().finally(() => {
-      state.pumping = null;
-    });
-    return state.pumping;
-  };
-
-  // Flush without forcing a status write when there is nothing to save.
-  // An in-flight pump is joined (it re-reads the latest draft), never
-  // duplicated.
-  const flushNoteState = (state: NoteSaveState): Promise<boolean> => {
-    if (state.pumping) return state.pumping;
-    const trimmed = state.draft.trim() ? state.draft : null;
-    if (trimmed === (state.saved || null)) return Promise.resolve(true);
-    return pumpNoteState(state);
-  };
-
-  // Keep the inline note draft in sync with the task prop (SSE, undo, and the
-  // full edit form all update the same cached task). Skipped while a save
-  // is in flight: the pump owns `saved`/draft until it settles, at which
-  // point the prop either matches what was saved or a later prop change
-  // re-syncs here. This also keeps a failed save's error visible — the
-  // editor stays open on failure, so this effect does not run — instead of
-  // the close-then-reset path silently discarding the draft.
-  useEffect(() => {
-    if (noteEditing) return;
-    const state = noteStateRef.current;
-    if (state.id !== task.id) return;
-    if (state.pumping) return;
-    state.draft = task.notes ?? "";
-    state.saved = task.notes ?? "";
-    if (typeof task.rev === "number") state.rev = task.rev;
-    noteSavedRef.current = state.saved;
-    setNoteDraft(state.draft);
-    setNoteError(null);
-  }, [noteEditing, task.id, task.notes, task.rev]);
-
-  useEffect(() => {
-    if (!noteEditing) return;
-    const input = noteRef.current;
-    if (!input) return;
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-  }, [noteEditing]);
-
-  // Unmount (panel close, breakpoint remount aside, navigation) must not
-  // silently drop a still-debounced draft: flush it now, detached so no
-  // setState lands after unmount.
-  useEffect(
-    () => () => {
-      clearNoteTimer();
-      const state = noteStateRef.current;
-      state.detached = true;
-      void flushNoteState(state);
-    },
-    // Refs are the live source; the first render's helper reads them.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
-
-  useEffect(() => {
-    const prev = noteStateRef.current;
-    if (prev.id !== task.id) {
-      // Flush the outgoing task's pending note to that task first.
-      clearNoteTimer();
-      prev.detached = true;
-      void flushNoteState(prev);
-      noteStateRef.current = {
-        id: task.id,
-        draft: task.notes ?? "",
-        saved: task.notes ?? "",
-        rev: typeof task.rev === "number" ? task.rev : 0,
-        task,
-        seq: 0,
-        pumping: null,
-        detached: false,
-      };
-      noteSavedRef.current = task.notes ?? "";
-      setNoteDraft(task.notes ?? "");
-    }
-    setNoteEditing(false);
-    setNoteError(null);
-    setNoteStatus("idle");
-  }, [task.id]);
 
   // Reset the editor when the selected task identity or revision changes and
   // we are not mid-edit.
@@ -789,9 +472,7 @@ export function TaskDetail({
   const beginEdit = (field: TaskEditField = "title") => {
     // Leaving the inline note for the full form must not drop a pending
     // debounced note save; fire it now (serialized with any in-flight save).
-    clearNoteTimer();
-    void flushNoteState(noteStateRef.current);
-    setNoteEditing(false);
+    noteEditor.leaveNoteForFullEdit();
     if (!editing) setEditingTask(task);
     setEditing(true);
     setFormError(null);
@@ -824,68 +505,6 @@ export function TaskDetail({
     setEditing(false);
     setEditingTask(null);
     setFormError(null);
-  };
-
-  const beginNoteEdit = () => {
-    const state = noteStateRef.current;
-    state.task = task;
-    state.draft = task.notes ?? "";
-    state.saved = task.notes ?? "";
-    if (typeof task.rev === "number") state.rev = task.rev;
-    noteSavedRef.current = state.saved;
-    setNoteDraft(state.draft);
-    setNoteError(null);
-    setNoteStatus("idle");
-    setNoteEditing(true);
-  };
-
-  const cancelNoteEdit = () => {
-    clearNoteTimer();
-    const state = noteStateRef.current;
-    // An in-flight pump owns the draft until it settles; resetting it here
-    // would make the pump's next iteration save the pre-edit text back.
-    if (!state.pumping) {
-      state.draft = task.notes ?? "";
-      setNoteDraft(task.notes ?? "");
-    }
-    setNoteEditing(false);
-    setNoteError(null);
-    setNoteStatus("idle");
-  };
-
-  // Immediate (non-debounced) persist through the serialized pump. Resolves
-  // `false` when the PATCH failed; the error is already in `noteError` and
-  // the draft is untouched, so callers can keep the editor open.
-  const persistNote = async (next?: string): Promise<boolean> => {
-    const state = noteStateRef.current;
-    if (typeof next === "string") state.draft = next;
-    clearNoteTimer();
-    return pumpNoteState(state);
-  };
-
-  const saveNote = async () => {
-    const ok = await persistNote(noteStateRef.current.draft);
-    // Only close on success. On failure the editor stays open with the
-    // error visible and the draft intact for retry/cancel.
-    if (ok) setNoteEditing(false);
-  };
-
-  const openHermesForNote = async (prompt: string) => {
-    clearNoteTimer();
-    await flushNoteState(noteStateRef.current);
-    shell.openHermesWithPrompt(prompt);
-  };
-
-  const scheduleNoteSave = (next: string) => {
-    const state = noteStateRef.current;
-    state.draft = next;
-    setNoteDraft(next);
-    clearNoteTimer();
-    setNoteStatus("saving");
-    noteTimer.current = window.setTimeout(() => {
-      noteTimer.current = null;
-      void pumpNoteState(state);
-    }, 500);
   };
 
   const save = async () => {
@@ -1125,40 +744,6 @@ export function TaskDetail({
     else void navigate({ to: "/today" });
   };
 
-  // Current-value labels shared by the summary rows and their explicit
-  // edit-button names ("Edit list, currently Home" and so on).
-  const listLabel = list ? listDisplayName(list) : "Inbox";
-  const whenLabel = formatTaskDate(task, accountTimezone);
-  const repeatSummary = `${recurrence ?? "Doesn’t repeat"}${
-    task.recurrenceCount
-      ? ` · ${task.recurrenceCount} times`
-      : task.recurrenceUntilDate
-        ? ` · until ${task.recurrenceUntilDate.slice(0, 10)}`
-        : ""
-  }`;
-  const priorityLabel =
-    ["None", "Low", "Medium", "High", "Urgent"][
-      Number(task.priority ?? 0)
-    ] ?? "None";
-  const reminderLabel = snoozed
-    ? `Snoozed until ${snoozeUntilLabel(task, accountTimezone)}`
-    : task.remindAt
-      ? formatTimestamp(task.remindAt, accountTimezone)
-      : task.nextOccurrenceAt
-        ? `Next ${formatTimestamp(task.nextOccurrenceAt, accountTimezone)}`
-        : "No reminder set";
-  const reminderEditButton = (
-    <button
-      type="button"
-      ref={reminderEditButtonRef}
-      className="btn btn-ghost min-h-11 px-2 text-12"
-      aria-label={`Edit reminder, currently ${reminderLabel}`}
-      onClick={() => beginEdit("reminder")}
-    >
-      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-      Edit
-    </button>
-  );
 
   return (
     <div
@@ -1279,497 +864,71 @@ export function TaskDetail({
         </div>
 
         {editing ? (
-          <form
-            className="mt-6 space-y-4 rounded-md border border-hairline bg-canvas p-4"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void save();
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== "Escape") return;
-              // Escape inside the edit form cancels the edit here first
-              // and must not also reach the shell-level Escape handler
-              // (which closes the panel and restores the opener). While
-              // not editing this form is unmounted, so Escape elsewhere
-              // in the panel bubbles to that handler untouched.
-              event.preventDefault();
-              event.stopPropagation();
-              const activeId =
-                document.activeElement instanceof HTMLElement
-                  ? document.activeElement.id
-                  : "";
-              const restoreField: TaskEditField =
-                activeId === "task-date"
-                  ? "date"
-                  : activeId === "task-repeat" ||
-                      activeId === "task-repeat-end"
-                    ? "repeat"
-                    : activeId === "task-list"
-                      ? "list"
-                      : activeId === "task-priority"
-                        ? "priority"
-                        : activeId === "task-reminder" ||
-                            activeId === "task-reminder-time"
-                          ? "reminder"
-                          : editFieldRef.current;
-              cancelEdit();
-              // Focus in a microtask, after this keydown's discrete-event
-              // flush has committed the read view: back to the
-              // summary-row button of the field being edited, else the
-              // "Edit task" button.
-              queueMicrotask(() => {
-                if (restoreField === "date") {
-                  dateEditButtonRef.current?.focus({
-                    preventScroll: true,
-                  });
-                } else if (restoreField === "repeat") {
-                  repeatEditButtonRef.current?.focus({
-                    preventScroll: true,
-                  });
-                } else if (restoreField === "list") {
-                  listEditButtonRef.current?.focus({
-                    preventScroll: true,
-                  });
-                } else if (restoreField === "priority") {
-                  priorityEditButtonRef.current?.focus({
-                    preventScroll: true,
-                  });
-                } else if (restoreField === "reminder") {
-                  reminderEditButtonRef.current?.focus({
-                    preventScroll: true,
-                  });
-                } else {
-                  editTaskButtonRef.current?.focus({
-                    preventScroll: true,
-                  });
-                }
-              });
-            }}
-            aria-label="Edit task"
-          >
-            {editingTask && task.rev !== editingTask.rev ? (
-              <p className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-12 leading-relaxed text-warning">
-                This task changed elsewhere while you were editing. Saving will
-                ask you to reload or overwrite; nothing is applied silently.
-              </p>
-            ) : null}
-            <div>
-              <label htmlFor="task-title" className="field-label">
-                Title
-              </label>
-              <input
-                id="task-title"
-                ref={titleRef}
-                className="input"
-                value={title}
-                onChange={(event) => setTitle(event.target.value)}
-                maxLength={1000}
-                autoComplete="off"
-              />
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="min-w-0">
-                <label htmlFor="task-date" className="field-label">
-                  When
-                </label>
-                <input
-                  id="task-date"
-                  ref={dateRef}
-                  type={allDay ? "date" : "datetime-local"}
-                  className="input"
-                  value={dateValue}
-                  onChange={(event) => setDateValue(event.target.value)}
-                />
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <label className="flex min-h-11 cursor-pointer items-center gap-2 text-12 text-muted">
-                    <input
-                      type="checkbox"
-                      className="h-4 w-4 accent-[var(--accent)]"
-                      checked={allDay}
-                      onChange={(event) => {
-                        const next = event.target.checked;
-                        setAllDay(next);
-                        if (!dateValue) return;
-                        if (next) setDateValue(dateValue.slice(0, 10));
-                        else if (!dateValue.includes("T")) {
-                          setDateValue(`${dateValue.slice(0, 10)}T09:00`);
-                        }
-                      }}
-                    />
-                    All day
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    onClick={() => {
-                      setDateValue(todayKeyInZone(accountTimezone));
-                      setAllDay(true);
-                    }}
-                  >
-                    Today (no time)
-                  </button>
-                  {dateValue ? (
-                    <button
-                      type="button"
-                      className="btn btn-ghost min-h-11 px-2 text-12"
-                      onClick={() => {
-                        setDateValue("");
-                        setAllDay(false);
-                      }}
-                    >
-                      Clear date
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-
-              <div className="min-w-0">
-                <label htmlFor="task-repeat" className="field-label">
-                  Repeat
-                </label>
-                <select
-                  id="task-repeat"
-                  ref={repeatRef}
-                  className="select"
-                  value={recurrenceValueState}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    setRecurrenceValueState(next);
-                    if (next !== "none" && !dateValue) {
-                      setDateValue(todayKeyInZone(accountTimezone));
-                      setAllDay(true);
-                    }
-                  }}
-                >
-                  {RECURRENCE_OPTIONS.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                  <option value="custom">Custom RRULE…</option>
-                </select>
-                {recurrenceValueState === "custom" ? (
-                  <input
-                    className="input mono mt-2 text-12"
-                    value={customRrule}
-                    onChange={(event) => setCustomRrule(event.target.value)}
-                    placeholder="RRULE:FREQ=WEEKLY;INTERVAL=2"
-                    aria-label="Custom recurrence rule"
-                  />
-                ) : null}
-                {recurrenceValueState !== "none" && !dateValue ? (
-                  <p className="field-help">
-                    Starts today (no specific time).
-                  </p>
-                ) : null}
-                {recurrenceValueState !== "none" ? (
-                  <div className="mt-3">
-                    <label htmlFor="task-repeat-end" className="field-label">
-                      Ends
-                    </label>
-                    <select
-                      id="task-repeat-end"
-                      className="select"
-                      value={repeatEndMode}
-                      onChange={(event) =>
-                        setRepeatEndMode(
-                          event.target.value as "none" | "date" | "count",
-                        )
-                      }
-                    >
-                      <option value="none">Never</option>
-                      <option value="date">On a date</option>
-                      <option value="count">After a number of times</option>
-                    </select>
-                    {repeatEndMode === "date" ? (
-                      <input
-                        type="date"
-                        className="input mt-2"
-                        value={repeatUntilDate}
-                        min={dateValue.slice(0, 10)}
-                        onChange={(event) => setRepeatUntilDate(event.target.value)}
-                        aria-label="Repeat end date"
-                      />
-                    ) : null}
-                    {repeatEndMode === "count" ? (
-                      <input
-                        type="number"
-                        min={1}
-                        max={100000}
-                        className="input mt-2"
-                        value={repeatCount}
-                        onChange={(event) => setRepeatCount(event.target.value)}
-                        aria-label="Repeat count"
-                      />
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="min-w-0">
-                <label htmlFor="task-list" className="field-label">
-                  List
-                </label>
-                <select
-                  id="task-list"
-                  ref={listRef}
-                  className="select"
-                  value={listId}
-                  onChange={(event) => setListId(event.target.value)}
-                >
-                  <option value="">Inbox</option>
-                  {lists.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {listDisplayName(option)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="min-w-0">
-                <label htmlFor="task-priority" className="field-label">
-                  Priority
-                </label>
-                <select
-                  id="task-priority"
-                  ref={priorityRef}
-                  className="select"
-                  value={priority}
-                  onChange={(event) => setPriority(event.target.value)}
-                >
-                  <option value="0">None</option>
-                  <option value="1">Low</option>
-                  <option value="2">Medium</option>
-                  <option value="3">High</option>
-                  <option value="4">Urgent</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="min-w-0">
-                <label htmlFor="task-reminder" className="field-label">
-                  Reminder
-                </label>
-                <select
-                  id="task-reminder"
-                  ref={reminderRef}
-                  className="select"
-                  value={remindOffset}
-                  onChange={(event) => setRemindOffset(event.target.value)}
-                >
-                  <option value="none">No reminder</option>
-                  <option value="0">At due time</option>
-                  <option value="-10">10 min before</option>
-                  <option value="-60">1 hour before</option>
-                  <option value="-1440">1 day before</option>
-                  <option value="custom">Custom…</option>
-                </select>
-                {remindOffset === "custom" ? (
-                  <input
-                    className="input mono mt-2 text-12"
-                    value={customOffset}
-                    onChange={(event) => setCustomOffset(event.target.value)}
-                    placeholder="-30 (minutes, negative = before)"
-                    aria-label="Custom reminder offset in minutes"
-                    inputMode="numeric"
-                  />
-                ) : null}
-                <p className="field-help">
-                  Applies to the due time; editing the date re-arms it.
-                </p>
-              </div>
-              {allDay ? (
-                <div className="min-w-0">
-                  <label htmlFor="task-reminder-time" className="field-label">
-                    Reminder time
-                  </label>
-                  <input
-                    id="task-reminder-time"
-                    type="time"
-                    className="input"
-                    value={reminderTime}
-                    onChange={(event) => setReminderTime(event.target.value)}
-                  />
-                  <p className="field-help">Local time on the due date.</p>
-                </div>
-              ) : null}
-            </div>
-
-            <div>
-              <label htmlFor="task-notes" className="field-label">
-                Notes
-              </label>
-              <textarea
-                id="task-notes"
-                className="textarea min-h-24"
-                value={notes}
-                onChange={(event) => setNotes(event.target.value)}
-                maxLength={100_000}
-              />
-            </div>
-
-            {formError ? (
-              <p role="alert" className="text-13 text-danger">
-                {formError}
-              </p>
-            ) : null}
-
-            {/* Visually hidden submit button: the visible Cancel/Save
-                actions live in the panel footer below (outside this
-                form). Enter in a single-line field implicitly submits
-                through the form's default button, so this keeps
-                Enter-to-save working in browsers and jsdom without a
-                second accessible Save control. It is aria-hidden and
-                removes itself from tab order; the footer Save button
-                (same label) is the one keyboard/AT users operate. */}
-            <button
-              type="submit"
-              className="sr-only"
-              tabIndex={-1}
-              aria-hidden="true"
-              disabled={updateTask.isPending}
-            >
-              Save changes
-            </button>
-          </form>
+          <TaskDetailEditForm
+            task={task}
+            lists={lists}
+            editingTask={editingTask}
+            accountTimezone={accountTimezone}
+            updateTaskPending={updateTask.isPending}
+            title={title}
+            setTitle={setTitle}
+            notes={notes}
+            setNotes={setNotes}
+            listId={listId}
+            setListId={setListId}
+            allDay={allDay}
+            setAllDay={setAllDay}
+            dateValue={dateValue}
+            setDateValue={setDateValue}
+            recurrenceValueState={recurrenceValueState}
+            setRecurrenceValueState={setRecurrenceValueState}
+            customRrule={customRrule}
+            setCustomRrule={setCustomRrule}
+            priority={priority}
+            setPriority={setPriority}
+            repeatEndMode={repeatEndMode}
+            setRepeatEndMode={setRepeatEndMode}
+            repeatUntilDate={repeatUntilDate}
+            setRepeatUntilDate={setRepeatUntilDate}
+            repeatCount={repeatCount}
+            setRepeatCount={setRepeatCount}
+            remindOffset={remindOffset}
+            setRemindOffset={setRemindOffset}
+            customOffset={customOffset}
+            setCustomOffset={setCustomOffset}
+            reminderTime={reminderTime}
+            setReminderTime={setReminderTime}
+            formError={formError}
+            titleRef={titleRef}
+            dateRef={dateRef}
+            repeatRef={repeatRef}
+            listRef={listRef}
+            priorityRef={priorityRef}
+            reminderRef={reminderRef}
+            dateEditButtonRef={dateEditButtonRef}
+            repeatEditButtonRef={repeatEditButtonRef}
+            listEditButtonRef={listEditButtonRef}
+            priorityEditButtonRef={priorityEditButtonRef}
+            reminderEditButtonRef={reminderEditButtonRef}
+            editTaskButtonRef={editTaskButtonRef}
+            editFieldRef={editFieldRef}
+            save={save}
+            cancelEdit={cancelEdit}
+          />
         ) : (
-          <dl className="mt-7 divide-y divide-hairline overflow-hidden rounded-md border border-hairline bg-canvas text-13">
-            <div className="flex gap-3 px-3 py-3">
-              <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
-                <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-                When
-              </dt>
-              <dd className="min-w-0 text-ink-soft">
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  <span>{whenLabel}</span>
-                  <button
-                    type="button"
-                    ref={dateEditButtonRef}
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    aria-label={`Edit when, currently ${whenLabel}`}
-                    onClick={() => beginEdit("date")}
-                  >
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    Edit
-                  </button>
-                </span>
-              </dd>
-            </div>
-            <div className="flex gap-3 px-3 py-3">
-              <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
-                <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                List
-              </dt>
-              <dd className="min-w-0 text-ink-soft">
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  <span className="truncate">{listLabel}</span>
-                  <button
-                    type="button"
-                    ref={listEditButtonRef}
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    aria-label={`Edit list, currently ${listLabel}`}
-                    onClick={() => beginEdit("list")}
-                  >
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    Edit
-                  </button>
-                </span>
-              </dd>
-            </div>
-            <div className="flex gap-3 px-3 py-3">
-              <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
-                <Repeat2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Repeat
-              </dt>
-              <dd className="min-w-0 text-ink-soft">
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  <span>{repeatSummary}</span>
-                  <button
-                    type="button"
-                    ref={repeatEditButtonRef}
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    aria-label={`Edit repeat, currently ${repeatSummary}`}
-                    onClick={() => beginEdit("repeat")}
-                  >
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    Edit
-                  </button>
-                </span>
-              </dd>
-            </div>
-            <div className="flex gap-3 px-3 py-3">
-              <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
-                <Flag className="h-3.5 w-3.5" aria-hidden="true" />
-                Priority
-              </dt>
-              <dd className="min-w-0 text-ink-soft">
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  <span>{priorityLabel}</span>
-                  <button
-                    type="button"
-                    ref={priorityEditButtonRef}
-                    className="btn btn-ghost min-h-11 px-2 text-12"
-                    aria-label={`Edit priority, currently ${priorityLabel}`}
-                    onClick={() => beginEdit("priority")}
-                  >
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    Edit
-                  </button>
-                </span>
-              </dd>
-            </div>
-            <div className="flex gap-3 px-3 py-3">
-              <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
-                <Bell className="h-3.5 w-3.5" aria-hidden="true" />
-                Reminder
-              </dt>
-              <dd className="min-w-0 text-ink-soft">
-                {snoozed ? (
-                  <span className="inline-flex flex-wrap items-center gap-2">
-                    <span>
-                      Snoozed until {snoozeUntilLabel(task, accountTimezone)}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost min-h-11 px-2 text-12"
-                      onClick={clearSnooze}
-                      disabled={updateTask.isPending}
-                    >
-                      Clear snooze
-                    </button>
-                    {reminderEditButton}
-                  </span>
-                ) : (
-                  <span className="inline-flex flex-wrap items-center gap-2">
-                    <span>
-                      {task.remindAt ? (
-                        formatTimestamp(task.remindAt, accountTimezone)
-                      ) : task.nextOccurrenceAt ? (
-                        `Next ${formatTimestamp(task.nextOccurrenceAt, accountTimezone)}`
-                      ) : (
-                        <span className="text-muted">No reminder set</span>
-                      )}
-                    </span>
-                    {reminderEditButton}
-                  </span>
-                )}
-              </dd>
-            </div>
-            {task.completedAt ? (
-              <div className="flex gap-3 px-3 py-3">
-                <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  Completed
-                </dt>
-                <dd className="min-w-0 text-ink-soft">
-                  {formatTimestamp(task.completedAt, accountTimezone)}
-                </dd>
-              </div>
-            ) : null}
-          </dl>
+          <TaskDetailSummary
+            task={task}
+            accountTimezone={accountTimezone}
+            list={list}
+            updateTaskPending={updateTask.isPending}
+            beginEdit={beginEdit}
+            clearSnooze={clearSnooze}
+            dateEditButtonRef={dateEditButtonRef}
+            repeatEditButtonRef={repeatEditButtonRef}
+            listEditButtonRef={listEditButtonRef}
+            priorityEditButtonRef={priorityEditButtonRef}
+            reminderEditButtonRef={reminderEditButtonRef}
+          />
         )}
 
         <TaskTagsSection task={task} />
@@ -1794,177 +953,14 @@ export function TaskDetail({
           <AttachmentSection task={task} />
         )}
 
-        <section className="mt-7" aria-labelledby="task-notes-heading">
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <h3 id="task-notes-heading" className="label-caps shrink-0">
-              Notes
-            </h3>
-            <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-              {noteStatus !== "idle" ? (
-                <span
-                  className="text-11 text-faint"
-                  role="status"
-                  aria-live="polite"
-                >
-                  {noteStatus === "saving" ? "Saving…" : "Saved"}
-                </span>
-              ) : null}
-              {noteDraft.trim() ? (
-                <>
-                  <button
-                    type="button"
-                    className="notes-action-btn btn btn-ghost min-h-9 px-2 text-12"
-                    onClick={() =>
-                      void openHermesForNote(
-                        `Extract tasks from the note on “${task.title}”. Preserve the note text exactly; propose create_item operations only.`,
-                      )
-                    }
-                    title="Ask Hermes to propose reminders from this note"
-                  >
-                    <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Extract tasks
-                  </button>
-                  <button
-                    type="button"
-                    className="notes-action-btn btn btn-ghost min-h-9 px-2 text-12"
-                    onClick={() =>
-                      void openHermesForNote(
-                        `Summarize the note on “${task.title}” and what it means for today.`,
-                      )
-                    }
-                    title="Ask Hermes about this note"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                    Ask Hermes
-                  </button>
-                </>
-              ) : null}
-              {!noteEditing && !editing && variant === "page" ? (
-                <button
-                  type="button"
-                  className="notes-action-btn btn btn-ghost min-h-9 px-2 text-12"
-                  onClick={beginNoteEdit}
-                >
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                  {task.notes ? "Edit note" : "Add note"}
-                </button>
-              ) : null}
-            </span>
-          </div>
-          {variant === "inspector" && !noteFocused && noteDraft.trim() ? (
-            <div
-              className="cursor-text rounded-md border border-transparent bg-canvas/60 p-3 transition-colors hover:border-hairline"
-              onClick={(event) => {
-                if ((event.target as HTMLElement).closest("a")) return;
-                setNoteFocused(true);
-                window.requestAnimationFrame(() => noteRef.current?.focus());
-              }}
-            >
-              <Markdown>{noteDraft}</Markdown>
-              <p className="mt-2 text-11 text-faint">
-                Click to edit · links open normally
-              </p>
-            </div>
-          ) : noteEditing || variant === "inspector" ? (
-            <div
-              className="rounded-md border border-hairline bg-canvas p-3"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <textarea
-                ref={noteRef}
-                className={cn(
-                  "w-full resize-y border-0 bg-transparent text-13 leading-relaxed outline-none placeholder:text-faint",
-                  variant === "inspector" ? "min-h-40" : "min-h-24",
-                )}
-                aria-label={`Note for ${task.title}`}
-                value={noteDraft}
-                maxLength={100_000}
-                autoFocus={noteEditing}
-                placeholder="A thought, place, or detail…"
-                onFocus={() => setNoteFocused(true)}
-                onBlur={() => setNoteFocused(false)}
-                onChange={(event) => scheduleNoteSave(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    if (noteTimer.current !== null) {
-                      window.clearTimeout(noteTimer.current);
-                      noteTimer.current = null;
-                    }
-                    if (variant === "inspector" && onClose) {
-                      // Close only once the note actually persisted; on
-                      // failure the panel (and draft) stay put.
-                      void persistNote(noteDraft).then((ok) => {
-                        if (ok) onClose();
-                      });
-                    } else if (noteEditing) {
-                      cancelNoteEdit();
-                    } else {
-                      noteRef.current?.blur();
-                    }
-                  } else if (
-                    event.key === "Enter" &&
-                    (event.metaKey || event.ctrlKey)
-                  ) {
-                    event.preventDefault();
-                    if (noteTimer.current !== null) {
-                      window.clearTimeout(noteTimer.current);
-                      noteTimer.current = null;
-                    }
-                    void persistNote(noteDraft);
-                  }
-                }}
-              />
-              {noteError ? (
-                <p role="alert" className="mt-2 text-13 text-danger">
-                  {noteError}
-                </p>
-              ) : null}
-              {noteEditing && variant === "page" ? (
-                <div className="mt-2 flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-ghost min-h-9 px-2 text-12"
-                    onClick={cancelNoteEdit}
-                    disabled={updateTask.isPending}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary min-h-9 px-3 text-12"
-                    onClick={() => void saveNote()}
-                    disabled={updateTask.isPending}
-                    aria-busy={updateTask.isPending}
-                  >
-                    {updateTask.isPending ? "Saving…" : "Save note"}
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : task.notes ? (
-            <div
-              className="cursor-text rounded-md border border-transparent bg-canvas/60 p-3 transition-colors hover:border-hairline"
-              onClick={(event) => {
-                if (editing) return;
-                if ((event.target as HTMLElement).closest("a")) return;
-                beginNoteEdit();
-              }}
-            >
-              <Markdown>{task.notes}</Markdown>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="flex min-h-16 w-full items-center gap-2 rounded-md border border-dashed border-hairline px-3 text-left text-13 text-muted transition-colors hover:border-hairline-strong hover:text-ink-soft"
-              onClick={beginNoteEdit}
-              disabled={editing}
-            >
-              <FileText className="h-4 w-4" aria-hidden="true" />
-              Add a note…
-            </button>
-          )}
-        </section>
+        <TaskDetailNotesSection
+          task={task}
+          variant={variant}
+          editing={editing}
+          updateTaskPending={updateTask.isPending}
+          onClose={onClose}
+          notes={noteEditor}
+        />
 
         <details className="group mt-7 rounded-md border border-hairline bg-canvas" open>
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md px-3 text-13 text-ink-soft [&::-webkit-details-marker]:hidden">
@@ -2021,164 +1017,25 @@ export function TaskDetail({
         </div>
       </div>
 
-      <div className="safe-bottom flex shrink-0 flex-nowrap items-center gap-2 overflow-x-auto border-t border-hairline bg-surface px-4 py-3">
-        {editing ? (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary min-w-max flex-1 whitespace-nowrap"
-              onClick={cancelEdit}
-              disabled={updateTask.isPending}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary min-w-max flex-1 whitespace-nowrap"
-              onClick={() => void save()}
-              disabled={updateTask.isPending}
-              aria-busy={updateTask.isPending}
-            >
-              {updateTask.isPending ? "Saving…" : "Save changes"}
-            </button>
-          </>
-        ) : (
-          <>
-        <button
-          type="button"
-          className="btn btn-primary min-w-max flex-1 whitespace-nowrap"
-          onClick={() => (done ? reopen(task) : complete(task))}
-          disabled={completing || (done && reopening)}
-          aria-busy={done ? reopening : completing}
-        >
-          {done ? (
-            <Undo2 className="h-4 w-4" aria-hidden="true" />
-          ) : (
-            <Check className="h-4 w-4" aria-hidden="true" />
-          )}
-          {done
-            ? reopening
-              ? "Reopening…"
-              : "Mark incomplete"
-            : completing
-              ? "Completing…"
-              : "Mark done"}
-        </button>
-
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
-            <button
-              type="button"
-              className="btn btn-secondary shrink-0 whitespace-nowrap"
-              disabled={done || snoozing}
-              aria-label="Snooze task"
-              aria-busy={snoozing}
-            >
-              <Clock3 className="h-4 w-4" aria-hidden="true" />
-              Snooze
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              sideOffset={6}
-              align="end"
-              className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1 text-13 shadow-lg"
-            >
-              {[
-                { label: "10 minutes", until: inMinutes(10) },
-                { label: "1 hour", until: inMinutes(60) },
-                { label: "Tomorrow, 9:00", until: tomorrowAtNine(new Date(), accountTimezone) },
-              ].map((option) => (
-                <DropdownMenu.Item
-                  key={option.label}
-                  className="min-h-11 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                  onSelect={() => snooze(task, option.until)}
-                >
-                  <span>{option.label}</span>
-                  <span className="mono ml-3 text-12 text-faint">
-                    {snoozeLabel(option.until, accountTimezone)}
-                  </span>
-                </DropdownMenu.Item>
-              ))}
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
-            <button
-              type="button"
-              className="icon-btn border border-hairline-strong"
-              aria-label="More task actions"
-            >
-              <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              sideOffset={6}
-              align="end"
-              className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1 text-13 shadow-lg"
-            >
-              {variant === "inspector" ? (
-                <DropdownMenu.Item
-                  onSelect={openFullPage}
-                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                >
-                  <ArrowLeft
-                    className="h-4 w-4 rotate-180 text-muted"
-                    aria-hidden="true"
-                  />
-                  Open full page
-                </DropdownMenu.Item>
-              ) : null}
-              <DropdownMenu.Item
-                onSelect={() => beginEdit("title")}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-              >
-                <Pencil className="h-4 w-4 text-muted" aria-hidden="true" />
-                Edit
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                onSelect={() => beginEdit("date")}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-              >
-                <CalendarClock className="h-4 w-4 text-muted" aria-hidden="true" />
-                Change date
-                <kbd className="kbd ml-auto">D</kbd>
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                onSelect={() => beginEdit("repeat")}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-              >
-                <Repeat2 className="h-4 w-4 text-muted" aria-hidden="true" />
-                Change repeat
-                <kbd className="kbd ml-auto">R</kbd>
-              </DropdownMenu.Item>
-              {done ? (
-                <DropdownMenu.Item
-                  onSelect={() => reopen(task)}
-                  disabled={reopening}
-                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
-                >
-                  <Undo2 className="h-4 w-4 text-muted" aria-hidden="true" />
-                  Mark incomplete
-                </DropdownMenu.Item>
-              ) : null}
-              <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
-              <DropdownMenu.Item
-                onSelect={() => setConfirmDelete(true)}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-                Delete
-              </DropdownMenu.Item>
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-          </>
-        )}
-      </div>
+      <TaskDetailFooter
+        task={task}
+        variant={variant}
+        done={done}
+        editing={editing}
+        updateTaskPending={updateTask.isPending}
+        completing={completing}
+        reopening={reopening}
+        snoozing={snoozing}
+        accountTimezone={accountTimezone}
+        cancelEdit={cancelEdit}
+        save={save}
+        complete={complete}
+        reopen={reopen}
+        snooze={snooze}
+        openFullPage={openFullPage}
+        beginEdit={beginEdit}
+        setConfirmDelete={setConfirmDelete}
+      />
 
       <DialogFrame
         open={confirmDelete}

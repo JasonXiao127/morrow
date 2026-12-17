@@ -2,30 +2,12 @@ import {
   useEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type RefObject,
   type TouchEvent as ReactTouchEvent,
 } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import {
-  CalendarDays,
-  Check,
-  ChevronRight,
-  Clock3,
-  Cloud,
-  FileText,
-  Flag,
-  ListPlus,
-  MoreHorizontal,
-  SkipForward,
-  Trash2,
-  Undo2,
-} from "lucide-react";
+import { Check, Clock3, Cloud, FileText, Flag } from "lucide-react";
 import type { Task, TaskList } from "@/api";
 import {
-  addDays,
-  dateKey,
   isCompletedOccurrenceToday,
   isDoneTask,
   isHighPriority,
@@ -48,16 +30,41 @@ import {
   useUpdateTask,
   useAppData,
 } from "@/lib/queries";
-import {
-  inMinutes,
-  scheduleFields,
-  scheduleForTask,
-  snoozeLabel,
-  tomorrowAtNine,
-} from "@/lib/schedule";
+import { inMinutes, scheduleFields, scheduleForTask } from "@/lib/schedule";
 import { cn } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
 import { useShell } from "./shell-context";
+import {
+  deferCompleteToggleFocus,
+  deferOneFrame,
+  deferPickCommitFocus,
+} from "./taskRowFocus";
+import { ActionsMenu, TriageToolbar } from "./taskRowMenus";
+import {
+  isPointInRect,
+  pickCommitFromPending,
+  type PickDateDismissalSource,
+} from "./taskRowPickDate";
+
+export {
+  COMPLETE_TOGGLE_FOCUS_RETRY_DELAYS_MS,
+  PICK_COMMIT_FOCUS_RETRY_DELAYS_MS,
+  cancelPendingCompleteToggleFocus,
+  cancelPendingPickCommitFocus,
+  deferCompleteToggleFocus,
+  deferPickCommitFocus,
+  focusCompleteToggleFallback,
+  focusPickCommitFallback,
+} from "./taskRowFocus";
+export {
+  MenuPickDateInput,
+  handlePickDateCloseAutoFocus,
+  isPointInRect,
+  pickCommitFromPending,
+  shouldPreventRadixCloseAutoFocus,
+  type MenuPickDateCommitSource,
+  type PickDateDismissalSource,
+} from "./taskRowPickDate";
 
 const SWIPE_THRESHOLD = 64;
 
@@ -71,655 +78,6 @@ const SWIPE_THRESHOLD = 64;
  * still owns rename.
  */
 const TITLE_PRESS_COMPLETE_GUARD_MS = 400;
-
-/**
- * A date is committable only when it is a complete, real calendar date
- * with a full year. Chromium fires `change` with zero-padded partial
- * values while the user is still typing segments (month/day set, first
- * year digit `2` -> `0002-12-25`), so the year floor rejects those
- * partials and the `dateKey` round-trip rejects rollover dates such as
- * Feb 31 that `parseDateKey` would silently roll into March.
- */
-function isCommittablePickDate(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  if (Number(value.slice(0, 4)) < 1900) return false;
-  const parsed = parseDateKey(value);
-  return parsed !== null && dateKey(parsed) === value;
-}
-
-/**
- * Flush decision for a parent-held pending pick value when its menu is
- * dismissed from outside (see `MenuPickDateInput`): a complete, valid
- * date commits exactly as Enter/blur would; `null` (nothing pending),
- * an empty string, and partials such as `0002-12-25` commit nothing.
- * Clearing the pending ref is the caller's job and must happen whether
- * or not this returns a date, so a stale pick can never flush later.
- */
-export function pickCommitFromPending(value: string | null): string | null {
-  if (value === null || !isCommittablePickDate(value)) return null;
-  return value;
-}
-
-/**
- * Inclusive point-in-rect hit test (corners count as inside). Used to
- * recognise a click on a menu's own trigger by coordinates: under the
- * modal menu layer the trigger has `pointer-events: none`, so the
- * real click target is the page behind it and only the coordinates
- * still land inside the trigger's rect.
- */
-export function isPointInRect(
-  x: number,
-  y: number,
-  rect: { left: number; top: number; right: number; bottom: number },
-): boolean {
-  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-}
-
-/**
- * Why a pick-date-bearing menu is closing. Set by the dismissal path
- * that initiates the close and consumed by that menu's
- * `onCloseAutoFocus` handler: Radix DropdownMenu composes our handler
- * BEFORE its internal return-focus handler and skips the internal one
- * when ours preventDefaults, and FocusScope likewise skips focusing
- * the previously focused element. Pick-date paths therefore own focus
- * themselves (see below) instead of letting Radix steal it back to the
- * trigger, while paths whose natural outcome IS trigger focus keep
- * Radix's default.
- *
- * - `enter` / `tab`: keyboard pick commits (and Tab-partial dismiss,
- *   which records `tab`): the parent closes the menu programmatically
- *   and monitor-focuses the trigger — or a fallback if the commit
- *   unmounted the row (triage). Radix must not also focus the trigger.
- * - `blur`: mouse-context commit; focus already moved to whatever the
- *   user clicked/blurred to, so no focus steal at all.
- * - `outside`: outside-dismiss flush (with or without a commit); the
- *   outside click target keeps its natural focus. Without prevention
- *   Radix's modal internal handler refocuses the trigger on close
- *   (browser-proven steal when the click target is non-focusable).
- * - `escape` / `item` / `trigger`: allow Radix's default return to
- *   the trigger (Escape cancel, plain menu-item selects, and closing
- *   via the menu's own trigger all land focus on that same trigger).
- */
-export type PickDateDismissalSource =
-  | "enter"
-  | "tab"
-  | "blur"
-  | "outside"
-  | "escape"
-  | "item"
-  | "trigger";
-
-export function shouldPreventRadixCloseAutoFocus(
-  source: PickDateDismissalSource | null | undefined,
-): boolean {
-  return (
-    source === "enter" ||
-    source === "tab" ||
-    source === "blur" ||
-    source === "outside"
-  );
-}
-
-/**
- * `onCloseAutoFocus` handler for a pick-date menu: reads and clears
- * the menu's dismissal source, preventDefaulting only for the
- * pick-date paths above. Clearing on consumption (plus resetting on
- * open) keeps a stale source from an earlier close from leaking into
- * the next one.
- */
-export function handlePickDateCloseAutoFocus(
-  sourceRef: { current: PickDateDismissalSource | null },
-  event: { preventDefault: () => void },
-): void {
-  const source = sourceRef.current;
-  sourceRef.current = null;
-  if (shouldPreventRadixCloseAutoFocus(source)) event.preventDefault();
-}
-
-/**
- * Focus target after a keyboard pick commit (driven by the bounded
- * monitor `deferPickCommitFocus`, so a late optimistic detachment is
- * still caught): the originating trigger if it is still in the
- * document (the usual
- * actions-menu case, where the row stays mounted); otherwise the
- * first remaining `[data-schedule-trigger]` — preferring the list
- * region captured before the close (the next triage row), then the
- * document — then the same for `[data-actions-trigger]`; then the
- * page heading (`[data-page-focus-target]`, else the first `h1`,
- * made programmatically focusable); otherwise `null` (focus stays
- * on `<body>`). Returns the element that was focused, if any.
- */
-export function focusPickCommitFallback({
-  trigger = null,
-  scope = null,
-  ownerDocument = document,
-}: {
-  trigger?: HTMLElement | null;
-  /** List region captured before close, while the trigger was mounted. */
-  scope?: HTMLElement | null;
-  ownerDocument?: Document;
-} = {}): HTMLElement | null {
-  if (trigger && ownerDocument.contains(trigger)) {
-    trigger.focus();
-    return trigger;
-  }
-  const scopes: ParentNode[] = [];
-  if (scope && ownerDocument.contains(scope)) scopes.push(scope);
-  scopes.push(ownerDocument);
-  for (const selector of ["[data-schedule-trigger]", "[data-actions-trigger]"]) {
-    for (const scopeNode of scopes) {
-      for (const candidate of scopeNode.querySelectorAll<HTMLElement>(selector)) {
-        if (!ownerDocument.contains(candidate)) continue;
-        if ((candidate as HTMLButtonElement).disabled) continue;
-        candidate.focus();
-        return candidate;
-      }
-    }
-  }
-  const heading =
-    ownerDocument.querySelector<HTMLElement>("[data-page-focus-target]") ??
-    ownerDocument.querySelector<HTMLElement>("h1");
-  if (heading) {
-    if (!heading.hasAttribute("tabindex")) heading.tabIndex = -1;
-    heading.focus();
-    return heading;
-  }
-  return null;
-}
-
-/**
- * Run `callback` one frame later: `requestAnimationFrame` when
- * available, else a zero timer. Used only for the FIRST attempt of
- * `deferPickCommitFocus` below; later attempts are timed retries.
- */
-function deferOneFrame(callback: () => void): void {
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(callback);
-  } else {
-    setTimeout(callback, 0);
-  }
-}
-
-/**
- * Retry delays (ms) BETWEEN attempts of the pick-commit focus monitor:
- * attempts land at rAF, then ~60ms, ~180ms and ~400ms after the commit.
- */
-export const PICK_COMMIT_FOCUS_RETRY_DELAYS_MS = [60, 120, 220] as const;
-
-interface PendingPickCommitFocus {
-  cancel: () => void;
-}
-
-/**
- * The one in-flight pick-commit focus monitor, if any (module scope on
- * purpose — see `deferPickCommitFocus`). A second commit supersedes
- * (cancels) the first so timers from an earlier commit can never steal
- * focus after a later one.
- */
-let pendingPickCommitFocus: PendingPickCommitFocus | null = null;
-
-/** Cancel the in-flight pick-commit focus monitor, if any. */
-export function cancelPendingPickCommitFocus(): void {
-  pendingPickCommitFocus?.cancel();
-}
-
-/**
- * Bounded retry monitor for focus after a keyboard pick commit
- * (Enter/Tab via `scheduleOn`'s `returnFocus` path, and the harmless
- * Tab-partial dismiss that reuses it).
- *
- * Why a monitor and not a single deferred frame: on triage rows the
- * optimistic schedule unmounts the row only AFTER `onMutate`'s
- * `cancelQueries` round-trip, so a one-frame defer can run while the
- * originating trigger is still mounted, focus it, and then lose focus
- * to `<body>` when the trigger unmounts a few dozen ms later — the
- * fallback chain never runs. Instead, attempts at rAF, ~60ms, ~180ms
- * and ~400ms re-check the captured trigger:
- *
- * - trigger still in the document: focus it and KEEP monitoring until
- *   the deadline (a late detach is caught by a later attempt);
- * - trigger detached (or absent/disabled): run
- *   `focusPickCommitFallback`'s chain immediately and stop;
- * - `document.activeElement` is some OTHER element (not `<body>`, not
- *   the captured trigger, and not inside the closing menu): the user
- *   deliberately moved focus during the window — abort without
- *   stealing it back.
- *
- * The monitor is module-level state holding only element refs and
- * timers, deliberately NOT tied to any `TaskRow` effect cleanup: on
- * triage the committing row's own unmount is exactly the event the
- * monitor must survive to catch. Cancellation happens only via
- * supersede (a newer commit), the user-moved-focus abort, the
- * fallback/deadline finish, or an explicit
- * `cancelPendingPickCommitFocus`.
- */
-export function deferPickCommitFocus({
-  trigger = null,
-  scope = null,
-  ownerDocument = document,
-  retryDelaysMs,
-}: {
-  trigger?: HTMLElement | null;
-  /** List region captured before close, while the trigger was mounted. */
-  scope?: HTMLElement | null;
-  ownerDocument?: Document;
-  /** Delays between attempts; defaults to rAF, ~60ms, ~180ms, ~400ms. */
-  retryDelaysMs?: readonly number[];
-} = {}): void {
-  pendingPickCommitFocus?.cancel();
-  const retryDelays = retryDelaysMs ?? PICK_COMMIT_FOCUS_RETRY_DELAYS_MS;
-  let cancelled = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let nextRetryIndex = 0;
-
-  function cancel() {
-    cancelled = true;
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (pendingPickCommitFocus === record) pendingPickCommitFocus = null;
-  }
-  const record: PendingPickCommitFocus = { cancel };
-  pendingPickCommitFocus = record;
-
-  function finish() {
-    cancel();
-  }
-
-  // Named for the frame so trigger.focus() calls from this path stay
-  // attributable to the schedule-on commit in test stack spies.
-  function scheduleOnDeferredFocus() {
-    if (cancelled || pendingPickCommitFocus !== record) return;
-    timer = null;
-    const active = ownerDocument.activeElement;
-    const insideClosingMenu =
-      active !== null &&
-      active.closest?.('[role="menu"]') != null;
-    const userMovedFocus =
-      active !== null &&
-      active !== ownerDocument.body &&
-      (active as HTMLElement) !== trigger &&
-      !insideClosingMenu;
-    if (userMovedFocus) {
-      finish();
-      return;
-    }
-    const focused = focusPickCommitFallback({
-      trigger,
-      scope,
-      ownerDocument,
-    });
-    // Anything other than refocusing the captured trigger means the
-    // fallback chain landed (or gave up to <body>): done. The same
-    // holds once the retry budget is exhausted.
-    if (focused !== trigger || nextRetryIndex >= retryDelays.length) {
-      finish();
-      return;
-    }
-    // Trigger still mounted and focused: keep monitoring until the
-    // deadline so a late optimistic-removal detach still falls back.
-    timer = setTimeout(scheduleOnDeferredFocus, retryDelays[nextRetryIndex++]);
-  }
-
-  deferOneFrame(scheduleOnDeferredFocus);
-}
-
-/**
- * Retry delays (ms) BETWEEN attempts of the complete-toggle focus
- * monitor (`deferCompleteToggleFocus`): attempts land at rAF, then
- * ~60ms, ~180ms and ~400ms after the toggle, mirroring the pick-date
- * monitor's budget.
- */
-export const COMPLETE_TOGGLE_FOCUS_RETRY_DELAYS_MS = [60, 120, 220] as const;
-
-interface PendingCompleteToggleFocus {
-  cancel: () => void;
-}
-
-/**
- * The one in-flight complete-toggle focus monitor, if any (module
- * scope, like the pick-commit monitor: the confirming row's unmount
- * is exactly the event the monitor must survive). A second toggle
- * supersedes (cancels) the first.
- */
-let pendingCompleteToggleFocus: PendingCompleteToggleFocus | null = null;
-
-/** Cancel the in-flight complete-toggle focus monitor, if any. */
-export function cancelPendingCompleteToggleFocus(): void {
-  pendingCompleteToggleFocus?.cancel();
-}
-
-function isBodyOrMainElement(
-  element: Element | null,
-  ownerDocument: Document,
-): boolean {
-  return (
-    element === ownerDocument.body ||
-    element?.tagName === "MAIN" ||
-    element?.id === "main"
-  );
-}
-
-/**
- * Focus target after a complete-toggle drops focus: the next row's
- * complete-toggle captured before the mutation (`nextToggle`), else
- * the first remaining complete-toggle in the captured list `scope`,
- * else the captured next row's title button, else `scope`'s heading
- * (made programmatically focusable), else the page heading. Returns
- * the element focused, if any. Does nothing when the captured toggle
- * is still mounted (the label simply flipped to "Mark incomplete").
- */
-export function focusCompleteToggleFallback({
-  button = null,
-  nextToggle = null,
-  nextRow = null,
-  scope = null,
-  ownerDocument = document,
-}: {
-  button?: HTMLElement | null;
-  nextToggle?: HTMLElement | null;
-  nextRow?: HTMLElement | null;
-  scope?: HTMLElement | null;
-  ownerDocument?: Document;
-} = {}): HTMLElement | null {
-  if (button && ownerDocument.contains(button)) return null;
-  const scopes: ParentNode[] = [];
-  if (scope && ownerDocument.contains(scope)) scopes.push(scope);
-  scopes.push(ownerDocument);
-  const focusCandidate = (candidate: HTMLElement | null) => {
-    if (!candidate || !ownerDocument.contains(candidate)) return null;
-    if ((candidate as HTMLButtonElement).disabled) return null;
-    candidate.focus({ preventScroll: true });
-    return candidate;
-  };
-  const fromNext = focusCandidate(nextToggle);
-  if (fromNext) return fromNext;
-  // Remaining toggles are searched only in the captured list scope:
-  // jumping to an unrelated list's first row when the whole scope
-  // unmounted would land the user somewhere they never were.
-  if (scopes.length > 1) {
-    const focused = focusCandidate(
-      scopes[0]!.querySelector<HTMLElement>(".task-check"),
-    );
-    if (focused) return focused;
-  }
-  if (nextRow && ownerDocument.contains(nextRow)) {
-    const titleButton = [
-      ...nextRow.querySelectorAll<HTMLElement>("button"),
-    ].find((candidate) => !candidate.classList.contains("task-check"));
-    const focused = focusCandidate(titleButton ?? null);
-    if (focused) return focused;
-  }
-  for (const scopeNode of scopes) {
-    const heading = scopeNode.querySelector<HTMLElement>(
-      scopeNode === ownerDocument
-        ? "[data-page-focus-target], h1"
-        : "[data-page-focus-target], h1, h2, h3",
-    );
-    if (heading) {
-      if (!heading.hasAttribute("tabindex")) heading.tabIndex = -1;
-      const focused = focusCandidate(heading);
-      if (focused) return focused;
-    }
-  }
-  return null;
-}
-
-/**
- * Bounded retry monitor for focus after a complete-toggle (the row
- * checkbox). Completing a task can unmount/move its row (Today's open
- * list) only AFTER the optimistic mutation round-trip, dropping
- * keyboard focus to `<main>`/`<body>`; a one-frame defer can run
- * while the button is still mounted and then lose focus anyway.
- * Attempts at rAF, ~60ms, ~180ms and ~400ms re-check the captured
- * button: still mounted -> keep monitoring to the deadline and do
- * nothing; detached while focus sits on `<body>`/`<main>` -> run
- * `focusCompleteToggleFallback` and stop; focus deliberately moved
- * elsewhere by the user during the window -> abort without stealing.
- */
-export function deferCompleteToggleFocus({
-  button = null,
-  nextToggle = null,
-  nextRow = null,
-  scope = null,
-  ownerDocument = document,
-  retryDelaysMs,
-}: {
-  button?: HTMLElement | null;
-  nextToggle?: HTMLElement | null;
-  nextRow?: HTMLElement | null;
-  scope?: HTMLElement | null;
-  ownerDocument?: Document;
-  retryDelaysMs?: readonly number[];
-} = {}): void {
-  pendingCompleteToggleFocus?.cancel();
-  const retryDelays = retryDelaysMs ?? COMPLETE_TOGGLE_FOCUS_RETRY_DELAYS_MS;
-  let cancelled = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let nextRetryIndex = 0;
-
-  function cancel() {
-    cancelled = true;
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (pendingCompleteToggleFocus === record)
-      pendingCompleteToggleFocus = null;
-  }
-  const record: PendingCompleteToggleFocus = { cancel };
-
-  function attempt() {
-    if (cancelled || pendingCompleteToggleFocus !== record) return;
-    timer = null;
-    const active = ownerDocument.activeElement;
-    const stillMounted = button !== null && ownerDocument.contains(button);
-    if (!stillMounted) {
-      const userMovedFocus =
-        active !== null &&
-        active !== button &&
-        !isBodyOrMainElement(active, ownerDocument);
-      if (userMovedFocus) {
-        cancel();
-        return;
-      }
-      focusCompleteToggleFallback({
-        button,
-        nextToggle,
-        nextRow,
-        scope,
-        ownerDocument,
-      });
-      cancel();
-      return;
-    }
-    // Button stayed mounted (e.g. reopen flips its label): nothing to
-    // repair. Keep monitoring until the deadline in case a late
-    // optimistic removal detaches it after all.
-    if (nextRetryIndex >= retryDelays.length) {
-      cancel();
-      return;
-    }
-    timer = setTimeout(attempt, retryDelays[nextRetryIndex++]);
-  }
-  pendingCompleteToggleFocus = record;
-  deferOneFrame(attempt);
-}
-
-/**
- * Pick-date `<input type="date">` rendered inside Radix DropdownMenu
- * content (both the triage Schedule menu and the ⋯ actions menu).
- *
- * Commit semantics: `change` only updates local state — it NEVER
- * schedules. Chromium date inputs fire `change` for every completed
- * segment with padded partials (`…-12-25` after month/day, year `0002`
- * after the first year digit), so committing on change closed the menu
- * mid-typing and lost the remaining year digits (and stray digits could
- * hit app shortcuts). The date commits on Enter, or on blur when it is
- * complete and valid at that point (for example after picking from the
- * native calendar popup and clicking away).
- *
- * - `committedRef` makes a blur that follows an Enter commit a no-op,
- *   so the same pick can never schedule twice.
- * - Escape marks `cancelledRef` and clears the value BEFORE bubbling
- *   (see the keydown handler), so the blur caused by the menu closing
- *   cannot commit. Escape is deliberately not stopped: it must bubble
- *   so DismissableLayer can close the menu.
- * - Tab / Shift+Tab are OWNED by this input (preventDefault +
- *   stopPropagation): the modal menu's FocusScope/DismissableLayer
- *   preventDefaults Tab itself, so a bubbling Tab never dismisses
- *   anything and traps focus in the date input. A committable pending
- *   date commits via `onCommit` (the parent's `scheduleOn` closes the
- *   menu); otherwise pending/value are cleared with cancelled
- *   semantics and `onDismiss` closes the menu without committing, so
- *   no later flush can resurrect the pick.
- * - Every other keydown (digits included) is stopped at the input:
- *   Radix MenuContent otherwise runs typeahead for single-character
- *   keydowns bubbling from descendants and steals focus/digits from
- *   the date segments. This preserves the previous behaviour.
- *
- * Radix unmounts menu content while closed, so each open remounts this
- * input with empty state. The value is also cleared on commit, cancel,
- * and blur (after the commit attempt), so a still-mounted instance has
- * nothing stale to commit on a later blur. A blur commit racing a menu
- * item click is harmless: the item's own `scheduleOn` runs afterwards
- * and is the final state.
- *
- * Outside-dismiss flush: clicking outside the menu dismisses (and
- * unmounts) the content on pointerdown BEFORE this input's blur fires,
- * so a blur commit alone loses a complete typed date. To cover that,
- * every `change` also reports the raw value via `onPendingChange`, and
- * pending is cleared with `null` on an Enter commit, on Escape-cancel,
- * when a blur attempt completes, and on unmount (menu closed by any
- * path, e.g. a menu-item click). The parent keeps the pending value in
- * a ref and flushes it from the menu's `onInteractOutside`. Escape
- * never reaches that handler, and inside-menu item clicks are not
- * outside interactions, so neither flushes.
- *
- * Focus return is source-based: `onCommit` receives the commit
- * `source`. Enter and Tab are keyboard commits whose parent closes the
- * menu programmatically via `scheduleOn`, bypassing Radix's own
- * focus-return-on-close, so without help focus would be left on
- * `<body>`; those sources ask the parent to return focus to the menu
- * trigger — via a bounded retry monitor (rAF, ~60/180/400ms), with a
- * fallback chain the moment the trigger detaches (an optimistic
- * triage schedule removes the row, possibly after the first frame;
- * see `deferPickCommitFocus`). Blur is a mouse-context commit
- * (focus already moved to whatever the user clicked), so it must not
- * pull focus back. The parent records the dismissal source (this
- * callback's source, the outside flush, Escape, item, trigger) and
- * its menus' `onCloseAutoFocus` preventDefaults Radix's return-focus
- * for the pick-date paths (enter/tab/blur/outside) so Radix cannot
- * steal focus back to a trigger the parent has deliberately left.
- * Cancel paths keep Radix's default return to the trigger (Escape,
- * trigger-click), except Tab-partial-dismiss, which records `tab`
- * and monitor-focuses its own trigger like a keyboard commit.
- */
-export type MenuPickDateCommitSource = "enter" | "tab" | "blur";
-
-export function MenuPickDateInput({
-  id,
-  onCommit,
-  onPendingChange,
-  onDismiss,
-  inputRef,
-}: {
-  id: string;
-  onCommit: (date: string, source: MenuPickDateCommitSource) => void;
-  onPendingChange?: (value: string | null) => void;
-  /** Close the owning menu without committing (Tab with no committable date). */
-  onDismiss?: () => void;
-  /** Lets the owning menu move keyboard focus into this input ("Pick a date…"). */
-  inputRef?: RefObject<HTMLInputElement | null>;
-}) {
-  const [value, setValue] = useState("");
-  const valueRef = useRef("");
-  const committedRef = useRef(false);
-  const cancelledRef = useRef(false);
-  // Latest pending callback for the unmount cleanup, so an inline parent
-  // callback re-created on re-render never triggers a spurious clear.
-  const onPendingChangeRef = useRef(onPendingChange);
-  useEffect(() => {
-    onPendingChangeRef.current = onPendingChange;
-  }, [onPendingChange]);
-  useEffect(() => {
-    return () => {
-      onPendingChangeRef.current?.(null);
-    };
-  }, []);
-
-  const updateValue = (next: string) => {
-    valueRef.current = next;
-    setValue(next);
-  };
-
-  const tryCommit = (source: MenuPickDateCommitSource): boolean => {
-    if (committedRef.current || cancelledRef.current) return false;
-    const candidate = valueRef.current;
-    if (!isCommittablePickDate(candidate)) return false;
-    committedRef.current = true;
-    updateValue("");
-    onCommit(candidate, source);
-    return true;
-  };
-
-  const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Escape") {
-      cancelledRef.current = true;
-      updateValue("");
-      onPendingChange?.(null);
-      return;
-    }
-    if (event.key === "Tab") {
-      // Own the dismissal: the modal menu layer preventDefaults Tab,
-      // so bubbling never reaches onInteractOutside and focus traps
-      // here. Commit a committable pending date (parent scheduleOn
-      // closes the menu); otherwise clear pending with cancelled
-      // semantics BEFORE dismissing, so no later flush can commit it.
-      event.preventDefault();
-      event.stopPropagation();
-      if (tryCommit("tab")) {
-        onPendingChange?.(null);
-        return;
-      }
-      cancelledRef.current = true;
-      updateValue("");
-      onPendingChange?.(null);
-      onDismiss?.();
-      return;
-    }
-    event.stopPropagation();
-    if (event.key === "Enter") {
-      event.preventDefault();
-      if (tryCommit("enter")) onPendingChange?.(null);
-    }
-  };
-
-  const onBlur = () => {
-    tryCommit("blur");
-    updateValue("");
-    committedRef.current = false;
-    cancelledRef.current = false;
-    onPendingChange?.(null);
-  };
-
-  return (
-    <input
-      id={id}
-      ref={inputRef}
-      type="date"
-      className="input mt-1 min-h-9 text-12"
-      value={value}
-      onChange={(event) => {
-        updateValue(event.target.value);
-        onPendingChange?.(event.target.value);
-      }}
-      onKeyDown={onKeyDown}
-      onBlur={onBlur}
-    />
-  );
-}
 
 export function TaskRow({
   task,
@@ -1240,8 +598,10 @@ export function TaskRow({
           data-task-id={task.id}
           data-selected={selected || undefined}
           className={cn(
-            "task-row group flex min-h-12 touch-pan-y items-center gap-0.5 bg-canvas px-1 transition-colors",
-            selected ? "bg-accent-soft/50" : "hover:bg-selection/60",
+            "task-row group flex min-h-12 touch-pan-y items-center gap-0.5 px-1 transition-colors",
+            selected
+              ? "bg-accent-soft/50"
+              : "bg-canvas hover:bg-selection/60",
             // Triage rows demote their action cluster to a second line
             // below 480px (same pattern as the title/meta demotion
             // below): at 320px the checkbox + title + 3 triage buttons
@@ -1538,370 +898,53 @@ export function TaskRow({
           </div>
 
           {triage && !done ? (
-            <div className="flex shrink-0 items-center opacity-100 transition-opacity focus-within:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100 max-md:ml-auto">
-              <DropdownMenu.Root
-                open={scheduleOpen}
-                onOpenChange={(open) => {
-                  if (open) scheduleDismissSourceRef.current = null;
-                  setScheduleOpen(open);
-                }}
-              >
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    ref={scheduleTriggerRef}
-                    className="icon-btn h-10 w-10 max-md:h-11 max-md:w-11"
-                    data-schedule-trigger={task.id}
-                    aria-label={`Schedule ${task.title}`}
-                    title="Schedule"
-                  >
-                    <CalendarDays className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    align="end"
-                    sideOffset={4}
-                    onEscapeKeyDown={() => {
-                      scheduleDismissSourceRef.current = "escape";
-                    }}
-                    onCloseAutoFocus={(event) =>
-                      handlePickDateCloseAutoFocus(
-                        scheduleDismissSourceRef,
-                        event,
-                      )
-                    }
-                    onInteractOutside={(event) =>
-                      flushPendingPick(
-                        triagePickPendingRef,
-                        event,
-                        "data-schedule-trigger",
-                        scheduleTriggerRef,
-                        scheduleDismissSourceRef,
-                      )
-                    }
-                    className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-44 overflow-y-auto rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
-                  >
-                    <DropdownMenu.Item
-                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => scheduleOn(today)}
-                    >
-                      Today
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => scheduleOn(dateKey(addDays(baseDate, 1)))}
-                    >
-                      Tomorrow
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => scheduleOn(dateKey(addDays(baseDate, 7)))}
-                    >
-                      Next Week
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                      onSelect={(event) => {
-                        // Keep the menu open and move keyboard focus
-                        // into the date input below: Radix traps
-                        // Tab/arrows among the presets, so without
-                        // this item the input is keyboard-unreachable.
-                        event.preventDefault();
-                        triagePickInputRef.current?.focus();
-                      }}
-                    >
-                      Pick a date…
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
-                    <div className="px-2.5 py-1.5">
-                      <label className="field-label" htmlFor={`pick-${task.id}`}>
-                        Pick date
-                      </label>
-                      <MenuPickDateInput
-                        id={`pick-${task.id}`}
-                        inputRef={triagePickInputRef}
-                        onCommit={(date, source) => {
-                          scheduleDismissSourceRef.current = source;
-                          scheduleOn(date, {
-                            returnFocus: source !== "blur",
-                            triggerRef: scheduleTriggerRef,
-                          });
-                        }}
-                        onPendingChange={(value) => {
-                          triagePickPendingRef.current = value;
-                        }}
-                        onDismiss={() => {
-                          scheduleDismissSourceRef.current = "tab";
-                          setScheduleOpen(false);
-                          deferFocusToTrigger(scheduleTriggerRef.current);
-                        }}
-                      />
-                    </div>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
-
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    className="icon-btn h-10 w-10 max-md:h-11 max-md:w-11"
-                    aria-label={`Move ${task.title} to a list`}
-                    title="Move to list"
-                  >
-                    <ListPlus className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    align="end"
-                    sideOffset={4}
-                    className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-48 overflow-y-auto rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
-                  >
-                    <DropdownMenu.Item
-                      className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => moveToList(null)}
-                    >
-                      Inbox (no list)
-                    </DropdownMenu.Item>
-                    {lists
-                      .filter((candidate) => !candidate.isInbox)
-                      .map((candidate) => (
-                        <DropdownMenu.Item
-                          key={candidate.id}
-                          className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                          onSelect={() => moveToList(candidate.id)}
-                        >
-                          {listDisplayName(candidate)}
-                        </DropdownMenu.Item>
-                      ))}
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
-
-              <button
-                type="button"
-                className="icon-btn h-10 w-10 max-md:h-11 max-md:w-11"
-                aria-label={`Send ${task.title} to today’s scratchpad`}
-                title="Send to today’s scratchpad"
-                disabled={sendToScratchpad.isPending}
-                aria-busy={sendToScratchpad.isPending}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  sendToToday();
-                }}
-              >
-                <FileText className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
+            <TriageToolbar
+              task={task}
+              lists={lists}
+              scheduleOpen={scheduleOpen}
+              setScheduleOpen={setScheduleOpen}
+              scheduleDismissSourceRef={scheduleDismissSourceRef}
+              scheduleTriggerRef={scheduleTriggerRef}
+              triagePickPendingRef={triagePickPendingRef}
+              triagePickInputRef={triagePickInputRef}
+              today={today}
+              baseDate={baseDate}
+              scheduleOn={scheduleOn}
+              deferFocusToTrigger={deferFocusToTrigger}
+              flushPendingPick={flushPendingPick}
+              moveToList={moveToList}
+              sendToToday={sendToToday}
+              sendToScratchpadPending={sendToScratchpad.isPending}
+            />
           ) : null}
 
-          <DropdownMenu.Root
-            open={actionsOpen}
-            onOpenChange={(open) => {
-              if (open) actionsDismissSourceRef.current = null;
-              setActionsOpen(open);
-            }}
-          >
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                ref={actionsTriggerRef}
-                className="icon-btn h-11 w-11 shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100"
-                data-actions-trigger={task.id}
-                aria-label={`Actions for ${task.title}`}
-              >
-                <MoreHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                align="end"
-                sideOffset={4}
-                onEscapeKeyDown={() => {
-                  actionsDismissSourceRef.current = "escape";
-                }}
-                onCloseAutoFocus={(event) =>
-                  handlePickDateCloseAutoFocus(
-                    actionsDismissSourceRef,
-                    event,
-                  )
-                }
-                onInteractOutside={(event) =>
-                  flushPendingPick(
-                    actionsPickPendingRef,
-                    event,
-                    "data-actions-trigger",
-                    actionsTriggerRef,
-                    actionsDismissSourceRef,
-                  )
-                }
-                className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-52 overflow-y-auto rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
-              >
-                <DropdownMenu.Item
-                  onSelect={openDetails}
-                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                >
-                  <ChevronRight className="h-4 w-4 text-muted" aria-hidden="true" />
-                  Open details
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  onSelect={beginNoteEdit}
-                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                >
-                  <FileText className="h-4 w-4 text-muted" aria-hidden="true" />
-                  {task.notes ? "Edit note" : "Add note"}
-                </DropdownMenu.Item>
-                {/* Schedule lives here on non-triage rows (Today/List/
-                    Calendar) so recurring tasks — which always derive a
-                    sort day and never reach Inbox triage — can still be
-                    rescheduled with their RRULE preserved via
-                    `scheduleOn`. Triage rows already show the standalone
-                    Schedule dropdown above, so omit it here to avoid a
-                    duplicate/conflicting menu (`!triage || done` mirrors
-                    when that toolbar is not rendered).
-                    Flattened into this root menu (no submenu): a
-                    DropdownMenu.Sub opened off-screen at phone widths,
-                    so the Today/Tomorrow/Next Week items and the Pick
-                    date input are plain root-menu entries here instead,
-                    after Add/Edit note and before Snooze. `scheduleOn`
-                    still closes this controlled menu via `actionsOpen`. */}
-                {!triage || done ? (
-                  <>
-                    <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
-                    <DropdownMenu.Label className="flex items-center gap-2 px-2.5 pt-1.5 pb-1 text-12 font-medium text-muted">
-                      <CalendarDays className="h-4 w-4 text-muted" aria-hidden="true" />
-                      Schedule
-                    </DropdownMenu.Label>
-                    <DropdownMenu.Item
-                      className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => scheduleOn(today)}
-                    >
-                      Today
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => scheduleOn(dateKey(addDays(baseDate, 1)))}
-                    >
-                      Tomorrow
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                      onSelect={() => scheduleOn(dateKey(addDays(baseDate, 7)))}
-                    >
-                      Next Week
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                      onSelect={(event) => {
-                        // Keep the menu open and move keyboard focus
-                        // into the date input below (see the triage
-                        // Schedule menu for why).
-                        event.preventDefault();
-                        actionsPickInputRef.current?.focus();
-                      }}
-                    >
-                      Pick a date…
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
-                    <div className="px-2.5 py-1.5">
-                      <label
-                        className="field-label"
-                        htmlFor={`pick-actions-${task.id}`}
-                      >
-                        Pick date
-                      </label>
-                      <MenuPickDateInput
-                        id={`pick-actions-${task.id}`}
-                        inputRef={actionsPickInputRef}
-                        onCommit={(date, source) => {
-                          actionsDismissSourceRef.current = source;
-                          scheduleOn(date, {
-                            returnFocus: source !== "blur",
-                            triggerRef: actionsTriggerRef,
-                          });
-                        }}
-                        onPendingChange={(value) => {
-                          actionsPickPendingRef.current = value;
-                        }}
-                        onDismiss={() => {
-                          actionsDismissSourceRef.current = "tab";
-                          setActionsOpen(false);
-                          deferFocusToTrigger(actionsTriggerRef.current);
-                        }}
-                      />
-                    </div>
-                  </>
-                ) : null}
-                {/* Snooze flattened into this root menu (no submenu): a
-                    DropdownMenu.Sub opened off-screen at phone widths,
-                    so the 10 minutes / 1 hour / Tomorrow 9:00 items are
-                    plain root-menu entries here instead, after the
-                    Schedule section (or after Add/Edit note on triage
-                    rows, which omit that section). `snooze` still closes
-                    this controlled menu via Radix item select. */}
-                <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
-                <DropdownMenu.Label className="flex items-center gap-2 px-2.5 pt-1.5 pb-1 text-12 font-medium text-muted">
-                  <Clock3 className="h-4 w-4 text-muted" aria-hidden="true" />
-                  Snooze
-                </DropdownMenu.Label>
-                {[
-                  { label: "10 minutes", until: inMinutes(10) },
-                  { label: "1 hour", until: inMinutes(60) },
-                  { label: "Tomorrow, 9:00", until: tomorrowAtNine(new Date(), user?.timezone ?? undefined) },
-                ].map((option) => (
-                  <DropdownMenu.Item
-                    key={option.label}
-                    className="min-h-11 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
-                    onSelect={() => snooze(task, option.until)}
-                    disabled={snoozing}
-                  >
-                    <span>{option.label}</span>
-                    <span className="mono ml-3 text-12 text-faint">
-                      {snoozeLabel(option.until, user?.timezone ?? undefined)}
-                    </span>
-                  </DropdownMenu.Item>
-                ))}
-                {task.rrule ? (
-                  <DropdownMenu.Item
-                    onSelect={() => skip(task)}
-                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
-                  >
-                    <SkipForward className="h-4 w-4 text-muted" aria-hidden="true" />
-                    Skip this occurrence
-                  </DropdownMenu.Item>
-                ) : null}
-                {done ? (
-                  <DropdownMenu.Item
-                    onSelect={() => reopen(task)}
-                    disabled={reopening}
-                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
-                  >
-                    <Undo2 className="h-4 w-4 text-muted" aria-hidden="true" />
-                    Mark incomplete
-                  </DropdownMenu.Item>
-                ) : (
-                  <DropdownMenu.Item
-                    onSelect={() => complete(task)}
-                    disabled={completing}
-                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
-                  >
-                    <Check className="h-4 w-4 text-muted" aria-hidden="true" />
-                    Mark done
-                  </DropdownMenu.Item>
-                )}
-                <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
-                <DropdownMenu.Item
-                  onSelect={() => setConfirmDelete(true)}
-                  className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
-                >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                  Delete
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+          <ActionsMenu
+            task={task}
+            triage={triage}
+            done={done}
+            actionsOpen={actionsOpen}
+            setActionsOpen={setActionsOpen}
+            actionsDismissSourceRef={actionsDismissSourceRef}
+            actionsTriggerRef={actionsTriggerRef}
+            actionsPickPendingRef={actionsPickPendingRef}
+            actionsPickInputRef={actionsPickInputRef}
+            today={today}
+            baseDate={baseDate}
+            timezone={timezone}
+            completing={completing}
+            reopening={reopening}
+            snoozing={snoozing}
+            scheduleOn={scheduleOn}
+            deferFocusToTrigger={deferFocusToTrigger}
+            flushPendingPick={flushPendingPick}
+            openDetails={openDetails}
+            beginNoteEdit={beginNoteEdit}
+            complete={complete}
+            reopen={reopen}
+            snooze={snooze}
+            skip={skip}
+            setConfirmDelete={setConfirmDelete}
+          />
         </div>
       </div>
 
