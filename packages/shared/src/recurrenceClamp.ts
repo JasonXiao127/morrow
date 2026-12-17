@@ -8,15 +8,28 @@ import { floatingFromWall, isSet } from "./recurrenceCalendar.js";
 import type { ParsedRecurrence } from "./recurrenceTypes.js";
 const { Frequency } = rrule;
 
+// rrule itself stops at the end of year 9999, so synthetic clamp fills must
+// not walk past the representable domain either.
+const MAX_CLAMP_YEAR = 9999;
+
 /**
  * For `last-day`, fill only months/years where the requested calendar day
  * does not exist. Existing rrule occurrences are untouched. This is more
  * precise than a blanket BYMONTHDAY=-1: Jan 30 monthly becomes
  * Jan 30, Feb 28, Mar 30 (not Mar 31).
+ *
+ * `fillHorizonMs` (floating wall-clock milliseconds) bounds synthetic fills
+ * when rrule produces no valid future candidates at all (for example
+ * `FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30`, where every occurrence comes from
+ * clamping). Without a future bound the loop would only inspect the DTSTART
+ * period and never synthesize later members. Existing generated dates still
+ * extend the fill window (the first date past a window acts as the sentinel
+ * that lets the preceding month/year be filled).
  */
 export function applyLastDayClamp(
   dates: Date[],
   parsed: ParsedRecurrence,
+  fillHorizonMs: number | null = null,
 ): Date[] {
   if (parsed.clampPolicy !== "last-day" || dates.length === 0) return dates;
   const options = parsed.options;
@@ -92,11 +105,22 @@ export function applyLastDayClamp(
   const additions: Date[] = [];
   const last = sorted[sorted.length - 1];
   if (!last) return dates;
+  const horizon =
+    fillHorizonMs !== null && Number.isFinite(fillHorizonMs)
+      ? new Date(fillHorizonMs)
+      : null;
 
   if (freq === Frequency.MONTHLY) {
     let year = dtstart.getUTCFullYear();
     let month = dtstart.getUTCMonth() + 1;
-    const lastKey = last.getUTCFullYear() * 12 + last.getUTCMonth();
+    let lastKey = last.getUTCFullYear() * 12 + last.getUTCMonth();
+    if (horizon !== null) {
+      const horizonKey =
+        horizon.getUTCFullYear() * 12 + horizon.getUTCMonth();
+      if (horizonKey > lastKey) lastKey = horizonKey;
+    }
+    const maxKey = MAX_CLAMP_YEAR * 12 + 11;
+    if (lastKey > maxKey) lastKey = maxKey;
     let keyNumber = year * 12 + (month - 1);
     while (keyNumber <= lastKey) {
       const key = `${year}-${month}`;
@@ -114,9 +138,14 @@ export function applyLastDayClamp(
       month = (keyNumber % 12) + 1;
     }
   } else {
+    let lastYear = last.getUTCFullYear();
+    if (horizon !== null && horizon.getUTCFullYear() > lastYear) {
+      lastYear = horizon.getUTCFullYear();
+    }
+    if (lastYear > MAX_CLAMP_YEAR) lastYear = MAX_CLAMP_YEAR;
     for (
       let year = dtstart.getUTCFullYear();
-      year <= last.getUTCFullYear();
+      year <= lastYear;
       year += interval
     ) {
       if (existingYears.has(year)) continue;

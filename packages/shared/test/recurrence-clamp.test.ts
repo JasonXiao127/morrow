@@ -1,0 +1,227 @@
+import { describe, expect, it } from "vitest";
+import {
+  generateOccurrences,
+  listOccurrences,
+  nextOccurrenceAfter,
+  nextOccurrenceForMode,
+  nextScheduledOccurrence,
+  type RecurrenceInput,
+} from "../src/index.js";
+
+// Regression: YEARLY BYMONTH=2 BYMONTHDAY=30/31 never yields a valid rrule
+// date, so the generated list contains only the inserted DTSTART. The
+// last-day clamp must still synthesize clamped month-end occurrences up to
+// the query horizon (limit, after, upTo, until, count).
+const yearlyFeb30: RecurrenceInput = {
+  rrule: "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
+  dtstartLocal: "2026-02-28T09:00:00",
+  timezone: "UTC",
+  clampPolicy: "last-day",
+};
+
+const yearlyFeb31: RecurrenceInput = {
+  ...yearlyFeb30,
+  rrule: "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=31",
+};
+
+describe("last-day clamp with no valid rrule candidates", () => {
+  it("synthesizes yearly Feb 30 clamped occurrences for limit", () => {
+    expect(
+      generateOccurrences(yearlyFeb30, { limit: 4 }).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+      "2029-02-28T09:00:00",
+    ]);
+  });
+
+  it("synthesizes yearly Feb 31 clamped occurrences for limit", () => {
+    expect(
+      generateOccurrences(yearlyFeb31, { limit: 4 }).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+      "2029-02-28T09:00:00",
+    ]);
+    expect(listOccurrences(yearlyFeb31, 3).map((o) => o.index)).toEqual([
+      0, 1, 2,
+    ]);
+  });
+
+  it("finds the next occurrence after DTSTART and later anchors", () => {
+    const next = nextOccurrenceAfter(
+      yearlyFeb30,
+      "2026-02-28T09:00:00.000Z",
+    );
+    expect(next?.local).toBe("2027-02-28T09:00:00");
+    expect(next?.index).toBe(1);
+
+    const afterLeap = nextOccurrenceAfter(
+      yearlyFeb31,
+      "2028-02-29T09:00:00.000Z",
+    );
+    expect(afterLeap?.local).toBe("2029-02-28T09:00:00");
+    expect(afterLeap?.index).toBe(3);
+
+    expect(
+      nextScheduledOccurrence(
+        yearlyFeb30,
+        "2026-02-28T09:00:00.000Z",
+      )?.local,
+    ).toBe("2027-02-28T09:00:00");
+    expect(
+      nextOccurrenceForMode(yearlyFeb30, {
+        mode: "schedule",
+        occurrenceInstant: "2027-02-28T09:00:00.000Z",
+      })?.local,
+    ).toBe("2028-02-29T09:00:00");
+  });
+
+  it("supports after with a limit and preserves absolute indexes", () => {
+    const occurrences = generateOccurrences(yearlyFeb30, {
+      after: "2027-06-01T00:00:00.000Z",
+      limit: 2,
+    });
+    expect(occurrences.map((o) => o.local)).toEqual([
+      "2028-02-29T09:00:00",
+      "2029-02-28T09:00:00",
+    ]);
+    expect(occurrences.map((o) => o.index)).toEqual([2, 3]);
+  });
+
+  it("supports an inclusive upTo window edge", () => {
+    expect(
+      generateOccurrences(yearlyFeb31, {
+        upTo: "2028-02-29T09:00:00.000Z",
+        limit: 500,
+      }).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+    ]);
+    expect(
+      generateOccurrences(yearlyFeb31, {
+        upTo: "2027-12-31T23:59:59.999Z",
+        limit: 500,
+      }).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+    ]);
+  });
+
+  it("supports UNTIL and untilDate windows", () => {
+    expect(
+      generateOccurrences(
+        {
+          ...yearlyFeb30,
+          rrule: "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30;UNTIL=20280229T090000Z",
+        },
+        { limit: 10 },
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+    ]);
+    expect(
+      generateOccurrences(
+        { ...yearlyFeb31, untilDate: "2028-02-29" },
+        { limit: 10 },
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+    ]);
+  });
+
+  it("supports COUNT from the rule and from input count", () => {
+    expect(
+      generateOccurrences(
+        { ...yearlyFeb30, rrule: `${yearlyFeb30.rrule};COUNT=3` },
+        { limit: 10 },
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+    ]);
+    expect(
+      generateOccurrences({ ...yearlyFeb31, count: 2 }, { limit: 10 }).map(
+        (o) => o.local,
+      ),
+    ).toEqual(["2026-02-28T09:00:00", "2027-02-28T09:00:00"]);
+    expect(
+      nextOccurrenceAfter(
+        { ...yearlyFeb30, count: 2 },
+        "2028-01-01T00:00:00.000Z",
+      ),
+    ).toBeNull();
+  });
+
+  it("resolves timezone offsets and after wall-period rollover", () => {
+    const ny: RecurrenceInput = {
+      ...yearlyFeb30,
+      timezone: "America/New_York",
+    };
+    const occurrences = generateOccurrences(ny, { limit: 3 });
+    expect(occurrences.map((o) => [o.local, o.instantIso])).toEqual([
+      ["2026-02-28T09:00:00", "2026-02-28T14:00:00.000Z"],
+      ["2027-02-28T09:00:00", "2027-02-28T14:00:00.000Z"],
+      ["2028-02-29T09:00:00", "2028-02-29T14:00:00.000Z"],
+    ]);
+    // 2027-12-31T23:00Z is already 2028-01-01 in Pacific/Auckland; the next
+    // yearly clamped occurrence is still 2028-02-29 local.
+    expect(
+      nextOccurrenceAfter(
+        { ...yearlyFeb30, timezone: "Pacific/Auckland" },
+        "2027-12-31T23:00:00.000Z",
+      )?.local,
+    ).toBe("2028-02-29T09:00:00");
+  });
+
+  it("fills aligned monthly series that never match rrule", () => {
+    const monthlyFeb31: RecurrenceInput = {
+      rrule: "FREQ=MONTHLY;INTERVAL=12;BYMONTHDAY=31",
+      dtstartLocal: "2026-02-28T09:00:00",
+      timezone: "UTC",
+      clampPolicy: "last-day",
+    };
+    expect(
+      generateOccurrences(monthlyFeb31, { limit: 4 }).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+      "2029-02-28T09:00:00",
+    ]);
+    expect(
+      nextOccurrenceAfter(
+        monthlyFeb31,
+        "2026-02-28T09:00:00.000Z",
+      )?.local,
+    ).toBe("2027-02-28T09:00:00");
+  });
+
+  it("leaves already-valid negative BYMONTHDAY rules unchanged", () => {
+    expect(
+      listOccurrences(
+        {
+          rrule: "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1",
+          dtstartLocal: "2026-02-28T09:00:00",
+          timezone: "UTC",
+          clampPolicy: "last-day",
+        },
+        3,
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+    ]);
+  });
+});

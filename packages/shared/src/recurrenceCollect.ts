@@ -30,6 +30,103 @@ const { Frequency } = rrule;
 export const MAX_SCAN = 50_000;
 export const DEFAULT_SCAN = 20_000;
 
+const MAX_HORIZON_YEAR = 9999;
+
+function maxHorizonKey(monthly: boolean): number {
+  return monthly
+    ? MAX_HORIZON_YEAR * 12 + 11
+    : MAX_HORIZON_YEAR;
+}
+
+/** Period key (year for YEARLY, year*12+monthIndex for MONTHLY) of a
+ * floating wall-clock carrier date. */
+function floatingPeriodKey(date: Date, monthly: boolean): number {
+  const year = date.getUTCFullYear();
+  return monthly ? year * 12 + date.getUTCMonth() : year;
+}
+
+/** Period key of an instant in the task timezone, derived from its wall
+ * datetime (after is an instant, unlike floatingStopMs). */
+function instantWallPeriodKey(
+  ms: number,
+  timezone: string,
+  monthly: boolean,
+): number {
+  const wall = wallDateTimeInZone(ms, timezone);
+  const match = /^([+-]?\d+)-(\d{2})-/.exec(wall);
+  if (!match) return maxHorizonKey(monthly);
+  const year = Number(match[1]);
+  const monthIndex = Number(match[2]) - 1;
+  if (!Number.isFinite(year) || !Number.isFinite(monthIndex)) {
+    return maxHorizonKey(monthly);
+  }
+  return monthly ? year * 12 + monthIndex : year;
+}
+
+/**
+ * Floating wall-clock horizon for `applyLastDayClamp` synthetic fills.
+ * Derived from the same bounds generation respects: requested output limit
+ * (`stopAt`), COUNT, and the tighter of UNTIL/`upTo` floating stops. Rules
+ * where rrule yields no valid future candidates still need a future period to
+ * fill; existing generated dates can only extend the window, not provide one.
+ */
+function clampFillHorizonMs(
+  parsed: ParsedRecurrence,
+  stopAt: number | null,
+  afterMs: number | null,
+  floatingStopMs: number | null,
+): number | null {
+  if (parsed.clampPolicy !== "last-day") return null;
+  const freq = parsed.options.freq;
+  const monthly = freq === Frequency.MONTHLY;
+  const yearly = freq === Frequency.YEARLY;
+  if (!monthly && !yearly) return null;
+
+  const interval = Math.max(1, Math.floor(parsed.options.interval ?? 1));
+  const dtstart = floatingFromWall(parsed.dtstart);
+  const year = dtstart.getUTCFullYear();
+  const baseKey = monthly ? year * 12 + dtstart.getUTCMonth() : year;
+  const maxKey = maxHorizonKey(monthly);
+  const stopCount =
+    stopAt !== null && stopAt > 0 ? Math.floor(stopAt) : null;
+
+  // Enough periods from DTSTART for the output limit (with slack for a
+  // window/after skip), and enough after the `after` wall period for `limit`
+  // more occurrences. COUNT caps the whole series, so taking the minimum with
+  // its bound avoids synthesizing past the counted end; a floating stop
+  // (UNTIL/upTo) caps how late any qualifying occurrence can be.
+  let outputKey: number | null =
+    stopCount !== null ? baseKey + interval * stopCount : null;
+  if (afterMs !== null) {
+    const afterKey = instantWallPeriodKey(afterMs, parsed.timezone, monthly);
+    const afterHorizon = afterKey + interval * ((stopCount ?? 1) + 1);
+    outputKey =
+      outputKey === null ? afterHorizon : Math.max(outputKey, afterHorizon);
+  }
+
+  let finalKey = outputKey;
+  if (floatingStopMs !== null) {
+    const stopKey = floatingPeriodKey(new Date(floatingStopMs), monthly);
+    finalKey = finalKey === null ? stopKey : Math.min(finalKey, stopKey);
+  }
+  if (parsed.count !== null) {
+    const countKey = baseKey + interval * parsed.count;
+    finalKey = finalKey === null ? countKey : Math.min(finalKey, countKey);
+  }
+  if (finalKey === null) return null;
+  const boundedKey = Number.isFinite(finalKey)
+    ? Math.min(Math.floor(finalKey), maxKey)
+    : maxKey;
+
+  if (monthly) {
+    const horizonYear = Math.floor(boundedKey / 12);
+    const monthIndex = ((boundedKey % 12) + 12) % 12;
+    // Day 0 of the next month is the last day of the target month.
+    return Date.UTC(horizonYear, monthIndex + 1, 0, 23, 59, 59);
+  }
+  return Date.UTC(boundedKey, 11, 31, 23, 59, 59);
+}
+
 export function collectOccurrences(
   parsed: ParsedRecurrence,
   maxScan: number,
@@ -74,6 +171,12 @@ export function collectOccurrences(
   );
   const floatingStopMs =
     floatingStops.length > 0 ? Math.min(...floatingStops) : null;
+  const fillHorizonMs = clampFillHorizonMs(
+    parsed,
+    stopAt,
+    afterMs,
+    floatingStopMs,
+  );
   const out: Occurrence[] = [];
   let validCount = 0;
   // Consecutive-duplicate suppression (see the design header in
@@ -291,7 +394,9 @@ export function collectOccurrences(
       prevCandidateMs = null;
       prevCandidateDate = null;
       prevCandidateStale = false;
-      const terminal = processDates(applyLastDayClamp(base.dates, parsed));
+      const terminal = processDates(
+        applyLastDayClamp(base.dates, parsed, fillHorizonMs),
+      );
       if (
         terminal ||
         base.exhausted ||
@@ -345,7 +450,9 @@ export function collectOccurrences(
       );
       hitBaseLimit = base.hitLimit;
       exhausted = base.exhausted;
-      const terminal = processDates(applyLastDayClamp(base.dates, parsed));
+      const terminal = processDates(
+        applyLastDayClamp(base.dates, parsed, fillHorizonMs),
+      );
       if (terminal || base.exhausted || !base.hitLimit) break;
       if (parsed.count !== null && validCount >= parsed.count) break;
       if (stopAt !== null && out.length >= stopAt) break;
