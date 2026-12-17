@@ -344,9 +344,10 @@ const OWNER_ONLY_SETTING_KEYS = new Set([
   "workspace.epoch",
   "caldav.syncEpoch",
   // Workspace-level time and notification behavior; these are not per-user
-  // rows in the settings table.
+  // rows in the settings table. `quiet_hours` is the legacy scheduler key.
   "timezone",
   "quietHours",
+  "quiet_hours",
 ]);
 
 /**
@@ -384,6 +385,7 @@ function settingsForUser(
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(settings)) {
     if (OWNER_ONLY_SETTING_KEYS.has(key)) continue;
+    if (key === "digest" || key.startsWith("digest.")) continue;
     if (key.startsWith("ai.") || key.startsWith("mcp.")) continue;
     if (key.startsWith("vapid")) continue;
     out[key] = value;

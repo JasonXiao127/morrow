@@ -1726,6 +1726,12 @@ describe("step-up gates", () => {
       [{ "caldav.syncEpoch": 1 }, "protected_setting"],
       [{ "digest.lastMorning": "2026-01-01" }, "protected_setting"],
       [{ push_resubscribe_required: true }, "protected_setting"],
+      [{ internal: { any: true } }, "protected_setting"],
+      [{ "internal.schedulerDueCursor": { tier: 5 } }, "protected_setting"],
+      [
+        { "internal.user_pref:01900000-0000-7000-8000-000000000002:defaultRemindTime": "03:00" },
+        "protected_setting",
+      ],
     ] as const) {
       const res = await app.inject({
         method: "PATCH",

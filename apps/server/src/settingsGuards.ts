@@ -26,6 +26,12 @@ const DIGEST_INTERNAL = new Set(["digest.lastMorning", "digest.lastWeekly"]);
  * means "internal state, not configurable at all".
  */
 export function protectedSettingKey(key: string): ProtectedSetting | null {
+  if (key === "internal" || key.startsWith("internal.")) {
+    return {
+      endpoint: null,
+      reason: "Internal state is not configurable through settings.",
+    };
+  }
   if (DIGEST_INTERNAL.has(key) || key.startsWith("digest.last")) {
     return {
       endpoint: null,

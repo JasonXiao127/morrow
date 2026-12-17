@@ -227,6 +227,9 @@ describe("owner/member roles", () => {
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, rev = rev + 1`,
     );
     put.run("digest", JSON.stringify({ morning: { enabled: true, time: "08:00" } }), now);
+    put.run("digest.lastMorning", JSON.stringify("2026-12-17"), now);
+    put.run("digest.lastWeekly", JSON.stringify("2026-W51"), now);
+    put.run("quiet_hours", JSON.stringify({ enabled: true, start: "22:00", end: "07:00" }), now);
     put.run("mcp.enabled", JSON.stringify(true), now);
     put.run("theme", JSON.stringify("dark"), now);
 
@@ -234,7 +237,9 @@ describe("owner/member roles", () => {
     expect(ownerSettings.statusCode).toBe(200);
     const ownerBody = ownerSettings.json() as { settings: Record<string, unknown> };
     expect(ownerBody.settings["digest"]).toBeDefined();
+    expect(ownerBody.settings["digest.lastMorning"]).toBe("2026-12-17");
     expect(ownerBody.settings["mcp.enabled"]).toBe(true);
+    expect(ownerBody.settings["quiet_hours"]).toBeDefined();
 
     const memberSettings = await api("GET", "/api/settings", {
       cookie: memberCookie,
@@ -242,6 +247,9 @@ describe("owner/member roles", () => {
     expect(memberSettings.statusCode).toBe(200);
     const memberBody = memberSettings.json() as { settings: Record<string, unknown> };
     expect(memberBody.settings["digest"]).toBeUndefined();
+    expect(memberBody.settings["digest.lastMorning"]).toBeUndefined();
+    expect(memberBody.settings["digest.lastWeekly"]).toBeUndefined();
+    expect(memberBody.settings["quiet_hours"]).toBeUndefined();
     expect(memberBody.settings["mcp.enabled"]).toBeUndefined();
     expect(memberBody.settings["theme"]).toBe("dark");
 
@@ -252,6 +260,9 @@ describe("owner/member roles", () => {
       settings: Record<string, unknown>;
     }).settings;
     expect(bootstrapSettings["digest"]).toBeUndefined();
+    expect(bootstrapSettings["digest.lastMorning"]).toBeUndefined();
+    expect(bootstrapSettings["digest.lastWeekly"]).toBeUndefined();
+    expect(bootstrapSettings["quiet_hours"]).toBeUndefined();
     expect(bootstrapSettings["mcp.enabled"]).toBeUndefined();
   });
 

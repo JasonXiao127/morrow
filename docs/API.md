@@ -258,10 +258,12 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   includes immediate MCP batch undo: a member can undo their own batch but a
   foreign batch is a `404`, never another account's task change.
 - `GET /api/settings` and `GET /api/bootstrap` hide workspace-global
-  notification settings (`digest`), backup and MCP control state, Hermes keys
+  notification settings (`digest` and `digest.*` bookkeeping), backup and MCP
+  control state, Hermes keys
   (`hermesMode`, `hermesApprovalPolicy`, `hermesGatewayUrl`), the workspace
-  `timezone` and `quietHours`, the internal sync keys `workspace.epoch` and
-  `caldav.syncEpoch`, reset advisories, and secret-like keys from members;
+  `timezone`, `quietHours`/legacy `quiet_hours`, the internal sync keys
+  `workspace.epoch` and `caldav.syncEpoch`, reset advisories, and secret-like
+  keys from members;
   `ai.*`, `mcp.*`, and `vapid*` keys are hidden too. `internal.*`
   keys are dropped for everyone; the owner still sees `workspace.epoch` and
   `caldav.syncEpoch`. `GET /api/bootstrap` still returns the
@@ -278,7 +280,8 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   exception: members change their own through `PATCH /api/me`.
 - `PATCH /api/settings` writes non-secret preferences only. MCP configuration,
   internal sync state (`workspace.epoch`, `caldav.syncEpoch`), reset
-  advisories, `ai.*`, digest bookkeeping, and Hermes credential keys are
+  advisories, `ai.*`, digest bookkeeping, `internal.*` state, and Hermes
+  credential keys are
   rejected with `403 protected_setting`. Only `mcp.*` keys name an endpoint
   in the detail (`Use /api/mcp.`); every other protected key has
   `endpoint: null`, so the detail carries only the reason. (`internal.*` is
