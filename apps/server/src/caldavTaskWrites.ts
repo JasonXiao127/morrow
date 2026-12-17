@@ -137,7 +137,12 @@ export function upsertTask(
   // rather than storing the start instant as the due time.
   if (!parsed.due && parsed.duration && parsed.dtstart) {
     const minutes = parseDurationMinutes(parsed.duration);
-    if (minutes === null || minutes < 0) {
+    if (
+      minutes === null ||
+      minutes < 0 ||
+      Object.is(minutes, -0) ||
+      parsed.duration.trim().startsWith("-")
+    ) {
       throw new CalDavIcsError(
         "invalid_duration",
         "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
@@ -324,7 +329,36 @@ export function upsertTask(
   let effectiveRemindAt = remindAt;
   let completion: { key: string; at: string } | null = null;
   if (status === "done" && existing?.rrule && existing.dtstart_local) {
-    const key = completedOccurrenceKey(parsed, existing, tz, dueAt, dueDate);
+    let key = completedOccurrenceKey(parsed, existing, tz, dueAt, dueDate);
+    // A master recurring PUT always serializes the fixed series anchor, so a
+    // later completion through the same resource carries the anchor DUE but a
+    // newer COMPLETED timestamp. Distinguish it from an identical replay by
+    // advancing to the stored next occurrence when the prior completion at the
+    // anchor has a different timestamp.
+    if (key && !parsed.recurrenceId && existing.next_occurrence_at) {
+      const anchorCompletion = db
+        .prepare(
+          `SELECT completed_at FROM task_completions
+            WHERE task_id = ? AND occurrence_key = ?
+              AND status IN ('completed','skipped')
+            ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(existing.id, key) as { completed_at: string | null } | undefined;
+      const nextKey =
+        existing.all_day === 1
+          ? (existing.next_occurrence_local?.slice(0, 10) ?? null)
+          : existing.next_occurrence_at;
+      if (
+        anchorCompletion &&
+        nextKey &&
+        nextKey !== key &&
+        parsed.completed !== null &&
+        parsed.completed !== undefined &&
+        anchorCompletion.completed_at !== parsed.completed
+      ) {
+        key = nextKey;
+      }
+    }
     if (key) {
       const prior = db
         .prepare(

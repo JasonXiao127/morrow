@@ -3949,6 +3949,88 @@ describe("CalDAV write parity", () => {
     expect(revivedDelete["last_error"]).toBeNull();
   });
 
+  it("reopens the old occurrence when a terminal override moves RECURRENCE-ID", async () => {
+    const uid = "override-move-reopen@example.test";
+    const seriesHref = "override-move-reopen-series.ics";
+    const exceptionHref = "override-move-reopen-exception.ics";
+    const oldOccurrence = "2026-01-16T09:00:00.000Z";
+    const newOccurrence = "2026-01-17T09:00:00.000Z";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${seriesHref}`, {
+          body: vtodo(uid, "Override move reopen series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=5",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const taskId = taskIdForUid(uid);
+    const oldDeliveryId = pendingOccurrenceDelivery(taskId, oldOccurrence);
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exceptionHref}`, {
+          body: vtodo(uid, "Cancelled old occurrence", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "STATUS:CANCELLED",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(deliveryRow(oldDeliveryId)["last_error"]).toBe(
+      "occurrence cancelled",
+    );
+
+    // Move the same exception resource to a new RECURRENCE-ID and reopen it.
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exceptionHref}`, {
+          body: vtodo(uid, "Open new occurrence", [
+            "RECURRENCE-ID:20260117T090000Z",
+            "STATUS:NEEDS-ACTION",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const oldRow = deliveryRow(oldDeliveryId);
+    expect(oldRow["status"]).toBe("pending");
+    expect(oldRow["last_error"]).toBeNull();
+
+    // Moving a terminal exception to a different terminal occurrence reopens
+    // the old occurrence while cancelling the new one's queued delivery.
+    const newDeliveryId = pendingOccurrenceDelivery(taskId, newOccurrence);
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exceptionHref}`, {
+          body: vtodo(uid, "Cancelled old again", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "STATUS:CANCELLED",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(deliveryRow(oldDeliveryId)["last_error"]).toBe(
+      "occurrence cancelled",
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exceptionHref}`, {
+          body: vtodo(uid, "Completed new occurrence", [
+            "RECURRENCE-ID:20260117T090000Z",
+            "STATUS:COMPLETED",
+            "COMPLETED:20260117T090500Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(deliveryRow(oldDeliveryId)["status"]).toBe("pending");
+    expect(deliveryRow(newDeliveryId)["status"]).toBe("skipped");
+    expect(deliveryRow(newDeliveryId)["last_error"]).toBe(
+      "occurrence completed",
+    );
+  });
+
   it("preserves a stored timezone when the client omits TZID", async () => {
     const uid = "tz-preserve@example.test";
     const first = await dav("PUT", "/calendars/inbox/tz-preserve.ics", {
@@ -4049,6 +4131,45 @@ describe("CalDAV recurring completion", () => {
       .get(taskId) as { next_occurrence_at: string; occurrence_seq: number };
     expect(after.next_occurrence_at).toBe("2026-11-11T09:00:00.000Z");
     expect(after.occurrence_seq).toBe(1);
+
+    // Completing the next occurrence through the same master resource keeps
+    // the anchor DTSTART/DUE but sends a newer COMPLETED timestamp.
+    const second = await dav("PUT", "/calendars/inbox/caldav-complete.ics", {
+      body: vtodo(uid, "Daily via CalDAV", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T090000Z",
+        "RRULE:FREQ=DAILY",
+        "STATUS:COMPLETED",
+        "COMPLETED:20261111T090500Z",
+      ]),
+    });
+    expect(second.statusCode).toBe(204);
+    const afterSecond = getDb()
+      .prepare(
+        `SELECT status, next_occurrence_at, occurrence_seq
+           FROM tasks WHERE id = ?`,
+      )
+      .get(taskId) as {
+      status: string;
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+    };
+    expect(afterSecond.status).toBe("open");
+    expect(afterSecond.next_occurrence_at).toBe("2026-11-12T09:00:00.000Z");
+    expect(afterSecond.occurrence_seq).toBe(2);
+    const completionKeys = (
+      getDb()
+        .prepare(
+          `SELECT occurrence_key FROM task_completions
+            WHERE task_id = ? AND status = 'completed'
+            ORDER BY occurrence_key`,
+        )
+        .all(taskId) as Array<{ occurrence_key: string }>
+    ).map((row) => row.occurrence_key);
+    expect(completionKeys).toEqual([
+      "2026-11-10T09:00:00.000Z",
+      "2026-11-11T09:00:00.000Z",
+    ]);
   });
 
   it("treats a repeated completed PUT without COMPLETED as idempotent", async () => {

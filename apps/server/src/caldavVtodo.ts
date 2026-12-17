@@ -381,9 +381,11 @@ export function rruleLineForTask(
   if (count !== null && until !== null) {
     // COUNT and UNTIL are mutually exclusive. Keep explicit columns intact;
     // when an explicit column conflicts with stale inline text, drop only the
-    // inline token so no duplicate/contradictory suffix is emitted.
-    if (explicitCount !== null && explicitUntil === null) until = null;
-    else if (explicitUntil !== null && explicitCount === null) count = null;
+    // inline token so no duplicate/contradictory suffix is emitted. A
+    // malformed legacy rule carrying both inline tokens keeps COUNT.
+    if (explicitCount !== null) until = null;
+    else if (explicitUntil !== null) count = null;
+    else until = null;
   }
   const extra = [
     kept.join(";"),
@@ -831,6 +833,8 @@ export const MAX_DURATION_MINUTES = 525_600_000;
 interface ParsedDurationValue {
   /** True when the value matches iCalendar duration syntax. */
   syntax: boolean;
+  /** True when the raw duration carried a leading `-` (even if rounded to 0). */
+  negative: boolean;
   /** Rounded minutes, or null when the value overflows/escapes the bound. */
   minutes: number | null;
 }
@@ -840,8 +844,9 @@ function parseDurationValue(value: string): ParsedDurationValue {
     /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(
       value.trim(),
     );
-  if (!match) return { syntax: false, minutes: null };
+  if (!match) return { syntax: false, negative: false, minutes: null };
   const [, sign, weeks, days, hours, minutes, seconds] = match;
+  const negative = sign === "-";
   if (
     weeks === undefined &&
     days === undefined &&
@@ -849,7 +854,7 @@ function parseDurationValue(value: string): ParsedDurationValue {
     minutes === undefined &&
     seconds === undefined
   ) {
-    return { syntax: false, minutes: null };
+    return { syntax: false, negative, minutes: null };
   }
   const parsePart = (raw: string | undefined): number | null => {
     if (raw === undefined) return 0;
@@ -868,7 +873,7 @@ function parseDurationValue(value: string): ParsedDurationValue {
     minutesValue === null ||
     secondsValue === null
   ) {
-    return { syntax: true, minutes: null };
+    return { syntax: true, negative, minutes: null };
   }
   const wholeMinutes =
     (weeksValue * 7 + daysValue) * 24 * 60 +
@@ -878,20 +883,24 @@ function parseDurationValue(value: string): ParsedDurationValue {
     !Number.isSafeInteger(wholeMinutes) ||
     wholeMinutes > MAX_DURATION_MINUTES
   ) {
-    return { syntax: true, minutes: null };
+    return { syntax: true, negative, minutes: null };
   }
   const total = wholeMinutes + secondsValue / 60;
   if (!Number.isFinite(total) || total > MAX_DURATION_MINUTES) {
-    return { syntax: true, minutes: null };
+    return { syntax: true, negative, minutes: null };
   }
   // The MVP stores alarm triggers with minute precision. Round here so a
   // seconds-bearing TRIGGER can never emit an invalid fractional duration
   // (for example PT1.5M) on the next serialization.
   const rounded = Math.round(total);
   if (!Number.isSafeInteger(rounded) || rounded > MAX_DURATION_MINUTES) {
-    return { syntax: true, minutes: null };
+    return { syntax: true, negative, minutes: null };
   }
-  return { syntax: true, minutes: sign === "-" ? -rounded : rounded };
+  return {
+    syntax: true,
+    negative,
+    minutes: sign === "-" ? -rounded : rounded,
+  };
 }
 
 export function parseDurationMinutes(value: string): number | null {
@@ -1044,6 +1053,7 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
       if (
         !duration.syntax ||
         duration.minutes === null ||
+        duration.negative ||
         duration.minutes < 0
       ) {
         throw new CalDavIcsError(

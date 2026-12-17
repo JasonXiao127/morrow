@@ -585,6 +585,8 @@ describe("VTODO parser", () => {
       "P999999999999D",
       "PT999999999999999999999H",
       "-PT1H",
+      "-PT10S",
+      "-PT29S",
       "not-a-duration",
     ]) {
       try {
@@ -684,6 +686,14 @@ describe("RRULE serializer normalization", () => {
     };
     expect(taskToVtodo(inlineOnly)).toContain("RRULE:FREQ=DAILY;COUNT=3");
     expect(rruleLineForTask(inlineOnly)).toBe("RRULE:FREQ=DAILY;COUNT=3");
+
+    // A malformed legacy rule with both inline tokens is normalized to one.
+    const bothInline: CalDavTask = {
+      ...BASE,
+      rrule: "FREQ=DAILY;COUNT=3;UNTIL=20261101T090000Z",
+      dtstart_local: "2026-11-02T09:00:00",
+    };
+    expect(rruleLineForTask(bothInline)).toBe("RRULE:FREQ=DAILY;COUNT=3");
   });
 
   it("strips inline COUNT/UNTIL before appending explicit columns in VEVENT feed", () => {

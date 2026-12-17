@@ -381,7 +381,14 @@ export function upsertException(
     // A terminal occurrence must cancel reminders already queued for exactly
     // this occurrence. The delivery ledger keeps a skipped row so the
     // cancellation is visible; reopening the exception (or updating an open
-    // exception to terminal) reverses only those marker rows below.
+    // exception to terminal) reverses only those marker rows below. If a
+    // terminal resource moves to a different RECURRENCE-ID, the old occurrence
+    // reopens even when the new target is also terminal.
+    const priorRecurrenceId = existing?.exception.recurrence_id ?? null;
+    const priorTerminal =
+      existing !== null &&
+      (existing.exception.status === "done" ||
+        existing.exception.status === "cancelled");
     if (status === "done" || status === "cancelled") {
       cancelPendingDeliveriesForOccurrence(
         db,
@@ -390,17 +397,23 @@ export function upsertException(
         status === "done" ? "occurrence completed" : "occurrence cancelled",
         new Date(now),
       );
-    } else if (
-      existing &&
-      (existing.exception.status === "done" ||
-        existing.exception.status === "cancelled")
-    ) {
-      resetExceptionSkippedDeliveriesForOccurrence(
-        db,
-        base.id,
-        recurrenceId,
-        new Date(now),
-      );
+    }
+    if (priorTerminal) {
+      if (priorRecurrenceId !== recurrenceId) {
+        resetExceptionSkippedDeliveriesForOccurrence(
+          db,
+          base.id,
+          priorRecurrenceId!,
+          new Date(now),
+        );
+      } else if (status === "open") {
+        resetExceptionSkippedDeliveriesForOccurrence(
+          db,
+          base.id,
+          recurrenceId,
+          new Date(now),
+        );
+      }
     }
 
     const afterRow = writtenId
