@@ -14,7 +14,7 @@ installed by the worker fixture.
 - The server is worker-scoped and killed/cleaned after the worker ends.
 - `baseURL` is overridden from the worker server; specs keep relative URLs.
 - Server env: `NODE_ENV=test`, `SETUP_MODE=open`, `MCP_ENABLED=false`,
-  `LOG_LEVEL=error`, isolated `DATABASE_PATH`/`SECRETS_DIR`/`BACKUP_DIR`.
+  `LOG_LEVEL=error`, `TZ=UTC`, isolated `DATABASE_PATH`/`SECRETS_DIR`/`BACKUP_DIR`.
 
 ## Shared oracles
 
@@ -56,6 +56,53 @@ redirect, deterministic Plan my day, and the owner-only Hermes / MCP panel.
 | 9. AI-off / proposal + MCP boundary | `proposals-mcp.spec.ts` | honest AI-off, `/assistant` redirect, plan/apply/undo/dismiss, token mint |
 | 10. API-vs-UI parity + error boundaries | oracles in all specs | `oracles.ts` + `expectApiUiTaskParity` |
 
+Newer hardening specs (`bottomsheet-keyboard.spec.ts`,
+`dialogframe-keyboard.spec.ts`, `keyboard-panels.spec.ts`, `polish.spec.ts`,
+`proposals-inbox.spec.ts`, `touch-measure.spec.ts`, `cross-tab-idb.spec.ts`,
+`chaos-state-machine.spec.ts`) run alongside these packs.
+
+## Project-gated skips
+
+Playwright runs every spec in both named projects from
+`apps/web/playwright.config.ts`: `desktop` (Desktop Chrome) and `mobile`
+(Pixel 7; some specs also pin a 390x844 viewport). A spec whose assertions only
+make sense on one layout uses `test.skip(testInfo.project.name !== "<project>",
+"<reason>")` (or a helper that wraps that call), so the test runs in the named
+project and is reported as skipped in the other.
+
+CI's browser job (`browser`, named `API and browser e2e`, in
+`.github/workflows/ci.yml`) runs `./e2e.sh`. That script invokes
+`npx playwright test --config=playwright.config.ts` without a `--project`
+filter, so both the `desktop` and `mobile` projects execute. Every
+project-gated skip is documented here; `apps/server/test/e2e-skip-policy.test.ts`
+guards this table, including each named test title, the configured project
+names, and CI wiring.
+
+| Spec | Test(s) / condition | Reason | Runs in |
+|---|---|---|---|
+| `bottomsheet-keyboard.spec.ts` | `bottomsheet @390: keyboard visualViewport shrink keeps panel + focused field reachable` (`project.name !== "mobile"`) | Mobile BottomSheet only | `mobile` |
+| `core.spec.ts` | `core: login → Today → task renders → edit → complete` (`project.name !== "desktop"`) | Desktop-only flow; mobile is covered by `mobile.spec.ts` | `desktop` |
+| `dialogframe-keyboard.spec.ts` | `dialogframe @390: keyboard visualViewport shrink keeps centered dialog + actions reachable` (`project.name !== "mobile"`) | Mobile DialogFrame only | `mobile` |
+| `first-run.spec.ts` | `a zero-user instance opens setup, not login or session-expired` (`project.name !== "desktop"`) | Desktop-only gate | `desktop` |
+| `keyboard-panels.spec.ts` | All three tests (`project.name !== "desktop"`): `keyboard panels: rail tab ArrowRight moves focus without activating, Enter activates`; `keyboard panels: Enter on a task row opens the inspector, Escape restores focus to the title button`; `keyboard panels: MiniCalendar arrows move within the week, by a week, and across the month boundary` | Desktop rail keyboard contracts | `desktop` |
+| `mobile.spec.ts` | Both tests (`project.name !== "mobile"`): `mobile 390px: tabs + FAB + keyboard path`; `mobile 390px: row Actions snooze items stay in viewport and snooze applies` | Mobile tab bar is `md:hidden` on desktop; mobile row actions menu | `mobile` |
+| `polish.spec.ts` | `polish: changing a custom reminder offset is saved` and `polish: inline subtask rename persists after reload` (`project.name !== "desktop"`); `polish: calendar day targets and FAB do not collide on mobile`, `polish: task-detail tag and attachment controls meet the touch target`, `polish: settings tag and token actions meet the touch target`, and `polish: settings session revoke meets the touch target` (`project.name !== "mobile"`) | Desktop task detail vs. mobile calendar/task-detail/settings layout and touch targets | `desktop` or `mobile` as listed |
+| `product.spec.ts` | `product: tag, subtask, attachment, calendar, integrations` (`project.name !== "desktop"`) | Desktop-only flow; mobile is covered by `mobile.spec.ts` | `desktop` |
+| `proposals-mcp.spec.ts` | All four tests via the `desktopOnly(testInfo)` helper (`project.name !== "desktop"`): `proposals: AI-off is honest and the inbox is deterministic`; `proposals: /assistant redirects to the proposal inbox`; `proposals: Plan my day proposes, applies, undoes, and dismisses`; `mcp: owner mints, copies, and lists a token after step-up` | Desktop-only flow; mobile layout is covered by `mobile.spec.ts` | `desktop` |
+| `reminder.spec.ts` | `reminder: due-now task enqueues a delivery and ledger is honest` (`project.name !== "desktop"`) | Desktop-only flow; mobile is covered by `mobile.spec.ts` | `desktop` |
+| `touch-measure.spec.ts` | `key mobile controls meet the 24px width and 44px height minimums` (`project.name !== "mobile"`) | Touch-target sizes are asserted in the `mobile` project only | `mobile` |
+| `touch-measure.spec.ts` | `key desktop controls meet the 24px width and 24px height minimums` (`project.name !== "desktop"`) | Fine-pointer target sizes are asserted in the `desktop` project only | `desktop` |
+| `touch-measure.spec.ts` | `sidebar list actions and Upcoming day add are visible 44px targets` (`project.name !== "mobile"`) | Hover-only controls are asserted on touch in the `mobile` project only | `mobile` |
+| `touch-measure.spec.ts` | `sidebar list actions and Upcoming day add stay visible 44px targets at 768px` (`project.name !== "mobile"`) | Tablet touch media is asserted in the `mobile` project only | `mobile` |
+| `touch-measure.spec.ts` | `persistent/expanded toasts stay clear of sheet, bottom-sheet, and nav-drawer close buttons` (`project.name !== "mobile"`) | Toast-over-sheet geometry is asserted in the `mobile` project only | `mobile` |
+
+### Other conditional skips
+
+`chaos-state-machine.spec.ts` is skipped unless `QA_CHAOS=1`
+(`test.skip(process.env["QA_CHAOS"] !== "1", ...)`); it is not project-gated.
+When enabled, the nightly workflow runs it explicitly with
+`--project=desktop`.
+
 ## Commands
 
 ```sh
@@ -64,5 +111,9 @@ npx playwright test --config=playwright.config.ts
 E2E_WORKERS=2 npx playwright test --config=playwright.config.ts
 ```
 
-`pnpm build` must have produced `apps/server/dist/index.js`. The harness never
-uses a paid model or an external service.
+From the repository root, `./e2e.sh` runs the API suite and then Playwright
+with `--config=playwright.config.ts`; both `desktop` and `mobile` projects run
+unless you pass a local `--project` filter. The harness never uses a paid model
+or an external service.
+
+`pnpm build` must have produced `apps/server/dist/index.js`.

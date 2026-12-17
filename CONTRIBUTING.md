@@ -13,7 +13,8 @@ By contributing you agree that your changes are licensed under the project's
 
 - Node.js 22 (CI uses 22; newer local versions may work but are not the target)
 - pnpm 9.12.3 (`packageManager` in `package.json`)
-- Docker Engine with Compose v2 for the full stack and e2e
+- Docker Engine with Compose v2 for the full stack, Compose checks, and CalDAV
+  interop (browsers are needed for e2e)
 - Optional: a TLS front door, or a Hermes MCP client if you are working on the
   integration
 
@@ -46,25 +47,58 @@ is the zero-config pair; see the README and `docs/RUNBOOK.md` for TLS choices.
 | `pnpm typecheck` | TypeScript across all workspaces |
 | `pnpm test` | Vitest unit/integration; no network or paid models |
 | `pnpm build` | Build server, web PWA, shared, db, domain, agent |
-| `pnpm e2e` / `./e2e.sh` | Fresh DB + API + Playwright; needs Docker and browsers |
+| `pnpm drill:restore` | Age-encrypted restore drill on a throwaway server (needs build) |
+| `pnpm bench:recurrence` | Relative-budget recurrence benchmark (needs shared build) |
+| `pnpm verify:http` / `pnpm verify:backup` | Throwaway-server HTTP contract probes and cross-server JSON backup round-trip (need build; support `--keep`/`--help`) |
+| `pnpm verify:caldav` | Isolated digest-pinned Radicale + throwaway Morrow CalDAV interop (needs Docker and build) |
+| `pnpm test:push-local` | Local Web Push receiver real-transport test only |
+| `pnpm push:receiver --help` | Loopback-only local Web Push receiver CLI for manual checks |
+| `pnpm e2e` / `./e2e.sh` | Fresh DB + API + Playwright; needs browsers |
+| `./scripts/release-gate.sh` | Full automated gate on a clean committed tree (Node 22, pnpm 9.12.3) |
 | `./scripts/qa-personas.sh` | Five isolated exploratory browser personas (bug-finder) |
 | `docker compose config` | Validate the default bundle |
 | `pnpm dev` | Dev override with app on `:3100` |
 
-Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before opening a PR. CI runs
-exactly those after `pnpm install --frozen-lockfile`.
+Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before opening a PR. CI
+runs these plus the restore drill, HTTP contract and backup round-trip probes,
+production audit, digest-pin check, six Compose configs, Docker image build and
+boot, a dedicated recurrence benchmark, CalDAV Radicale interop, desktop/mobile
+browser e2e, and a nightly chaos workflow. Run `./scripts/release-gate.sh` on a
+clean committed tree with Node 22 for the full local automated gate (it covers
+the probes, Compose configs, and interop checks but not the CI-only Docker image
+build/revision and boot checks).
 
 ## Test matrix
 
-- **Unit/integration (CI):** 874 tests today — server 572, web 144, shared 80,
-  db 53, agent 22, domain 3. Add tests next to the code you change. Server
-  tests use `apps/server/test/helpers.ts` for temp DBs and app instances.
+- **Unit/integration (CI):** all workspaces (`pnpm test`, in the `validate`
+  job); current counts live in `AGENTS.md`. This includes the local Web Push
+  receiver real-transport test and guards for release tooling, e2e skip policy,
+  and the Radicale interop script. Add tests next to the code you change.
+  Server tests use `apps/server/test/helpers.ts` for temp DBs and app
+  instances.
 - **Invariant coverage:** task writes/undo, authorization, restore, reminder
   arming, offline outbox, CalDAV, MCP policy/proposals, and the domain write
   boundary have dedicated suites. Do not weaken them.
-- **Manual gates (not CI):** `./e2e.sh`, the Hermes smoke test, real-device
-  Web Push, the age-encrypted restore drill, and physical CalDAV clients.
-  Never call a paid model provider in automated tests.
+- **Automated gates:** `./scripts/release-gate.sh` (clean committed tree,
+  Node 22/pnpm 9.12.3, Docker/Compose daemon preconditions) runs build,
+  typecheck, unit/integration tests, `pnpm bench:recurrence`, restore drill,
+  `pnpm verify:http`, `pnpm verify:backup`, production audit,
+  `./deploy/pin-images.sh --check`, six Compose configs, `pnpm verify:caldav`,
+  and desktop/mobile `./e2e.sh` (plus `--chaos`). CI runs the corresponding
+  jobs: `validate` (production audit, build, typecheck, tests, restore drill,
+  HTTP contract verification, backup round-trip), `Recurrence benchmark`
+  (`pnpm bench:recurrence`), `CalDAV Radicale interop` (`pnpm verify:caldav`),
+  `API and browser e2e` (`./e2e.sh`), and `Build image and validate Compose`
+  (digest-pin check, revision-labelled image build/revision verification, six
+  Compose configs, fresh-DB and default-path image boot checks — CI-only; the
+  local release gate does not build or boot the app image). The nightly chaos
+  workflow runs the 200-sequence fuzzer.
+- **Manual gates (not CI):** real-device Web Push on a physical phone,
+  physical CalDAV clients (Thunderbird Tasks and DAVx5 + Tasks.org; the matrix
+  in `docs/CALDAV-INTEROP.md` remains NOT RUN), and the optional live Hermes
+  smoke test (`scripts/hermes-smoke.mjs`). The automated local Web Push
+  receiver and Radicale protocol interop checks do not replace physical
+  devices or clients. Never call a paid model provider in automated tests.
 
 ## Compose modes
 
@@ -113,12 +147,16 @@ for a host-level proxy. Validate any new overlay with `docker compose config`.
 - [ ] No autonomous delete, and bulk/delete/recurrence/list-move changes still
       require an approved proposal.
 - [ ] Single-item agent writes remain audited and undoable.
-- [ ] Hermes/MCP, proposals, and global settings changes stay owner-only.
+- [ ] Hermes/MCP stays owner-only by default; `MCP_TENANCY=per_user` scoping
+      and owner-only global settings/kill switch remain intact.
 - [ ] `APP_URL`/`TRUST_PROXY` behavior is unchanged or documented; compose
       overlays still validate.
 - [ ] No secrets, `.env`, `data/`, backups, or generated artifacts are added.
 - [ ] Migrations are new and forward-only; no applied migration was edited.
 - [ ] Docs are updated and do not overclaim production readiness.
+- [ ] If UI behavior and test expectations change together, the PR explains why
+      the expectations changed and an independent reviewer who did not author
+      the change reviewed it (CI cannot enforce reviewer identity).
 
 ## AI-generated changes
 
@@ -128,6 +166,12 @@ changes must preserve the proposal/approval and undo invariants, must not add
 autonomous delete or expand the MCP tool surface casually, and must keep
 AI-off behavior intact. Do not paste secrets, private task data, or upstream
 model responses into prompts or commits.
+
+When any change (AI-assisted or human) updates UI behavior and test expectations
+together, the author must not self-approve it: a reviewer who did not author the
+change must review the PR, and the PR must state why the test expectations
+changed. CI cannot verify reviewer identity, so maintainers enforce this during
+review.
 
 ## Reporting bugs and security issues
 
