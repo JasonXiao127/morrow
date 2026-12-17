@@ -8,6 +8,7 @@ import rrule from "rrule";
 import {
   floatingFromWall,
   floatingStopMsForUpTo,
+  isSet,
 } from "./recurrenceCalendar.js";
 import { applyLastDayClamp } from "./recurrenceClamp.js";
 import {
@@ -89,6 +90,16 @@ function clampFillHorizonMs(
   const maxKey = maxHorizonKey(monthly);
   const stopCount =
     stopAt !== null && stopAt > 0 ? Math.floor(stopAt) : null;
+  // A monthly rule with BYMONTH only lands in the filtered month(s); its
+  // occurrences can be up to lcm(12, interval) months apart (e.g. monthly
+  // BYMONTH=2 is yearly, while interval=5 can be five-yearly). Use that
+  // spacing for the fill horizon so synthetic clamp dates are not cut off
+  // after the first period.
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const stepSpan =
+    monthly && isSet(parsed.options.bymonth)
+      ? (12 * interval) / gcd(12, interval)
+      : interval;
 
   // Enough periods from DTSTART for the output limit (with slack for a
   // window/after skip), and enough after the `after` wall period for `limit`
@@ -96,10 +107,10 @@ function clampFillHorizonMs(
   // its bound avoids synthesizing past the counted end; a floating stop
   // (UNTIL/upTo) caps how late any qualifying occurrence can be.
   let outputKey: number | null =
-    stopCount !== null ? baseKey + interval * stopCount : null;
+    stopCount !== null ? baseKey + stepSpan * stopCount : null;
   if (afterMs !== null) {
     const afterKey = instantWallPeriodKey(afterMs, parsed.timezone, monthly);
-    const afterHorizon = afterKey + interval * ((stopCount ?? 1) + 1);
+    const afterHorizon = afterKey + stepSpan * ((stopCount ?? 1) + 1);
     outputKey =
       outputKey === null ? afterHorizon : Math.max(outputKey, afterHorizon);
   }
@@ -110,7 +121,7 @@ function clampFillHorizonMs(
     finalKey = finalKey === null ? stopKey : Math.min(finalKey, stopKey);
   }
   if (parsed.count !== null) {
-    const countKey = baseKey + interval * parsed.count;
+    const countKey = baseKey + stepSpan * parsed.count;
     finalKey = finalKey === null ? countKey : Math.min(finalKey, countKey);
   }
   if (finalKey === null) return null;

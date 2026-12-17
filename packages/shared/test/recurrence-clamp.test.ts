@@ -207,6 +207,23 @@ describe("last-day clamp with no valid rrule candidates", () => {
     ).toBe("2027-02-28T09:00:00");
   });
 
+  it("clamps monthly BYMONTH rules with nonexistent BYMONTHDAY values", () => {
+    const monthlyFeb30: RecurrenceInput = {
+      rrule: "FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=30",
+      dtstartLocal: "2026-02-28T09:00:00",
+      timezone: "UTC",
+      clampPolicy: "last-day",
+    };
+    expect(
+      generateOccurrences(monthlyFeb30, { limit: 4 }).map((o) => o.local),
+    ).toEqual([
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+      "2028-02-29T09:00:00",
+      "2029-02-28T09:00:00",
+    ]);
+  });
+
   it("leaves already-valid negative BYMONTHDAY rules unchanged", () => {
     expect(
       listOccurrences(

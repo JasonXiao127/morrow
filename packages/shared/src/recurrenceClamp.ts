@@ -89,11 +89,6 @@ export function applyLastDayClamp(
   }
   const targetMonth = onlyMonth ?? dtstartMonth;
 
-  if (freq === Frequency.MONTHLY && byMonth) {
-    // BYMONTH with monthly recurrence may intentionally skip months.
-    return dates;
-  }
-
   const hour = dtstart.getUTCHours();
   const minute = dtstart.getUTCMinutes();
   const second = dtstart.getUTCSeconds();
@@ -123,13 +118,17 @@ export function applyLastDayClamp(
     if (lastKey > maxKey) lastKey = maxKey;
     let keyNumber = year * 12 + (month - 1);
     while (keyNumber <= lastKey) {
-      const key = `${year}-${month}`;
-      if (!existingMonths.has(key)) {
-        const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
-        if (targetDay > lastDay) {
-          additions.push(
-            new Date(Date.UTC(year, month - 1, lastDay, hour, minute, second)),
-          );
+      // A monthly rule with BYMONTH only targets those months; synthesize a
+      // clamped date there rather than filling unrelated months.
+      if (onlyMonth === undefined || month === onlyMonth) {
+        const key = `${year}-${month}`;
+        if (!existingMonths.has(key)) {
+          const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+          if (targetDay > lastDay) {
+            additions.push(
+              new Date(Date.UTC(year, month - 1, lastDay, hour, minute, second)),
+            );
+          }
         }
       }
       // Advance by the rule's interval in months.
