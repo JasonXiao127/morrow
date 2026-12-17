@@ -562,10 +562,11 @@ function decodeTaskKeyset(raw: string): TaskKeysetCursor | null {
       !parsed ||
       typeof parsed.ts !== "number" ||
       !Number.isSafeInteger(parsed.ts) ||
-      parsed.ts < 0 ||
-      parsed.ts > TASK_SORT_TS_MAX ||
       typeof parsed.title !== "string" ||
-      parsed.title.length > 2_000 ||
+      // Stored titles are capped at 1,000 by taskTitleSchema, but legacy
+      // imported rows can be longer; keep the cursor able to encode/decode
+      // them rather than breaking pagination at that page boundary.
+      parsed.title.length > 100_000 ||
       typeof parsed.id !== "string" ||
       parsed.id.length === 0 ||
       parsed.id.length > 64

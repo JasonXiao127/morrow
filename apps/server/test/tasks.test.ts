@@ -1289,6 +1289,101 @@ describe("views + pagination", () => {
     expect((invalid.json() as { code?: string }).code).toBe("invalid_cursor");
   });
 
+  it("pages across pre-1970 sort timestamps and legacy long titles", async () => {
+    const listRes = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Historical cursor list" },
+    });
+    expect(listRes.statusCode).toBe(201);
+    const list = listRes.json() as { id: string; user_id: string };
+    const userId = list.user_id;
+
+    for (const [title, dueDate] of [
+      ["Ancient all-day", "1960-01-01"],
+      ["Later all-day", "1961-01-01"],
+    ] as const) {
+      const created = await api("POST", "/api/tasks", {
+        payload: { id: newId(), title, listId: list.id, allDay: true, dueDate },
+      });
+      expect(created.statusCode).toBe(201);
+    }
+
+    const first = await api(
+      "GET",
+      `/api/tasks?view=all&listId=${list.id}&limit=1`,
+    );
+    expect(first.statusCode).toBe(200);
+    const firstBody = first.json() as {
+      items: Array<{ title: string; sort_ts: number }>;
+      next: string | null;
+    };
+    expect(firstBody.items[0]?.title).toBe("Ancient all-day");
+    expect(firstBody.items[0]?.sort_ts).toBeLessThan(0);
+    expect(firstBody.next).toBeTruthy();
+
+    const second = await api(
+      "GET",
+      `/api/tasks?view=all&listId=${list.id}&limit=1&cursor=${firstBody.next}`,
+    );
+    expect(second.statusCode).toBe(200);
+    expect(
+      (second.json() as { items: Array<{ title: string }> }).items[0]?.title,
+    ).toBe("Later all-day");
+
+    // Legacy imported rows can exceed the current 1,000-char title cap; the
+    // cursor emitted from such a row must still decode on the next page.
+    const now = new Date().toISOString();
+    const longTitle = `A${"x".repeat(2100)}`;
+    const insert = getDb().prepare(
+      `INSERT INTO tasks
+         (id, user_id, list_id, title, status, priority, due_at, all_day,
+          recurrence_mode, clamp_policy, occurrence_seq, missed_count,
+          sort_key, rev, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, 'open', 0, ?, 0, 'schedule', 'skip', 0, 0, '', 1, ?, ?, NULL)`,
+    );
+    insert.run(
+      newId(),
+      userId,
+      list.id,
+      longTitle,
+      "1962-01-01T00:00:00.000Z",
+      now,
+      now,
+    );
+    insert.run(
+      newId(),
+      userId,
+      list.id,
+      "B after long title",
+      "1963-01-01T00:00:00.000Z",
+      now,
+      now,
+    );
+
+    const longPage = await api(
+      "GET",
+      `/api/tasks?view=all&listId=${list.id}&limit=3`,
+    );
+    expect(longPage.statusCode).toBe(200);
+    const longBody = longPage.json() as {
+      items: Array<{ title: string }>;
+      next: string | null;
+    };
+    expect(longBody.items).toHaveLength(3);
+    expect(longBody.items[2]?.title).toBe(longTitle);
+    expect(longBody.next).toBeTruthy();
+    const afterLong = await api(
+      "GET",
+      `/api/tasks?view=all&listId=${list.id}&limit=3&cursor=${longBody.next}`,
+    );
+    expect(afterLong.statusCode).toBe(200);
+    const afterBody = afterLong.json() as {
+      items: Array<{ title: string }>;
+      next: string | null;
+    };
+    expect(afterBody.items[0]?.title).toBe("B after long title");
+    expect(afterBody.next).toBeNull();
+  });
+
   it("filters, orders, and pages 500 tasks in SQL (one query per page)", async () => {
     const listRes = await api("POST", "/api/lists", {
       payload: { id: newId(), name: "Perf list" },
