@@ -17,6 +17,7 @@ import { readQuietHours } from "./schedulerQuietHours.js";
 import {
   rememberCommittedDueCursor,
   selectDueTasksWithCursor,
+  selectLostAccessRevivalTasks,
 } from "./schedulerDue.js";
 import {
   enabledSubscriptionsFor,
@@ -88,7 +89,16 @@ export function enqueueDueWork(
 
   const run = db.transaction(() => {
     const selection = selectDueTasksWithCursor(db, nowIso, taskLimit);
-    const tasks = selection.tasks;
+    let tasks = selection.tasks;
+    if (tasks.length < taskLimit) {
+      const revival = selectLostAccessRevivalTasks(
+        db,
+        nowIso,
+        taskLimit - tasks.length,
+        new Set(tasks.map((task) => task.id)),
+      );
+      if (revival.length > 0) tasks = [...tasks, ...revival];
+    }
     for (const task of tasks) {
       const cacheKey = `${task.user_id}|${task.list_id ?? ""}`;
       let subscriptions = subscriptionCache.get(cacheKey);

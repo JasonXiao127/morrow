@@ -90,6 +90,30 @@ function clampFillHorizonMs(
   const maxKey = maxHorizonKey(monthly);
   const stopCount =
     stopAt !== null && stopAt > 0 ? Math.floor(stopAt) : null;
+  // Each clamp period can synthesize multiple occurrences when BYHOUR/
+  // BYMINUTE/BYSECOND expand the time (and YEARLY BYMONTH expands months).
+  // Divide the requested output count by that expansion so a limit-500 query
+  // does not materialize hundreds of thousands of Dates across periods it
+  // will never consume.
+  const listCount = (raw: unknown): number => {
+    if (raw === undefined || raw === null) return 1;
+    const values = Array.isArray(raw) ? raw : [raw];
+    const unique = new Set(
+      values.map((entry) => Number(entry)).filter((value) => Number.isInteger(value)),
+    );
+    return Math.max(1, unique.size);
+  };
+  const expansion = Math.max(
+    1,
+    listCount(parsed.options.byhour) *
+      listCount(parsed.options.byminute) *
+      listCount(parsed.options.bysecond) *
+      (yearly && isSet(parsed.options.bymonth)
+        ? listCount(parsed.options.bymonth)
+        : 1),
+  );
+  const periodsFor = (occurrences: number): number =>
+    Math.max(1, Math.ceil(occurrences / expansion));
   // A monthly rule with BYMONTH only lands in the filtered month(s); its
   // occurrences can be up to lcm(12, interval) months apart (e.g. monthly
   // BYMONTH=2 is yearly, while interval=5 can be five-yearly). Use that
@@ -107,10 +131,13 @@ function clampFillHorizonMs(
   // its bound avoids synthesizing past the counted end; a floating stop
   // (UNTIL/upTo) caps how late any qualifying occurrence can be.
   let outputKey: number | null =
-    stopCount !== null ? baseKey + stepSpan * stopCount : null;
+    stopCount !== null
+      ? baseKey + stepSpan * periodsFor(stopCount)
+      : null;
   if (afterMs !== null) {
     const afterKey = instantWallPeriodKey(afterMs, parsed.timezone, monthly);
-    const afterHorizon = afterKey + stepSpan * ((stopCount ?? 1) + 1);
+    const afterHorizon =
+      afterKey + stepSpan * (periodsFor(stopCount ?? 1) + 1);
     outputKey =
       outputKey === null ? afterHorizon : Math.max(outputKey, afterHorizon);
   }
@@ -121,7 +148,7 @@ function clampFillHorizonMs(
     finalKey = finalKey === null ? stopKey : Math.min(finalKey, stopKey);
   }
   if (parsed.count !== null) {
-    const countKey = baseKey + stepSpan * parsed.count;
+    const countKey = baseKey + stepSpan * periodsFor(parsed.count);
     finalKey = finalKey === null ? countKey : Math.min(finalKey, countKey);
   }
   if (finalKey === null) return null;

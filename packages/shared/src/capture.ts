@@ -203,7 +203,7 @@ function instantFromWallWithOffset(
  */
 const TRAILING_KEYWORD_TOKENS = new Set([
   ...DATE_BLOCK_WORDS,
-  "today", "tomorrow", "tonight", "eod", "midnight", "next", "last", "in", "on", "at",
+  "today", "tomorrow", "tonight", "eod", "midnight", "noon", "next", "last", "in", "on", "at",
   "before", "after", "remind", "me", "am", "pm", "week", "month", "year",
   "day", "minute", "hour", "daily", "everyday", "weekday", "weekdays",
   "weekend", "weekends",

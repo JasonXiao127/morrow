@@ -1306,6 +1306,15 @@ describe("parseCapture — boundary, seconds, noon/midnight fixes", () => {
     expect(midnight.allDay).toBe(false);
   });
 
+  it("parses 'at noon' with TZ and word trailers", () => {
+    const est = parseCapture("Call tomorrow at noon EST", "UTC", NOW);
+    expect(est.title).toBe("Call");
+    expect(est.dueAt).toBe("2026-11-05T17:00:00.000Z");
+    const plain = parseCapture("Call tomorrow at noon meeting", "UTC", NOW);
+    expect(plain.title).toBe("Call meeting");
+    expect(plain.dueAt).toBe("2026-11-05T12:00:00.000Z");
+  });
+
   it("keeps seconds for ISO datetimes without Z", () => {
     const out = parseCapture("Call 2026-12-31T05:00:30", "UTC", NOW);
     expect(out.dueAt).toBe("2026-12-31T05:00:30.000Z");

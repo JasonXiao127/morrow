@@ -13,9 +13,13 @@ import type { TaskView } from "./types.js";
 export function activitySnapshot(
   row: Record<string, unknown> | null,
   completion: Record<string, unknown> | null = null,
+  completions: ReadonlyArray<Record<string, unknown>> | null = null,
 ): Record<string, unknown> | null {
   if (!row) return null;
-  return completion ? { ...row, completion } : row;
+  const base = completion ? { ...row, completion } : row;
+  return completions && completions.length > 0
+    ? { ...base, completions }
+    : base;
 }
 
 /** Stable JSON for payload hashes (object keys sorted recursively). */

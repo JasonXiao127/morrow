@@ -820,6 +820,173 @@ describe("scheduler enqueue", () => {
     });
   });
 
+  it("revives a consumed remind_at-only reminder after a re-share", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-000000000006";
+    const memberSubId = "01900000-0000-7000-8000-0000000000be";
+    const sharedListId = "01900000-0000-7000-8000-0000000000cf";
+    const taskId = "01900000-0000-7000-8000-0000000000df";
+    const now = new Date("2026-11-02T20:00:00.000Z");
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
+         VALUES (?, 'member6', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
+      )
+      .run(memberId, now.toISOString(), now.toISOString());
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared remind-only list', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(sharedListId, USER_ID, now.toISOString(), now.toISOString());
+    const share = database.sqlite.prepare(
+      `INSERT INTO list_members (list_id, user_id, role, created_at)
+       VALUES (?, ?, 'member', ?)`,
+    );
+    share.run(sharedListId, memberId, now.toISOString());
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-remind-only",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, all_day, timezone,
+            due_at, due_date, remind_at, rrule, recurrence_mode, clamp_policy,
+            missed_count, occurrence_seq, created_at, updated_at)
+         VALUES (?, ?, ?, 'Remind-only task', 'open', 1, 0, 'UTC', NULL,
+                 NULL, ?, NULL, 'schedule', 'skip', 0, 0, ?, ?)`,
+      )
+      .run(
+        taskId,
+        USER_ID,
+        sharedListId,
+        "2026-11-02T20:00:00.000Z",
+        now.toISOString(),
+        now.toISOString(),
+      );
+
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(2);
+    database.sqlite
+      .prepare("DELETE FROM list_members WHERE list_id = ? AND user_id = ?")
+      .run(sharedListId, memberId);
+    expect(
+      cancelPendingDeliveriesForTaskIds(
+        database.sqlite,
+        [taskId],
+        new Date("2026-11-02T20:00:05.000Z"),
+      ),
+    ).toBe(1);
+    share.run(sharedListId, memberId, now.toISOString());
+    const revived = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T20:00:15.000Z"),
+    });
+    expect(revived.tasksProcessed).toBe(1);
+    expect(revived.deliveriesInserted).toBe(1);
+    const memberRow = database.sqlite
+      .prepare(
+        `SELECT status, last_error FROM deliveries
+          WHERE task_id = ? AND subscription_id = ?`,
+      )
+      .get(taskId, memberSubId) as {
+      status: string;
+      last_error: string | null;
+    };
+    expect(memberRow).toEqual({ status: "pending", last_error: null });
+  });
+
+  it("does not revive a stale fallback row after a newer armed reminder", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-000000000007";
+    const memberSubId = "01900000-0000-7000-8000-0000000000bf";
+    const sharedListId = "01900000-0000-7000-8000-0000000000d0";
+    const taskId = "01900000-0000-7000-8000-0000000000e0";
+    const now = new Date("2026-11-02T09:00:00.000Z");
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
+         VALUES (?, 'member7', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
+      )
+      .run(memberId, now.toISOString(), now.toISOString());
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared stale fallback', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(sharedListId, USER_ID, now.toISOString(), now.toISOString());
+    const share = database.sqlite.prepare(
+      `INSERT INTO list_members (list_id, user_id, role, created_at)
+       VALUES (?, ?, 'member', ?)`,
+    );
+    share.run(sharedListId, memberId, now.toISOString());
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-stale-fallback",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, all_day, timezone,
+            due_at, remind_at, rrule, recurrence_mode, clamp_policy,
+            missed_count, occurrence_seq, created_at, updated_at)
+         VALUES (?, ?, ?, 'Fallback then armed', 'open', 1, 0, 'UTC', ?, NULL,
+                 NULL, 'schedule', 'skip', 0, 0, ?, ?)`,
+      )
+      .run(
+        taskId,
+        USER_ID,
+        sharedListId,
+        "2026-11-02T09:00:00.000Z",
+        now.toISOString(),
+        now.toISOString(),
+      );
+    expect(
+      enqueueDueWork(database.sqlite, { now }).deliveriesInserted,
+    ).toBe(2);
+    database.sqlite
+      .prepare("DELETE FROM list_members WHERE list_id = ? AND user_id = ?")
+      .run(sharedListId, memberId);
+    expect(
+      cancelPendingDeliveriesForTaskIds(
+        database.sqlite,
+        [taskId],
+        new Date("2026-11-02T09:00:05.000Z"),
+      ),
+    ).toBe(1);
+
+    // Add a newer armed reminder while the member is unshared, then re-share
+    // and deliver it; the old skipped 09:00 fallback must not also revive.
+    database.sqlite
+      .prepare("UPDATE tasks SET remind_at = ? WHERE id = ?")
+      .run("2026-11-02T20:00:00.000Z", taskId);
+    share.run(sharedListId, memberId, now.toISOString());
+    expect(
+      enqueueDueWork(database.sqlite, {
+        now: new Date("2026-11-02T20:00:00.000Z"),
+      }).deliveriesInserted,
+    ).toBe(2);
+    const next = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T20:00:15.000Z"),
+    });
+    expect(next.deliveriesInserted).toBe(0);
+    const pendingForMember = database.sqlite
+      .prepare(
+        `SELECT occurrence_key FROM deliveries
+          WHERE task_id = ? AND subscription_id = ? AND status = 'pending'
+          ORDER BY occurrence_key`,
+      )
+      .all(taskId, memberSubId) as Array<{ occurrence_key: string }>;
+    expect(pendingForMember.map((row) => row.occurrence_key)).toEqual([
+      "2026-11-02T20:00:00.000Z",
+    ]);
+  });
+
   it("keeps the '' no-device row skipped when a subscription appears later", () => {
     const database = setup();
     const now = new Date("2026-11-02T12:00:00.000Z");
@@ -2162,6 +2329,30 @@ describe("scheduler enqueue", () => {
         shiftedStart,
       ),
     ).toBe(true);
+  });
+
+  it("does not invert a non-wrapping window when its start falls in a spring gap", () => {
+    const narrow = {
+      enabled: true,
+      start: "02:30:00",
+      end: "03:15:00",
+    };
+    // 02:30 resolves to 03:30 (after 03:15): the same-day window is empty on
+    // the transition day and must not become an almost-24h overnight window.
+    expect(
+      isQuietHoursAt(
+        new Date("2026-03-08T16:00:00.000Z"), // 12:00 EDT
+        "America/New_York",
+        narrow,
+      ),
+    ).toBe(false);
+    expect(
+      isQuietHoursAt(
+        new Date("2026-03-08T07:20:00.000Z"), // 03:20 EDT
+        "America/New_York",
+        narrow,
+      ),
+    ).toBe(false);
   });
 
   it("keeps a spring-forward 02:30 boundary while recording both misses", () => {

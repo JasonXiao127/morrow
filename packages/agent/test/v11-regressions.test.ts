@@ -208,6 +208,46 @@ describe("v1.1 review regressions", () => {
     }
   });
 
+  it("restores all live completion rows when undo reopens multi-completion work", async () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const db = database.sqlite;
+      db.prepare(
+        "UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?",
+      ).run(NOW, TASK_ID);
+      const insert = db.prepare(
+        `INSERT INTO task_completions
+           (id, task_id, occurrence_key, status, completed_at, source, rev,
+            created_at, deleted_at)
+         VALUES (?, ?, ?, 'completed', ?, 'user', 1, ?, NULL)`,
+      );
+      insert.run("tc_multi_1", TASK_ID, "2026-11-01", NOW, NOW);
+      insert.run("tc_multi_2", TASK_ID, "2026-11-02", NOW, NOW);
+      const reopened = await proposeAndApply(ctx, [
+        { kind: "complete_item", itemId: TASK_ID, completed: false },
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
+          )
+          .get(TASK_ID),
+      ).toEqual({ n: 0 });
+      undoProposal(ctx.store, reopened.proposalId, USER_ID);
+      expect(taskRow(database)["status"]).toBe("done");
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
+          )
+          .get(TASK_ID),
+      ).toEqual({ n: 2 });
+    } finally {
+      database.close();
+    }
+  });
+
   it("refuses to hide tasks added to a created list after apply", async () => {
     const database = seed();
     try {

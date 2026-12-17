@@ -1391,4 +1391,115 @@ describe("undo side effects and revival guards", () => {
         .get(currentId),
     ).toEqual({ status: "pending" });
   });
+
+  it("restores every completion row captured in a reopen snapshot", () => {
+    const row = createViaService();
+    const completionIds = [`tc_${row.id}_1`, `tc_${row.id}_2`];
+    for (const [index, id] of completionIds.entries()) {
+      db.prepare(
+        `INSERT INTO task_completions
+           (id, task_id, occurrence_key, status, completed_at, source, rev,
+            created_at, deleted_at)
+         VALUES (?, ?, ?, 'completed', ?, 'user', 2, ?, ?)`,
+      ).run(id, row.id, `2026-11-0${index + 1}`, NOW, NOW, NOW);
+    }
+    const completionSnapshots = completionIds.map((id, index) => ({
+      id,
+      task_id: row.id,
+      occurrence_key: `2026-11-0${index + 1}`,
+      status: "completed",
+      completed_at: NOW,
+      source: "user",
+      rev: 1,
+      created_at: NOW,
+      deleted_at: null,
+    }));
+    db.prepare(
+      `UPDATE tasks SET status = 'open', completed_at = NULL, rev = 2
+        WHERE id = ?`,
+    ).run(row.id);
+    const current = liveRow(row.id);
+    const before = {
+      ...current,
+      status: "done",
+      completed_at: NOW,
+      rev: 1,
+      completions: completionSnapshots,
+    };
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.reopen",
+      entityType: "task",
+      entityId: row.id,
+      before,
+      after: { ...current, rev: 2 },
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    expect(liveRow(row.id)["status"]).toBe("done");
+    for (const id of completionIds) {
+      const completion = db
+        .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
+        .get(id) as { deleted_at: string | null };
+      expect(completion.deleted_at).toBeNull();
+    }
+  });
+
+  it("rejects a sidecar delivery snapshot with terminal status or missing task id", () => {
+    const row = createViaService();
+    const live = liveRow(row.id) as unknown as TaskRow;
+    db.prepare(
+      "UPDATE tasks SET title = ?, rev = 2, updated_at = ? WHERE id = ?",
+    ).run("Changed", NOW, row.id);
+    const deliveryBase = {
+      id: newId(),
+      task_id: row.id,
+      occurrence_key: "2026-11-02T09:00:00.000Z",
+      kind: "reminder",
+      channel: "webpush",
+      subscription_id: "sub-unused",
+      attempts: 1,
+      next_attempt_at: NOW,
+      claim_token: null,
+      lease_until: null,
+      last_status: "sent",
+      last_error: null,
+      sent_at: NOW,
+      rev: 2,
+      created_at: NOW,
+      updated_at: NOW,
+      deleted_at: null,
+    };
+    const after = {
+      ...live,
+      title: "Changed",
+      rev: live.rev + 1,
+      updated_at: NOW,
+      __txWork: {
+        v: 1,
+        addedTagIds: [],
+        removedTagIds: [],
+        exdateAdded: [],
+        exdateRemoved: [],
+        addedExceptions: [],
+        removedExceptions: [],
+        removedDeliveries: [{ ...deliveryBase, status: "sent" }],
+      },
+    };
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.update",
+      entityType: "task",
+      entityId: row.id,
+      before: live,
+      after,
+    });
+    expect(() => undoActivity(db, seq, { actorId: USER_ID })).toThrow(
+      expect.objectContaining({ status: 400, code: "invalid_snapshot" }),
+    );
+    expect(
+      db.prepare("SELECT id FROM deliveries WHERE id = ?").get(deliveryBase.id),
+    ).toBeUndefined();
+  });
 });

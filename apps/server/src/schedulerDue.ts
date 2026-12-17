@@ -582,3 +582,48 @@ export function schedulerDueTasksQuery(
     params: [...params, limit],
   };
 }
+
+/**
+ * Bounded extra selection for one-off tasks whose armed reminder was already
+ * consumed (so no due-arm selects them) but whose delivery row was skipped
+ * when a recipient lost list access. `enqueueDueWork` appends these up to the
+ * remaining tick budget so a re-share can revive the queued reminder. Wrapped
+ * in try/catch because tests/transient failures may have an unreadable
+ * deliveries table; the normal due selection must keep working.
+ */
+export function selectLostAccessRevivalTasks(
+  db: BetterDb,
+  nowIso: string,
+  limit: number,
+  excludeIds: ReadonlySet<string> = new Set(),
+): TaskRow[] {
+  if (limit <= 0) return [];
+  try {
+    const lookback = new Date(
+      Date.parse(nowIso) - ONE_OFF_DUE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const rows = db
+      .prepare(
+        `SELECT t.*, u.timezone AS user_timezone
+           FROM tasks t
+           JOIN users u ON u.id = t.user_id
+          WHERE t.deleted_at IS NULL
+            AND t.status = 'open'
+            AND EXISTS (
+              SELECT 1 FROM deliveries d
+               WHERE d.task_id = t.id
+                 AND d.status = 'skipped'
+                 AND d.channel = 'webpush'
+                 AND d.subscription_id <> ''
+                 AND d.last_error = 'recipient no longer has task access'
+                 AND d.updated_at >= ?
+            )
+          ORDER BY t.updated_at DESC, t.id ASC
+          LIMIT ?`,
+      )
+      .all(lookback, limit + excludeIds.size) as TaskRow[];
+    return rows.filter((row) => !excludeIds.has(row.id)).slice(0, limit);
+  } catch {
+    return [];
+  }
+}

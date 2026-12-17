@@ -297,7 +297,11 @@ function activeOneOffOccurrenceKeys(
     if (
       fallbackKey &&
       fallbackInstant !== null &&
-      fallbackInstant <= nowIso
+      fallbackInstant <= nowIso &&
+      // A consumed armed/snooze source is authoritative; only fallback-only
+      // tasks (no armed history for this occurrence) may revive the fallback
+      // key, matching processOneOffTask's fallback eligibility.
+      !hasArmedReminderHistory(db, task)
     ) {
       keys.add(fallbackKey);
     }
@@ -329,9 +333,8 @@ function activeOneOffOccurrenceKeys(
     ) {
       const sameDue =
         task.all_day === 1
-          ? task.due_date !== null &&
-            remembered.dueDate === task.due_date
-          : task.due_at !== null && remembered.dueAt === task.due_at;
+          ? (remembered.dueDate ?? null) === (task.due_date ?? null)
+          : (remembered.dueAt ?? null) === (task.due_at ?? null);
       if (sameDue) keys.add(remembered.occurrenceKey);
     }
   } catch {

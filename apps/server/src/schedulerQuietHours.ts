@@ -100,12 +100,19 @@ export function isQuietHoursAt(
   const wallTime = wall.slice(11);
   const start = quietBoundaryClock(date, quiet.start, tz);
   const end = quietBoundaryClock(date, quiet.end, tz);
-  if (start === end) return false;
-  // Compare normalized HH:mm:ss strings; both sides include seconds.
-  if (start < end) {
-    return wallTime >= start && wallTime < end;
+  // Wrap orientation comes from the configured window, not the resolved
+  // boundary strings: a spring-gap start that shifts past the end must turn
+  // a same-day window into an empty window on the transition day, not a
+  // nearly 24-hour overnight one.
+  const configuredWrap = quiet.start > quiet.end;
+  if (!configuredWrap) {
+    return start < end && wallTime >= start && wallTime < end;
   }
-  return wallTime >= start || wallTime < end;
+  if (start === end) return false;
+  if (start > end) return wallTime >= start || wallTime < end;
+  // The gap shifted the overnight window's end past its start: the shifted
+  // window overlaps the next day's start and covers the clock.
+  return true;
 }
 
 /**

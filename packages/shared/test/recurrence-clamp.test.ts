@@ -277,6 +277,22 @@ describe("last-day clamp exact-date and multi-value fills", () => {
     ]);
   });
 
+  it("bounds synthetic fills when time expansions are large", () => {
+    const hours = Array.from({ length: 24 }, (_, index) => index).join(",");
+    const minutes = Array.from({ length: 60 }, (_, index) => index).join(",");
+    const occurrences = listOccurrences(
+      {
+        rrule: `FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=31;BYHOUR=${hours};BYMINUTE=${minutes}`,
+        dtstartLocal: "2026-02-28T09:00:00",
+        timezone: "UTC",
+        clampPolicy: "last-day",
+      },
+      5,
+    );
+    expect(occurrences).toHaveLength(5);
+    expect(new Set(occurrences.map((o) => o.local)).size).toBe(5);
+  });
+
   it("fills multi-value BYMONTH, BYMONTHDAY, and BYHOUR rules", () => {
     expect(
       listOccurrences(

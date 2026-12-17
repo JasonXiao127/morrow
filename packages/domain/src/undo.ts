@@ -290,6 +290,7 @@ function parseCompletionSnapshot(
   value: unknown,
   entityId: string,
   label: string,
+  options: { requireTaskId?: boolean } = {},
 ): ParsedCompletionSnapshot {
   if (!isRecord(value)) {
     throw new ActivityError(
@@ -307,7 +308,18 @@ function parseCompletionSnapshot(
       );
     }
   }
-  if (value["task_id"] !== undefined && value["task_id"] !== entityId) {
+  if (options.requireTaskId) {
+    if (value["task_id"] !== entityId) {
+      throw new ActivityError(
+        400,
+        "invalid_snapshot",
+        `Undo snapshot completion ${label} is missing or belongs to a different task.`,
+      );
+    }
+  } else if (
+    value["task_id"] !== undefined &&
+    value["task_id"] !== entityId
+  ) {
     throw new ActivityError(
       400,
       "invalid_snapshot",
@@ -458,11 +470,11 @@ function parseDeliverySnapshot(
       );
     }
   }
-  if (value["task_id"] !== undefined && value["task_id"] !== entityId) {
+  if (value["task_id"] !== entityId) {
     throw new ActivityError(
       400,
       "invalid_snapshot",
-      `Undo snapshot delivery ${label} belongs to a different task.`,
+      `Undo snapshot delivery ${label} is missing or belongs to a different task.`,
     );
   }
   const kind = value["kind"];
@@ -482,11 +494,22 @@ function parseDeliverySnapshot(
     );
   }
   const status = value["status"];
-  if (typeof status !== "string" || !DELIVERY_STATUSES.has(status)) {
+  if (
+    typeof status !== "string" ||
+    !DELIVERY_STATUSES.has(status) ||
+    (status !== "pending" && status !== "retry")
+  ) {
     throw new ActivityError(
       400,
       "invalid_snapshot",
       `Undo snapshot has an invalid ${label} delivery status.`,
+    );
+  }
+  if (value["deleted_at"] !== undefined && value["deleted_at"] !== null) {
+    throw new ActivityError(
+      400,
+      "invalid_snapshot",
+      `Undo snapshot has a deleted ${label} delivery row.`,
     );
   }
   const attempts = value["attempts"] ?? 0;
@@ -708,29 +731,50 @@ function restoreDeliverySnapshot(
   );
 }
 
-function extractTaskCompletion(
+function extractTaskCompletions(
   row: Record<string, unknown> | null,
   entityId: string,
   label: string,
 ): {
   row: Record<string, unknown> | null;
-  completion: ParsedCompletionSnapshot | null;
+  completions: ParsedCompletionSnapshot[];
 } {
-  if (
-    !row ||
-    !Object.prototype.hasOwnProperty.call(row, "completion")
-  ) {
-    return { row, completion: null };
-  }
-  const raw = row["completion"];
+  if (!row) return { row, completions: [] };
   const copy = { ...row };
-  delete copy["completion"];
-  if (raw === null || raw === undefined) {
-    return { row: copy, completion: null };
+  const completions: ParsedCompletionSnapshot[] = [];
+  if (Object.prototype.hasOwnProperty.call(copy, "completion")) {
+    const raw = copy["completion"];
+    delete copy["completion"];
+    if (raw !== null && raw !== undefined) {
+      completions.push(parseCompletionSnapshot(raw, entityId, label));
+    }
   }
+  if (Object.prototype.hasOwnProperty.call(copy, "completions")) {
+    const raw = copy["completions"];
+    delete copy["completions"];
+    if (raw !== null && raw !== undefined) {
+      if (!Array.isArray(raw) || raw.length > 10_000) {
+        throw new ActivityError(
+          400,
+          "invalid_snapshot",
+          `Undo snapshot ${label} completions must be a bounded array.`,
+        );
+      }
+      for (const entry of raw) {
+        if (entry === null || entry === undefined) continue;
+        completions.push(parseCompletionSnapshot(entry, entityId, label));
+      }
+    }
+  }
+  // Dedupe by id while preserving order.
+  const seen = new Set<string>();
   return {
     row: copy,
-    completion: parseCompletionSnapshot(raw, entityId, label),
+    completions: completions.filter((completion) => {
+      if (seen.has(completion.id)) return false;
+      seen.add(completion.id);
+      return true;
+    }),
   };
 }
 
@@ -991,6 +1035,24 @@ function stripTxWorkKey(
   const copy = { ...row };
   delete copy[TXWORK_SIDECAR_KEY];
   return copy;
+}
+
+/**
+ * Undo audit rows copy the original `after_json` into `before`. That snapshot
+ * can carry the internal persistTask sidecar (private tag ids, delivery/
+ * exception snapshots); strip it so another actor's undo row cannot leak the
+ * sidecar to viewers who could not see the original activity row.
+ */
+function stripSidecarFromJsonText(raw: string | null): string | null {
+  if (raw === null || !raw.includes(TXWORK_SIDECAR_KEY)) return raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return raw;
+    delete parsed[TXWORK_SIDECAR_KEY];
+    return JSON.stringify(parsed);
+  } catch {
+    return null;
+  }
 }
 
 interface ParsedExceptionSnapshot {
@@ -1394,7 +1456,9 @@ function parseCompletionArray(
   }
   const byId = new Map<string, ParsedCompletionSnapshot>();
   for (const entry of value) {
-    const parsed = parseCompletionSnapshot(entry, entityId, label);
+    const parsed = parseCompletionSnapshot(entry, entityId, label, {
+      requireTaskId: true,
+    });
     if (!byId.has(parsed.id)) byId.set(parsed.id, parsed);
   }
   return [...byId.values()];
@@ -1687,19 +1751,23 @@ export function undoActivity(
       : undefined;
   if (beforeRow !== null) beforeRow = stripTxWorkKey(beforeRow);
   if (afterRow !== null) afterRow = stripTxWorkKey(afterRow);
-  let beforeCompletion: ParsedCompletionSnapshot | null = null;
-  let afterCompletion: ParsedCompletionSnapshot | null = null;
+  let beforeCompletions: ParsedCompletionSnapshot[] = [];
+  let afterCompletions: ParsedCompletionSnapshot[] = [];
   if (table === "tasks") {
-    const extractedBefore = extractTaskCompletion(
+    const extractedBefore = extractTaskCompletions(
       beforeRow,
       entityId,
       "before",
     );
     beforeRow = extractedBefore.row;
-    beforeCompletion = extractedBefore.completion;
-    const extractedAfter = extractTaskCompletion(afterRow, entityId, "after");
+    beforeCompletions = extractedBefore.completions;
+    const extractedAfter = extractTaskCompletions(
+      afterRow,
+      entityId,
+      "after",
+    );
     afterRow = extractedAfter.row;
-    afterCompletion = extractedAfter.completion;
+    afterCompletions = extractedAfter.completions;
   }
   const txWorkSidecar =
     table === "tasks" ? parseTxWorkSidecar(txWorkRaw, entityId) : null;
@@ -2009,7 +2077,7 @@ export function undoActivity(
         );
       }
       assertAfterRevision(current, afterRow);
-      const explicitId = afterCompletion?.id ?? null;
+      const explicitId = afterCompletions[0]?.id ?? null;
       const completionId =
         explicitId ??
         legacyCompletionId(db, action, entityId, beforeRow, afterRow);
@@ -2041,8 +2109,8 @@ export function undoActivity(
       }
       reverted = restoreRowFromSnapshot(db, table, entityId, beforeRow, now);
       if (table === "tasks") {
-        if (beforeCompletion) {
-          restoreCompletionSnapshot(db, entityId, beforeCompletion, now);
+        for (const completion of beforeCompletions) {
+          restoreCompletionSnapshot(db, entityId, completion, now);
         }
         applyTxWorkInverse(
           db,
@@ -2104,8 +2172,8 @@ export function undoActivity(
         }
       }
       if (table === "tasks") {
-        if (beforeCompletion) {
-          restoreCompletionSnapshot(db, entityId, beforeCompletion, now);
+        for (const completion of beforeCompletions) {
+          restoreCompletionSnapshot(db, entityId, completion, now);
         }
         applyTxWorkInverse(
           db,
@@ -2167,8 +2235,8 @@ export function undoActivity(
       if (current) assertAfterRevision(current, afterRow);
       reverted = restoreRowFromSnapshot(db, table, entityId, beforeRow, now);
       if (table === "tasks") {
-        if (beforeCompletion) {
-          restoreCompletionSnapshot(db, entityId, beforeCompletion, now);
+        for (const completion of beforeCompletions) {
+          restoreCompletionSnapshot(db, entityId, completion, now);
         }
         applyTxWorkInverse(
           db,
@@ -2215,15 +2283,15 @@ export function undoActivity(
       // completed again. Proposal/agent reopen snapshots carry the retired
       // before completion row, which undo must revive symmetrically.
       if (table === "tasks") {
-        if (afterCompletion) {
+        for (const completion of afterCompletions) {
           db.prepare(
             `UPDATE task_completions
                 SET deleted_at = ?, rev = rev + 1
               WHERE id = ? AND task_id = ? AND deleted_at IS NULL`,
-          ).run(now, afterCompletion.id, entityId);
+          ).run(now, completion.id, entityId);
         }
-        if (beforeCompletion) {
-          restoreCompletionSnapshot(db, entityId, beforeCompletion, now);
+        for (const completion of beforeCompletions) {
+          restoreCompletionSnapshot(db, entityId, completion, now);
         }
       }
       // Restoring a task into a list that has since been deleted would produce
@@ -2327,7 +2395,7 @@ export function undoActivity(
       action: `${original.action}.undo`,
       entityType: original.entity_type,
       entityId,
-      before: original.after_json,
+      before: stripSidecarFromJsonText(original.after_json),
       after: auditAfter ?? reverted,
       summary: `Undo ${original.action} on ${original.entity_type} ${entityId}`,
       createdAt: now,

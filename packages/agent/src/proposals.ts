@@ -35,6 +35,7 @@ import { activitySnapshot, hashPayload } from "./util.js";
 interface ActivityEnvelope {
   task: Record<string, unknown> | null;
   completion: Record<string, unknown> | null;
+  completions: Array<Record<string, unknown>>;
   dailyNote: Record<string, unknown> | null;
   list: Record<string, unknown> | null;
 }
@@ -829,10 +830,10 @@ function applyProposalOnce(
           applied += 1;
           continue;
         }
-        let restoredCompletion: Record<string, unknown> | null = null;
+        let restoredCompletions: Array<Record<string, unknown>> = [];
         if (patch.status === "open" && patch.completedAt === null) {
           const reopened = store.reopenTask(taskId, expectedRev);
-          restoredCompletion = reopened.completions[0] ?? null;
+          restoredCompletions = reopened.completions;
           const { status: _status, completedAt: _completedAt, ...rest } = patch;
           void _status;
           void _completedAt;
@@ -851,7 +852,7 @@ function applyProposalOnce(
           action: "task.update",
           entityType: "task",
           entityId: taskId,
-          before: activitySnapshot(beforeRow, restoredCompletion),
+          before: activitySnapshot(beforeRow, null, restoredCompletions),
           after: activitySnapshot(afterRow, null),
           summary: `Updated ${title ? `“${title}”` : "task"} via approved proposal`,
         });
@@ -964,7 +965,7 @@ function applyProposalOnce(
           action: "task.reopen",
           entityType: "task",
           entityId: taskId,
-          before: activitySnapshot(beforeRow, reopened.completions[0] ?? null),
+          before: activitySnapshot(beforeRow, null, reopened.completions),
           after: activitySnapshot(afterRow, null),
           summary: `Reopened “${title ?? String(afterRow?.["title"] ?? "task")}” via approved proposal`,
         });
@@ -1115,6 +1116,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const ENVELOPE_KEYS = new Set([
   "task",
   "completion",
+  "completions",
   "dailyNote",
   "list",
 ]);
@@ -1134,6 +1136,46 @@ function envelopeRow(
   return value;
 }
 
+function envelopeRows(
+  value: unknown,
+  key: string,
+): Array<Record<string, unknown>> {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 10_000) {
+    throw new AgentError(
+      "invalid_snapshot",
+      `Activity snapshot ${key} must be a bounded array.`,
+      400,
+    );
+  }
+  const rows: Array<Record<string, unknown>> = [];
+  for (const entry of value) {
+    if (entry === null || entry === undefined) continue;
+    if (!isRecord(entry)) {
+      throw new AgentError(
+        "invalid_snapshot",
+        `Activity snapshot ${key} entries must be objects.`,
+        400,
+      );
+    }
+    rows.push(entry);
+  }
+  return rows;
+}
+
+function envelopeCompletions(
+  envelope: ActivityEnvelope,
+): Array<Record<string, unknown>> {
+  const rows = [...envelope.completions];
+  if (envelope.completion) {
+    const singleId = envelope.completion["id"];
+    if (!rows.some((row) => row["id"] === singleId)) {
+      rows.unshift(envelope.completion);
+    }
+  }
+  return rows;
+}
+
 /**
  * Activity snapshots are untrusted input (they can arrive through sync or a
  * restored backup). Only documented envelope keys are accepted, and each must
@@ -1144,6 +1186,7 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
   const empty: ActivityEnvelope = {
     task: null,
     completion: null,
+    completions: [],
     dailyNote: null,
     list: null,
   };
@@ -1196,15 +1239,17 @@ function parseEnvelope(json: unknown): ActivityEnvelope {
     return {
       task: envelopeRow(parsed["task"], "task"),
       completion: envelopeRow(parsed["completion"], "completion"),
+      completions: envelopeRows(parsed["completions"], "completions"),
       dailyNote: envelopeRow(parsed["dailyNote"], "dailyNote"),
       list: envelopeRow(parsed["list"], "list"),
     };
   }
 
-  const { completion, ...row } = parsed;
+  const { completion, completions, ...row } = parsed;
   return {
     task: row as Record<string, unknown>,
     completion: envelopeRow(completion, "completion"),
+    completions: envelopeRows(completions, "completions"),
     dailyNote: null,
     list: null,
   };
@@ -1443,11 +1488,13 @@ export function undoProposal(
           const live = store.getTaskRow(createdId);
           if (live && live["deleted_at"] == null) {
             store.softDeleteTask(createdId);
-            if (after.completion && after.completion["id"]) {
-              store.softDeleteCompletion(
-                String(after.completion["id"]),
-                createdId,
-              );
+            for (const completion of envelopeCompletions(after)) {
+              if (completion["id"]) {
+                store.softDeleteCompletion(
+                  String(completion["id"]),
+                  createdId,
+                );
+              }
             }
             store.insertActivity({
               actor: "user",
@@ -1510,14 +1557,15 @@ export function undoProposal(
           deleteUndoRestoreOptions(action, before, after, options.force),
         );
       }
-      if (after.completion && after.completion["id"]) {
-        store.softDeleteCompletion(
-          String(after.completion["id"]),
-          entityId,
-        );
+      for (const completion of envelopeCompletions(after)) {
+        if (completion["id"]) {
+          store.softDeleteCompletion(String(completion["id"]), entityId);
+        }
       }
-      if (before.completion && before.completion["id"]) {
-        store.restoreCompletion(before.completion, entityId);
+      for (const completion of envelopeCompletions(before)) {
+        if (completion["id"]) {
+          store.restoreCompletion(completion, entityId);
+        }
       }
       store.insertActivity({
         actor: "user",
@@ -1682,14 +1730,15 @@ export function undoActivityBatch(
           entityId,
           deleteUndoRestoreOptions(action, before, after),
         );
-        if (after.completion && after.completion["id"]) {
-          store.softDeleteCompletion(
-            String(after.completion["id"]),
-            entityId,
-          );
+        for (const completion of envelopeCompletions(after)) {
+          if (completion["id"]) {
+            store.softDeleteCompletion(String(completion["id"]), entityId);
+          }
         }
-        if (before.completion && before.completion["id"]) {
-          store.restoreCompletion(before.completion, entityId);
+        for (const completion of envelopeCompletions(before)) {
+          if (completion["id"]) {
+            store.restoreCompletion(completion, entityId);
+          }
         }
         store.insertActivity({
           actor: "user",
