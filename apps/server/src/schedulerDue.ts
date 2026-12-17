@@ -500,6 +500,7 @@ export function schedulerDueTasksQuery(
     nowIso,
     nowIso,
     nowIso,
+    nowIso,
     dueAtLookback,
     nowIso,
     allDayLookback,
@@ -548,7 +549,10 @@ export function schedulerDueTasksQuery(
        JOIN users u ON u.id = t.user_id
        WHERE t.deleted_at IS NULL
          AND t.status = 'open'
-         AND t.reminder_disabled = 0
+         AND (
+           t.reminder_disabled = 0
+           OR (t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?)
+         )
          AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
          AND t.id IN (
            SELECT id FROM tasks

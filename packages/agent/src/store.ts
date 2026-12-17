@@ -32,6 +32,7 @@ import {
   nowIso,
   rearmAfterAdvance,
   resolveWallTime,
+  sameReminderInstant,
   sortKeyAfter,
   TASK_SORT_TS_MAX,
   validateMergedSchedule,
@@ -228,6 +229,67 @@ const TASK_PROTECTED_UNDO_COLUMNS = new Set([
 
 function bool(value: boolean | undefined): number {
   return value ? 1 : 0;
+}
+
+/** Normalize a wall time (HH:mm -> HH:mm:ss) without breaking legacy invalid values. */
+function normalizeReminderTime(
+  value: string | null | undefined,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  try {
+    return normalizeWallTime(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Derived reminder instant for an existing row in its current timezone. */
+function derivedRemindAtForRow(
+  row: Record<string, unknown>,
+  timezone: string,
+): string | null {
+  try {
+    const allDay = row["all_day"] === 1 || row["all_day"] === true;
+    const reminderTime =
+      normalizeReminderTime(
+        (row["reminder_time_local"] as string | null | undefined) ?? null,
+      ) ?? "09:00:00";
+    const offset = (row["remind_offset_minutes"] as number | null) ?? null;
+    if (row["rrule"]) {
+      if (typeof row["next_occurrence_at"] === "string" && row["next_occurrence_at"]) {
+        return applyReminderOffset(row["next_occurrence_at"], offset);
+      }
+      if (
+        typeof row["next_occurrence_local"] === "string" &&
+        row["next_occurrence_local"]
+      ) {
+        const local = row["next_occurrence_local"];
+        const wall = allDay
+          ? `${local.slice(0, 10)}T${reminderTime}`
+          : local;
+        return applyReminderOffset(
+          resolveWallTime(wall, timezone).instantIso,
+          offset,
+        );
+      }
+    }
+    if (allDay && typeof row["due_date"] === "string" && row["due_date"]) {
+      return applyReminderOffset(
+        resolveWallTime(
+          `${row["due_date"]}T${reminderTime}`,
+          timezone,
+        ).instantIso,
+        offset,
+      );
+    }
+    if (typeof row["due_at"] === "string" && row["due_at"]) {
+      return applyReminderOffset(row["due_at"], offset);
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1078,13 +1140,15 @@ export class TaskStore {
     const allDay = input.allDay ?? false;
     const userTz = this.timezone();
     const taskTz = input.timezone ?? null;
+    const reminderTimeLocal =
+      normalizeReminderTime(input.reminderTimeLocal) ?? null;
     const derived = deriveReminder({
       dueAt: input.dueAt ?? null,
       dueDate: input.dueDate ?? null,
       allDay,
       timezone: taskTz,
       fallbackTimezone: userTz,
-      reminderTimeLocal: input.reminderTimeLocal ?? null,
+      reminderTimeLocal,
       remindOffsetMinutes: input.remindOffsetMinutes ?? null,
       explicitRemindAt:
         Object.prototype.hasOwnProperty.call(input, "remindAt")
@@ -1118,7 +1182,12 @@ export class TaskStore {
       remind_at: Object.prototype.hasOwnProperty.call(input, "remindAt")
         ? (input.remindAt ?? null)
         : derived.remindAt,
-      reminder_time_local: input.reminderTimeLocal ?? null,
+      reminder_disabled:
+        Object.prototype.hasOwnProperty.call(input, "remindAt") &&
+        input.remindAt === null
+          ? 1
+          : 0,
+      reminder_time_local: reminderTimeLocal,
       remind_offset_minutes: input.remindOffsetMinutes ?? null,
       snoozed_until: null,
       dtstart_local: input.dtstartLocal ?? null,
@@ -1257,6 +1326,10 @@ export class TaskStore {
     if (scheduleError) {
       throw new AgentError("invalid_task", scheduleError, 400);
     }
+    const normalizedPatchReminderTimeLocal =
+      patch.reminderTimeLocal !== undefined
+        ? normalizeReminderTime(patch.reminderTimeLocal)
+        : undefined;
     if (mergedSchedule.rrule && mergedSchedule.dtstartLocal) {
       const timezone =
         (patch.timezone !== undefined
@@ -1280,9 +1353,11 @@ export class TaskStore {
               : "skip",
           allDay: mergedSchedule.allDay,
           reminderTimeLocal:
-            patch.reminderTimeLocal !== undefined
-              ? patch.reminderTimeLocal
-              : ((row["reminder_time_local"] as string | null) ?? null),
+            normalizedPatchReminderTimeLocal !== undefined
+              ? normalizedPatchReminderTimeLocal
+              : normalizeReminderTime(
+                  (row["reminder_time_local"] as string | null) ?? null,
+                ) ?? null,
         });
       } catch (error) {
         throw new AgentError(
@@ -1305,7 +1380,11 @@ export class TaskStore {
       }
       const value = patch[key];
       fields[column] =
-        key === "allDay" ? bool(value as boolean) : value ?? null;
+        key === "allDay"
+          ? bool(value as boolean)
+          : key === "reminderTimeLocal"
+            ? normalizedPatchReminderTimeLocal ?? null
+            : value ?? null;
     }
     // Always bump rev even when only reminder fields change.
     const now = nowIso();
@@ -1314,6 +1393,41 @@ export class TaskStore {
       updatedAt: now,
       updatedBy: this.actor,
     });
+
+    const hasExplicitRemindPatch = patch.remindAt !== undefined;
+    const reminderConfigEdited =
+      patch.reminderTimeLocal !== undefined ||
+      patch.remindOffsetMinutes !== undefined;
+    // Only a schedule-defining change may re-anchor a live series.
+    // deriveReminder deliberately returns the FIRST DTSTART occurrence, so
+    // without this guard a timezone- or offset-only edit rewinds the series
+    // to where it started.
+    const seriesAnchorChanged =
+      patch.dueAt !== undefined ||
+      patch.dueDate !== undefined ||
+      patch.allDay !== undefined ||
+      patch.rrule !== undefined ||
+      patch.dtstartLocal !== undefined ||
+      patch.recurrenceUntilUtc !== undefined ||
+      patch.recurrenceUntilDate !== undefined ||
+      patch.recurrenceCount !== undefined ||
+      patch.wkst !== undefined ||
+      patch.recurrenceMode !== undefined ||
+      patch.clampPolicy !== undefined;
+    const existingRemindExplicit =
+      row["remind_at"] != null &&
+      !sameReminderInstant(
+        String(row["remind_at"]),
+        derivedRemindAtForRow(
+          row,
+          (row["timezone"] as string | null) ?? this.timezone(),
+        ),
+      );
+    const preserveExplicitRemind =
+      !hasExplicitRemindPatch &&
+      !reminderConfigEdited &&
+      !seriesAnchorChanged &&
+      existingRemindExplicit;
 
     // Recompute armed reminders when the schedule changes. Explicit remindAt
     // (including null) wins; otherwise due instant + offset. Timezone changes
@@ -1341,6 +1455,25 @@ export class TaskStore {
           patch.allDay !== undefined
             ? Boolean(patch.allDay)
             : current["all_day"] === 1 || current["all_day"] === true;
+        const existingReminderTimeLocal =
+          normalizeReminderTime(
+            (current["reminder_time_local"] as string | null) ?? null,
+          ) ?? null;
+        const mergedReminderTimeLocal =
+          normalizedPatchReminderTimeLocal !== undefined
+            ? normalizedPatchReminderTimeLocal
+            : existingReminderTimeLocal;
+        let nextReminderDisabled =
+          Number(current["reminder_disabled"] ?? 0) === 1 ? 1 : 0;
+        if (hasExplicitRemindPatch) {
+          nextReminderDisabled = patch.remindAt === null ? 1 : 0;
+        } else if (
+          nextReminderDisabled === 1 &&
+          (patch.remindOffsetMinutes != null ||
+            patch.reminderTimeLocal != null)
+        ) {
+          nextReminderDisabled = 0;
+        }
         const derived = deriveReminder({
           dueAt:
             patch.dueAt !== undefined
@@ -1356,10 +1489,7 @@ export class TaskStore {
               ? patch.timezone
               : (current["timezone"] as string | null),
           fallbackTimezone: this.timezone(),
-          reminderTimeLocal:
-            patch.reminderTimeLocal !== undefined
-              ? patch.reminderTimeLocal
-              : (current["reminder_time_local"] as string | null),
+          reminderTimeLocal: mergedReminderTimeLocal,
           remindOffsetMinutes:
             patch.remindOffsetMinutes !== undefined
               ? patch.remindOffsetMinutes
@@ -1404,25 +1534,11 @@ export class TaskStore {
           patch.rrule !== undefined
             ? patch.rrule
             : (current["rrule"] as string | null);
-        // Only a schedule-defining change may re-anchor a live series.
-        // deriveReminder deliberately returns the FIRST DTSTART occurrence, so
-        // without this guard a timezone- or offset-only edit rewinds the series
-        // to where it started.
-        const seriesAnchorChanged =
-          patch.dueAt !== undefined ||
-          patch.dueDate !== undefined ||
-          patch.allDay !== undefined ||
-          patch.rrule !== undefined ||
-          patch.dtstartLocal !== undefined ||
-          patch.recurrenceUntilUtc !== undefined ||
-          patch.recurrenceUntilDate !== undefined ||
-          patch.recurrenceCount !== undefined ||
-          patch.wkst !== undefined ||
-          patch.recurrenceMode !== undefined ||
-          patch.clampPolicy !== undefined;
-        let finalRemind = Object.prototype.hasOwnProperty.call(patch, "remindAt")
+        let finalRemind = hasExplicitRemindPatch
           ? (patch.remindAt ?? null)
-          : derived.remindAt;
+          : preserveExplicitRemind
+            ? (current["remind_at"] as string | null)
+            : derived.remindAt;
         let finalNextAt = derived.nextOccurrenceAt;
         let finalNextLocal = derived.nextOccurrenceLocal;
         let finalSeq = derived.occurrenceSeq;
@@ -1438,13 +1554,13 @@ export class TaskStore {
           finalNextLocal = current["next_occurrence_local"] as string | null;
           finalSeq = Number(current["occurrence_seq"] ?? 0);
           if (
-            patch.remindAt === undefined &&
+            !hasExplicitRemindPatch &&
             (hasReminderIntent({
               remindAt: current["remind_at"] as string | null,
               remindOffsetMinutes: current["remind_offset_minutes"] as
                 | number
                 | null,
-              reminderTimeLocal: current["reminder_time_local"] as string | null,
+              reminderTimeLocal: existingReminderTimeLocal,
             }) ||
               patch.reminderTimeLocal !== undefined ||
               patch.remindOffsetMinutes !== undefined)
@@ -1452,42 +1568,55 @@ export class TaskStore {
             // Re-resolve the reminder against the stored occurrence, not the
             // first one. A reminder-only edit opts a previously unarmed
             // series into a reminder without rewinding it to DTSTART.
-            const mergedReminderTime =
-              patch.reminderTimeLocal !== undefined
-                ? patch.reminderTimeLocal
-                : (current["reminder_time_local"] as string | null);
+            const mergedReminderTime = mergedReminderTimeLocal;
             const mergedOffset =
               patch.remindOffsetMinutes !== undefined
                 ? patch.remindOffsetMinutes
                 : (current["remind_offset_minutes"] as number | null);
-            try {
-              if (mergedAllDay && finalNextLocal) {
-                const date = finalNextLocal.slice(0, 10);
-                const time = mergedReminderTime ?? "09:00:00";
-                const tz =
-                  patch.timezone !== undefined
-                    ? (patch.timezone ?? this.timezone())
-                    : ((current["timezone"] as string | null) ?? this.timezone());
-                const resolved = resolveWallTime(`${date}T${time}`, tz);
-                if (patch.reminderTimeLocal !== undefined) {
-                  // Mirror REST: an all-day series stores its occurrence
-                  // boundary at the reminder wall clock.
-                  finalNextAt = resolved.instantIso;
+            if (!preserveExplicitRemind) {
+              try {
+                if (mergedAllDay && finalNextLocal) {
+                  const date = finalNextLocal.slice(0, 10);
+                  const time = normalizeWallTime(
+                    mergedReminderTime ?? "09:00:00",
+                  );
+                  const tz =
+                    patch.timezone !== undefined
+                      ? (patch.timezone ?? this.timezone())
+                      : ((current["timezone"] as string | null) ??
+                        this.timezone());
+                  const resolved = resolveWallTime(`${date}T${time}`, tz);
+                  if (patch.reminderTimeLocal !== undefined) {
+                    // Mirror REST: an all-day series stores its occurrence
+                    // boundary at the reminder wall clock.
+                    finalNextAt = resolved.instantIso;
+                  }
+                  finalRemind = applyReminderOffset(
+                    resolved.instantIso,
+                    mergedOffset,
+                  );
+                } else if (finalNextAt) {
+                  finalRemind = applyReminderOffset(
+                    finalNextAt,
+                    mergedOffset,
+                  );
                 }
-                finalRemind = applyReminderOffset(resolved.instantIso, mergedOffset);
-              } else if (finalNextAt) {
-                finalRemind = applyReminderOffset(finalNextAt, mergedOffset);
+              } catch {
+                finalRemind = current["remind_at"] as string | null;
               }
-            } catch {
-              finalRemind = current["remind_at"] as string | null;
             }
           }
+        }
+        if (!hasExplicitRemindPatch && nextReminderDisabled === 1) {
+          finalRemind = null;
         }
         updateTaskRow(
           this.db,
           id,
           {
             remind_at: finalRemind,
+            reminder_disabled: nextReminderDisabled,
+            reminder_time_local: mergedReminderTimeLocal,
             next_occurrence_at: finalNextAt,
             next_occurrence_local: finalNextLocal,
             occurrence_seq: finalSeq,
@@ -1753,7 +1882,7 @@ export class TaskStore {
     updateTaskRow(
       this.db,
       id,
-      { snoozed_until: until },
+      { snoozed_until: until, reminder_disabled: 0 },
       { bumpRev: true, updatedAt: nowIso(), updatedBy: this.actor },
     );
     this.cancelPendingDeliveries(id);

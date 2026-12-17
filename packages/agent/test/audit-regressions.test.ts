@@ -313,6 +313,7 @@ describe("agent audit regressions", () => {
       ]);
       expect(cleared.proposalId).toBeTruthy();
       expect(row(database, created.id)["remind_at"]).toBeNull();
+      expect(row(database, created.id)["reminder_disabled"]).toBe(1);
     } finally {
       database.close();
     }

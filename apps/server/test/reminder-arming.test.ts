@@ -373,3 +373,41 @@ describe("all-day occurrence key stability", () => {
     expect(advanced.next_occurrence_local).toBe("2026-11-02T09:00:00");
   });
 });
+
+describe("legacy armless timed recurring series", () => {
+  it("resolves next_occurrence_local as a timed wall, not all-day 09:00", () => {
+    const db = setup();
+    const taskId = insertTask(db, {
+      title: "Legacy timed series",
+      all_day: 0,
+      timezone: "UTC",
+      rrule: "FREQ=DAILY",
+      dtstart_local: "2026-11-02T15:00:00",
+      next_occurrence_at: null,
+      next_occurrence_local: "2026-11-02T15:00:00",
+      remind_at: null,
+    });
+
+    const early = enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T09:01:00.000Z"),
+    });
+    expect(early.deliveriesInserted).toBe(0);
+    const before = db.sqlite
+      .prepare("SELECT next_occurrence_at FROM tasks WHERE id = ?")
+      .get(taskId) as { next_occurrence_at: string | null };
+    expect(before.next_occurrence_at).toBeNull();
+
+    const due = enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T15:00:00.000Z"),
+    });
+    expect(due.deliveriesInserted).toBe(1);
+    const after = db.sqlite
+      .prepare("SELECT next_occurrence_at FROM tasks WHERE id = ?")
+      .get(taskId) as { next_occurrence_at: string | null };
+    expect(after.next_occurrence_at).toBe("2026-11-02T15:00:00.000Z");
+    const delivery = db.sqlite
+      .prepare("SELECT occurrence_key FROM deliveries WHERE task_id = ?")
+      .get(taskId) as { occurrence_key: string };
+    expect(delivery.occurrence_key).toBe("2026-11-02T15:00:00.000Z");
+  });
+});

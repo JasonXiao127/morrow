@@ -259,6 +259,24 @@ export interface ReminderIntentFields {
   reminderTimeLocal?: string | null;
 }
 
+/**
+ * True when two stored reminder instants agree within the derivation
+ * tolerance (~1s). Used by timezone/task rebase writers to distinguish a
+ * derived `remind_at` (safe to recompute from the new wall clock) from a
+ * client-supplied absolute trigger (must be preserved verbatim).
+ */
+export function sameReminderInstant(
+  left: string | null | undefined,
+  right: string | null | undefined,
+  toleranceMs = 1_000,
+): boolean {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (!Number.isFinite(leftMs) || !Number.isFinite(rightMs)) return false;
+  return Math.abs(leftMs - rightMs) < toleranceMs;
+}
+
 /** True when a row carries reminder intent; see {@link ReminderIntentFields}. */
 export function hasReminderIntent(fields: ReminderIntentFields): boolean {
   return (

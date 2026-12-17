@@ -14,6 +14,7 @@ import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { invalidateCalDavSync } from "../src/caldavSync.js";
 import { buildApp } from "../src/index.js";
+import { enqueueDueWork } from "../src/scheduler.js";
 
 const PASSWORD = "correct-horse-battery-staple-caldav";
 const SETUP_TOKEN = "test-setup-token-caldav-01";
@@ -5766,5 +5767,77 @@ describe("CalDAV review-wave regressions", () => {
       .prepare("SELECT status, last_error FROM deliveries WHERE id = ?")
       .get(deliveryId) as { status: string; last_error: string | null };
     expect(delivery).toEqual({ status: "pending", last_error: null });
+  });
+});
+
+describe("CalDAV reminder_disabled maintenance", () => {
+  it("suppresses due fallback without VALARM and re-arms when VALARM is added", async () => {
+    const uid = "no-valarm-disabled@example.test";
+    const href = "no-valarm-disabled.ics";
+    const create = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: vtodo(uid, "No alarm", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T100000Z",
+      ]),
+    });
+    expect(create.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    const row = getDb()
+      .prepare(
+        "SELECT reminder_disabled, remind_at FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      reminder_disabled: number;
+      remind_at: string | null;
+    };
+    expect(row).toEqual({ reminder_disabled: 1, remind_at: null });
+
+    enqueueDueWork(getDb(), {
+      now: new Date("2026-11-10T10:05:00.000Z"),
+      taskLimit: 5000,
+    });
+    const fallbackCount = (
+      getDb()
+        .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ?")
+        .get(taskId) as { n: number }
+    ).n;
+    expect(fallbackCount).toBe(0);
+
+    const rearm = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: vtodo(uid, "Alarm added", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T100000Z",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "TRIGGER:-PT30M",
+        "END:VALARM",
+      ]),
+    });
+    expect(rearm.statusCode).toBe(204);
+    const updated = getDb()
+      .prepare(
+        "SELECT reminder_disabled, remind_at FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      reminder_disabled: number;
+      remind_at: string | null;
+    };
+    expect(updated).toEqual({
+      reminder_disabled: 0,
+      remind_at: "2026-11-10T09:30:00.000Z",
+    });
+
+    enqueueDueWork(getDb(), {
+      now: new Date("2026-11-10T10:06:00.000Z"),
+      taskLimit: 5000,
+    });
+    const deliveries = getDb()
+      .prepare(
+        "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY occurrence_key",
+      )
+      .all(taskId) as Array<{ occurrence_key: string }>;
+    expect(deliveries).toEqual([
+      { occurrence_key: "2026-11-10T09:30:00.000Z" },
+    ]);
   });
 });

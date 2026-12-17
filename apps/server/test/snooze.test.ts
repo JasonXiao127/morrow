@@ -153,6 +153,28 @@ afterEach(() => {
 });
 
 describe("snoozed reminders", () => {
+  it("delivers a due snooze even when reminder_disabled is set", () => {
+    const db = setup();
+    const taskId = insertTask(db, {
+      title: "Disabled snooze",
+      due_at: "2026-11-02T11:00:00.000Z",
+      remind_at: null,
+      snoozed_until: "2026-11-02T12:10:00.000Z",
+    });
+    db.sqlite
+      .prepare("UPDATE tasks SET reminder_disabled = 1 WHERE id = ?")
+      .run(taskId);
+
+    const result = enqueueDueWork(db.sqlite, {
+      now: new Date("2026-11-02T12:11:00.000Z"),
+    });
+    expect(result.deliveriesInserted).toBe(1);
+    expect(deliveries(db, taskId).map((row) => row.occurrence_key)).toContain(
+      "snooze:2026-11-02T12:10:00.000Z",
+    );
+    expect(taskRow(db, taskId).snoozed_until).toBeNull();
+  });
+
   it("fires exactly once at snoozed_until for a one-off task", () => {
     const db = setup();
     const taskId = insertTask(db, {

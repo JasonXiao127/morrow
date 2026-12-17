@@ -494,3 +494,133 @@ describe("sort key robustness", () => {
     expect(created.id).toBeTruthy();
   });
 });
+
+describe("agent reminder_disabled and explicit trigger parity", () => {
+  it("maintains reminder_disabled on create, update, and snooze", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const read = (id: string) =>
+        database.sqlite
+          .prepare(
+            "SELECT reminder_disabled, remind_at, reminder_time_local, snoozed_until FROM tasks WHERE id = ?",
+          )
+          .get(id) as {
+          reminder_disabled: number;
+          remind_at: string | null;
+          reminder_time_local: string | null;
+          snoozed_until: string | null;
+        };
+
+      const disabled = store.createTask({
+        title: "No reminder",
+        listId: LIST_ID,
+        dueAt: "2026-11-03T09:00:00.000Z",
+        remindAt: null,
+      });
+      expect(read(disabled.id)).toMatchObject({
+        reminder_disabled: 1,
+        remind_at: null,
+      });
+
+      store.updateTask(disabled.id, {
+        remindAt: "2026-11-03T08:00:00.000Z",
+      });
+      expect(read(disabled.id)).toMatchObject({
+        reminder_disabled: 0,
+        remind_at: "2026-11-03T08:00:00.000Z",
+      });
+
+      store.updateTask(disabled.id, { remindAt: null });
+      expect(read(disabled.id)).toMatchObject({
+        reminder_disabled: 1,
+        remind_at: null,
+      });
+
+      store.updateTask(disabled.id, { reminderTimeLocal: "07:30" });
+      expect(read(disabled.id)).toMatchObject({
+        reminder_disabled: 0,
+        reminder_time_local: "07:30:00",
+      });
+
+      const snoozeTarget = store.createTask({
+        title: "Snooze disabled",
+        listId: LIST_ID,
+        dueAt: "2026-11-04T09:00:00.000Z",
+        remindAt: null,
+      });
+      store.snoozeTask(
+        snoozeTarget.id,
+        "2030-01-01T00:00:00.000Z",
+        snoozeTarget.rev,
+      );
+      expect(read(snoozeTarget.id)).toMatchObject({
+        reminder_disabled: 0,
+        snoozed_until: "2030-01-01T00:00:00.000Z",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("preserves an explicit remind_at across a timezone-only update", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const recurring = createSeries(store, {
+        remindAt: "2026-11-03T20:00:00.000Z",
+      });
+      const patched = store.updateTask(
+        recurring.id,
+        { timezone: "Asia/Tokyo" },
+        recurring.rev,
+      );
+      expect(patched.after.remindAt).toBe("2026-11-03T20:00:00.000Z");
+
+      const allDay = store.createTask({
+        title: "Explicit all-day trigger",
+        listId: LIST_ID,
+        allDay: true,
+        dueDate: "2026-11-03",
+        remindAt: "2026-11-03T20:00:00.000Z",
+      });
+      const patchedAllDay = store.updateTask(
+        allDay.id,
+        { timezone: "Asia/Tokyo" },
+        allDay.rev,
+      );
+      expect(patchedAllDay.after.remindAt).toBe("2026-11-03T20:00:00.000Z");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("normalizes a legacy HH:mm reminder time on an all-day timezone update", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const created = store.createTask({
+        title: "Legacy HH:mm all-day series",
+        listId: LIST_ID,
+        allDay: true,
+        dueDate: "2026-11-03",
+        timezone: "UTC",
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "2026-11-03",
+        reminderTimeLocal: "09:00:00",
+      });
+      database.sqlite
+        .prepare("UPDATE tasks SET reminder_time_local = '09:00' WHERE id = ?")
+        .run(created.id);
+      const patched = store.updateTask(
+        created.id,
+        { timezone: "Asia/Tokyo" },
+        created.rev,
+      );
+      expect(patched.after.remindAt).toBe("2026-11-03T00:00:00.000Z");
+      expect(patched.after.reminderTimeLocal).toBe("09:00:00");
+    } finally {
+      database.close();
+    }
+  });
+});

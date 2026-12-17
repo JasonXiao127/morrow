@@ -10,6 +10,7 @@ import {
   initialSortKey,
   isValidTimeZone,
   newId,
+  normalizeWallTime,
   nowIso,
   planRecurrenceAdvance,
   resolveWallTime,
@@ -306,8 +307,22 @@ export function upsertTask(
     chosenAlarm && chosenAlarm.triggerMinutes !== null
       ? undefined
       : (chosenAlarm?.triggerAt ?? null);
-  const reminderTimeLocal =
-    existing?.reminder_time_local ?? (allDay ? "09:00:00" : null);
+  const existingReminderTime = existing?.reminder_time_local ?? null;
+  let reminderTimeLocal: string | null;
+  if (existingReminderTime !== null) {
+    try {
+      reminderTimeLocal = normalizeWallTime(existingReminderTime);
+    } catch {
+      reminderTimeLocal = existingReminderTime;
+    }
+  } else {
+    reminderTimeLocal = allDay ? "09:00:00" : null;
+  }
+  // A VTODO PUT is a full replacement of the client-owned VALARM set: no
+  // selectable alarm means "No reminder" (otherwise the scheduler's due-date
+  // fallback fires), and any valid alarm re-arms a previously disabled row.
+  const reminderDisabled =
+    absoluteAlarm !== null || relativeAlarm ? 0 : 1;
   const derived = deriveReminder({
     dueAt,
     dueDate,
@@ -408,9 +423,9 @@ export function upsertTask(
       try {
         preservedNextAt = allDay
           ? resolveWallTime(
-              `${preservedNextLocal.slice(0, 10)}T${
-                reminderTimeLocal ?? "09:00:00"
-              }`,
+              `${preservedNextLocal.slice(0, 10)}T${normalizeWallTime(
+                reminderTimeLocal ?? "09:00:00",
+              )}`,
               tz,
             ).instantIso
           : resolveWallTime(preservedNextLocal, tz).instantIso;
@@ -579,6 +594,7 @@ export function upsertTask(
     all_day: allDay ? 1 : 0,
     timezone: tz,
     remind_at: effectiveRemindAt,
+    reminder_disabled: reminderDisabled,
     reminder_time_local: reminderTimeLocal,
     remind_offset_minutes: absoluteAlarm ? null : offset,
     dtstart_local: dtstartLocal,
@@ -611,6 +627,7 @@ export function upsertTask(
     all_day: values.all_day,
     timezone: values.timezone,
     remind_at: values.remind_at,
+    reminder_disabled: values.reminder_disabled,
     reminder_time_local: values.reminder_time_local,
     remind_offset_minutes: values.remind_offset_minutes,
     snoozed_until: existingFull?.snoozed_until ?? null,
@@ -643,6 +660,7 @@ export function upsertTask(
     existingFull.all_day !== after.all_day ||
     existingFull.timezone !== after.timezone ||
     existingFull.remind_at !== after.remind_at ||
+    Number(existingFull.reminder_disabled ?? 0) !== after.reminder_disabled ||
     existingFull.reminder_time_local !== after.reminder_time_local ||
     existingFull.remind_offset_minutes !== after.remind_offset_minutes ||
     existingFull.rrule !== after.rrule ||

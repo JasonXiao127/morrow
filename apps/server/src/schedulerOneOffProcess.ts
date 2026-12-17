@@ -18,7 +18,7 @@ import {
   dueFallbackInstant,
   oneOffOccurrenceKey,
   recurrenceInputFor,
-  resolveStoredAllDayLocal,
+  resolveStoredOccurrenceLocal,
 } from "./schedulerRecurrence.js";
 import {
   createDeliveries,
@@ -422,7 +422,7 @@ export function processTask(
     if (task.remind_at && task.remind_at <= ctx.nowIso) {
       return processRecurringRemindAt(db, task, ctx);
     }
-    const storedInstant = resolveStoredAllDayLocal(task);
+    const storedInstant = resolveStoredOccurrenceLocal(task);
     if (storedInstant && storedInstant <= ctx.nowIso) {
       // Backfill the real resolved instant so the next tick uses the fast
       // UTC path, then process as a due recurring boundary.

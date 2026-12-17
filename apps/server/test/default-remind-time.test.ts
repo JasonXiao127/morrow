@@ -277,5 +277,65 @@ describe("audit explicit reminder disable and next-boundary derivation", () => {
     expect(body["next_occurrence_at"]).toBe("2026-12-18T13:00:00.000Z");
     expect(body["remind_at"]).toBe("2026-12-18T13:00:00.000Z");
   });
+
+  it("re-arms a disabled reminder when snoozed via the route or PATCH", async () => {
+    const created = await createTask({
+      title: "Snooze disabled all-day",
+      allDay: true,
+      dueDate: "2027-03-01",
+      remindAt: null,
+    });
+    const id = created["id"] as string;
+    expect(created["reminder_disabled"]).toBe(1);
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    const snoozed = await api("POST", `/api/tasks/${id}/snooze`, {
+      payload: { until },
+      headers: { "if-match": `"rev-${created["rev"] as number}"` },
+    });
+    expect(snoozed.statusCode, snoozed.body).toBe(200);
+    const stored = getDb()
+      .prepare(
+        "SELECT reminder_disabled, snoozed_until FROM tasks WHERE id = ?",
+      )
+      .get(id) as { reminder_disabled: number; snoozed_until: string | null };
+    expect(stored).toEqual({ reminder_disabled: 0, snoozed_until: until });
+
+    enqueueDueWork(getDb(), {
+      now: new Date(Date.parse(until) + 1_000),
+      taskLimit: 5000,
+    });
+    const delivery = getDb()
+      .prepare(
+        "SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ? AND occurrence_key = ?",
+      )
+      .get(id, `snooze:${until}`) as { n: number };
+    expect(delivery.n).toBe(1);
+
+    const second = await createTask({
+      title: "Patch-snooze disabled all-day",
+      allDay: true,
+      dueDate: "2027-03-02",
+      remindAt: null,
+    });
+    const secondId = second["id"] as string;
+    const until2 = new Date(Date.now() + 7_200_000).toISOString();
+    const patched = await api("PATCH", `/api/tasks/${secondId}`, {
+      payload: { snoozedUntil: until2 },
+      headers: { "if-match": `"rev-${second["rev"] as number}"` },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    const secondStored = getDb()
+      .prepare(
+        "SELECT reminder_disabled, snoozed_until FROM tasks WHERE id = ?",
+      )
+      .get(secondId) as {
+      reminder_disabled: number;
+      snoozed_until: string | null;
+    };
+    expect(secondStored).toEqual({
+      reminder_disabled: 0,
+      snoozed_until: until2,
+    });
+  });
 });
 });

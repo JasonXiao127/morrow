@@ -8,6 +8,7 @@ import {
   newId,
   normalizeWallTime,
   resolveAllDayReminder,
+  resolveWallTime,
   type Occurrence,
   type RecurrenceInput,
 } from "@morrow/shared";
@@ -232,6 +233,26 @@ export function dueFallbackInstant(task: TaskRow): string | null {
   if (!task.due_at || !isUtcIso(task.due_at)) return null;
   try {
     return applyReminderOffset(task.due_at, task.remind_offset_minutes ?? 0);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the stored floating occurrence wall for a legacy armless series.
+ * All-day rows resolve date + reminder clock (+ offset); timed rows resolve
+ * their stored wall datetime at the occurrence instant (no reminder offset —
+ * the scheduler handles `remind_at` separately).
+ */
+export function resolveStoredOccurrenceLocal(task: TaskRow): string | null {
+  if (task.all_day === 1) return resolveStoredAllDayLocal(task);
+  const local = task.next_occurrence_local;
+  if (!local) return null;
+  try {
+    const wall = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(local)
+      ? `${local}:00`
+      : local;
+    return resolveWallTime(wall, safeTimezone(task)).instantIso;
   } catch {
     return null;
   }

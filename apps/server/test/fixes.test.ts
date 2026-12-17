@@ -307,6 +307,120 @@ describe("account timezone rebase", () => {
     expect(body.occurrence_seq).toBe(0);
     expect(pendingCount(id)).toBe(0);
   });
+
+  it("preserves an explicit absolute remind_at across account timezone rebase", async () => {
+    const reset = await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    expect(reset.statusCode).toBe(200);
+    const id = newId();
+    const dueDate = shiftDay(1);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Explicit all-day trigger",
+        allDay: true,
+        dueDate,
+        remindAt: `${dueDate}T20:00:00.000Z`,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    expect((created.json() as { reminder_time_local?: string | null })["reminder_time_local"]).toBeNull();
+
+    const patched = await api("PATCH", "/api/me", {
+      payload: { timezone: "Asia/Tokyo" },
+    });
+    expect(patched.statusCode).toBe(200);
+    const row = getDb()
+      .prepare("SELECT remind_at FROM tasks WHERE id = ?")
+      .get(id) as { remind_at: string | null };
+    expect(row.remind_at).toBe(`${dueDate}T20:00:00.000Z`);
+  });
+
+  it("preserves an explicit absolute remind_at across a task timezone PATCH", async () => {
+    const reset = await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    expect(reset.statusCode).toBe(200);
+    const id = newId();
+    const start = "2027-10-01T09:00:00.000Z";
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Explicit recurring trigger",
+        dueAt: start,
+        timezone: "UTC",
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "2027-10-01T09:00:00",
+        remindAt: "2027-10-01T20:00:00.000Z",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { timezone: "Asia/Tokyo" },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    const body = patched.json() as {
+      next_occurrence_at: string | null;
+      remind_at: string | null;
+    };
+    expect(body.next_occurrence_at).toBe("2027-10-01T00:00:00.000Z");
+    expect(body.remind_at).toBe("2027-10-01T20:00:00.000Z");
+
+    const allDayId = newId();
+    const dueDate = shiftDay(1);
+    const allDay = await api("POST", "/api/tasks", {
+      payload: {
+        id: allDayId,
+        title: "Explicit all-day one-off",
+        allDay: true,
+        dueDate,
+        remindAt: `${dueDate}T20:00:00.000Z`,
+      },
+    });
+    expect(allDay.statusCode).toBe(201);
+    const allDayPatched = await api("PATCH", `/api/tasks/${allDayId}`, {
+      payload: { timezone: "Asia/Tokyo" },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(allDayPatched.statusCode, allDayPatched.body).toBe(200);
+    expect(
+      (allDayPatched.json() as { remind_at: string | null }).remind_at,
+    ).toBe(`${dueDate}T20:00:00.000Z`);
+  });
+
+  it("normalizes legacy HH:mm reminder_time_local on a recurring timezone PATCH", async () => {
+    const reset = await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    expect(reset.statusCode).toBe(200);
+    const id = newId();
+    const dueDate = shiftDay(1);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "HH:mm recurring all-day",
+        allDay: true,
+        dueDate,
+        timezone: "UTC",
+        rrule: "FREQ=DAILY",
+        dtstartLocal: dueDate,
+        reminderTimeLocal: "09:00:00",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    getDb()
+      .prepare("UPDATE tasks SET reminder_time_local = '09:00' WHERE id = ?")
+      .run(id);
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { timezone: "Asia/Tokyo" },
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    const body = patched.json() as {
+      next_occurrence_at: string | null;
+      remind_at: string | null;
+      reminder_time_local: string | null;
+    };
+    expect(body.next_occurrence_at).toBe(`${dueDate}T00:00:00.000Z`);
+    expect(body.remind_at).toBe(`${dueDate}T00:00:00.000Z`);
+    expect(body.reminder_time_local).toBe("09:00:00");
+  });
 });
 
 describe("CalDAV sequence independence", () => {

@@ -4706,5 +4706,111 @@ describe("audit scheduler reminder-disabled, retention, recurring all-day", () =
     const task = getTask(database, taskId);
     expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
   });
+
+  it("honors an early explicit remind_at on an all-day recurring series", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Explicit early all-day recurring",
+      allDay: true,
+      timezone: null,
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-03",
+      dueDate: "2026-11-03",
+      nextOccurrenceAt: "2026-11-03T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-03",
+      remindAt: "2026-11-03T08:00:00.000Z",
+    });
+
+    const early = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T08:00:00.000Z"),
+    });
+    expect(early.deliveriesInserted).toBe(1);
+    expect(
+      count(
+        database,
+        "deliveries",
+        "WHERE task_id = ? AND occurrence_key = '2026-11-03'",
+        taskId,
+      ),
+    ).toBe(1);
+
+    const boundary = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:00:00.000Z"),
+    });
+    expect(boundary.deliveriesInserted).toBe(0);
+  });
+
+  it("defers an all-day recurring series when explicit remind_at is after the boundary", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Explicit late all-day recurring",
+      allDay: true,
+      timezone: null,
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-03",
+      dueDate: "2026-11-03",
+      nextOccurrenceAt: "2026-11-03T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-03",
+      remindAt: "2026-11-03T10:00:00.000Z",
+    });
+
+    const boundary = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:00:00.000Z"),
+    });
+    expect(boundary.deliveriesInserted).toBe(0);
+    const due = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T10:00:00.000Z"),
+    });
+    expect(due.deliveriesInserted).toBe(1);
+    expect(
+      count(
+        database,
+        "deliveries",
+        "WHERE task_id = ? AND occurrence_key = '2026-11-03'",
+        taskId,
+      ),
+    ).toBe(1);
+  });
+
+  it("defers a timed recurring occurrence with a positive offset until remind_at", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Positive offset recurring",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      remindAt: "2026-11-02T09:10:00.000Z",
+      remindOffsetMinutes: 10,
+    });
+
+    const early = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T09:00:00.000Z"),
+    });
+    expect(early.deliveriesInserted).toBe(0);
+    const stillEarly = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T09:05:00.000Z"),
+    });
+    expect(stillEarly.deliveriesInserted).toBe(0);
+    const due = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T09:10:00.000Z"),
+    });
+    expect(due.deliveriesInserted).toBe(1);
+    expect(
+      count(
+        database,
+        "deliveries",
+        "WHERE task_id = ? AND occurrence_key = '2026-11-02T09:00:00.000Z'",
+        taskId,
+      ),
+    ).toBe(1);
+    expect(getTask(database, taskId)["next_occurrence_at"]).toBe(
+      "2026-11-02T09:00:00.000Z",
+    );
+  });
 });
 });

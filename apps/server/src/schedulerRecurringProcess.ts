@@ -2,9 +2,11 @@ import type { BetterDb } from "@morrow/db";
 import {
   hasReminderIntent,
   isValidTimeZone,
+  isWallDate,
   newId,
   nextOccurrenceAfter,
   rearmAfterAdvance,
+  sameReminderInstant,
   type RecurrenceInput,
 } from "@morrow/shared";
 import { updateTaskRow } from "@morrow/domain";
@@ -138,10 +140,32 @@ function advanceResolvedPrefix(
 }
 
 /**
+ * A client-supplied absolute `remind_at` on an all-day recurring series is not
+ * the derived wall-clock instant for its current boundary. It must gate the
+ * occurrence at that exact instant (for every recipient), not be replaced by
+ * the owner's default 09:00 wall clock.
+ */
+function hasExplicitAllDayReminder(task: TaskRow): boolean {
+  if (task.remind_at === null) return false;
+  const storedDate =
+    task.next_occurrence_local?.slice(0, 10) ??
+    task.due_date?.slice(0, 10) ??
+    null;
+  if (!storedDate || !isWallDate(storedDate)) return true;
+  const derived = allDayReminderInstant(
+    { ...task, all_day: 1, due_date: storedDate, due_at: null },
+    safeTimezone(task),
+  );
+  if (derived === null) return true;
+  return !sameReminderInstant(task.remind_at, derived);
+}
+
+/**
  * All-day recurring reminders are wall-clock preferences per recipient unless
- * the task carries an explicit timezone (which pins one clock for everyone).
- * Return only currently-due recipient subscriptions; an empty/unready result
- * means this tick has nothing to deliver for that occurrence yet.
+ * the task carries an explicit timezone (which pins one clock for everyone)
+ * or an explicit absolute `remind_at` trigger. Return only currently-due
+ * recipient subscriptions; an empty/unready result means this tick has
+ * nothing to deliver for that occurrence yet.
  */
 function scopedAllDaySubscriptions(
   task: TaskRow,
@@ -150,6 +174,12 @@ function scopedAllDaySubscriptions(
 ): { subscriptions: ProcessContext["subscriptions"]; ready: boolean } {
   if (task.all_day !== 1) {
     return { subscriptions: ctx.subscriptions, ready: true };
+  }
+  if (hasExplicitAllDayReminder(task)) {
+    return {
+      subscriptions: ctx.subscriptions,
+      ready: task.remind_at !== null && task.remind_at <= ctx.nowIso,
+    };
   }
   const keyDate = occurrenceKey.slice(0, 10);
   const date = /^\d{4}-\d{2}-\d{2}$/.test(keyDate)
@@ -203,6 +233,17 @@ export function processRecurringTask(
     activities: [],
   };
   if (task.reminder_disabled === 1) return result;
+  // Positive reminder offsets arm `remind_at` after the occurrence boundary
+  // (all-day series are handled per-recipient in scopedAllDaySubscriptions).
+  // Defer the delivery until the armed instant instead of firing at the
+  // earlier `next_occurrence_at`.
+  if (
+    task.all_day !== 1 &&
+    task.remind_at !== null &&
+    task.remind_at > ctx.nowIso
+  ) {
+    return result;
+  }
   if (!input) {
     // A task with `next_occurrence_at` but no usable rule cannot be advanced
     // by the recurrence engine. Deliver the stored boundary once, then clear

@@ -21,6 +21,7 @@ import {
   normalizeWallTime,
   nowIso,
   resolveWallTime,
+  sameReminderInstant,
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL } from "./access.js";
 import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
@@ -83,6 +84,10 @@ export function applyUserTimezone(
       )
       .all(userId, userId, userId, userId) as RebaseRow[];
 
+    const oldTimezone =
+      beforeTimezone && isValidTimeZone(beforeTimezone)
+        ? beforeTimezone
+        : "UTC";
     for (const row of rows) {
       let nextAt = row.next_occurrence_at;
       let remindAt = row.remind_at;
@@ -90,6 +95,41 @@ export function applyUserTimezone(
         row.remind_at !== null ||
         row.remind_offset_minutes !== null ||
         row.reminder_time_local !== null;
+      // Detect whether the stored reminder is the derived wall-clock instant
+      // (safe to recompute in the new zone) or a client-supplied absolute
+      // trigger (must survive the rebase verbatim). Compare against the
+      // old-zone derived instant with the same ~1s tolerance the scheduler
+      // uses for one-off explicit triggers.
+      let oldDerivedRemind: string | null = null;
+      if (hasReminderIntent) {
+        try {
+          if (row.rrule && row.next_occurrence_local) {
+            const wall = row.all_day
+              ? `${row.next_occurrence_local.slice(0, 10)}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`
+              : row.next_occurrence_local;
+            const oldNext =
+              row.next_occurrence_at ??
+              resolveWallTime(wall, oldTimezone).instantIso;
+            oldDerivedRemind = applyReminderOffset(
+              oldNext,
+              row.remind_offset_minutes,
+            );
+          } else if (row.all_day && row.due_date) {
+            oldDerivedRemind = applyReminderOffset(
+              resolveWallTime(
+                `${row.due_date}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`,
+                oldTimezone,
+              ).instantIso,
+              row.remind_offset_minutes,
+            );
+          }
+        } catch {
+          oldDerivedRemind = null;
+        }
+      }
+      const explicitRemindAt =
+        row.remind_at !== null &&
+        !sameReminderInstant(row.remind_at, oldDerivedRemind);
       let changed = false;
       if (row.rrule && row.next_occurrence_local) {
         try {
@@ -97,24 +137,26 @@ export function applyUserTimezone(
             ? `${row.next_occurrence_local.slice(0, 10)}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`
             : row.next_occurrence_local;
           nextAt = resolveWallTime(wall, timezone).instantIso;
-          remindAt = hasReminderIntent
-            ? applyReminderOffset(nextAt, row.remind_offset_minutes)
-            : null;
+          remindAt = explicitRemindAt
+            ? row.remind_at
+            : hasReminderIntent
+              ? applyReminderOffset(nextAt, row.remind_offset_minutes)
+              : null;
           changed = true;
         } catch {
           changed = false;
         }
       } else if (row.all_day && row.due_date) {
         try {
-          remindAt = hasReminderIntent
-            ? applyReminderOffset(
-                resolveWallTime(
-                  `${row.due_date}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`,
-                  timezone,
-                ).instantIso,
-                row.remind_offset_minutes,
-              )
-            : null;
+          const derived = resolveWallTime(
+            `${row.due_date}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`,
+            timezone,
+          ).instantIso;
+          remindAt = explicitRemindAt
+            ? row.remind_at
+            : hasReminderIntent
+              ? applyReminderOffset(derived, row.remind_offset_minutes)
+              : null;
           changed = true;
         } catch {
           changed = false;
