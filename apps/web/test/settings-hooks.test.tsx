@@ -262,6 +262,7 @@ describe("Settings hook lifecycle guards", () => {
       await Promise.all([first!, second!]);
     });
     expect(mocks.stepUp).toHaveBeenCalledWith("pw");
+    expect(result.current.snapshotPassword).toBe("");
   });
 
   it("reads the latest push status error after async registration settles", async () => {

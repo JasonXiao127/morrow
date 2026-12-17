@@ -62,6 +62,7 @@ export function useSettingsBackup({
       }
       try {
         await authApi.stepUp(snapshotPassword);
+        setSnapshotPassword("");
         // Fetch instead of navigating: a failure must stay inside the app rather
         // than replacing the SPA with a problem+json page.
         const response = await fetch("/api/backup/export", {
@@ -137,6 +138,7 @@ export function useSettingsBackup({
           throw error;
         }
       }
+      setSnapshotPassword("");
       await Promise.all([queryClient.invalidateQueries(), refreshBackupRuns()]);
       // The server reports whether the snapshot is restorable at the current
       // caps; warn only on an explicit `restorable: false` (older servers
