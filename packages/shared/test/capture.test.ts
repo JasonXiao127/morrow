@@ -1280,3 +1280,53 @@ describe("parseCapture — Phase-3 B2: fixed-offset TZ abbreviations", () => {
     expect(out.title).toBe("Call XYZ");
   });
 });
+
+describe("parseCapture — boundary, seconds, noon/midnight fixes", () => {
+  it("ignores date/time substrings inside words", () => {
+    for (const text of [
+      "Meeting in the afternoon",
+      "Chat 9",
+      "Buy onfriday",
+      "Meeting x2026-12-25",
+    ]) {
+      const out = parseCapture(text, "UTC", NOW);
+      expect(out.title).toBe(text);
+      expect(out.dueAt).toBeNull();
+      expect(out.dueDate).toBeNull();
+    }
+  });
+
+  it("consumes 'at' with noon and midnight", () => {
+    const noon = parseCapture("Call at noon", "UTC", NOW);
+    expect(noon.title).toBe("Call");
+    expect(noon.dueAt).toBe("2026-11-04T12:00:00.000Z");
+    const midnight = parseCapture("Call at midnight", "UTC", NOW);
+    expect(midnight.title).toBe("Call");
+    expect(midnight.dueAt).toBe("2026-11-05T00:00:00.000Z");
+    expect(midnight.allDay).toBe(false);
+  });
+
+  it("keeps seconds for ISO datetimes without Z", () => {
+    const out = parseCapture("Call 2026-12-31T05:00:30", "UTC", NOW);
+    expect(out.dueAt).toBe("2026-12-31T05:00:30.000Z");
+    const series = parseCapture(
+      "every day until 2026-12-31T05:00:30",
+      "UTC",
+      NOW,
+    );
+    expect(series.rrule).toBe("RRULE:FREQ=DAILY;UNTIL=20261231T050030");
+  });
+
+  it("binds bare midnight to an adjacent date on either side", () => {
+    for (const [text, expectedDate] of [
+      ["Call midnight today", "2026-11-04"],
+      ["Call midnight tomorrow", "2026-11-05"],
+      ["midnight tomorrow", "2026-11-05"],
+    ] as const) {
+      const out = parseCapture(text, "UTC", NOW);
+      expect(out.dueAt).toBeNull();
+      expect(out.allDay).toBe(true);
+      expect(out.dueDate).toBe(expectedDate);
+    }
+  });
+});

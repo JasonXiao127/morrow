@@ -376,14 +376,21 @@ export function reResolveWallTime(
 // Instant -> wall (display / occurrence keys)
 // ---------------------------------------------------------------------------
 
+export function zonedDateTimeInZone(
+  instant: InstantInput,
+  timezone: string,
+): Temporal.ZonedDateTime {
+  if (!isValidTimeZone(timezone)) {
+    throw new RangeError(`unknown timezone: ${timezone}`);
+  }
+  return toInstant(instant).toZonedDateTimeISO(timezone);
+}
+
 export function wallDateTimeInZone(
   instant: InstantInput,
   timezone: string,
 ): WallDateTime {
-  if (!isValidTimeZone(timezone)) {
-    throw new RangeError(`unknown timezone: ${timezone}`);
-  }
-  const dt = toInstant(instant).toZonedDateTimeISO(timezone).toPlainDateTime();
+  const dt = zonedDateTimeInZone(instant, timezone).toPlainDateTime();
   return dt.toString({ smallestUnit: "second" });
 }
 

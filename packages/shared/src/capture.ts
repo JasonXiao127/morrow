@@ -129,8 +129,9 @@ const DATE_EOD_TONIGHT_RE = new RegExp(
   "i",
 );
 const TIME_PHRASE_SRC =
-  `(?:(?:at\\s+)?\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)` +
-  `|(?:at\\s+)?(?:[01]?\\d|2[0-3]):[0-5]\\d|noon|midnight|at\\s+(?:1[0-2]|[1-9]))`;
+  `(?:(?:at\\s+)?\\d{1,2}(?::\\d{2})?(?::\\d{2})?\\s*(?:am|pm)` +
+  `|(?:at\\s+)?(?:[01]?\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d)?` +
+  `|(?:at\\s+)?(?:noon|midnight)|at\\s+(?:1[0-2]|[1-9]))`;
 const REMINDER_PHRASE_SRC =
   `(?:remind\\s+me\\s+)?${DURATION_SRC}(?:\\s+${DURATION_SRC})?\\s+before`;
 
@@ -190,7 +191,7 @@ function instantFromWallWithOffset(
 ): string {
   const [year, month, day] = dateWall.split("-").map(Number);
   const ms =
-    Date.UTC(year!, month! - 1, day!, time.hour, time.minute) -
+    Date.UTC(year!, month! - 1, day!, time.hour, time.minute, time.second) -
     offsetMinutes * 60_000;
   return new Date(ms).toISOString();
 }
@@ -261,6 +262,11 @@ function pad2(n: number): string {
 interface ClockTime {
   hour: number;
   minute: number;
+  second: number;
+}
+
+function clockWall(time: ClockTime): string {
+  return `${pad2(time.hour)}:${pad2(time.minute)}:${pad2(time.second)}`;
 }
 
 /** A harvested zone date phrase, with its precedence tier (1 = explicit). */
@@ -296,31 +302,43 @@ interface ParseContext {
  */
 function interpretTime(text: string): ClockTime | null {
   const phrase = text.trim().toLowerCase();
-  const ampm = /^(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/.exec(phrase);
+  const ampm =
+    /^(?:at\s+)?(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)$/.exec(phrase);
   if (ampm) {
     let hour = Number.parseInt(ampm[1] as string, 10);
     const minute = ampm[2] !== undefined ? Number.parseInt(ampm[2], 10) : 0;
-    if (hour < 1 || hour > 12 || minute > 59) return null;
-    if ((ampm[3] as string) === "am") {
+    const second = ampm[3] !== undefined ? Number.parseInt(ampm[3], 10) : 0;
+    if (hour < 1 || hour > 12 || minute > 59 || second > 59) return null;
+    if ((ampm[4] as string) === "am") {
       if (hour === 12) hour = 0;
     } else if (hour !== 12) {
       hour += 12;
     }
-    return { hour, minute };
+    return { hour, minute, second };
   }
-  const h24 = /^(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)$/.exec(phrase);
+  const h24 =
+    /^(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(phrase);
   if (h24) {
     return {
       hour: Number.parseInt(h24[1] as string, 10),
       minute: Number.parseInt(h24[2] as string, 10),
+      second: h24[3] !== undefined ? Number.parseInt(h24[3], 10) : 0,
     };
   }
-  if (phrase === "noon") return { hour: 12, minute: 0 };
-  if (phrase === "midnight") return { hour: 0, minute: 0 };
+  if (/^(?:at\s+)?noon$/.test(phrase)) return { hour: 12, minute: 0, second: 0 };
+  if (/^(?:at\s+)?midnight$/.test(phrase)) {
+    return { hour: 0, minute: 0, second: 0 };
+  }
   // Bare `at <1-12>` with no meridiem: the hour as written, rolled
   // today/tomorrow by the time-only compose logic like any other clock.
   const bare = /^at\s+(1[0-2]|[1-9])$/.exec(phrase);
-  if (bare) return { hour: Number.parseInt(bare[1] as string, 10), minute: 0 };
+  if (bare) {
+    return {
+      hour: Number.parseInt(bare[1] as string, 10),
+      minute: 0,
+      second: 0,
+    };
+  }
   return null;
 }
 
@@ -435,6 +453,7 @@ function interpretDatePhrase(
       embeddedTime: {
         hour: Number.parseInt(isoDt[4] as string, 10),
         minute: Number.parseInt(isoDt[5] as string, 10),
+        second: isoDt[6] !== undefined ? Number.parseInt(isoDt[6], 10) : 0,
       },
       sawTime: true,
     };
@@ -592,7 +611,7 @@ function findDateAtStart(haystack: string): Span | null {
 }
 
 function findDateAtEnd(haystack: string): Span | null {
-  const re = new RegExp(`(${DATE_PHRASE_SRC})[\\s,;]*$`, "i");
+  const re = new RegExp(`(?<![\\w])(${DATE_PHRASE_SRC})[\\s,;]*$`, "i");
   const m = re.exec(haystack);
   if (!m) return null;
   const text = m[1] as string;
@@ -608,9 +627,10 @@ function findTimeAtStart(haystack: string): Span | null {
 }
 
 function findTimeAtEnd(haystack: string): Span | null {
-  // The `+`/`-` in the lookbehind keeps the tail of a signed numeric offset
-  // (`+02:00`) from being misread as a clock time (`02:00`).
-  const re = new RegExp(`(?<![\\d:+\\-])(${TIME_PHRASE_SRC})[\\s,;]*$`, "i");
+  // The `+`/`-`/word lookbehind keeps the tail of a signed numeric offset
+  // (`+02:00`), `afternoon` (`noon`), or `Chat 9` (`at 9`) from being
+  // misread as a clock time.
+  const re = new RegExp(`(?<![\\w:+\\-])(${TIME_PHRASE_SRC})[\\s,;]*$`, "i");
   const m = re.exec(haystack);
   if (!m) return null;
   const text = m[1] as string;
@@ -879,7 +899,7 @@ function midnightDeadlineTrailing(
   haystack: string,
   span: Span,
   ctx: ParseContext,
-  hasDateCandidate: boolean,
+  harvestedCandidates: readonly DateCandidate[],
 ): MidnightDeadlinePeel | null {
   const tok = tokenBeforeIndex(haystack, span.index);
   const tokLower = tok?.text.toLowerCase() ?? "";
@@ -923,7 +943,27 @@ function midnightDeadlineTrailing(
     }
     return null;
   }
-  if (hasDateCandidate) return null;
+  // `midnight` immediately left of a date already peeled from the trailing
+  // end (`Call midnight tomorrow`): bind to that date instead of emitting a
+  // tomorrow 00:00 timed instant.
+  const rightDate = [...harvestedCandidates]
+    .filter(
+      (candidate) =>
+        candidate.order > span.index &&
+        candidate.dateWall !== null &&
+        candidate.embeddedTime === null &&
+        candidate.instantMs === null,
+    )
+    .sort((a, b) => a.order - b.order)[0];
+  if (rightDate) {
+    return {
+      span,
+      candidate: { ...rightDate, tonight: false },
+    };
+  }
+  if (harvestedCandidates.some((candidate) => candidate.dateWall !== null || candidate.instantMs !== null)) {
+    return null;
+  }
   return {
     span,
     candidate: {
@@ -1399,7 +1439,7 @@ export function parseCapture(
         untilInstantMs = interpreted.instantMs;
         untilKindSeen = true;
       } else if (interpreted?.embeddedTime && interpreted?.dateWall) {
-        untilWallDateTime = `${interpreted.dateWall}T${pad2(interpreted.embeddedTime.hour)}:${pad2(interpreted.embeddedTime.minute)}:00`;
+        untilWallDateTime = `${interpreted.dateWall}T${clockWall(interpreted.embeddedTime)}`;
         untilKindSeen = true;
       } else if (interpreted?.dateWall) {
         untilDateWall = interpreted.dateWall;
@@ -1523,9 +1563,15 @@ export function parseCapture(
     if (time) {
       if (time.text.trim().toLowerCase() === "midnight") {
         // Leading `midnight` is an end-of-day deadline: attach to a date
-        // already peeled in this leading zone (`today midnight …` — the
-        // date wins and the deadline carries no 21:00 `tonight` default),
-        // otherwise it is today all-day.
+        // already peeled in this leading zone (`today midnight …`) or an
+        // immediately following date (`midnight tomorrow`) — the date wins
+        // and no 00:00 time candidate is emitted — otherwise today all-day.
+        const afterMidnight = rest.slice(time.index + time.length);
+        if (findDateAtStart(afterMidnight)) {
+          pendingLeadingTzOffsetMinutes = undefined;
+          rest = removeSpan(rest, time.index, time.length);
+          continue;
+        }
         if (candidates.length > 0) {
           for (const candidate of candidates) candidate.tonight = false;
         } else {
@@ -1638,8 +1684,35 @@ export function parseCapture(
       if (followedByRange(rest, peel.span.index + peel.span.length)) break;
       const candidate = interpretDatePhrase(peel.span.text, ctx);
       if (!candidate) break;
-      candidates.push({ ...candidate, order: span.index });
-      rest = removeSpanAndTrailerTokens(rest, span, peel.trailerTokens);
+      let finalSpan = span;
+      let finalCandidate: Omit<DateCandidate, "order"> = candidate;
+      if (
+        candidate.dateWall &&
+        candidate.embeddedTime === null &&
+        (candidate.instantMs === null || candidate.instantMs === undefined)
+      ) {
+        // `midnight` immediately left of a date (`Call midnight tomorrow`)
+        // binds as an end-of-day deadline on that date, matching the
+        // trailing `today midnight` form and the documented midnight rule.
+        const beforeDate = rest.slice(0, span.index);
+        const midMatch = /\bmidnight\b[\s,;]*$/i.exec(beforeDate);
+        if (midMatch) {
+          const midIndex = midMatch.index;
+          const tokBeforeMidnight = tokenBeforeIndex(rest, midIndex);
+          if (tokBeforeMidnight?.text.toLowerCase() !== "at") {
+            const removal: Span = {
+              index: midIndex,
+              length: span.index + span.length - midIndex,
+              text: rest.slice(midIndex, span.index + span.length),
+            };
+            finalSpan = expandTrailingPrefix(rest, removal, false);
+            if (precededByBlockWord(rest, finalSpan.index)) break;
+            finalCandidate = { ...candidate, tonight: false };
+          }
+        }
+      }
+      candidates.push({ ...finalCandidate, order: finalSpan.index });
+      rest = removeSpanAndTrailerTokens(rest, finalSpan, peel.trailerTokens);
       continue;
     }
     if (peel.span.text.trim().toLowerCase() === "midnight") {
@@ -1647,9 +1720,7 @@ export function parseCapture(
         rest,
         peel.span,
         ctx,
-        candidates.some(
-          (candidate) => candidate.dateWall !== null || candidate.instantMs !== null,
-        ),
+        candidates,
       );
       if (converted) {
         if (precededByBlockWord(rest, converted.span.index)) break;
@@ -1707,7 +1778,7 @@ export function parseCapture(
   // `tonight` contributes its 21:00 default only when no explicit time was
   // given; an explicit time overrides it (tonight still sets today's date).
   if (winner?.tonight && !time) {
-    time = { hour: 21, minute: 0 };
+    time = { hour: 21, minute: 0, second: 0 };
   }
   const sawTime =
     timeCandidates.length > 0 || winner?.sawTime === true || time !== null;
@@ -1731,7 +1802,7 @@ export function parseCapture(
       dueAt = instantFromWallWithOffset(baseDate, time, tzOffsetMinutes);
       remindAt = dueAt;
     } else if (baseDate && time) {
-      const wall = `${baseDate}T${pad2(time.hour)}:${pad2(time.minute)}:00`;
+      const wall = `${baseDate}T${clockWall(time)}`;
       try {
         const resolved = resolveWallTime(wall, timezone);
         dueAt = resolved.instantIso;
@@ -1763,7 +1834,7 @@ export function parseCapture(
       // weekdays-only series must start on a weekday, so a Saturday/Sunday
       // result snaps forward to Monday at the same wall time.
       const todayWall = ctx.todayWall;
-      const wallToday = `${todayWall}T${pad2(time.hour)}:${pad2(time.minute)}:00`;
+      const wallToday = `${todayWall}T${clockWall(time)}`;
       try {
         const resolvedToday = resolveWallTime(wallToday, timezone);
         let startWall =
@@ -1774,7 +1845,7 @@ export function parseCapture(
           startWall = nextWeekdayWallDate(startWall);
         }
         dueAt = resolveWallTime(
-          `${startWall}T${pad2(time.hour)}:${pad2(time.minute)}:00`,
+          `${startWall}T${clockWall(time)}`,
           timezone,
         ).instantIso;
         remindAt = dueAt;
@@ -1791,15 +1862,13 @@ export function parseCapture(
     if (dueAt || dueDate) {
       if (dueAt) {
         const wall = resolveWallTimeToLocal(dueAt, timezone);
-        dtstartLocal = wall ?? `${anchorDate}T${time ? `${pad2(time.hour)}:${pad2(time.minute)}:00` : "09:00:00"}`;
+        dtstartLocal = wall ?? `${anchorDate}T${time ? clockWall(time) : "09:00:00"}`;
       } else {
-        dtstartLocal = `${anchorDate}T${time ? `${pad2(time.hour)}:${pad2(time.minute)}:00` : "09:00:00"}`;
+        dtstartLocal = `${anchorDate}T${time ? clockWall(time) : "09:00:00"}`;
       }
     } else {
       const todayWall = ctx.todayWall;
-      const clock = time
-        ? `${pad2(time.hour)}:${pad2(time.minute)}:00`
-        : "09:00:00";
+      const clock = time ? clockWall(time) : "09:00:00";
       dtstartLocal = `${todayWall}T${clock}`;
       try {
         const resolved = resolveWallTime(dtstartLocal, timezone);

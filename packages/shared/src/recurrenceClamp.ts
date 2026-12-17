@@ -12,6 +12,16 @@ const { Frequency } = rrule;
 // not walk past the representable domain either.
 const MAX_CLAMP_YEAR = 9999;
 
+function numberList(value: unknown): number[] | null {
+  if (value === undefined || value === null) return null;
+  const values = Array.isArray(value) ? value : [value];
+  return values.map((entry) => Number(entry));
+}
+
+function dateTimeKey(date: Date): string {
+  return `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}-${date.getUTCDate()}T${date.getUTCHours()}:${date.getUTCMinutes()}:${date.getUTCSeconds()}`;
+}
+
 /**
  * For `last-day`, fill only months/years where the requested calendar day
  * does not exist. Existing rrule occurrences are untouched. This is more
@@ -25,6 +35,12 @@ const MAX_CLAMP_YEAR = 9999;
  * period and never synthesize later members. Existing generated dates still
  * extend the fill window (the first date past a window acts as the sentinel
  * that lets the preceding month/year be filled).
+ *
+ * Multi-value BYMONTH/BYMONTHDAY and time expansions (BYHOUR/BYMINUTE/
+ * BYSECOND) are supported: every selected month/day/time combination is
+ * considered, and existing occurrences are matched by exact date+time key
+ * (not by month/year presence, which skipped a clamped date whenever DTSTART
+ * or another occurrence landed in the same month/year).
  */
 export function applyLastDayClamp(
   dates: Date[],
@@ -35,7 +51,7 @@ export function applyLastDayClamp(
   const options = parsed.options;
   const freq = options.freq;
   if (freq !== Frequency.MONTHLY && freq !== Frequency.YEARLY) return dates;
-  const interval = Math.max(1, options.interval ?? 1);
+  const interval = Math.max(1, Math.floor(options.interval ?? 1));
 
   // Rules that select by weekday/position never produce an invalid date.
   if (
@@ -43,8 +59,7 @@ export function applyLastDayClamp(
     isSet(options.bynweekday) ||
     isSet(options.bysetpos) ||
     isSet(options.byyearday) ||
-    isSet(options.byweekno) ||
-    isSet(options.byhour)
+    isSet(options.byweekno)
   ) {
     return dates;
   }
@@ -53,50 +68,62 @@ export function applyLastDayClamp(
   const dtstartDay = dtstart.getUTCDate();
   const dtstartMonth = dtstart.getUTCMonth() + 1;
 
-  let targetDay = dtstartDay;
+  // Requested positive month-days > 28 can be invalid depending on month.
+  const candidateDays: number[] = [];
   if (isSet(options.bymonthday)) {
-    const days = Array.isArray(options.bymonthday)
-      ? options.bymonthday
-      : [options.bymonthday as number];
-    const onlyDay = days[0];
-    if (
-      days.length !== 1 ||
-      onlyDay === undefined ||
-      !Number.isInteger(onlyDay) ||
-      onlyDay < 1
-    ) {
-      return dates;
+    const days = numberList(options.bymonthday);
+    if (!days) return dates;
+    for (const day of days) {
+      if (!Number.isInteger(day)) return dates;
+      // Negative BYMONTHDAY means "from the end" and is always valid;
+      // 1..28 always exist. Only 29..31 can need clamping.
+      if (day >= 29 && day <= 31) candidateDays.push(day);
+      else if (day > 31) return dates;
     }
-    targetDay = onlyDay;
+  } else if (dtstartDay > 28) {
+    candidateDays.push(dtstartDay);
+  }
+  const targetDays = [...new Set(candidateDays)].sort((a, b) => a - b);
+  if (targetDays.length === 0) return dates;
+
+  let targetMonths: number[] | null = null;
+  if (isSet(options.bymonth)) {
+    const months = numberList(options.bymonth);
+    if (!months) return dates;
+    for (const month of months) {
+      if (!Number.isInteger(month) || month < 1 || month > 12) return dates;
+    }
+    targetMonths = [...new Set(months)].sort((a, b) => a - b);
+    if (targetMonths.length === 0) return dates;
   }
 
-  if (targetDay <= 28) return dates;
+  const baseHour = dtstart.getUTCHours();
+  const baseMinute = dtstart.getUTCMinutes();
+  const baseSecond = dtstart.getUTCSeconds();
+  const expandTime = (
+    raw: unknown,
+    fallback: number,
+    min: number,
+    max: number,
+  ): number[] | null => {
+    const values = numberList(raw);
+    if (values === null) return [fallback];
+    const valid = [...new Set(values)].sort((a, b) => a - b);
+    if (
+      valid.length === 0 ||
+      valid.some((value) => !Number.isInteger(value) || value < min || value > max)
+    ) {
+      return null;
+    }
+    return valid;
+  };
+  const hours = expandTime(options.byhour, baseHour, 0, 23);
+  const minutes = expandTime(options.byminute, baseMinute, 0, 59);
+  const seconds = expandTime(options.bysecond, baseSecond, 0, 59);
+  if (!hours || !minutes || !seconds) return dates;
 
-  const byMonth = isSet(options.bymonth)
-    ? Array.isArray(options.bymonth)
-      ? options.bymonth
-      : [options.bymonth as number]
-    : null;
-  const onlyMonth = byMonth?.[0];
-  if (
-    byMonth &&
-    (byMonth.length !== 1 ||
-      onlyMonth === undefined ||
-      onlyMonth < 1 ||
-      onlyMonth > 12)
-  ) {
-    return dates;
-  }
-  const targetMonth = onlyMonth ?? dtstartMonth;
-
-  const hour = dtstart.getUTCHours();
-  const minute = dtstart.getUTCMinutes();
-  const second = dtstart.getUTCSeconds();
   const sorted = [...dates].sort((a, b) => a.getTime() - b.getTime());
-  const existingMonths = new Set(
-    sorted.map((d) => `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}`),
-  );
-  const existingYears = new Set(sorted.map((d) => d.getUTCFullYear()));
+  const existingKeys = new Set(sorted.map(dateTimeKey));
   const additions: Date[] = [];
   const last = sorted[sorted.length - 1];
   if (!last) return dates;
@@ -105,9 +132,28 @@ export function applyLastDayClamp(
       ? new Date(fillHorizonMs)
       : null;
 
+  const emitClamped = (year: number, month: number): void => {
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (!targetDays.some((day) => day > lastDay)) return;
+    for (const hour of hours) {
+      for (const minute of minutes) {
+        for (const second of seconds) {
+          const candidate = new Date(
+            Date.UTC(year, month - 1, lastDay, hour, minute, second),
+          );
+          const key = dateTimeKey(candidate);
+          if (!existingKeys.has(key)) {
+            existingKeys.add(key);
+            additions.push(candidate);
+          }
+        }
+      }
+    }
+  };
+
   if (freq === Frequency.MONTHLY) {
-    let year = dtstart.getUTCFullYear();
-    let month = dtstart.getUTCMonth() + 1;
+    const startYear = dtstart.getUTCFullYear();
+    const startMonth = dtstart.getUTCMonth() + 1;
     let lastKey = last.getUTCFullYear() * 12 + last.getUTCMonth();
     if (horizon !== null) {
       const horizonKey =
@@ -116,25 +162,14 @@ export function applyLastDayClamp(
     }
     const maxKey = MAX_CLAMP_YEAR * 12 + 11;
     if (lastKey > maxKey) lastKey = maxKey;
-    let keyNumber = year * 12 + (month - 1);
+    let keyNumber = startYear * 12 + (startMonth - 1);
     while (keyNumber <= lastKey) {
-      // A monthly rule with BYMONTH only targets those months; synthesize a
-      // clamped date there rather than filling unrelated months.
-      if (onlyMonth === undefined || month === onlyMonth) {
-        const key = `${year}-${month}`;
-        if (!existingMonths.has(key)) {
-          const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
-          if (targetDay > lastDay) {
-            additions.push(
-              new Date(Date.UTC(year, month - 1, lastDay, hour, minute, second)),
-            );
-          }
-        }
+      const year = Math.floor(keyNumber / 12);
+      const month = (keyNumber % 12) + 1;
+      if (targetMonths === null || targetMonths.includes(month)) {
+        emitClamped(year, month);
       }
-      // Advance by the rule's interval in months.
       keyNumber += interval;
-      year = Math.floor(keyNumber / 12);
-      month = (keyNumber % 12) + 1;
     }
   } else {
     let lastYear = last.getUTCFullYear();
@@ -142,20 +177,13 @@ export function applyLastDayClamp(
       lastYear = horizon.getUTCFullYear();
     }
     if (lastYear > MAX_CLAMP_YEAR) lastYear = MAX_CLAMP_YEAR;
+    const months = targetMonths ?? [dtstartMonth];
     for (
       let year = dtstart.getUTCFullYear();
       year <= lastYear;
       year += interval
     ) {
-      if (existingYears.has(year)) continue;
-      const lastDay = new Date(Date.UTC(year, targetMonth, 0)).getUTCDate();
-      if (targetDay > lastDay) {
-        additions.push(
-          new Date(
-            Date.UTC(year, targetMonth - 1, lastDay, hour, minute, second),
-          ),
-        );
-      }
+      for (const month of months) emitClamped(year, month);
     }
   }
 

@@ -242,3 +242,90 @@ describe("last-day clamp with no valid rrule candidates", () => {
     ]);
   });
 });
+
+describe("last-day clamp exact-date and multi-value fills", () => {
+  it("fills a clamped date in the same month/year as DTSTART", () => {
+    expect(
+      listOccurrences(
+        {
+          rrule: "FREQ=MONTHLY;BYMONTHDAY=31",
+          dtstartLocal: "2026-06-15T09:00:00",
+          timezone: "UTC",
+          clampPolicy: "last-day",
+        },
+        3,
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-06-15T09:00:00",
+      "2026-06-30T09:00:00",
+      "2026-07-31T09:00:00",
+    ]);
+    expect(
+      listOccurrences(
+        {
+          rrule: "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
+          dtstartLocal: "2026-01-15T09:00:00",
+          timezone: "UTC",
+          clampPolicy: "last-day",
+        },
+        3,
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-01-15T09:00:00",
+      "2026-02-28T09:00:00",
+      "2027-02-28T09:00:00",
+    ]);
+  });
+
+  it("fills multi-value BYMONTH, BYMONTHDAY, and BYHOUR rules", () => {
+    expect(
+      listOccurrences(
+        {
+          rrule: "FREQ=MONTHLY;BYMONTH=1,2;BYMONTHDAY=31",
+          dtstartLocal: "2026-01-15T09:00:00",
+          timezone: "UTC",
+          clampPolicy: "last-day",
+        },
+        4,
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-01-15T09:00:00",
+      "2026-01-31T09:00:00",
+      "2026-02-28T09:00:00",
+      "2027-01-31T09:00:00",
+    ]);
+    expect(
+      listOccurrences(
+        {
+          rrule: "FREQ=MONTHLY;BYMONTHDAY=15,31",
+          dtstartLocal: "2026-01-15T09:00:00",
+          timezone: "UTC",
+          clampPolicy: "last-day",
+        },
+        4,
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-01-15T09:00:00",
+      "2026-01-31T09:00:00",
+      "2026-02-15T09:00:00",
+      "2026-02-28T09:00:00",
+    ]);
+    expect(
+      listOccurrences(
+        {
+          rrule: "FREQ=MONTHLY;BYMONTHDAY=31;BYHOUR=9,17",
+          dtstartLocal: "2026-01-15T09:00:00",
+          timezone: "UTC",
+          clampPolicy: "last-day",
+        },
+        5,
+      ).map((o) => o.local),
+    ).toEqual([
+      "2026-01-15T09:00:00",
+      "2026-01-31T09:00:00",
+      "2026-01-31T17:00:00",
+      "2026-02-28T09:00:00",
+      "2026-02-28T17:00:00",
+    ]);
+  });
+});
