@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PushStatus } from "@/lib/push";
 
 const mocks = vi.hoisted(() => ({
-  endSession: vi.fn(async () => undefined),
+  endSession: vi.fn(async (): Promise<void> => {}),
   stepUp: vi.fn(async () => ({ ok: true })),
   backupRuns: vi.fn(async () => ({ runs: [] })),
   toastSuccess: vi.fn(),
@@ -170,10 +170,15 @@ describe("Settings hook lifecycle guards", () => {
   });
 
   it("reads the latest push status error after async registration settles", async () => {
-    const subscribed = deferred<boolean>();
+    const subscribed = deferred<PushSubscription | null>();
     const push: PushStatus = {
       loading: false,
       supported: true,
+      configured: true,
+      unconfigured: false,
+      standalone: false,
+      ios: false,
+      busy: false,
       secureContext: true,
       permission: "granted",
       subscribed: false,
@@ -198,7 +203,7 @@ describe("Settings hook lifecycle guards", () => {
     });
     rerender({ ...props, error: "Specific registration failure" });
     await act(async () => {
-      subscribed.resolve(false);
+      subscribed.resolve(null);
       await pending!;
     });
     await waitFor(() =>
