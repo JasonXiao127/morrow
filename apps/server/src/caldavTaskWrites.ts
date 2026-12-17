@@ -176,6 +176,12 @@ export function upsertTask(
     if (applied.instant) dueAt = applied.instant;
     else if (applied.date) dueDate = applied.date;
   }
+  if (!allDay && parsed.exdates.some((value) => value.date !== null)) {
+    throw new CalDavIcsError(
+      "invalid_calendar_data",
+      "EXDATE;VALUE=DATE requires an all-day series.",
+    );
+  }
 
   const normalizedRule = normalizeCalDavRrule(parsed.rrule);
   const rrule = normalizedRule.rrule;
@@ -437,6 +443,7 @@ export function upsertTask(
         .prepare(
           `SELECT completed_at FROM task_completions
             WHERE task_id = ? AND occurrence_key = ?
+              AND deleted_at IS NULL
               AND status IN ('completed','skipped')
             ORDER BY rowid DESC LIMIT 1`,
         )
@@ -461,6 +468,7 @@ export function upsertTask(
         .prepare(
           `SELECT 1 AS done FROM task_completions
             WHERE task_id = ? AND occurrence_key = ?
+              AND deleted_at IS NULL
               AND status IN ('completed','skipped') LIMIT 1`,
         )
         .get(existing.id, key);
@@ -471,6 +479,7 @@ export function upsertTask(
             .prepare(
               `SELECT 1 AS done FROM task_completions
                 WHERE task_id = ? AND completed_at = ? AND status = 'completed'
+                  AND deleted_at IS NULL
                 LIMIT 1`,
             )
             .get(existing.id, completedAt)

@@ -182,13 +182,32 @@ function virtualExceptionTask(
   // An explicit DTSTART, however, is only stored when the client sent one,
   // and a DUE/all-day value differing from the base row is a real move.
   // Anything else inherits the base DTSTART/DUE verbatim.
+  const baseAllDay =
+    base.all_day === 1 ||
+    base.all_day === true ||
+    (base.due_date !== null && base.due_at === null);
   const timingPatched =
     "dtstartLocal" in patch ||
     (patch["dueAt"] !== undefined && patch["dueAt"] !== base.due_at) ||
     (patch["dueDate"] !== undefined && patch["dueDate"] !== base.due_date) ||
-    ("allDay" in patch &&
-      Boolean(patch["allDay"]) !==
-        (base.all_day === 1 || base.all_day === true));
+    ("allDay" in patch && Boolean(patch["allDay"]) !== baseAllDay);
+  const patchedAllDayValue = pick("allDay", base.all_day);
+  const patchedAllDay =
+    patchedAllDayValue === 1 || patchedAllDayValue === true;
+  // RECURRENCE-ID belongs to the base series' date type/timezone; carrying
+  // the base shape lets the serializer, reports, and delivery reset keep the
+  // occurrence key timed even when the override moves to an all-day date.
+  const typeChanged = "allDay" in patch && patchedAllDay !== baseAllDay;
+  // An override that changes date type without supplying its own DTSTART
+  // must not inherit the base's incompatible DTSTART (e.g. slicing a timed
+  // base anchor down to a bogus DATE). Inherited timing is only valid while
+  // both resources share the same date type.
+  const dtstartLocal =
+    "dtstartLocal" in patch
+      ? ((patch["dtstartLocal"] as string | null | undefined) ?? null)
+      : typeChanged
+        ? null
+        : base.dtstart_local;
   return {
     ...base,
     caldav_href: exception.caldav_href,
@@ -199,12 +218,14 @@ function virtualExceptionTask(
     all_day: pick("allDay", base.all_day),
     timezone: pick("timezone", base.timezone),
     priority: pick("priority", base.priority),
-    dtstart_local: pick("dtstartLocal", base.dtstart_local),
+    dtstart_local: dtstartLocal,
     status: exception.status ?? "open",
     completed_at: exception.completed_at,
     recurrence_id: exception.recurrence_id,
     recurrence_range: null,
     recurrence_timing_patched: timingPatched,
+    recurrence_base_all_day: baseAllDay,
+    recurrence_base_timezone: base.timezone,
     rrule: null,
     recurrence_until_date: null,
     recurrence_count: null,

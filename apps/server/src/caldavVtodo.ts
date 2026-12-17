@@ -72,6 +72,14 @@ export interface CalDavTask {
    * virtual-exception construction in caldav.ts, where base and patch meet.
    */
   recurrence_timing_patched?: boolean;
+  /**
+   * Internal only: the base series' all-day/timezone. An override may move
+   * to a different date type/timezone, but its stored RECURRENCE-ID key is
+   * still an occurrence of the base series and must be canonicalized and
+   * serialized using the base's series shape, not the patched override.
+   */
+  recurrence_base_all_day?: boolean;
+  recurrence_base_timezone?: string | null;
   rev: number;
   created_at: string;
   updated_at: string;
@@ -162,12 +170,41 @@ export function caldavHrefFor(
   return task.caldav_href?.trim() || `${task.id}.ics`;
 }
 
-function isAllDay(task: CalDavTask): boolean {
+export function isAllDay(task: CalDavTask): boolean {
   return (
     task.all_day === 1 ||
     task.all_day === true ||
     (task.due_date !== null && task.due_at === null)
   );
+}
+
+/** All-day shape of the base series behind a RECURRENCE-ID resource. */
+export function recurrenceBaseAllDay(task: CalDavTask): boolean {
+  if (task.recurrence_base_all_day !== undefined) {
+    return task.recurrence_base_all_day;
+  }
+  return isAllDay(task);
+}
+
+/** Timezone of the base series behind a RECURRENCE-ID resource. */
+export function recurrenceBaseTimezone(task: CalDavTask): string | null {
+  if (task.recurrence_base_timezone !== undefined) {
+    return task.recurrence_base_timezone;
+  }
+  return task.timezone;
+}
+
+function nonUtcZone(timezone: string | null | undefined): string | null {
+  if (!timezone || utcTimezone(timezone) || !isValidTimeZone(timezone)) {
+    return null;
+  }
+  return timezone;
+}
+
+function baseSeriesZone(task: CalDavTask): string | null {
+  if (!task.recurrence_id) return null;
+  if (recurrenceBaseAllDay(task)) return null;
+  return nonUtcZone(recurrenceBaseTimezone(task));
 }
 
 function icsWallFromInstant(instant: string, timezone: string): string | null {
@@ -188,15 +225,28 @@ function icsWallFromLocal(wall: string): string {
  * component actually carries a timed value that needs it.
  */
 export function icalTimezoneForTask(task: CalDavTask): string | null {
-  if (!task.timezone || utcTimezone(task.timezone)) return null;
-  if (!isValidTimeZone(task.timezone)) return null;
+  if (!task.timezone || utcTimezone(task.timezone)) {
+    return baseSeriesZone(task);
+  }
+  if (!isValidTimeZone(task.timezone)) return baseSeriesZone(task);
   const allDay = isAllDay(task);
   const timedDue = !allDay && task.due_at !== null;
   const timedStart =
     !allDay &&
     task.dtstart_local !== null &&
     !/^\d{4}-\d{2}-\d{2}$/.test(task.dtstart_local);
-  return timedDue || timedStart ? task.timezone : null;
+  if (timedDue || timedStart) return task.timezone;
+  return baseSeriesZone(task);
+}
+
+/** Every timezone referenced by a serialized resource (primary + RECURRENCE-ID). */
+function icalTimezonesForTask(task: CalDavTask): string[] {
+  const zones = new Set<string>();
+  const primary = icalTimezoneForTask(task);
+  if (primary) zones.add(primary);
+  const base = baseSeriesZone(task);
+  if (base) zones.add(base);
+  return [...zones];
 }
 
 function timezoneWindowForTask(
@@ -293,7 +343,10 @@ function icsParamValue(value: string): string {
 }
 
 function exdateLine(task: CalDavTask, canonical: string): string {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(canonical) || isAllDay(task)) {
+  // RFC 5545 requires EXDATE and DTSTART value types to match. Only an
+  // all-day series emits VALUE=DATE; a legacy date-looking key on a timed
+  // series is rendered as a timed value instead of an invalid DATE line.
+  if (isAllDay(task)) {
     return `EXDATE;VALUE=DATE:${icsDate(canonical.slice(0, 10))}`;
   }
   const timezone = icalTimezoneForTask(task);
@@ -327,16 +380,23 @@ function exdateLines(task: CalDavTask): string[] {
 }
 
 function recurrenceIdLine(task: CalDavTask): string {
+  // RECURRENCE-ID identifies an occurrence of the BASE series, so canonicalize
+  // and format it with the base all-day/timezone even when the override moved
+  // its own DTSTART/DUE to another date type or zone.
+  const allDay = recurrenceBaseAllDay(task);
+  const keyTimezone = recurrenceBaseTimezone(task);
   const canonical = canonicalStoredRecurrenceKey(
     task.recurrence_id as string,
-    { allDay: isAllDay(task), timezone: task.timezone },
+    { allDay, timezone: keyTimezone },
   );
   const range = task.recurrence_range
     ? `;RANGE=${task.recurrence_range}`
     : "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(canonical) || isAllDay(task)) {
+  if (allDay) {
     return `RECURRENCE-ID${range};VALUE=DATE:${icsDate(canonical.slice(0, 10))}`;
   }
+  // Preserve a client-chosen override timezone for the printed wall clock
+  // (existing round-trip contract), falling back to the base series zone.
   const timezone = icalTimezoneForTask(task);
   if (timezone) {
     const wall = icsWallFromInstant(canonical, timezone);
@@ -536,13 +596,17 @@ export function calendarObjectForTask(
 ): string {
   // taskToVtodo already folds each content line; folding the whole component
   // again would corrupt its internal CRLFs.
-  const timezone = vtimezoneForTask(task);
+  const timezones = icalTimezonesForTask(task)
+    .map((timezone) =>
+      buildVtimezone(timezone, timezoneWindowForTask(task, timezone)),
+    )
+    .filter((block): block is string => Boolean(block));
   return [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     `PRODID:${CALDAV_PRODID}`,
     "CALSCALE:GREGORIAN",
-    ...(timezone ? [timezone] : []),
+    ...timezones,
     taskToVtodo(task, tags),
     "END:VCALENDAR",
   ].join("\r\n");
@@ -556,19 +620,19 @@ export function vtodoFeed(
   // One VTIMEZONE per referenced zone, covering every task's date window.
   const zones = new Map<string, { fromYear: number; toYear: number }>();
   for (const { task } of tasks) {
-    const timezone = icalTimezoneForTask(task);
-    if (!timezone) continue;
-    const window = timezoneWindowForTask(task, timezone);
-    const prior = zones.get(timezone);
-    zones.set(
-      timezone,
-      prior
-        ? {
-            fromYear: Math.min(prior.fromYear, window.fromYear),
-            toYear: Math.max(prior.toYear, window.toYear),
-          }
-        : window,
-    );
+    for (const timezone of icalTimezonesForTask(task)) {
+      const window = timezoneWindowForTask(task, timezone);
+      const prior = zones.get(timezone);
+      zones.set(
+        timezone,
+        prior
+          ? {
+              fromYear: Math.min(prior.fromYear, window.fromYear),
+              toYear: Math.max(prior.toYear, window.toYear),
+            }
+          : window,
+      );
+    }
   }
   const timezoneBlocks: string[] = [];
   for (const [timezone, window] of zones) {

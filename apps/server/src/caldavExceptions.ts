@@ -46,7 +46,11 @@ export function canonicalRecurrenceId(
   options: { allDay?: boolean; timezone?: string | null } = {},
 ): string | null {
   if (!value) return null;
-  if (value.date) return value.date;
+  if (value.date) {
+    // A DATE RECURRENCE-ID/EXDATE only has meaning against an all-day series.
+    if (options.allDay === false) return null;
+    return value.date;
+  }
   if (!value.instant) return null;
   if (options.allDay) {
     // All-day series use wall-date occurrence keys; canonicalize a datetime
@@ -309,6 +313,12 @@ export function syncExdates(
     base.all_day === 1 || base.all_day === true;
   const desired = new Map<string, ParsedDateValue>();
   for (const value of exdates) {
+    if (value.date && !allDay) {
+      throw new CalDavIcsError(
+        "invalid_calendar_data",
+        "EXDATE;VALUE=DATE requires an all-day series.",
+      );
+    }
     const recurrenceId = canonicalRecurrenceId(value, {
       allDay,
       timezone: base.timezone,
