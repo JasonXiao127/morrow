@@ -84,15 +84,23 @@ export async function startAppServer(options: {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-e2e-worker-"));
   const secrets = path.join(dir, "secrets");
   const backups = path.join(dir, "backups");
-  fs.mkdirSync(secrets, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
+  const attachments = path.join(dir, "attachments");
+  const homeDir = path.join(dir, "home");
+  const tmpDir = path.join(dir, "tmp");
+  for (const sub of [secrets, backups, attachments, homeDir, tmpDir]) {
+    fs.mkdirSync(sub, { recursive: true, mode: 0o700 });
+  }
   const port = await getFreePort();
   const url = `http://127.0.0.1:${port}`;
   const dbPath = path.join(dir, "morrow.db");
   const child = spawn(process.execPath, [entry], {
     cwd: root,
+    // Explicit allowlist: ambient HERMES_*/VAPID_*/PUSH_*/BACKUP_*/TRUST_PROXY
+    // values from a developer or CI shell must not reach this throwaway server.
     env: {
-      ...process.env,
+      PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: homeDir,
+      TMPDIR: tmpDir,
       NODE_ENV: "test",
       HOST: "127.0.0.1",
       PORT: String(port),
@@ -100,6 +108,7 @@ export async function startAppServer(options: {
       DATABASE_PATH: dbPath,
       SECRETS_DIR: secrets,
       BACKUP_DIR: backups,
+      ATTACHMENTS_DIR: attachments,
       SETUP_MODE: "open",
       MCP_ENABLED: "false",
       LOG_LEVEL: "error",

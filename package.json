@@ -12,6 +12,12 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "drill:restore": "node scripts/restore-drill.mjs",
+    "bench:recurrence": "node scripts/bench-recurrence.mjs",
+    "verify:caldav": "node scripts/caldav-radicale-interop.mjs",
+    "verify:http": "node scripts/verify-http-contracts.mjs",
+    "verify:backup": "node scripts/verify-backup-roundtrip.mjs",
+    "push:receiver": "node scripts/push-receiver.mjs",
+    "test:push-local": "pnpm --filter @morrow/server exec vitest run test/push-local-receiver.test.ts",
     "release:gate": "./scripts/release-gate.sh",
     "dev": "docker compose -f compose.yaml -f compose.dev.yaml up --build",
     "e2e": "./e2e.sh"

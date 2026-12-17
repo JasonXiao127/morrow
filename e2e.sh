@@ -48,13 +48,20 @@ if [[ ! -f "${ROOT}/apps/web/dist/index.html" ]]; then
 fi
 
 DB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/morrow-e2e.XXXXXX")"
-mkdir -p "${DB_DIR}/secrets" "${DB_DIR}/data"
+mkdir -p \
+  "${DB_DIR}/secrets" \
+  "${DB_DIR}/data" \
+  "${DB_DIR}/backups" \
+  "${DB_DIR}/attachments" \
+  "${DB_DIR}/home" \
+  "${DB_DIR}/tmp"
 
 export DATABASE_PATH="${DB_DIR}/app.db"
 export SECRETS_DIR="${DB_DIR}/secrets"
+export BACKUP_DIR="${DB_DIR}/backups"
+export ATTACHMENTS_DIR="${DB_DIR}/attachments"
 export SETUP_TOKEN="${SETUP_TOKEN:-e2e-refine-123}"
 # First-run is open by default; the gate below asserts the simplified form.
-export SETUP_MODE=open
 export NODE_ENV=development
 export PORT
 export HOST=127.0.0.1
@@ -63,7 +70,28 @@ export APP_URL="http://127.0.0.1:${PORT}"
 # change what the e2e suite proves.
 export MCP_ENABLED=false
 
-node "${ROOT}/apps/server/dist/index.js" > "${DB_DIR}/server.log" 2>&1 &
+# The server child gets an explicit allowlisted environment. Never inherit
+# ambient HERMES_*/VAPID_*/PUSH_*/BACKUP_*/TRUST_PROXY/.env-derived values from
+# a developer or CI shell: this is a throwaway local instance.
+NODE_BIN="$(command -v node)"
+env -i \
+  PATH="${PATH}" \
+  HOME="${DB_DIR}/home" \
+  TMPDIR="${DB_DIR}/tmp" \
+  TZ=UTC \
+  NODE_ENV=development \
+  HOST=127.0.0.1 \
+  PORT="${PORT}" \
+  APP_URL="${APP_URL}" \
+  DATABASE_PATH="${DATABASE_PATH}" \
+  SECRETS_DIR="${SECRETS_DIR}" \
+  BACKUP_DIR="${BACKUP_DIR}" \
+  ATTACHMENTS_DIR="${ATTACHMENTS_DIR}" \
+  SETUP_MODE=open \
+  SETUP_TOKEN="${SETUP_TOKEN}" \
+  MCP_ENABLED=false \
+  LOG_LEVEL=error \
+  "${NODE_BIN}" "${ROOT}/apps/server/dist/index.js" > "${DB_DIR}/server.log" 2>&1 &
 SRV=$!
 
 for i in $(seq 1 50); do
@@ -74,7 +102,14 @@ done
 
 export E2E_BASE
 
-node "${ROOT}/apps/web/e2e/run.mjs"
+env -i \
+  PATH="${PATH}" \
+  HOME="${DB_DIR}/home" \
+  TMPDIR="${DB_DIR}/tmp" \
+  E2E_BASE="${E2E_BASE}" \
+  SETUP_TOKEN="${SETUP_TOKEN}" \
+  E2E_PASSWORD="${E2E_PASSWORD:-e2e-password-12345}" \
+  "${NODE_BIN}" "${ROOT}/apps/web/e2e/run.mjs"
 CODE=$?
 if [ "${CODE}" -ne 0 ]; then
   echo "node e2e failed with ${CODE}; skipping browser suite"

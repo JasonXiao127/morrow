@@ -49,6 +49,73 @@ jobs:
       - name: Age-encrypted restore drill
         run: pnpm drill:restore
 
+      # Uses fresh throwaway loopback servers and temp DBs to prove HTTP
+      # contract probes and JSON backup export/restore parity.
+      - name: Verify HTTP contracts
+        run: pnpm verify:http
+
+      - name: Verify backup round-trip
+        run: pnpm verify:backup
+
+  recurrence-benchmark:
+    name: Recurrence benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 9.12.3
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The benchmark imports the built shared package declarations/runtime.
+      - name: Build shared package
+        run: pnpm --filter @morrow/shared build
+
+      - name: Run recurrence benchmark
+        run: pnpm bench:recurrence
+
+  caldav-interop:
+    name: CalDAV Radicale interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 9.12.3
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The script starts an isolated Morrow server from apps/server/dist and
+      # a throwaway digest-pinned Radicale container on a random loopback port.
+      - name: Build
+        run: pnpm build
+
+      - name: Run CalDAV Radicale interop
+        run: pnpm verify:caldav
+
+      # The direct script run above proves the interop path; this opt-in guard
+      # test also runs the script under poisoned parent env and asserts no
+      # leftover Radicale containers or temp dirs after the full run.
+      - name: Run opt-in CalDAV interop guard test
+        run: RUN_RADICALE_INTEROP=1 pnpm --filter @morrow/server exec vitest run test/caldav-radicale-interop.test.ts
+
   browser:
     name: API and browser e2e
     runs-on: ubuntu-latest

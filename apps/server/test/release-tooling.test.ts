@@ -5,10 +5,24 @@
  *    and the nightly workflow runs the chaos fuzzer;
  *  - the local release gate enforces a clean tree and covers every automated
  *    release check;
+ *  - the recurrence benchmark, CalDAV Radicale interop, local push receiver,
+ *    HTTP contract, and JSON backup round-trip scripts are wired into root
+ *    scripts, CI, and the release gate;
  *  - Docker builds carry a Git revision label, and deploy/upgrade.sh refuses
- *    dirty trees and verifies the deployed image revision.
+ *    dirty trees, verifies the deployed image revision, and rolls back failed
+ *    cutovers.
  */
-import { readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -24,6 +38,44 @@ function readText(relPath: string): string {
 
 function readJson<T>(relPath: string): T {
   return JSON.parse(readText(relPath)) as T;
+}
+
+function ciJob(ci: string, jobId: string): string {
+  const lines = ci.split("\n");
+  const start = lines.findIndex((line) => line === `  ${jobId}:`);
+  expect(
+    start,
+    `CI should define a dedicated ${jobId} job`,
+  ).toBeGreaterThanOrEqual(0);
+  const block: string[] = [];
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(line)) break;
+    block.push(line);
+  }
+  return block.join("\n");
+}
+
+function assertOrder(
+  text: string,
+  before: string,
+  after: string,
+  label: string,
+): void {
+  const beforeIndex = text.indexOf(before);
+  expect(
+    beforeIndex,
+    `${label} should include ${before}`,
+  ).toBeGreaterThanOrEqual(0);
+  const afterIndex = text.indexOf(after);
+  expect(
+    afterIndex,
+    `${label} should include ${after}`,
+  ).toBeGreaterThanOrEqual(0);
+  expect(
+    beforeIndex,
+    `${label}: ${before} must appear before ${after}`,
+  ).toBeLessThan(afterIndex);
 }
 
 const PACKAGE_JSONS = [
@@ -81,12 +133,22 @@ describe("release tooling", () => {
       "pnpm build",
       "pnpm typecheck",
       "pnpm test",
+      "pnpm bench:recurrence",
+      "pnpm verify:caldav",
       "pnpm drill:restore",
+      "pnpm verify:http",
+      "pnpm verify:backup",
       "pnpm audit --prod --audit-level high",
       "./deploy/pin-images.sh --check",
       "docker compose",
+      "docker info >/dev/null 2>&1",
+      "docker daemon is not running",
       "compose.hermes.yaml",
       "./e2e.sh",
+      "SKIP_BROWSER=1 and SKIP_FRESH_GATE=1 are not allowed in the release gate",
+      "-u SKIP_BROWSER -u SKIP_FRESH_GATE",
+      "-u E2E_BASE -u E2E_WORKERS -u E2E_PASSWORD -u SETUP_TOKEN",
+      "-u QA_CHAOS -u QA_CHAOS_RUNS -u QA_SEED",
       "e2e-browser/chaos-state-machine.spec.ts",
       "real-device Web Push",
       "real CalDAV client",
@@ -98,6 +160,216 @@ describe("release tooling", () => {
 
     const root = readJson<{ scripts?: Record<string, string> }>("package.json");
     expect(root.scripts?.["release:gate"]).toBe("./scripts/release-gate.sh");
+  });
+
+  it("wires the audit-remediation scripts into package scripts, CI, and the release gate", () => {
+    const root = readJson<{ scripts?: Record<string, string> }>("package.json");
+    expect(root.scripts?.["bench:recurrence"]).toBe(
+      "node scripts/bench-recurrence.mjs",
+    );
+    expect(root.scripts?.["verify:caldav"]).toBe(
+      "node scripts/caldav-radicale-interop.mjs",
+    );
+    expect(root.scripts?.["verify:http"]).toBe(
+      "node scripts/verify-http-contracts.mjs",
+    );
+    expect(root.scripts?.["verify:backup"]).toBe(
+      "node scripts/verify-backup-roundtrip.mjs",
+    );
+    expect(root.scripts?.["push:receiver"]).toBe(
+      "node scripts/push-receiver.mjs",
+    );
+    expect(root.scripts?.["test:push-local"]).toBe(
+      "pnpm --filter @morrow/server exec vitest run test/push-local-receiver.test.ts",
+    );
+
+    const ci = readText(".github/workflows/ci.yml");
+    const validateJob = ciJob(ci, "validate");
+    expect(validateJob).toContain("pnpm verify:http");
+    expect(validateJob).toContain("pnpm verify:backup");
+    assertOrder(validateJob, "pnpm build", "pnpm verify:http", "CI validate job");
+    assertOrder(validateJob, "pnpm build", "pnpm verify:backup", "CI validate job");
+
+    const benchmarkJob = ciJob(ci, "recurrence-benchmark");
+    expect(benchmarkJob).toContain("name: Recurrence benchmark");
+    expect(benchmarkJob).toContain("node-version: 22");
+    expect(benchmarkJob).toContain("version: 9.12.3");
+    expect(benchmarkJob).toContain("pnpm install --frozen-lockfile");
+    expect(benchmarkJob).toContain("pnpm --filter @morrow/shared build");
+    expect(benchmarkJob).toContain("pnpm bench:recurrence");
+    assertOrder(
+      benchmarkJob,
+      "pnpm --filter @morrow/shared build",
+      "pnpm bench:recurrence",
+      "CI recurrence-benchmark job",
+    );
+
+    const caldavJob = ciJob(ci, "caldav-interop");
+    expect(caldavJob).toContain("name: CalDAV Radicale interop");
+    expect(caldavJob).toContain("node-version: 22");
+    expect(caldavJob).toContain("version: 9.12.3");
+    expect(caldavJob).toContain("pnpm install --frozen-lockfile");
+    expect(caldavJob).toContain("pnpm build");
+    expect(caldavJob).toContain("pnpm verify:caldav");
+    expect(caldavJob).toContain(
+      "RUN_RADICALE_INTEROP=1 pnpm --filter @morrow/server exec vitest run test/caldav-radicale-interop.test.ts",
+    );
+    assertOrder(
+      caldavJob,
+      "pnpm build",
+      "pnpm verify:caldav",
+      "CI caldav-interop job",
+    );
+    assertOrder(
+      caldavJob,
+      "pnpm verify:caldav",
+      "RUN_RADICALE_INTEROP=1 pnpm --filter @morrow/server exec vitest run test/caldav-radicale-interop.test.ts",
+      "CI caldav-interop job",
+    );
+
+    const gate = readText("scripts/release-gate.sh");
+    const isolatedCaldav = "env -u MORROW_URL -u MORROW_CALDAV_TOKEN pnpm verify:caldav";
+    expect(gate).toContain("pnpm bench:recurrence");
+    expect(gate).toContain("pnpm verify:caldav");
+    expect(gate).toContain(isolatedCaldav);
+    expect(gate).toContain("pnpm verify:http");
+    expect(gate).toContain("pnpm verify:backup");
+    assertOrder(gate, "pnpm build", "pnpm bench:recurrence", "release-gate.sh");
+    assertOrder(gate, "pnpm build", isolatedCaldav, "release-gate.sh");
+    assertOrder(gate, "pnpm build", "pnpm verify:http", "release-gate.sh");
+    assertOrder(gate, "pnpm build", "pnpm verify:backup", "release-gate.sh");
+    assertOrder(gate, "pnpm drill:restore", "pnpm verify:http", "release-gate.sh");
+    assertOrder(gate, "pnpm drill:restore", "pnpm verify:backup", "release-gate.sh");
+
+    for (const relPath of [
+      "scripts/bench-recurrence.mjs",
+      "scripts/caldav-radicale-interop.mjs",
+      "scripts/push-receiver.mjs",
+      "scripts/verify-http-contracts.mjs",
+      "scripts/verify-backup-roundtrip.mjs",
+    ]) {
+      const stat = statSync(path.join(REPO_ROOT, relPath));
+      expect(stat.isFile(), `${relPath} should be a file`).toBe(true);
+      expect(
+        readText(relPath).startsWith("#!/usr/bin/env node\n"),
+        `${relPath} should have a Node shebang`,
+      ).toBe(true);
+    }
+    for (const relPath of [
+      "scripts/bench-recurrence.mjs",
+      "scripts/caldav-radicale-interop.mjs",
+    ]) {
+      expect(
+        statSync(path.join(REPO_ROOT, relPath)).mode & 0o111,
+        `${relPath} should be executable`,
+      ).not.toBe(0);
+    }
+
+    const pushTestPath = path.join(
+      REPO_ROOT,
+      "apps/server/test/push-local-receiver.test.ts",
+    );
+    expect(statSync(pushTestPath).isFile()).toBe(true);
+    expect(readText("apps/server/test/push-local-receiver.test.ts")).toContain(
+      "scripts/push-receiver.mjs",
+    );
+
+    const crossTabSpecPath = path.join(
+      REPO_ROOT,
+      "apps/web/e2e-browser/cross-tab-idb.spec.ts",
+    );
+    expect(statSync(crossTabSpecPath).isFile()).toBe(true);
+  });
+
+  it("covers the pinned Radicale interop image in the digest-pin gate", () => {
+    const caldavSource = readText("scripts/caldav-radicale-interop.mjs");
+    expect(caldavSource).toMatch(
+      /kozea\/radicale:[^"'\s]+@sha256:[0-9a-f]{64}/,
+    );
+
+    const pinImagesPath = path.join(REPO_ROOT, "deploy/pin-images.sh");
+    expect(statSync(pinImagesPath).mode & 0o111).not.toBe(0);
+    const pinImages = readText("deploy/pin-images.sh");
+    expect(pinImages).toContain("scripts/caldav-radicale-interop.mjs");
+  });
+
+  it("fails pin-images.sh --check for an unpinned Radicale script image and passes when pinned", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "morrow-pin-images-"));
+    try {
+      const deployDir = path.join(root, "deploy");
+      const scriptsDir = path.join(root, "scripts");
+      const binDir = path.join(root, "bin");
+      for (const dir of [deployDir, scriptsDir, binDir]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      const pinScript = path.join(deployDir, "pin-images.sh");
+      copyFileSync(path.join(REPO_ROOT, "deploy/pin-images.sh"), pinScript);
+
+      // Stub docker so the test never needs a daemon; the pinned scan must
+      // not call it, while the unpinned suggestion path may.
+      const dockerLog = path.join(root, "docker.log");
+      const dockerStub = path.join(binDir, "docker");
+      writeFileSync(
+        dockerStub,
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\nexit 1\n',
+        { mode: 0o755 },
+      );
+      writeFileSync(dockerLog, "");
+
+      writeFileSync(
+        path.join(root, "compose.yaml"),
+        `services:\n  app:\n    image: example/app:1@sha256:${"a".repeat(64)}\n`,
+      );
+      writeFileSync(
+        path.join(root, "Dockerfile.app"),
+        `FROM example/base:1@sha256:${"b".repeat(64)}\n`,
+      );
+      const caldavPath = path.join(
+        scriptsDir,
+        "caldav-radicale-interop.mjs",
+      );
+      const pinnedImage = `kozea/radicale:3.9.3@sha256:${"c".repeat(64)}`;
+
+      const env = {
+        ...process.env,
+        DOCKER_LOG: dockerLog,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      };
+      const runCheck = () =>
+        spawnSync("bash", [pinScript, "--check"], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+
+      writeFileSync(
+        caldavPath,
+        'const RADICALE_IMAGE = "kozea/radicale:3.9.3";\n',
+      );
+      const unpinned = runCheck();
+      expect(unpinned.error).toBeUndefined();
+      expect(unpinned.status).not.toBe(0);
+      expect(unpinned.stdout).toContain("mutable  kozea/radicale:3.9.3");
+      expect(unpinned.stderr).toContain(
+        "FAIL: at least one image is not digest-pinned",
+      );
+
+      writeFileSync(dockerLog, "");
+      writeFileSync(
+        caldavPath,
+        `const RADICALE_IMAGE =\n  "${pinnedImage}";\n`,
+      );
+      const pinned = runCheck();
+      expect(pinned.error).toBeUndefined();
+      expect(pinned.status, pinned.stderr || pinned.stdout).toBe(0);
+      expect(pinned.stdout).toContain(`pinned   ${pinnedImage}`);
+      expect(pinned.stdout).not.toContain("mutable");
+      expect(pinned.stderr).toBe("");
+      expect(readFileSync(dockerLog, "utf8")).toBe("");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("labels app images with the source revision and verifies it on deploy", () => {
@@ -121,5 +393,9 @@ describe("release tooling", () => {
     expect(upgrade).toContain("smoke-testing candidate image");
     expect(upgrade).toContain('--network none');
     expect(upgrade).toContain("fs.chmodSync(backupDir, 0o700)");
+    expect(upgrade).toContain("rollback_after_cutover_failure()");
+    expect(upgrade).toContain("ROLLBACK SUCCEEDED");
+    expect(upgrade).toContain("ROLLBACK FAILED");
+    expect(upgrade).toContain("Failed image preserved as");
   });
 });
