@@ -176,6 +176,26 @@ describe("CalDAV change journal", () => {
     }
   });
 
+  it("propagates journal read failures instead of returning empty deltas or 0", () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      insertUser(database, USER_A, "owner", "owner");
+      insertTask(database, "task-a", USER_A, "Owner task");
+      const token = parseSyncToken(syncTokenFor(database.sqlite, USER_A));
+      expect(token).not.toBeNull();
+
+      database.sqlite.exec(
+        "ALTER TABLE caldav_changes RENAME TO caldav_changes_unavailable",
+      );
+      expect(() => changesSince(database.sqlite, USER_A, token!.seq)).toThrow();
+      expect(() => maxChangeSeq(database.sqlite, USER_A)).toThrow();
+      expect(() => syncTokenFor(database.sqlite, USER_A)).toThrow();
+      expect(() => isUsableSyncToken(database.sqlite, USER_A, token!)).toThrow();
+    } finally {
+      database.close();
+    }
+  });
+
   it("invalidates tokens whose journal window was pruned", () => {
     const database = openDatabase({ path: ":memory:" });
     try {

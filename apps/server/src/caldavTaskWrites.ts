@@ -41,6 +41,54 @@ export interface CalDavTaskWriteResult {
   } | null;
 }
 
+/**
+ * Stable occurrence identity for a completed recurring VTODO, derived from
+ * the representation the client sent rather than the already-advanced stored
+ * row. A replay of the same completed resource must resolve to the same
+ * completion key even after the series moved on and even when the optional
+ * COMPLETED timestamp was omitted.
+ */
+function completedOccurrenceKey(
+  parsed: ParsedVtodo,
+  existing: CalTask,
+  tz: string,
+  dueAt: string | null,
+  dueDate: string | null,
+): string | null {
+  const seriesAllDay =
+    existing.all_day === 1 ||
+    existing.all_day === true ||
+    (existing.due_date !== null && existing.due_at === null);
+  if (parsed.recurrenceId) {
+    const canonical = parsed.recurrenceId.date ?? parsed.recurrenceId.instant;
+    if (canonical) {
+      return seriesAllDay ? canonical.slice(0, 10) : canonical;
+    }
+  }
+  if (seriesAllDay) {
+    const fromRequest =
+      parsed.dtstart?.date ??
+      parsed.due?.date ??
+      (parsed.dtstart?.instant
+        ? wallFor(parsed.dtstart.instant, tz).slice(0, 10)
+        : null) ??
+      (parsed.due?.instant ? wallFor(parsed.due.instant, tz).slice(0, 10) : null);
+    return (
+      fromRequest ??
+      dueDate ??
+      existing.next_occurrence_local?.slice(0, 10) ??
+      existing.due_date
+    );
+  }
+  return (
+    parsed.dtstart?.instant ??
+    parsed.due?.instant ??
+    dueAt ??
+    existing.next_occurrence_at ??
+    existing.due_at
+  );
+}
+
 export function upsertTask(
   user: CalendarUser,
   collection: CalDavCollection,
@@ -89,18 +137,36 @@ export function upsertTask(
   // rather than storing the start instant as the due time.
   if (!parsed.due && parsed.duration && parsed.dtstart) {
     const minutes = parseDurationMinutes(parsed.duration);
-    if (minutes !== null && minutes >= 0) {
+    if (minutes === null || minutes < 0) {
+      throw new CalDavIcsError(
+        "invalid_duration",
+        "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
+      );
+    }
+    try {
+      const addDuration = (baseMs: number): string => {
+        const result = new Date(baseMs + minutes * 60_000);
+        if (
+          !Number.isFinite(baseMs) ||
+          Number.isNaN(result.getTime()) ||
+          result.getUTCFullYear() > 9999
+        ) {
+          throw new RangeError("DURATION result out of calendar range");
+        }
+        return result.toISOString();
+      };
       if (parsed.dtstart.instant) {
-        dueAt = new Date(
-          Date.parse(parsed.dtstart.instant) + minutes * 60_000,
-        ).toISOString();
+        dueAt = addDuration(Date.parse(parsed.dtstart.instant));
       } else if (parsed.dtstart.date) {
-        dueDate = new Date(
-          Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`) + minutes * 60_000,
-        )
-          .toISOString()
-          .slice(0, 10);
+        dueDate = addDuration(
+          Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`),
+        ).slice(0, 10);
       }
+    } catch {
+      throw new CalDavIcsError(
+        "invalid_duration",
+        "DURATION cannot be applied to DTSTART.",
+      );
     }
   }
 
@@ -258,9 +324,7 @@ export function upsertTask(
   let effectiveRemindAt = remindAt;
   let completion: { key: string; at: string } | null = null;
   if (status === "done" && existing?.rrule && existing.dtstart_local) {
-    const key = existing.all_day === 1
-      ? (existing.next_occurrence_local?.slice(0, 10) ?? existing.due_date)
-      : (existing.next_occurrence_at ?? existing.due_at);
+    const key = completedOccurrenceKey(parsed, existing, tz, dueAt, dueDate);
     if (key) {
       const prior = db
         .prepare(

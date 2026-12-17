@@ -48,23 +48,19 @@ export interface CalDavSyncToken {
 }
 
 function readEpochSetting(db: SyncDb): number {
+  const row = db
+    .prepare("SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL")
+    .get(SYNC_EPOCH_KEY) as { value: string } | undefined;
+  if (!row) return 1;
+  let parsed: unknown = row.value;
   try {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL")
-      .get(SYNC_EPOCH_KEY) as { value: string } | undefined;
-    if (!row) return 1;
-    let parsed: unknown = row.value;
-    try {
-      parsed = JSON.parse(row.value);
-    } catch {
-      // Legacy rows may store the raw number.
-    }
-    const value =
-      typeof parsed === "number" ? parsed : Number.parseInt(String(parsed), 10);
-    return Number.isSafeInteger(value) && value > 0 ? value : 1;
+    parsed = JSON.parse(row.value);
   } catch {
-    return 1;
+    // Legacy rows may store the raw number.
   }
+  const value =
+    typeof parsed === "number" ? parsed : Number.parseInt(String(parsed), 10);
+  return Number.isSafeInteger(value) && value > 0 ? value : 1;
 }
 
 /** Current restore epoch; tokens from another epoch are invalid. */
@@ -115,46 +111,37 @@ function whereForCollection(
   return { where: "collection = ?", params: [collection] };
 }
 
+// Journal reads deliberately let SQLite errors propagate. Swallowing a failed
+// read as 0/[] makes sync-collection return 207 with a fresh token and an empty
+// delta, telling clients they are caught up when changes may have been missed.
 export function maxChangeSeqForCollection(
   db: SyncDb,
   userId: string,
   collection: string,
 ): number {
-  try {
-    const scope = whereForCollection(collection, userId);
-    const row = db
-      .prepare(
-        `SELECT COALESCE(MAX(seq), 0) AS seq FROM caldav_changes WHERE ${scope.where}`,
-      )
-      .get(...scope.params) as { seq: number } | undefined;
-    return row?.seq ?? 0;
-  } catch {
-    return 0;
-  }
+  const scope = whereForCollection(collection, userId);
+  const row = db
+    .prepare(
+      `SELECT COALESCE(MAX(seq), 0) AS seq FROM caldav_changes WHERE ${scope.where}`,
+    )
+    .get(...scope.params) as { seq: number } | undefined;
+  return row?.seq ?? 0;
 }
 
 /** Global journal position; sync tokens are cut from this so a collection
  *  with no changes still gets a stable boundary. */
 function globalMaxSeq(db: SyncDb): number {
-  try {
-    const row = db
-      .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM caldav_changes")
-      .get() as { seq: number } | undefined;
-    return row?.seq ?? 0;
-  } catch {
-    return 0;
-  }
+  const row = db
+    .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM caldav_changes")
+    .get() as { seq: number } | undefined;
+  return row?.seq ?? 0;
 }
 
 function globalMinSeq(db: SyncDb): number | null {
-  try {
-    const row = db
-      .prepare("SELECT MIN(seq) AS seq FROM caldav_changes")
-      .get() as { seq: number | null } | undefined;
-    return row?.seq ?? null;
-  } catch {
-    return null;
-  }
+  const row = db
+    .prepare("SELECT MIN(seq) AS seq FROM caldav_changes")
+    .get() as { seq: number | null } | undefined;
+  return row?.seq ?? null;
 }
 
 /** Backwards-compatible flat-collection helper. */
@@ -227,19 +214,15 @@ export function changesSinceCollection(
   collection: string,
   seq: number,
 ): CalDavChangeRow[] {
-  try {
-    const scope = whereForCollection(collection, userId);
-    return db
-      .prepare(
-        `SELECT seq, user_id, task_id, href, change_type, exception_id, changed_at
-           FROM caldav_changes
-          WHERE ${scope.where} AND seq > ?
-          ORDER BY seq ASC`,
-      )
-      .all(...scope.params, seq) as CalDavChangeRow[];
-  } catch {
-    return [];
-  }
+  const scope = whereForCollection(collection, userId);
+  return db
+    .prepare(
+      `SELECT seq, user_id, task_id, href, change_type, exception_id, changed_at
+         FROM caldav_changes
+        WHERE ${scope.where} AND seq > ?
+        ORDER BY seq ASC`,
+    )
+    .all(...scope.params, seq) as CalDavChangeRow[];
 }
 
 /** Backwards-compatible flat-collection helper. */

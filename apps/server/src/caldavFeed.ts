@@ -7,6 +7,7 @@ import {
   foldLine,
   icsDate,
   icsUtc,
+  rruleLineForTask,
 } from "./caldavVtodo.js";
 import { PRODID, type CalTask } from "./caldavCore.js";
 
@@ -49,21 +50,8 @@ function taskToEvent(task: CalTask): string {
     // floating local start and let RRULE carry the repetition.
     lines.push(`DTSTART:${task.dtstart_local.replace(/[-:]/g, "").replace("T", "T")}`);
   }
-  if (task.rrule) {
-    const rule = task.rrule.replace(/^RRULE:/i, "");
-    const extra = [
-      rule,
-      task.recurrence_count ? `COUNT=${task.recurrence_count}` : null,
-      task.recurrence_until_utc
-        ? `UNTIL=${icsUtc(task.recurrence_until_utc)}`
-        : task.recurrence_until_date
-          ? `UNTIL=${icsDate(task.recurrence_until_date.slice(0, 10))}`
-          : null,
-    ]
-      .filter(Boolean)
-      .join(";");
-    lines.push(`RRULE:${extra}`);
-  }
+  const rruleLine = rruleLineForTask(task);
+  if (rruleLine) lines.push(rruleLine);
   if (task.status === "done") {
     lines.push("STATUS:COMPLETED");
     if (task.completed_at) lines.push(`COMPLETED:${icsUtc(task.completed_at)}`);

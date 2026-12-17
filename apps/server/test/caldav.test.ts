@@ -390,6 +390,40 @@ describe("VTODO PUT/GET/DELETE round-trip", () => {
     expect(badRule.body).toContain("valid-calendar-data");
   });
 
+  it("rejects leap seconds and unbounded DURATION as 400", async () => {
+    const cases: Array<[string, string, string[]]> = [
+      [
+        "leap-utc.ics",
+        "leap-utc@example.test",
+        ["DUE:20260101T000060Z"],
+      ],
+      [
+        "leap-floating.ics",
+        "leap-floating@example.test",
+        ["DUE:20260101T000060"],
+      ],
+      [
+        "huge-duration.ics",
+        "huge-duration@example.test",
+        ["DTSTART:20261110T090000Z", "DURATION:P999999999999D"],
+      ],
+      [
+        "overflow-duration.ics",
+        "overflow-duration@example.test",
+        ["DTSTART:20261110T090000Z", "DURATION:P999999999999999999999D"],
+      ],
+    ];
+    for (const [href, uid, extra] of cases) {
+      const res = await dav("PUT", `/calendars/inbox/${href}`, {
+        body: vtodo(uid, "Invalid parser input", extra),
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toContain("valid-calendar-data");
+      const stored = await dav("GET", `/calendars/inbox/${href}`);
+      expect(stored.statusCode).toBe(404);
+    }
+  });
+
   it("rejects VEVENT, METHOD, missing UID, DUE+DURATION, and unknown TZID", async () => {
     const event = await dav("PUT", "/calendars/inbox/not-an-event.ics", {
       body: [
@@ -628,6 +662,104 @@ describe("CalDAV conditional writes", () => {
     expect(String(get.headers["etag"])).not.toBe(etag1);
     expect(get.body).toContain("CATEGORIES:CalDavTag");
   });
+
+  it("changes the ETag after a rev-less scheduler clear of remind_at", async () => {
+    const href = "scheduler-etag.ics";
+    const uid = "scheduler-etag@example.test";
+    const create = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: vtodo(uid, "Scheduler ETag", [
+        "DUE:20261110T090000Z",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "TRIGGER;VALUE=DATE-TIME:20261110T085500Z",
+        "END:VALARM",
+      ]),
+    });
+    expect(create.statusCode).toBe(201);
+    const etag1 = String(create.headers["etag"]);
+    const before = await dav("GET", `/calendars/inbox/${href}`);
+    expect(before.body).toContain("TRIGGER;VALUE=DATE-TIME:20261110T085500Z");
+
+    // Scheduler-style consumption: clears armed fields without bumping rev
+    // (and this update leaves updated_at untouched too).
+    const taskId = taskIdForUid(uid);
+    getDb()
+      .prepare(
+        "UPDATE tasks SET remind_at = NULL, next_occurrence_at = NULL WHERE id = ?",
+      )
+      .run(taskId);
+
+    const after = await dav("GET", `/calendars/inbox/${href}`);
+    expect(after.statusCode).toBe(200);
+    expect(String(after.headers["etag"])).not.toBe(etag1);
+    expect(after.body).not.toContain("BEGIN:VALARM");
+
+    const conditional = await dav("GET", `/calendars/inbox/${href}`, {
+      headers: { "if-none-match": etag1 },
+    });
+    expect(conditional.statusCode).toBe(200);
+    expect(conditional.body).not.toContain("BEGIN:VALARM");
+  });
+
+  it("changes the ETag after a high-base-rev exception title/due edit", async () => {
+    const uid = "high-base-rev-exception@example.test";
+    const seriesHref = "high-base-rev-series.ics";
+    const exceptionHref = "high-base-rev-exception.ics";
+    const series = await dav("PUT", `/calendars/inbox/${seriesHref}`, {
+      body: vtodo(uid, "High base rev series", [
+        "DTSTART:20260115T090000Z",
+        "DUE:20260115T093000Z",
+        "RRULE:FREQ=DAILY;COUNT=3",
+      ]),
+    });
+    expect(series.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    // Make the base rev higher than any exception revision, so the virtual
+    // exception's combined rev stays constant across an override edit.
+    getDb().prepare("UPDATE tasks SET rev = 50 WHERE id = ?").run(taskId);
+
+    const created = await dav("PUT", `/calendars/inbox/${exceptionHref}`, {
+      body: vtodo(uid, "Override v1", [
+        "RECURRENCE-ID:20260115T090000Z",
+        "DUE:20260115T110000Z",
+      ]),
+    });
+    expect(created.statusCode).toBe(201);
+    const etag1 = String(created.headers["etag"]);
+    const originalUpdatedAt = (
+      getDb()
+        .prepare(
+          "SELECT updated_at FROM task_recurrence_exceptions WHERE caldav_href = ? AND deleted_at IS NULL",
+        )
+        .get(exceptionHref) as { updated_at: string }
+    ).updated_at;
+
+    const edited = await dav("PUT", `/calendars/inbox/${exceptionHref}`, {
+      body: vtodo(uid, "Override v2", [
+        "RECURRENCE-ID:20260115T090000Z",
+        "DUE:20260115T120000Z",
+      ]),
+    });
+    expect(edited.statusCode).toBe(204);
+    // Freeze updated_at so the ETag change can only come from title/DUE (the
+    // virtual rev is still max(base 50, exception 2) = 50).
+    getDb()
+      .prepare(
+        "UPDATE task_recurrence_exceptions SET updated_at = ? WHERE caldav_href = ? AND deleted_at IS NULL",
+      )
+      .run(originalUpdatedAt, exceptionHref);
+
+    const get = await dav("GET", `/calendars/inbox/${exceptionHref}`);
+    expect(get.statusCode).toBe(200);
+    expect(String(get.headers["etag"])).not.toBe(etag1);
+    expect(get.body).toContain("SUMMARY:Override v2");
+    expect(get.body).toContain("DUE:20260115T120000Z");
+    const conditional = await dav("GET", `/calendars/inbox/${exceptionHref}`, {
+      headers: { "if-none-match": etag1 },
+    });
+    expect(conditional.statusCode).toBe(200);
+    expect(conditional.body).toContain("SUMMARY:Override v2");
+  });
 });
 
 describe("CalDAV sync-collection", () => {
@@ -826,6 +958,57 @@ describe("CalDAV sync-collection", () => {
     });
     expect(afterRestore.statusCode).toBe(403);
     expect(afterRestore.body).toContain("valid-sync-token");
+  });
+
+  it("returns an error instead of a fresh token when the journal read fails", async () => {
+    // Seed one journal row before cutting the token so the token's boundary
+    // stays inside the retained window even if earlier tests left the
+    // AUTOINCREMENT sequence above the current row count.
+    const seedId = newId();
+    const seeded = await api("POST", "/api/tasks", {
+      payload: { id: seedId, title: "Sync failure seed" },
+    });
+    expect(seeded.statusCode).toBe(201);
+    const initial = await dav("REPORT", "/calendars/inbox/", {
+      body: syncBody(""),
+    });
+    expect(initial.statusCode).toBe(207);
+    const token = syncTokenOf(initial.body);
+    expect(token).not.toBe("");
+
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Sync failure sentinel" },
+    });
+    expect(created.statusCode).toBe(201);
+
+    getDb().exec(
+      "ALTER TABLE caldav_changes RENAME TO caldav_changes_unavailable",
+    );
+    try {
+      const delta = await dav("REPORT", "/calendars/inbox/", {
+        body: syncBody(token),
+      });
+      expect(delta.statusCode).toBeGreaterThanOrEqual(500);
+      expect(delta.body).not.toContain("<d:sync-token>");
+
+      const full = await dav("REPORT", "/calendars/inbox/", {
+        body: syncBody(""),
+      });
+      expect(full.statusCode).toBeGreaterThanOrEqual(500);
+      expect(full.body).not.toContain("<d:sync-token>");
+    } finally {
+      getDb().exec(
+        "ALTER TABLE caldav_changes_unavailable RENAME TO caldav_changes",
+      );
+    }
+
+    const recovered = await dav("REPORT", "/calendars/inbox/", {
+      body: syncBody(token),
+    });
+    expect(recovered.statusCode).toBe(207);
+    expect(recovered.body).toContain(`/caldav/calendars/inbox/${id}.ics`);
+    expect(syncTokenOf(recovered.body)).not.toBe("");
   });
 });
 
@@ -3727,6 +3910,78 @@ describe("CalDAV recurring completion", () => {
       .get(taskId) as { next_occurrence_at: string; occurrence_seq: number };
     expect(after.next_occurrence_at).toBe("2026-11-11T09:00:00.000Z");
     expect(after.occurrence_seq).toBe(1);
+  });
+
+  it("treats a repeated completed PUT without COMPLETED as idempotent", async () => {
+    const uid = "caldav-complete-no-timestamp@example.test";
+    const href = "caldav-complete-no-timestamp.ics";
+    const created = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: vtodo(uid, "Daily without COMPLETED", [
+        "DTSTART:20261110T090000Z",
+        "DUE:20261110T090000Z",
+        "RRULE:FREQ=DAILY",
+      ]),
+    });
+    expect(created.statusCode).toBe(201);
+
+    const completedBody = vtodo(uid, "Daily without COMPLETED", [
+      "DTSTART:20261110T090000Z",
+      "DUE:20261110T090000Z",
+      "RRULE:FREQ=DAILY",
+      "STATUS:COMPLETED",
+    ]);
+    const completed = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: completedBody,
+    });
+    expect(completed.statusCode).toBe(204);
+    const taskId = taskIdForUid(uid);
+    const countCompletions = () =>
+      (
+        getDb()
+          .prepare(
+            "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND status = 'completed'",
+          )
+          .get(taskId) as { n: number }
+      ).n;
+    expect(countCompletions()).toBe(1);
+    const afterFirst = getDb()
+      .prepare(
+        "SELECT status, next_occurrence_at, occurrence_seq, completed_at FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      status: string;
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+      completed_at: string | null;
+    };
+    expect(afterFirst.status).toBe("open");
+    // Without COMPLETED the completion instant defaults to now, so schedule
+    // mode advances to the next occurrence after now (not the fixed Nov 11).
+    expect(afterFirst.next_occurrence_at).not.toBeNull();
+    expect(afterFirst.next_occurrence_at).not.toBe(
+      "2026-11-10T09:00:00.000Z",
+    );
+    expect(afterFirst.occurrence_seq).toBeGreaterThan(0);
+
+    // Replay without the optional COMPLETED timestamp: the occurrence key is
+    // derived from the request DUE/DTSTART, so the completed occurrence is
+    // recognized even though the stored series has advanced.
+    const replay = await dav("PUT", `/calendars/inbox/${href}`, {
+      body: completedBody,
+    });
+    expect(replay.statusCode).toBe(204);
+    expect(countCompletions()).toBe(1);
+    const afterReplay = getDb()
+      .prepare(
+        "SELECT status, next_occurrence_at, occurrence_seq, completed_at FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      status: string;
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+      completed_at: string | null;
+    };
+    expect(afterReplay).toEqual(afterFirst);
   });
 });
 

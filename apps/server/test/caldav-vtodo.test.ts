@@ -16,9 +16,13 @@ import {
   parseDurationMinutes,
   parseEntityTagHeader,
   priorityFromIcal,
+  rruleLineForTask,
   taskToVtodo,
+  vtodoFeed,
   type CalDavTask,
 } from "../src/caldavVtodo.js";
+import { calendarForTasks } from "../src/caldavFeed.js";
+import type { CalTask } from "../src/caldavCore.js";
 
 const BASE: CalDavTask = {
   id: "01900000-0000-7000-8000-000000000101",
@@ -559,7 +563,7 @@ describe("VTODO parser", () => {
     expect(parsed.alarms[0]?.triggerMinutes).toBeNull();
   });
 
-  it("does not cap VTODO DURATION values (the cap is TRIGGER-only)", () => {
+  it("allows long VTODO DURATION values within the calendar bound", () => {
     expect(parseDurationMinutes("P60D")).toBe(86_400);
     const parsed = parseCalDavIcs(
       [
@@ -575,6 +579,65 @@ describe("VTODO parser", () => {
     expect(parsed.duration).toBe("P60D");
   });
 
+  it("rejects unbounded or malformed VTODO DURATION values", () => {
+    expect(parseDurationMinutes("P999999999999999999999D")).toBeNull();
+    for (const duration of [
+      "P999999999999D",
+      "PT999999999999999999999H",
+      "-PT1H",
+      "not-a-duration",
+    ]) {
+      try {
+        parseCalDavIcs(
+          [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTODO",
+            "UID:duration-invalid",
+            "DTSTART:20261110T090000Z",
+            `DURATION:${duration}`,
+            "END:VTODO",
+            "END:VCALENDAR",
+          ].join("\r\n"),
+        );
+        throw new Error(`expected rejection for ${duration}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CalDavIcsError);
+        const caldav = err as CalDavIcsError;
+        expect(caldav.code).toBe("invalid_duration");
+        expect(caldav.status).toBe(400);
+        expect(caldav.precondition).toBe("valid-calendar-data");
+      }
+    }
+  });
+
+  it("rejects leap seconds in UTC, floating, TZID, and COMPLETED values", () => {
+    for (const line of [
+      "DUE:20260101T000060Z",
+      "DUE:20260101T000060",
+      "DUE;TZID=UTC:20260101T000060",
+      "COMPLETED:20260101T000060Z",
+    ]) {
+      try {
+        parseCalDavIcs(
+          [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTODO",
+            "UID:leap-second",
+            line,
+            "END:VTODO",
+            "END:VCALENDAR",
+          ].join("\r\n"),
+        );
+        throw new Error(`expected rejection for ${line}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CalDavIcsError);
+        const caldav = err as CalDavIcsError;
+        expect(caldav.code).toBe("invalid_calendar_data");
+        expect(caldav.status).toBe(400);
+      }
+    }
+  });
+
   it("leaves a missing UID for the route to reject on create", () => {
     const parsed = parseCalDavIcs(
       [
@@ -586,6 +649,84 @@ describe("VTODO parser", () => {
       ].join("\r\n"),
     );
     expect(parsed.uid).toBeNull();
+  });
+});
+
+describe("RRULE serializer normalization", () => {
+  it("strips inline COUNT/UNTIL before appending explicit columns in VTODO", () => {
+    const withCount: CalDavTask = {
+      ...BASE,
+      rrule: "FREQ=DAILY;COUNT=3",
+      recurrence_count: 5,
+      dtstart_local: "2026-11-02T09:00:00",
+    };
+    const countBody = taskToVtodo(withCount);
+    expect(countBody.match(/RRULE:/g)).toHaveLength(1);
+    expect(countBody).toContain("RRULE:FREQ=DAILY;COUNT=5");
+    expect(countBody).not.toContain("COUNT=3");
+
+    const withUntil: CalDavTask = {
+      ...BASE,
+      rrule: "FREQ=DAILY;UNTIL=20261101T090000Z",
+      recurrence_until_utc: "2026-11-05T00:00:00.000Z",
+      dtstart_local: "2026-11-02T09:00:00",
+    };
+    const untilBody = taskToVtodo(withUntil);
+    expect(untilBody).toContain("RRULE:FREQ=DAILY;UNTIL=20261105T000000Z");
+    expect(untilBody).not.toContain("UNTIL=20261101T090000Z");
+    expect(untilBody.match(/UNTIL=/g)).toHaveLength(1);
+
+    // Inline-only rules keep their value (without multiplying tokens).
+    const inlineOnly: CalDavTask = {
+      ...BASE,
+      rrule: "FREQ=DAILY;COUNT=3",
+      dtstart_local: "2026-11-02T09:00:00",
+    };
+    expect(taskToVtodo(inlineOnly)).toContain("RRULE:FREQ=DAILY;COUNT=3");
+    expect(rruleLineForTask(inlineOnly)).toBe("RRULE:FREQ=DAILY;COUNT=3");
+  });
+
+  it("strips inline COUNT/UNTIL before appending explicit columns in VEVENT feed", () => {
+    const feedTask: CalTask = {
+      ...BASE,
+      user_id: "01900000-0000-7000-8000-0000000000a1",
+      list_id: null,
+      rrule: "FREQ=DAILY;COUNT=3;UNTIL=20261101T090000Z",
+      recurrence_count: 5,
+      recurrence_until_utc: null,
+      recurrence_until_date: null,
+    };
+    const feed = calendarForTasks([feedTask]);
+    const ruleLine = feed.split("\r\n").find((line) => line.startsWith("RRULE:"));
+    expect(ruleLine).toBe("RRULE:FREQ=DAILY;COUNT=5");
+    expect(feed).not.toContain("COUNT=3");
+    expect(feed).not.toContain("UNTIL=20261101T090000Z");
+
+    const untilFeed = calendarForTasks([
+      {
+        ...feedTask,
+        rrule: "FREQ=DAILY;COUNT=3;UNTIL=20261101T090000Z",
+        recurrence_count: null,
+        recurrence_until_date: "2026-11-10",
+      },
+    ]);
+    expect(untilFeed).toContain("RRULE:FREQ=DAILY;UNTIL=20261110");
+    expect(untilFeed).not.toContain("COUNT=3");
+    expect(untilFeed).not.toContain("UNTIL=20261101T090000Z");
+  });
+
+  it("keeps one normalized RRULE line in the VTODO feed too", () => {
+    const feedTask: CalTask = {
+      ...BASE,
+      user_id: "01900000-0000-7000-8000-0000000000a1",
+      list_id: null,
+      rrule: "FREQ=DAILY;COUNT=3",
+      recurrence_count: 5,
+      dtstart_local: "2026-11-02T09:00:00",
+    };
+    const feed = vtodoFeed([{ task: feedTask, tags: [] }]);
+    expect(feed).toContain("RRULE:FREQ=DAILY;COUNT=5");
+    expect(feed).not.toContain("COUNT=3");
   });
 });
 

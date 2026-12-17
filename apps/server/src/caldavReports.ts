@@ -84,6 +84,30 @@ function syncTombstoneBlock(
 }
 
 function handleSyncCollection(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  user: CalendarUser,
+  collection: CalDavCollection,
+  body: string,
+): FastifyReply {
+  try {
+    return handleSyncCollectionUnchecked(req, reply, user, collection, body);
+  } catch (err) {
+    // A failed journal read must never be disguised as a successful 207 with
+    // a fresh sync token and an empty delta; that would tell clients they
+    // are caught up while changes may have been missed. 503 is retryable.
+    req.log.error({ err }, "caldav sync-collection failed");
+    reply.header("retry-after", "5");
+    return davError(
+      reply,
+      503,
+      "unavailable",
+      "The calendar change journal is temporarily unavailable.",
+    );
+  }
+}
+
+function handleSyncCollectionUnchecked(
   _req: FastifyRequest,
   reply: FastifyReply,
   user: CalendarUser,

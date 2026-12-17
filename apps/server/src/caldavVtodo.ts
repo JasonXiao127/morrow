@@ -331,6 +331,71 @@ function recurrenceIdLine(task: CalDavTask): string {
 }
 
 /**
+ * Normalize the RRULE line for a task. Tasks can carry inline COUNT/UNTIL in
+ * `rrule` (REST accepts the raw rule text) alongside the first-class
+ * `recurrence_count` / `recurrence_until_*` columns (CalDAV normalizes them
+ * there). Emitting both verbatim produces duplicate COUNT/UNTIL tokens such as
+ * `COUNT=3;COUNT=5`; strip inline copies and append one canonical value, with
+ * explicit columns winning over inline text.
+ */
+export function rruleLineForTask(
+  task: Pick<
+    CalDavTask,
+    | "rrule"
+    | "recurrence_count"
+    | "recurrence_until_utc"
+    | "recurrence_until_date"
+  >,
+): string | null {
+  if (!task.rrule) return null;
+  const base = task.rrule.replace(/^RRULE:/i, "").trim();
+  let inlineCount: string | null = null;
+  let inlineUntil: string | null = null;
+  const kept: string[] = [];
+  for (const rawPart of base.split(";")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const key = eq > 0 ? part.slice(0, eq).trim().toUpperCase() : "";
+    if (key === "COUNT") {
+      inlineCount = part.slice(eq + 1).trim();
+      continue;
+    }
+    if (key === "UNTIL") {
+      inlineUntil = part.slice(eq + 1).trim();
+      continue;
+    }
+    kept.push(part);
+  }
+  const explicitCount =
+    task.recurrence_count != null && task.recurrence_count !== 0
+      ? String(task.recurrence_count)
+      : null;
+  const explicitUntil = task.recurrence_until_utc
+    ? icsUtc(task.recurrence_until_utc)
+    : task.recurrence_until_date
+      ? icsDate(task.recurrence_until_date.slice(0, 10))
+      : null;
+  let count = explicitCount ?? inlineCount;
+  let until = explicitUntil ?? inlineUntil;
+  if (count !== null && until !== null) {
+    // COUNT and UNTIL are mutually exclusive. Keep explicit columns intact;
+    // when an explicit column conflicts with stale inline text, drop only the
+    // inline token so no duplicate/contradictory suffix is emitted.
+    if (explicitCount !== null && explicitUntil === null) until = null;
+    else if (explicitUntil !== null && explicitCount === null) count = null;
+  }
+  const extra = [
+    kept.join(";"),
+    count ? `COUNT=${count}` : null,
+    until ? `UNTIL=${until}` : null,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(";");
+  return extra ? `RRULE:${extra}` : null;
+}
+
+/**
  * One VTODO component. No METHOD, no DTEND: DUE is the deadline and
  * DTSTART is emitted only when a real start/recurrence anchor exists.
  */
@@ -418,21 +483,8 @@ export function taskToVtodo(task: CalDavTask, tags: CalDavTag[] = []): string {
     );
   }
 
-  if (task.rrule) {
-    const rule = task.rrule.replace(/^RRULE:/i, "");
-    const extra = [
-      rule,
-      task.recurrence_count ? `COUNT=${task.recurrence_count}` : null,
-      task.recurrence_until_utc
-        ? `UNTIL=${icsUtc(task.recurrence_until_utc)}`
-        : task.recurrence_until_date
-          ? `UNTIL=${icsDate(task.recurrence_until_date.slice(0, 10))}`
-          : null,
-    ]
-      .filter(Boolean)
-      .join(";");
-    lines.push(`RRULE:${extra}`);
-  }
+  const rruleLine = rruleLineForTask(task);
+  if (rruleLine) lines.push(rruleLine);
   lines.push(...exdateLines(task));
 
   if (task.remind_offset_minutes !== null) {
@@ -658,11 +710,11 @@ function validDateParts(
     day > 31 ||
     hour > 23 ||
     minute > 59 ||
-    second > 60
+    second > 59
   ) {
     return false;
   }
-  const when = new Date(Date.UTC(year, month - 1, day, hour, minute, Math.min(second, 59)));
+  const when = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
   return (
     when.getUTCFullYear() === year &&
     when.getUTCMonth() === month - 1 &&
@@ -767,12 +819,28 @@ export function parseDateValue(
   };
 }
 
-export function parseDurationMinutes(value: string): number | null {
+/**
+ * Upper bound for a storable iCalendar duration (1000 years, in minutes).
+ * This is well inside JavaScript's Date range and the 4-digit year space
+ * used by the wall-time columns, while still allowing legitimate long
+ * multi-year VTODO durations (the old code allowed arbitrary numbers and
+ * overflowed Date arithmetic into a 500).
+ */
+export const MAX_DURATION_MINUTES = 525_600_000;
+
+interface ParsedDurationValue {
+  /** True when the value matches iCalendar duration syntax. */
+  syntax: boolean;
+  /** Rounded minutes, or null when the value overflows/escapes the bound. */
+  minutes: number | null;
+}
+
+function parseDurationValue(value: string): ParsedDurationValue {
   const match =
     /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(
       value.trim(),
     );
-  if (!match) return null;
+  if (!match) return { syntax: false, minutes: null };
   const [, sign, weeks, days, hours, minutes, seconds] = match;
   if (
     weeks === undefined &&
@@ -781,28 +849,60 @@ export function parseDurationMinutes(value: string): number | null {
     minutes === undefined &&
     seconds === undefined
   ) {
-    return null;
+    return { syntax: false, minutes: null };
   }
-  const total =
-    (Number.parseInt(weeks ?? "0", 10) * 7 +
-      Number.parseInt(days ?? "0", 10)) *
-      24 *
-      60 +
-    Number.parseInt(hours ?? "0", 10) * 60 +
-    Number.parseInt(minutes ?? "0", 10) +
-    Number.parseInt(seconds ?? "0", 10) / 60;
+  const parsePart = (raw: string | undefined): number | null => {
+    if (raw === undefined) return 0;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const weeksValue = parsePart(weeks);
+  const daysValue = parsePart(days);
+  const hoursValue = parsePart(hours);
+  const minutesValue = parsePart(minutes);
+  const secondsValue = parsePart(seconds);
+  if (
+    weeksValue === null ||
+    daysValue === null ||
+    hoursValue === null ||
+    minutesValue === null ||
+    secondsValue === null
+  ) {
+    return { syntax: true, minutes: null };
+  }
+  const wholeMinutes =
+    (weeksValue * 7 + daysValue) * 24 * 60 +
+    hoursValue * 60 +
+    minutesValue;
+  if (
+    !Number.isSafeInteger(wholeMinutes) ||
+    wholeMinutes > MAX_DURATION_MINUTES
+  ) {
+    return { syntax: true, minutes: null };
+  }
+  const total = wholeMinutes + secondsValue / 60;
+  if (!Number.isFinite(total) || total > MAX_DURATION_MINUTES) {
+    return { syntax: true, minutes: null };
+  }
   // The MVP stores alarm triggers with minute precision. Round here so a
   // seconds-bearing TRIGGER can never emit an invalid fractional duration
   // (for example PT1.5M) on the next serialization.
   const rounded = Math.round(total);
-  return sign === "-" ? -rounded : rounded;
+  if (!Number.isSafeInteger(rounded) || rounded > MAX_DURATION_MINUTES) {
+    return { syntax: true, minutes: null };
+  }
+  return { syntax: true, minutes: sign === "-" ? -rounded : rounded };
+}
+
+export function parseDurationMinutes(value: string): number | null {
+  return parseDurationValue(value).minutes;
 }
 
 /**
  * Reminder offsets are capped at ±43200 minutes (30 days) — the same bound
  * REST enforces at validation. A TRIGGER beyond it is rejected here (the
- * TRIGGER site only): `parseDurationMinutes` itself stays uncapped because
- * callers also use it for VTODO `DURATION`, where long values are legitimate.
+ * TRIGGER site only); VTODO DURATION uses the far larger calendar bound
+ * above.
  */
 const MAX_TRIGGER_MINUTES = 43_200;
 
@@ -905,15 +1005,17 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
           const absolute = parseDateValue(value, params, "TRIGGER");
           alarm.triggerAt = absolute.instant;
         } else {
-          const minutes = parseDurationMinutes(value);
-          if (minutes !== null) {
-            // Syntactically valid but beyond the storable offset range:
-            // reject the whole object in the valid-calendar-data style
-            // used for out-of-range SEQUENCE/dates, rather than storing a
-            // poisoned offset or silently clamping the alarm to 30 days.
-            // (A malformed duration above still parses to null and is
-            // ignored, as before.)
+          const duration = parseDurationValue(value);
+          if (duration.syntax) {
+            const minutes = duration.minutes;
+            // Syntactically valid but beyond the storable offset range (or
+            // overflowing the supported duration bound): reject the whole
+            // object in the valid-calendar-data style used for
+            // out-of-range SEQUENCE/dates, rather than storing a poisoned
+            // offset or silently clamping the alarm to 30 days. (A
+            // malformed duration has syntax=false and is ignored, as before.)
             if (
+              minutes === null ||
               !Number.isFinite(minutes) ||
               Math.abs(minutes) > MAX_TRIGGER_MINUTES
             ) {
@@ -938,6 +1040,17 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
     } else if (name === "DUE") {
       parsed.due = parseDateValue(value, params, "DUE");
     } else if (name === "DURATION") {
+      const duration = parseDurationValue(value);
+      if (
+        !duration.syntax ||
+        duration.minutes === null ||
+        duration.minutes < 0
+      ) {
+        throw new CalDavIcsError(
+          "invalid_duration",
+          "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
+        );
+      }
       parsed.duration = value.trim();
     } else if (name === "STATUS") {
       parsed.status = value.trim().toUpperCase();
