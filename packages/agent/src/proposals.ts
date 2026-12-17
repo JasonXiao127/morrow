@@ -10,10 +10,12 @@
  * update so the status does not stay `pending` forever.
  */
 import {
+  applyReminderOffset,
   newId,
   nowIso,
   resolveWallTime,
   wallDateInZone,
+  wallTimeInZone,
 } from "@morrow/shared";
 import {
   AgentError,
@@ -414,10 +416,31 @@ function currentLocalDateFor(
 ): string {
   if (taskId) {
     const task = store.getTask(taskId);
+    if (task?.nextOccurrenceLocal && /^\d{4}-\d{2}-\d{2}/.test(task.nextOccurrenceLocal)) {
+      return task.nextOccurrenceLocal.slice(0, 10);
+    }
+    if (task?.nextOccurrenceAt) {
+      try {
+        return wallDateInZone(task.nextOccurrenceAt, timezone);
+      } catch {
+        // fall through to the other stored due fields
+      }
+    }
     if (task?.dueDate) return task.dueDate.slice(0, 10);
     if (task?.dueAt) return wallDateInZone(task.dueAt, timezone);
   }
   return wallDateInZone(new Date(), timezone);
+}
+
+function overrideWallTime(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3] ?? 0);
+  if (hours > 23 || minutes > 59 || seconds > 59) return null;
+  return `${match[1]}:${match[2]}:${String(seconds).padStart(2, "0")}`;
 }
 
 /**
@@ -437,34 +460,177 @@ function withOverride(
   const hasDate = Object.prototype.hasOwnProperty.call(override, "dueDate");
   const hasTime = Object.prototype.hasOwnProperty.call(override, "remindTime");
   if (!hasList && !hasDate && !hasTime) return operation;
+  if (operation.kind !== "create_task" && operation.kind !== "update_task") {
+    return operation;
+  }
+
+  const inputRecord =
+    operation.kind === "create_task"
+      ? (operation.input as unknown as Record<string, unknown>)
+      : null;
+  const patchRecord =
+    operation.kind === "update_task"
+      ? (operation.patch as unknown as Record<string, unknown>)
+      : null;
+  const taskId = operation.kind === "update_task" ? operation.taskId : null;
+  const existing = taskId ? store.getTask(taskId) : null;
+  const readSource = (key: string, fallback: unknown): unknown => {
+    if (inputRecord) return inputRecord[key];
+    if (
+      patchRecord &&
+      Object.prototype.hasOwnProperty.call(patchRecord, key)
+    ) {
+      return patchRecord[key];
+    }
+    return fallback;
+  };
 
   let schedule: Record<string, unknown> = {};
   if (hasTime && !hasDate && override.remindTime === null) {
     // Clearing only the reminder must not clear the item's date.
     schedule = { remindAt: null, reminderTimeLocal: null };
   } else if (hasDate || hasTime) {
-    const taskId =
-      operation.kind === "update_task" ||
-      operation.kind === "complete_task" ||
-      operation.kind === "snooze_task" ||
-      operation.kind === "skip_task" ||
-      operation.kind === "delete_task" ||
-      operation.kind === "update_task_note" ||
-      operation.kind === "uncomplete_task"
-        ? operation.taskId
+    const sourceAllDay =
+      readSource("allDay", existing ? existing.allDay : false) === true;
+    const sourceDueDateRaw = readSource(
+      "dueDate",
+      existing ? existing.dueDate : null,
+    );
+    const sourceDueDate =
+      typeof sourceDueDateRaw === "string" && sourceDueDateRaw
+        ? sourceDueDateRaw.slice(0, 10)
         : null;
-    const fallbackDate = currentLocalDateFor(store, taskId, timezone);
-    const remindTime =
-      override.remindTime === undefined
-        ? null
-        : override.remindTime;
-    const date =
-      override.dueDate === undefined
-        ? taskId || remindTime
-          ? fallbackDate
-          : null
-        : override.dueDate;
-    schedule = { timezone };
+    const sourceDueAtRaw = readSource(
+      "dueAt",
+      existing ? existing.dueAt : null,
+    );
+    const sourceDueAt =
+      typeof sourceDueAtRaw === "string" && sourceDueAtRaw
+        ? sourceDueAtRaw
+        : null;
+    const sourceTimezoneRaw = readSource(
+      "timezone",
+      existing ? existing.timezone : null,
+    );
+    const sourceTz =
+      typeof sourceTimezoneRaw === "string" && sourceTimezoneRaw
+        ? sourceTimezoneRaw
+        : timezone;
+    const sourceNextOccurrenceAt = existing?.nextOccurrenceAt ?? null;
+    const sourceNextOccurrenceLocal = existing?.nextOccurrenceLocal ?? null;
+
+    const rawReminderTimeLocal = readSource(
+      "reminderTimeLocal",
+      existing ? existing.reminderTimeLocal : undefined,
+    );
+    let reminderTime = overrideWallTime(rawReminderTimeLocal);
+    const rawRemindAt = readSource(
+      "remindAt",
+      existing ? existing.remindAt : undefined,
+    );
+    const sourceRemindAt =
+      typeof rawRemindAt === "string" && rawRemindAt ? rawRemindAt : null;
+    const rawOffset = readSource(
+      "remindOffsetMinutes",
+      existing ? existing.remindOffsetMinutes : null,
+    );
+    const sourceOffset =
+      typeof rawOffset === "number" && Number.isFinite(rawOffset)
+        ? rawOffset
+        : null;
+    // A patch that explicitly clears remindAt (without supplying a new local
+    // clock) cancels the old reminder intent; a later date-only override
+    // must not silently re-arm it.
+    if (
+      patchRecord &&
+      Object.prototype.hasOwnProperty.call(patchRecord, "remindAt") &&
+      patchRecord["remindAt"] === null &&
+      typeof patchRecord["reminderTimeLocal"] !== "string"
+    ) {
+      reminderTime = null;
+    }
+    const sourceHadReminder = Boolean(
+      reminderTime || sourceRemindAt || sourceOffset !== null,
+    );
+    const hasExplicitReminderField = Boolean(
+      (inputRecord || patchRecord) &&
+        (Object.prototype.hasOwnProperty.call(
+          inputRecord ?? patchRecord!,
+          "remindAt",
+        ) ||
+          Object.prototype.hasOwnProperty.call(
+            inputRecord ?? patchRecord!,
+            "reminderTimeLocal",
+          )),
+    );
+
+    const sourceRruleRaw = readSource(
+      "rrule",
+      existing ? existing.rrule : null,
+    );
+    const sourceRrule =
+      typeof sourceRruleRaw === "string" && sourceRruleRaw
+        ? sourceRruleRaw
+        : null;
+    const sourceDtstartRaw = readSource(
+      "dtstartLocal",
+      existing ? existing.dtstartLocal : null,
+    );
+    const sourceDtstart =
+      typeof sourceDtstartRaw === "string" && sourceDtstartRaw
+        ? sourceDtstartRaw
+        : null;
+
+    const timeFromInstant = (instant: string | null): string | null => {
+      if (!instant) return null;
+      try {
+        return overrideWallTime(wallTimeInZone(instant, sourceTz));
+      } catch {
+        return null;
+      }
+    };
+    let sourceTime = reminderTime;
+    if (!sourceTime && typeof sourceNextOccurrenceLocal === "string") {
+      const match = /T(\d{2}:\d{2}(?::\d{2})?)/.exec(
+        sourceNextOccurrenceLocal,
+      );
+      if (match) sourceTime = overrideWallTime(match[1]);
+    }
+    if (!sourceTime) sourceTime = timeFromInstant(sourceNextOccurrenceAt);
+    if (!sourceTime) sourceTime = timeFromInstant(sourceDueAt);
+    if (!sourceTime) sourceTime = timeFromInstant(sourceRemindAt);
+    if (!sourceTime && sourceDtstart?.includes("T")) {
+      sourceTime = overrideWallTime(sourceDtstart.slice(11, 19));
+    }
+
+    let fallbackDate = currentLocalDateFor(store, taskId, timezone);
+    const operationDate = (() => {
+      const dueDateRaw = readSource("dueDate", undefined);
+      if (typeof dueDateRaw === "string" && dueDateRaw) {
+        return dueDateRaw.slice(0, 10);
+      }
+      const dueAtRaw = readSource("dueAt", undefined);
+      if (typeof dueAtRaw === "string" && dueAtRaw) {
+        try {
+          return wallDateInZone(dueAtRaw, timezone);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    })();
+    if (operationDate) fallbackDate = operationDate;
+
+    const sourceTimed =
+      !sourceAllDay &&
+      Boolean(sourceDueAt || sourceNextOccurrenceAt || sourceRemindAt);
+
+    const date = hasDate
+      ? (override.dueDate ?? null)
+      : taskId || override.remindTime || operation.kind === "create_task"
+        ? fallbackDate
+        : null;
+
     if (date === null) {
       schedule = {
         dueDate: null,
@@ -473,13 +639,27 @@ function withOverride(
         remindAt: null,
         reminderTimeLocal: null,
       };
-    } else if (remindTime) {
+    } else if (hasTime && override.remindTime === null) {
+      schedule = {
+        dueDate: date,
+        dueAt: null,
+        allDay: true,
+        timezone,
+        remindAt: null,
+        reminderTimeLocal: null,
+      };
+    } else if (typeof override.remindTime === "string") {
+      const explicitTime = overrideWallTime(override.remindTime);
+      if (!explicitTime) {
+        throw new AgentError(
+          "invalid_date",
+          "The override date or time is not valid.",
+          400,
+        );
+      }
       let instant: ReturnType<typeof resolveWallTime>;
       try {
-        instant = resolveWallTime(
-          `${date}T${remindTime.length === 5 ? `${remindTime}:00` : remindTime.slice(0, 8)}`,
-          timezone,
-        );
+        instant = resolveWallTime(`${date}T${explicitTime}`, timezone);
       } catch {
         throw new AgentError(
           "invalid_date",
@@ -493,18 +673,120 @@ function withOverride(
         allDay: false,
         timezone,
         remindAt: instant.instantIso,
-        reminderTimeLocal:
-          remindTime.length === 5 ? `${remindTime}:00` : remindTime.slice(0, 8),
+        reminderTimeLocal: explicitTime,
       };
+    } else if (sourceTimed && sourceTime) {
+      let instant: ReturnType<typeof resolveWallTime>;
+      try {
+        instant = resolveWallTime(`${date}T${sourceTime}`, timezone);
+      } catch {
+        throw new AgentError(
+          "invalid_date",
+          "The override date or time is not valid.",
+          400,
+        );
+      }
+      schedule = {
+        dueAt: instant.instantIso,
+        dueDate: null,
+        allDay: false,
+        timezone,
+      };
+      if (sourceHadReminder) {
+        let remindAt: string = instant.instantIso;
+        if (sourceOffset !== null) {
+          remindAt =
+            applyReminderOffset(instant.instantIso, sourceOffset) ??
+            instant.instantIso;
+        } else if (!reminderTime && sourceDueAt && sourceRemindAt) {
+          // Preserve an explicit reminder instant that was offset from the
+          // due instant even when no remindOffsetMinutes column was stored.
+          const delta =
+            Date.parse(sourceRemindAt) - Date.parse(sourceDueAt);
+          if (Number.isFinite(delta)) {
+            remindAt = new Date(
+              Date.parse(instant.instantIso) + delta,
+            ).toISOString();
+          }
+        }
+        schedule.remindAt = remindAt;
+        if (reminderTime) schedule.reminderTimeLocal = reminderTime;
+      } else if (operation.kind === "create_task") {
+        if (inputRecord && Object.prototype.hasOwnProperty.call(inputRecord, "remindAt")) {
+          schedule.remindAt = null;
+        }
+        if (
+          inputRecord &&
+          Object.prototype.hasOwnProperty.call(inputRecord, "reminderTimeLocal")
+        ) {
+          schedule.reminderTimeLocal =
+            typeof inputRecord["reminderTimeLocal"] === "string"
+              ? inputRecord["reminderTimeLocal"]
+              : null;
+        }
+      } else {
+        schedule.remindAt = null;
+        schedule.reminderTimeLocal = null;
+      }
     } else {
       schedule = {
         dueDate: date,
         dueAt: null,
         allDay: true,
         timezone,
-        remindAt: null,
-        reminderTimeLocal: null,
       };
+      if (sourceHadReminder) {
+        const boundaryTime = reminderTime ?? sourceTime ?? "09:00:00";
+        let boundary: string;
+        try {
+          boundary = resolveWallTime(`${date}T${boundaryTime}`, timezone)
+            .instantIso;
+        } catch {
+          throw new AgentError(
+            "invalid_date",
+            "The override date or time is not valid.",
+            400,
+          );
+        }
+        schedule.remindAt =
+          sourceOffset !== null
+            ? applyReminderOffset(boundary, sourceOffset)
+            : boundary;
+        if (reminderTime) schedule.reminderTimeLocal = reminderTime;
+        else if (typeof rawReminderTimeLocal === "string") {
+          schedule.reminderTimeLocal = rawReminderTimeLocal;
+        }
+      } else if (operation.kind === "create_task" && !hasExplicitReminderField) {
+        // Leave reminder keys untouched/absent so a fresh create derives the
+        // same default reminder it would without an override.
+      } else {
+        schedule.remindAt = null;
+        schedule.reminderTimeLocal = null;
+      }
+    }
+
+    if (sourceRrule && typeof date === "string") {
+      let dtstartLocal: string;
+      if (typeof schedule.dueAt === "string") {
+        let timePart = "09:00:00";
+        try {
+          timePart =
+            overrideWallTime(wallTimeInZone(schedule.dueAt, timezone)) ??
+            "09:00:00";
+        } catch {
+          // keep the default wall clock
+        }
+        dtstartLocal = `${date}T${timePart}`;
+      } else if (sourceDtstart?.includes("T")) {
+        const existingTime =
+          overrideWallTime(sourceDtstart.slice(11, 19)) ?? "09:00:00";
+        dtstartLocal = `${date}T${existingTime}`;
+      } else if (sourceDtstart && !sourceDtstart.includes("T")) {
+        dtstartLocal = date;
+      } else {
+        dtstartLocal = `${date}T09:00:00`;
+      }
+      schedule.dtstartLocal = dtstartLocal;
     }
   }
 
@@ -513,12 +795,9 @@ function withOverride(
     if (hasList) input.listId = override.listId ?? null;
     return { ...operation, input };
   }
-  if (operation.kind === "update_task") {
-    const patch = { ...operation.patch, ...schedule };
-    if (hasList) patch.listId = override.listId ?? null;
-    return { ...operation, patch };
-  }
-  return operation;
+  const patch = { ...operation.patch, ...schedule };
+  if (hasList) patch.listId = override.listId ?? null;
+  return { ...operation, patch };
 }
 
 function applyProposalOnce(

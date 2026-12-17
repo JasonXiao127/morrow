@@ -8,6 +8,7 @@
  */
 import {
   addWallDays,
+  startOfWallDate,
   wallDateInZone,
   wallTimeInZone,
 } from "@morrow/shared";
@@ -172,6 +173,24 @@ export class SnapshotService {
       view: "all",
       limit: 300,
     });
+    const completedCutoff =
+      completedDays === 0
+        ? null
+        : addWallDays(localDate, -completedDays);
+    let completedCutoffInstant: string | null = null;
+    if (completedCutoff) {
+      try {
+        completedCutoffInstant = startOfWallDate(
+          completedCutoff,
+          timezone,
+        ).instantIso;
+      } catch {
+        completedCutoffInstant = `${completedCutoff}T00:00:00.000Z`;
+      }
+    }
+    // Apply the completed-days cutoff and newest-first ordering in SQL before
+    // the 300-row page cap; otherwise a long history of old done rows fills
+    // the page and hides recent completions.
     const completedTasks =
       completedDays === 0
         ? []
@@ -179,12 +198,10 @@ export class SnapshotService {
             status: "done",
             view: "all",
             limit: 300,
+            ...(completedCutoffInstant
+              ? { completedAfter: completedCutoffInstant }
+              : {}),
           });
-
-    const completedCutoff =
-      completedDays === 0
-        ? null
-        : addWallDays(localDate, -completedDays);
 
     // Counts are workspace-wide, not limited to the projection page.
     const counts = this.store.workspaceCounts(localDate, timezone);

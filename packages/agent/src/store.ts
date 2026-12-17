@@ -99,6 +99,8 @@ export interface TaskFilters {
   today?: string;
   todayStart?: string;
   todayEnd?: string;
+  /** Only completed rows at/after this UTC instant, ordered newest first. */
+  completedAfter?: string;
 }
 
 export interface ActivityWrite {
@@ -446,6 +448,16 @@ export class TaskStore {
     const userId = this.getUser().id;
     const now = nowIso();
     const id = input.id ?? newId();
+    const existing = this.db
+      .prepare("SELECT 1 AS ok FROM lists WHERE id = ? LIMIT 1")
+      .get(id) as { ok: number } | undefined;
+    if (existing) {
+      throw new AgentError(
+        "list_exists",
+        "A list with that id already exists.",
+        409,
+      );
+    }
     const sortRow = this.db
       .prepare(
         "SELECT sort_key FROM lists WHERE user_id = ? AND deleted_at IS NULL ORDER BY sort_key DESC, created_at DESC LIMIT 1",
@@ -459,23 +471,37 @@ export class TaskStore {
         sortKey = initialSortKey();
       }
     }
-    this.db
-      .prepare(
-        `INSERT INTO lists
-           (id, user_id, name, color, icon, sort_key, is_inbox, mode, pinned,
-            caldav_slug, created_by, updated_by, rev, created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, NULL, ?, 0, ?, 0, NULL, 'agent', 'agent', 1, ?, ?, NULL)`,
-      )
-      .run(
-        id,
-        userId,
-        input.name.slice(0, 200),
-        input.color ?? null,
-        sortKey,
-        input.mode ?? "tasks",
-        now,
-        now,
-      );
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO lists
+             (id, user_id, name, color, icon, sort_key, is_inbox, mode, pinned,
+              caldav_slug, created_by, updated_by, rev, created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, NULL, ?, 0, ?, 0, NULL, 'agent', 'agent', 1, ?, ?, NULL)`,
+        )
+        .run(
+          id,
+          userId,
+          input.name.slice(0, 200),
+          input.color ?? null,
+          sortKey,
+          input.mode ?? "tasks",
+          now,
+          now,
+        );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /UNIQUE constraint failed/.test(error.message)
+      ) {
+        throw new AgentError(
+          "list_exists",
+          "A list with that id already exists.",
+          409,
+        );
+      }
+      throw error;
+    }
     const list = this.getList(id);
     if (!list) {
       throw new AgentError("write_failed", "List was not persisted.", 500);
@@ -836,6 +862,10 @@ export class TaskStore {
       const like = `%${escaped}%`;
       args.push(like, like);
     }
+    if (filters.completedAfter) {
+      where.push("t.completed_at IS NOT NULL AND t.completed_at >= ?");
+      args.push(filters.completedAfter);
+    }
     const today = filters.today;
     if (filters.view === "today" && today) {
       if (filters.todayStart && filters.todayEnd) {
@@ -871,11 +901,13 @@ export class TaskStore {
       args.push(TASK_SORT_TS_MAX);
     }
     const limit = Math.max(1, Math.min(300, filters.limit ?? 50));
+    const orderBy = filters.completedAfter
+      ? "t.completed_at DESC, t.due_at ASC, t.due_date ASC, t.created_at DESC"
+      : "CASE WHEN t.due_at IS NULL THEN 1 ELSE 0 END, t.due_at ASC, t.due_date ASC, t.created_at ASC";
     const rows = this.db
       .prepare(
         `SELECT t.* FROM tasks t WHERE ${where.join(" AND ")}
-         ORDER BY CASE WHEN t.due_at IS NULL THEN 1 ELSE 0 END, t.due_at ASC,
-                  t.due_date ASC, t.created_at ASC LIMIT ?`,
+         ORDER BY ${orderBy} LIMIT ?`,
       )
       .all(...args, limit) as TaskRow[];
     return rows.map(toTaskView);
@@ -1487,6 +1519,18 @@ export class TaskStore {
         "SELECT * FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
       )
       .all(id) as Array<Record<string, unknown>>;
+    // An already-open, not-completed row has nothing to reverse. In
+    // particular an open recurring series may carry live skipped/completed
+    // occurrence rows from earlier occurrences (or a skip); deleting them all
+    // corrupts recurrence history. No-op instead of retiring history.
+    if (
+      row &&
+      row["status"] === "open" &&
+      (row["completed_at"] === null || row["completed_at"] === undefined)
+    ) {
+      return { after: toTaskView(row), completions: [] };
+    }
+    let retiredCompletions: Array<Record<string, unknown>> = completions;
     if (row && !row["rrule"]) {
       // One-shot parity with REST reopen: completing cleared remind_at and
       // session state; reopening a done item must not leave it disarmed.
@@ -1574,8 +1618,37 @@ export class TaskStore {
       this.updateTask(id, { status: "open", completedAt: null }, expectedRev);
       updateTaskRow(this.db, id, restored, { bumpRev: false });
     } else {
-      for (const completion of completions) {
-        this.softDeleteCompletion(String(completion["id"]), id);
+      if (row && row["rrule"]) {
+        // Reopening a completed recurring occurrence must only retire the
+        // completion row for the current/default occurrence (falling back to
+        // the newest live row after the series advanced), mirroring REST
+        // retireCompletionForReopen. Older occurrence history stays intact.
+        const occurrenceKey = defaultTaskOccurrenceKey(row, this.timezone());
+        const chosen =
+          completions.find(
+            (completion) =>
+              String(completion["occurrence_key"] ?? "") === occurrenceKey,
+          ) ??
+          [...completions].sort((left, right) => {
+            const leftAt = String(
+              left["completed_at"] ?? left["created_at"] ?? "",
+            );
+            const rightAt = String(
+              right["completed_at"] ?? right["created_at"] ?? "",
+            );
+            if (leftAt !== rightAt) return rightAt.localeCompare(leftAt);
+            return String(right["created_at"] ?? "").localeCompare(
+              String(left["created_at"] ?? ""),
+            );
+          })[0];
+        retiredCompletions = chosen ? [chosen] : [];
+        if (chosen) {
+          this.softDeleteCompletion(String(chosen["id"]), id);
+        }
+      } else {
+        for (const completion of completions) {
+          this.softDeleteCompletion(String(completion["id"]), id);
+        }
       }
       this.updateTask(
         id,
@@ -1587,7 +1660,7 @@ export class TaskStore {
     if (!after) {
       throw new AgentError("write_failed", "Task was not persisted.", 500);
     }
-    return { after: toTaskView(after), completions };
+    return { after: toTaskView(after), completions: retiredCompletions };
   }
 
   /** Restore a completion row captured by a reopen activity snapshot. */

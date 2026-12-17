@@ -211,6 +211,13 @@ export function validateOperations(
       if (!nonEmptyString((input as Record<string, unknown>)["title"])) {
         throw new AgentError("invalid_proposal", `Operation ${resolvedId} needs a title.`);
       }
+      const inputNotes = (input as Record<string, unknown>)["notes"];
+      if (typeof inputNotes === "string" && inputNotes.length > 100_000) {
+        throw new AgentError(
+          "invalid_note",
+          `Operation ${resolvedId} needs a note string of at most 100000 characters.`,
+        );
+      }
       // An invalid RRULE must fail proposal creation, never sit pending
       // until apply time.
       assertValidRecurrenceFields(
@@ -274,6 +281,15 @@ export function validateOperations(
         throw new AgentError("invalid_proposal", `Operation ${resolvedId} has an empty patch.`);
       }
       const patchRecord = patch as Record<string, unknown>;
+      if (
+        typeof patchRecord["notes"] === "string" &&
+        patchRecord["notes"].length > 100_000
+      ) {
+        throw new AgentError(
+          "invalid_note",
+          `Operation ${resolvedId} needs a note string of at most 100000 characters.`,
+        );
+      }
       for (const field of INTERNAL_PATCH_FIELDS) {
         if (Object.prototype.hasOwnProperty.call(patchRecord, field)) {
           throw new AgentError(

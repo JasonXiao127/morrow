@@ -14,7 +14,12 @@ import {
   wallDateInZone,
   wallTimeInZone,
 } from "@morrow/shared";
-import { AgentError, type ProposalOperation, type TaskUpdateInput } from "./types.js";
+import {
+  AgentError,
+  type ProposalOperation,
+  type TaskUpdateInput,
+  type TaskView,
+} from "./types.js";
 import type { TaskStore } from "./store.js";
 
 export const ITEM_OPERATION_KINDS = [
@@ -152,6 +157,7 @@ export function scheduleFields(
   },
   timezone: string,
   fallbackDate: string,
+  options: { fallbackTime?: string } = {},
 ): ScheduleBits {
   const bits: ScheduleBits = {};
   const rawDate = input.dueDate;
@@ -227,7 +233,9 @@ export function scheduleFields(
             : fallbackDate;
       const startTime =
         remindTime ??
-        (bits.dueAt ? wallTimeInZone(bits.dueAt, timezone) : "09:00");
+        (bits.dueAt
+          ? wallTimeInZone(bits.dueAt, timezone)
+          : (options.fallbackTime ?? "09:00"));
       bits.dtstartLocal = localDateTimeFor(startDate, startTime, timezone);
     } else {
       bits.dtstartLocal = null;
@@ -256,6 +264,102 @@ export function scheduleFields(
     }
   }
   return bits;
+}
+
+function safeNormalizedTime(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    return normalizeTime(value.slice(0, 8));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The wall date/time of a task's current/live occurrence. Used when a
+ * repeat-only update changes just the RRULE: the series must stay anchored to
+ * the task's existing wall clock (and current occurrence) instead of
+ * silently resetting to 09:00 or rewinding to the original DTSTART.
+ */
+function existingWallStart(
+  existing: TaskView,
+  timezone: string,
+): { date: string; time: string } {
+  const tz = existing.timezone ?? timezone;
+  const parseLocal = (
+    value: string | null | undefined,
+  ): { date: string; time: string } | null => {
+    if (!value) return null;
+    const match = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2})(?::(\d{2}))?)?/.exec(
+      value,
+    );
+    if (!match || !isWallDate(match[1]!)) return null;
+    return {
+      date: match[1]!,
+      time: match[2]
+        ? `${match[2]}:${match[3] ?? "00"}`
+        : "",
+    };
+  };
+  const fromInstant = (
+    instant: string | null,
+  ): { date: string; time: string } | null => {
+    if (!instant) return null;
+    try {
+      return {
+        date: wallDateInZone(instant, tz),
+        time: wallTimeInZone(instant, tz).slice(0, 8),
+      };
+    } catch {
+      return null;
+    }
+  };
+  const withFallbackTime = (
+    date: string,
+    time: string,
+  ): { date: string; time: string } => {
+    if (time) return { date, time: safeNormalizedTime(time) ?? "09:00:00" };
+    const hint =
+      safeNormalizedTime(existing.reminderTimeLocal) ??
+      (existing.dtstartLocal?.includes("T")
+        ? safeNormalizedTime(existing.dtstartLocal.slice(11, 19))
+        : null);
+    return { date, time: hint ?? "09:00:00" };
+  };
+  if (existing.allDay) {
+    const date =
+      existing.nextOccurrenceLocal?.slice(0, 10) ??
+      existing.dueDate?.slice(0, 10) ??
+      existing.dtstartLocal?.slice(0, 10) ??
+      null;
+    if (date && isWallDate(date)) {
+      const time = existing.dtstartLocal?.includes("T")
+        ? safeNormalizedTime(existing.dtstartLocal.slice(11, 19))
+        : null;
+      return { date, time: time ?? "09:00:00" };
+    }
+  }
+  const fromLocal = parseLocal(existing.nextOccurrenceLocal);
+  if (fromLocal) return withFallbackTime(fromLocal.date, fromLocal.time);
+  const fromNextInstant = fromInstant(existing.nextOccurrenceAt);
+  if (fromNextInstant) return fromNextInstant;
+  const fromDueAt = fromInstant(existing.dueAt);
+  if (fromDueAt) return fromDueAt;
+  const fromDtstart = parseLocal(existing.dtstartLocal);
+  if (fromDtstart) return withFallbackTime(fromDtstart.date, fromDtstart.time);
+  if (existing.dueDate && isWallDate(existing.dueDate.slice(0, 10))) {
+    return withFallbackTime(existing.dueDate.slice(0, 10), "");
+  }
+  const now = new Date();
+  try {
+    return {
+      date: wallDateInZone(now, timezone),
+      time: wallTimeInZone(now, timezone).slice(0, 8),
+    };
+  } catch {
+    const iso = now.toISOString();
+    return { date: iso.slice(0, 10), time: iso.slice(11, 19) };
+  }
 }
 
 function resolveListId(
@@ -393,6 +497,7 @@ export function normalizeItemOperations(
   const fallbackDate =
     options.localDate ?? wallDateInZone(new Date(), timezone);
   const pendingLists = new Map<string, string>();
+  const pendingListIds = new Set<string>();
   const usedIds = new Set<string>();
   const normalized: ProposalOperation[] = [];
 
@@ -441,7 +546,47 @@ export function normalizeItemOperations(
         typeof op["color"] === "string" && op["color"].trim()
           ? op["color"].trim().slice(0, 32)
           : null;
-      const listId = text(op["listId"]) ?? newId();
+      const rawListId = op["listId"];
+      let listId: string;
+      if (rawListId !== undefined && rawListId !== null) {
+        if (typeof rawListId !== "string" || !rawListId.trim()) {
+          throw new AgentError(
+            "invalid_list",
+            "listId must be a non-empty string.",
+            400,
+          );
+        }
+        const candidate = rawListId.trim();
+        const existing = store.db
+          .prepare("SELECT 1 AS ok FROM lists WHERE id = ? LIMIT 1")
+          .get(candidate) as { ok: number } | undefined;
+        if (existing) {
+          throw new AgentError(
+            "list_exists",
+            "A list with that id already exists.",
+            409,
+          );
+        }
+        if (pendingListIds.has(candidate)) {
+          throw new AgentError(
+            "invalid_proposal",
+            `Duplicate list id ${candidate}.`,
+            400,
+          );
+        }
+        listId = candidate;
+      } else {
+        listId = newId();
+        while (
+          pendingListIds.has(listId) ||
+          store.db
+            .prepare("SELECT 1 AS ok FROM lists WHERE id = ? LIMIT 1")
+            .get(listId)
+        ) {
+          listId = newId();
+        }
+      }
+      pendingListIds.add(listId);
       pendingLists.set(name.toLocaleLowerCase(), listId);
       normalized.push({
         kind: "create_list",
@@ -622,7 +767,16 @@ export function normalizeItemOperations(
         patch["title"] = nextTitle.slice(0, 1000);
       }
       const notes = optionalText(op["notes"]);
-      if (notes !== undefined) patch["notes"] = notes;
+      if (notes !== undefined) {
+        if (notes !== null && notes.length > NOTE_MAX_CHARS) {
+          throw new AgentError(
+            "invalid_note",
+            `Operation ${operationId} notes must be at most ${NOTE_MAX_CHARS} characters.`,
+            400,
+          );
+        }
+        patch["notes"] = notes;
+      }
       const listId = resolveListId(op, store, pendingLists);
       if (listId !== undefined) patch["listId"] = listId;
       // A reminder-only update keeps the item's existing local date. Using
@@ -670,14 +824,19 @@ export function normalizeItemOperations(
           }
         }
       } else {
+        const repeatOnly = hasRepeat && !hasDueDate && !hasRemindTime;
+        const existingStart = repeatOnly
+          ? existingWallStart(existing, timezone)
+          : null;
         schedule = scheduleFields(
           {
             dueDate: op["dueDate"] as string | null | undefined,
             remindTime: op["remindTime"] as string | null | undefined,
             repeat: op["repeat"] as string | null | undefined,
           },
-          timezone,
-          updateFallback,
+          repeatOnly ? (existing.timezone ?? timezone) : timezone,
+          existingStart ? existingStart.date : updateFallback,
+          existingStart ? { fallbackTime: existingStart.time } : undefined,
         );
         if (
           existing.rrule &&
