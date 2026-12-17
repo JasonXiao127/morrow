@@ -633,6 +633,29 @@ describe("global/admin route gates", () => {
     );
     expect(dismissed.statusCode).toBe(200);
 
+    const expiredPlan = await api("POST", "/api/assistant/plan-my-day", {
+      payload: { timezone: "UTC" },
+    });
+    const expiredProposal = (
+      expiredPlan.json() as { proposal: { id: string } | null }
+    ).proposal;
+    expect(expiredProposal).not.toBeNull();
+    getDb()
+      .prepare("UPDATE proposals SET expires_at = ? WHERE id = ?")
+      .run("2020-01-01T00:00:00.000Z", expiredProposal!.id);
+    const expiredDismiss = await api(
+      "POST",
+      `/api/proposals/${expiredProposal!.id}/dismiss`,
+    );
+    expect(expiredDismiss.statusCode).toBe(409);
+    expect((expiredDismiss.json() as { code?: string }).code).toBe(
+      "proposal_not_pending",
+    );
+    const expiredRow = getDb()
+      .prepare("SELECT status FROM proposals WHERE id = ?")
+      .get(expiredProposal!.id) as { status: string };
+    expect(expiredRow.status).toBe("expired");
+
     const undoTask = await api("POST", "/api/tasks", {
       payload: { id: newId(), title: "Authz undo task" },
     });

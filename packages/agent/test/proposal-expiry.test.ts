@@ -12,6 +12,7 @@ import {
   TaskStore,
   applyProposal,
   createProposal,
+  dismissProposal,
 } from "../src/index.js";
 
 const USER_ID = "01900000-0000-7000-8000-000000000001";
@@ -113,6 +114,51 @@ describe("expired proposal apply settles the row", () => {
         .prepare("SELECT title, rev FROM tasks WHERE id = ?")
         .get(TASK_ID) as { title: string; rev: number };
       expect(taskAfter).toEqual({ title: "Milk", rev: 1 });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects dismissing an expired pending proposal with 409 proposal_not_pending", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const proposal = createProposal(store, {
+        conversationId: null,
+        summary: "Dismiss too late",
+        operations: [
+          {
+            kind: "update_task",
+            operationId: "rename",
+            taskId: TASK_ID,
+            baseRev: 1,
+            patch: { title: "Dismissed too late" },
+          },
+        ],
+      });
+      database.sqlite
+        .prepare("UPDATE proposals SET expires_at = ? WHERE id = ?")
+        .run("2020-01-01T00:00:00.000Z", proposal.id);
+      const before = proposalRow(database, proposal.id);
+
+      expect(() => dismissProposal(store, proposal.id, USER_ID)).toThrow(
+        expect.objectContaining({
+          code: "proposal_not_pending",
+          status: 409,
+        }),
+      );
+
+      const settled = proposalRow(database, proposal.id);
+      expect(settled).toEqual({ status: "expired", rev: before.rev + 1 });
+      // A second dismiss is still rejected and does not bump rev again.
+      expect(() => dismissProposal(store, proposal.id, USER_ID)).toThrow(
+        expect.objectContaining({ code: "proposal_not_pending", status: 409 }),
+      );
+      expect(proposalRow(database, proposal.id)).toEqual(settled);
+      const task = database.sqlite
+        .prepare("SELECT title, rev FROM tasks WHERE id = ?")
+        .get(TASK_ID) as { title: string; rev: number };
+      expect(task).toEqual({ title: "Milk", rev: 1 });
     } finally {
       database.close();
     }

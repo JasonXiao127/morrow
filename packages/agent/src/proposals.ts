@@ -1079,33 +1079,62 @@ export function dismissProposal(
   proposalId: string,
   actorId: string,
 ): ProposalRecord {
-  return store.transaction(() => {
-    const proposal = store.getProposal(proposalId);
-    if (!proposal) throw new AgentError("not_found", "Proposal was not found.", 404);
-    if (proposal.status !== "pending") {
-      throw new AgentError(
-        "proposal_not_pending",
-        `Proposal is ${proposal.status}; it cannot be dismissed.`,
-        409,
-      );
-    }
-    const batchId = newId();
-    store.insertActivity({
-      actor: "user",
-      actorId,
-      batchId,
-      action: "proposal.dismiss",
-      entityType: "proposal",
-      entityId: proposalId,
-      before: { status: proposal.status },
-      after: { status: "dismissed" },
-      summary: `Dismissed proposal “${proposal.summary}”`,
+  // Settle expired pending rows first (same as GET /api/proposals): an
+  // expired proposal is no longer pending and must reject dismissal instead
+  // of being marked dismissed.
+  store.expireProposals();
+  try {
+    return store.transaction(() => {
+      const proposal = store.getProposal(proposalId);
+      if (!proposal) throw new AgentError("not_found", "Proposal was not found.", 404);
+      if (proposal.status !== "pending") {
+        throw new AgentError(
+          "proposal_not_pending",
+          `Proposal is ${proposal.status}; it cannot be dismissed.`,
+          409,
+        );
+      }
+      if (proposal.expiresAt && Date.parse(proposal.expiresAt) <= Date.now()) {
+        // Rare race after expireProposals(); settle durably outside the
+        // rolled-back transaction in the catch below.
+        throw new AgentError(
+          "proposal_expired",
+          "Proposal expired. Ask again for a fresh one.",
+          409,
+        );
+      }
+      const batchId = newId();
+      store.insertActivity({
+        actor: "user",
+        actorId,
+        batchId,
+        action: "proposal.dismiss",
+        entityType: "proposal",
+        entityId: proposalId,
+        before: { status: proposal.status },
+        after: { status: "dismissed" },
+        summary: `Dismissed proposal “${proposal.summary}”`,
+      });
+      store.markProposal(proposalId, "dismissed");
+      const updated = store.getProposal(proposalId);
+      if (!updated) throw new AgentError("write_failed", "Proposal was not persisted.", 500);
+      return attachPreview(store, updated);
     });
-    store.markProposal(proposalId, "dismissed");
-    const updated = store.getProposal(proposalId);
-    if (!updated) throw new AgentError("write_failed", "Proposal was not persisted.", 500);
-    return attachPreview(store, updated);
-  });
+  } catch (error) {
+    if (error instanceof AgentError && error.code === "proposal_expired") {
+      store.transaction(() => {
+        store.db
+          .prepare(
+            `UPDATE proposals
+             SET status = 'expired', rev = rev + 1, updated_at = ?
+             WHERE id = ? AND user_id = ? AND status = 'pending'
+               AND deleted_at IS NULL`,
+          )
+          .run(nowIso(), proposalId, store.getUser().id);
+      });
+    }
+    throw error;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
