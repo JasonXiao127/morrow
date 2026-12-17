@@ -281,32 +281,26 @@ export function remapBackupPrimaryOwner(
  */
 function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
   const ids = new Set<string>();
-  for (const row of data.lists) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
-  for (const row of data.tasks) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
-  for (const row of data.conversations ?? []) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
-  for (const row of data.listMembers ?? []) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
-  for (const row of data.tags ?? []) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
-  for (const row of data.dailyNotes ?? []) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
-  for (const row of data.subtasks ?? []) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
+  const addUserIdRows = (rows: readonly BackupRow[] | undefined): void => {
+    for (const row of rows ?? []) {
+      const userId = row["user_id"];
+      if (typeof userId === "string" && userId !== "") ids.add(userId);
+    }
+  };
+  addUserIdRows(data.lists);
+  addUserIdRows(data.tasks);
+  addUserIdRows(data.conversations);
+  addUserIdRows(data.listMembers);
+  addUserIdRows(data.tags);
+  addUserIdRows(data.dailyNotes);
+  addUserIdRows(data.subtasks);
   // CalDAV recurrence exceptions belong to a shared list's member: without
   // their account stubbed, `foreign_key_check` fails on a fresh-DB restore.
-  for (const row of data.taskRecurrenceExceptions ?? []) {
-    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
-  }
+  addUserIdRows(data.taskRecurrenceExceptions);
+  // Activity rows keep the acting account in the nullable `user_id` FK even
+  // after that account no longer owns any list/task rows. System/pre-0025
+  // rows carry null and need no stub.
+  addUserIdRows(data.activity);
   if (ids.size === 0) return [];
   const settingsTz = data.settings["timezone"];
   const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
