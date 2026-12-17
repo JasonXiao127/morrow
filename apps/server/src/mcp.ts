@@ -256,8 +256,14 @@ export function authenticateMcpToken(
   }
   if (!matched || !match) return { ok: false, reason: "invalid" };
   if (match.revokedAt) return { ok: false, reason: "revoked" };
-  if (match.expiresAt && Date.parse(match.expiresAt) <= Date.now()) {
-    return { ok: false, reason: "expired" };
+  if (match.expiresAt !== null && match.expiresAt !== undefined) {
+    const expiresAtMs = Date.parse(match.expiresAt);
+    // A non-null expiry that cannot be parsed is malformed, not
+    // non-expiring: fail closed so a corrupted row cannot mint a permanent
+    // bearer.
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+      return { ok: false, reason: "expired" };
+    }
   }
   // A token is only as good as its account: a removed user cannot keep using
   // an old bearer, and owner-only tenancy must reject member tokens minted

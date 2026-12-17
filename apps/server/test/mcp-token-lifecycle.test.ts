@@ -91,6 +91,32 @@ describe("MCP token lifecycle", () => {
     }
   });
 
+  it("fails closed when a token expiry is malformed or empty", () => {
+    const rotated = rotateMcpToken(db);
+    expect(authenticateMcpToken(db, rotated.token).ok).toBe(true);
+    db.prepare("UPDATE mcp_tokens SET expires_at = ? WHERE id = ?").run(
+      "not-a-date",
+      rotated.record.id,
+    );
+    expect(authenticateMcpToken(db, rotated.token)).toMatchObject({
+      ok: false,
+      reason: "expired",
+    });
+    db.prepare("UPDATE mcp_tokens SET expires_at = ? WHERE id = ?").run(
+      "",
+      rotated.record.id,
+    );
+    expect(authenticateMcpToken(db, rotated.token)).toMatchObject({
+      ok: false,
+      reason: "expired",
+    });
+    db.prepare("UPDATE mcp_tokens SET expires_at = ? WHERE id = ?").run(
+      "2999-01-01T00:00:00.000Z",
+      rotated.record.id,
+    );
+    expect(authenticateMcpToken(db, rotated.token).ok).toBe(true);
+  });
+
   it("never resurrects a revoked env token on restart", async () => {
     const previous = process.env["REMINDERS_MCP_TOKEN"];
     process.env["REMINDERS_MCP_TOKEN"] = "env-bootstrap-token";
