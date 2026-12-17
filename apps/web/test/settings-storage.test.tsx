@@ -301,14 +301,15 @@ describe("Settings Devices storage rows", () => {
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
-  it("warns (and still downloads) when the backup download header is unknown", async () => {
+  it("warns (and still downloads) when the export header reports an unrestorable backup", async () => {
     mocks.section = "backup";
+    let restorabilityHeader: string | null = "false";
     const fetchMock = vi.fn(async () => ({
       ok: true,
       status: 200,
       headers: {
         get: (name: string) =>
-          name === "x-morrow-backup-restorable" ? "unknown" : null,
+          name === "x-morrow-backup-restorable" ? restorabilityHeader : null,
       },
       blob: async () => new Blob(["{}"], { type: "application/json" }),
     }));
@@ -324,6 +325,39 @@ describe("Settings Devices storage rows", () => {
       value: revokeObjectURL,
     });
     try {
+      const view = render(
+        <QueryClientProvider client={new QueryClient()}>
+          <SettingsPage />
+        </QueryClientProvider>,
+      );
+      fireEvent.change(await screen.findByLabelText("Password", { exact: true }), {
+        target: { value: "pw" },
+      });
+      fireEvent.click(await screen.findByRole("button", { name: /Download JSON/ }));
+      await vi.waitFor(() => {
+        expect(mocks.toastError).toHaveBeenCalledWith(
+          "Backup downloaded, but it exceeds the restore limits",
+          expect.objectContaining({
+            description: expect.stringContaining("BACKUP_MAX_MB"),
+          }),
+        );
+      });
+      expect(mocks.toastWarning).not.toHaveBeenCalled();
+      // Download still proceeds: the blob is handed to an object URL.
+      await vi.waitFor(() => {
+        expect(createObjectURL).toHaveBeenCalled();
+      });
+      expect(mocks.stepUp).toHaveBeenCalledWith("pw");
+      expect(fetchMock).toHaveBeenCalledWith("/api/backup/export", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      view.unmount();
+
+      // Absent header is the normal restorable export path: no warning/error.
+      mocks.toastError.mockClear();
+      mocks.toastWarning.mockClear();
+      restorabilityHeader = null;
       render(
         <QueryClientProvider client={new QueryClient()}>
           <SettingsPage />
@@ -334,22 +368,11 @@ describe("Settings Devices storage rows", () => {
       });
       fireEvent.click(await screen.findByRole("button", { name: /Download JSON/ }));
       await vi.waitFor(() => {
-        expect(mocks.toastWarning).toHaveBeenCalledWith(
-          expect.stringContaining("could not check it against restore caps"),
-        );
+        expect(createObjectURL).toHaveBeenCalledTimes(2);
       });
-      expect(mocks.toastWarning).toHaveBeenCalledWith(
-        expect.stringContaining("Keep the file and your identity together"),
-      );
-      expect(mocks.toastError).not.toHaveBeenCalledWith(
-        expect.stringContaining("exceeds the restore limits"),
-        expect.anything(),
-      );
-      // Download still proceeds: the blob is handed to an object URL.
-      await vi.waitFor(() => {
-        expect(createObjectURL).toHaveBeenCalled();
-      });
-      expect(mocks.stepUp).toHaveBeenCalledWith("pw");
+      await Promise.resolve();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+      expect(mocks.toastWarning).not.toHaveBeenCalled();
     } finally {
       delete (URL as { createObjectURL?: unknown }).createObjectURL;
       delete (URL as { revokeObjectURL?: unknown }).revokeObjectURL;

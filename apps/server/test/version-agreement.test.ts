@@ -60,7 +60,7 @@ const SOURCE_LITERALS = [
     pattern: /export const BACKUP_APP_VERSION = "([^"]+)" as const;/,
   },
   {
-    file: "apps/web/src/pages/SettingsPage.tsx",
+    file: "apps/web/src/components/settings/SettingsAboutSection.tsx",
     symbol: 'Version row (<Row label="Version" ...>)',
     pattern: /<Row label="Version" value="([^"]+)"/,
   },
