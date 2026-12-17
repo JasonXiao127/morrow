@@ -17,6 +17,7 @@ import {
   isValidTimeZone,
   newId,
   nowIso,
+  taskTitleSchema,
   uuidSchema,
 } from "@morrow/shared";
 import { authenticateRequest, isStepUpFresh, sha256Hex } from "./auth.js";
@@ -262,6 +263,13 @@ function createCapturedTask(
     }
     throw err;
   }
+  const validatedTitle = taskTitleSchema.safeParse(capture.title);
+  if (!validatedTitle.success) {
+    throw new CaptureInputError(
+      "invalid_title",
+      validatedTitle.error.issues[0]?.message ?? "Invalid task title.",
+    );
+  }
   let listId: string | null = null;
   if (capture.listName) {
     const list = getDb()
@@ -323,7 +331,7 @@ function createCapturedTask(
     id,
     user_id: user.id,
     list_id: listId,
-    title: capture.title,
+    title: validatedTitle.data,
     notes: null,
     ical_uid: `${id}@morrow`,
     caldav_href: `${id}.ics`,

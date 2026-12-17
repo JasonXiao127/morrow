@@ -211,6 +211,29 @@ describe("CalDAV audit regressions", () => {
     });
   });
 
+  it("rejects VTODO summaries that violate the task title schema", async () => {
+    const longUid = "audit-long-title@example.test";
+    const longPut = await dav("PUT", "/calendars/inbox/audit-long-title.ics", {
+      body: vtodo(longUid, "x".repeat(1201)),
+    });
+    expect(longPut.statusCode).toBe(400);
+
+    const controlUid = "audit-control-title@example.test";
+    const controlPut = await dav(
+      "PUT",
+      "/calendars/inbox/audit-control-title.ics",
+      { body: vtodo(controlUid, "bad\\ntitle") },
+    );
+    expect(controlPut.statusCode).toBe(400);
+
+    const count = getDb()
+      .prepare(
+        "SELECT COUNT(*) AS n FROM tasks WHERE ical_uid IN (?, ?) AND deleted_at IS NULL",
+      )
+      .get(longUid, controlUid) as { n: number };
+    expect(count.n).toBe(0);
+  });
+
   it("adopts UTC for new UTC and floating timed tasks instead of the account zone", async () => {
     const db = getDb();
     const before = db

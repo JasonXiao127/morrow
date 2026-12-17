@@ -4,7 +4,12 @@
  */
 import crypto from "node:crypto";
 import { getDb } from "@morrow/db";
-import { isValidTimeZone, newId, nowIso } from "@morrow/shared";
+import {
+  isValidTimeZone,
+  newId,
+  nowIso,
+  taskTitleSchema,
+} from "@morrow/shared";
 import {
   cancelPendingDeliveriesForOccurrence,
   resetExceptionSkippedDeliveriesForOccurrence,
@@ -62,7 +67,15 @@ function exceptionPatchFromParsed(
 ): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
   if (parsed.summary !== null) {
-    patch["title"] = parsed.summary.trim() || base.title;
+    const rawTitle = parsed.summary.trim() || base.title;
+    const validatedTitle = taskTitleSchema.safeParse(rawTitle);
+    if (!validatedTitle.success) {
+      throw new CalDavIcsError(
+        "invalid_title",
+        `SUMMARY is not a valid task title: ${validatedTitle.error.issues[0]?.message ?? "invalid title"}.`,
+      );
+    }
+    patch["title"] = validatedTitle.data;
   }
   if (parsed.description !== null) patch["notes"] = parsed.description;
   if (parsed.priority !== null) {

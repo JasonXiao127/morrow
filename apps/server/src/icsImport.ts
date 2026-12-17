@@ -27,6 +27,7 @@ import {
   type ParsedAlarm,
   type ParsedDateValue,
 } from "./caldavVtodo.js";
+import { taskTitleSchema } from "@morrow/shared";
 import { normalizeCalDavRrule } from "./caldavTaskWrites.js";
 
 export const MAX_ICS_BYTES = 1024 * 1024;
@@ -553,6 +554,15 @@ export function parseIcsFile(text: string): ParsedIcsFile {
         component.kind === "VEVENT"
           ? parseEventComponent(component.lines)
           : parseVtodoComponent(component.lines);
+      if (parsed.summary !== null && parsed.summary.trim() !== "") {
+        const title = taskTitleSchema.safeParse(parsed.summary);
+        if (!title.success) {
+          throw new CalDavIcsError(
+            "invalid_title",
+            `SUMMARY is not a valid task title: ${title.error.issues[0]?.message ?? "invalid title"}.`,
+          );
+        }
+      }
       objects.push({ ...parsed, index: index + 1 });
     } catch (err) {
       const known = err instanceof CalDavIcsError;

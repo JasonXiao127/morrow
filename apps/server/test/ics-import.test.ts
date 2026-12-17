@@ -450,6 +450,37 @@ describe("POST /api/import/ics", () => {
     expect(taskByUid("oversized@test", listId)).toBeFalsy();
   });
 
+  it("rejects VTODO summaries that violate the task title schema", async () => {
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Title limits" },
+    });
+    const listId = (list.json() as { id: string }).id;
+
+    const res = await importRaw(
+      ics(
+        vtodo([
+          "UID:long-title@test",
+          `SUMMARY:${"x".repeat(1201)}`,
+        ]),
+        vtodo(["UID:control-title@test", "SUMMARY:bad\u0001title"]),
+      ),
+      listId,
+    );
+    expect(res.statusCode).toBe(200);
+    const json = res.json() as {
+      totals: { imported: number; failed: number };
+      failures: Array<{ code: string }>;
+    };
+    expect(json.totals.imported).toBe(0);
+    expect(json.totals.failed).toBe(2);
+    expect(json.failures.map((failure) => failure.code)).toEqual([
+      "invalid_title",
+      "invalid_title",
+    ]);
+    expect(taskByUid("long-title@test", listId)).toBeFalsy();
+    expect(taskByUid("control-title@test", listId)).toBeFalsy();
+  });
+
   it("rejects RECURRENCE-ID and EXDATE components instead of dropping them", async () => {
     const series = vtodo([
       "UID:import-series@test",

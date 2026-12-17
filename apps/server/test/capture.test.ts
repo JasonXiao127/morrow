@@ -456,6 +456,42 @@ describe("capture-token quick create rejects NUL text", () => {
   });
 });
 
+describe("capture-token quick create enforces the task title schema", () => {
+  it("rejects overlong and control-character titles with 400 and creates no task", async () => {
+    const created = await api("POST", "/api/capture/tokens", {
+      payload: { name: "Title schema shortcuts" },
+    });
+    expect(created.statusCode).toBe(201);
+    const token = (created.json() as { token: string }).token;
+    const countBefore = (
+      getDb().prepare("SELECT COUNT(*) AS n FROM tasks").get() as {
+        n: number;
+      }
+    ).n;
+
+    for (const text of [
+      "x".repeat(1201),
+      "Hello \u0001 world",
+    ]) {
+      const quick = await app.inject({
+        method: "POST",
+        url: "/api/capture/quick",
+        headers: { authorization: `Bearer ${token}` },
+        payload: { text, timezone: "UTC" },
+      });
+      expect(quick.statusCode, text.slice(0, 20)).toBe(400);
+      expect((quick.json() as { code?: string }).code).toBe("invalid_title");
+    }
+
+    const countAfter = (
+      getDb().prepare("SELECT COUNT(*) AS n FROM tasks").get() as {
+        n: number;
+      }
+    ).n;
+    expect(countAfter).toBe(countBefore);
+  });
+});
+
 describe("inbound From allowlist matching", () => {
   it("extracts the addr-spec from a display-name header", () => {
     expect(extractAddrSpec("Sam Jones <sam@example.test>")).toBe(

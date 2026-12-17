@@ -13,6 +13,7 @@ import {
   nowIso,
   planRecurrenceAdvance,
   resolveWallTime,
+  taskTitleSchema,
 } from "@morrow/shared";
 import { taskMutationService } from "./taskWrites.js";
 import type { TaskRow } from "./tasks.js";
@@ -541,12 +542,21 @@ export function upsertTask(
     Math.min(parsed.sequence ?? 0, MAX_ICAL_SEQUENCE),
   );
 
+  const rawTitle =
+    parsed.summary?.trim() || existing?.title || "Untitled reminder";
+  const validatedTitle = taskTitleSchema.safeParse(rawTitle);
+  if (!validatedTitle.success) {
+    throw new CalDavIcsError(
+      "invalid_title",
+      `SUMMARY is not a valid task title: ${validatedTitle.error.issues[0]?.message ?? "invalid title"}.`,
+    );
+  }
   const values = {
     id,
     user_id: existing?.user_id ?? user.id,
     list_id: existing?.list_id ??
       (collection.kind === "list" ? collection.listId : null),
-    title: parsed.summary?.trim() || existing?.title || "Untitled reminder",
+    title: validatedTitle.data,
     // Full replacement: an omitted DESCRIPTION clears the stored notes
     // instead of resurrecting them on every subsequent PUT.
     notes: parsed.description ?? null,
