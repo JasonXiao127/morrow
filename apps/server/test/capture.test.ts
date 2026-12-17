@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb, getDb } from "@morrow/db";
+import { resolveAllDayReminder } from "@morrow/shared";
 import {
   effectiveCaptureReminderTimeLocal,
   extractAddrSpec,
@@ -514,5 +515,98 @@ describe("inbound From allowlist matching", () => {
     expect(
       extractAddrSpec("Allowed <allowed@example.test> <attacker@example.test>"),
     ).toBe("");
+  });
+});
+
+describe("capture task timezone inheritance", () => {
+  it("leaves omitted capture timezones null and rebases them on account change", async () => {
+    const tokenRes = await api("POST", "/api/capture/tokens", {
+      payload: { name: "Timezone inheritance" },
+    });
+    expect(tokenRes.statusCode).toBe(201);
+    const token = (tokenRes.json() as { token: string }).token;
+    const auth = { authorization: `Bearer ${token}` };
+
+    const quickRes = await app.inject({
+      method: "POST",
+      url: "/api/capture/quick",
+      headers: auth,
+      payload: { text: "Submit report tomorrow" },
+    });
+    expect(quickRes.statusCode, quickRes.body).toBe(201);
+    const quickId = (quickRes.json() as { task: { id: string } }).task.id;
+
+    const emailRes = await app.inject({
+      method: "POST",
+      url: "/api/inbound/email",
+      headers: auth,
+      payload: { subject: "File taxes tomorrow" },
+    });
+    expect(emailRes.statusCode, emailRes.body).toBe(201);
+    const emailId = (emailRes.json() as { task: { id: string } }).task.id;
+
+    const explicitRes = await app.inject({
+      method: "POST",
+      url: "/api/capture/quick",
+      headers: auth,
+      payload: { text: "Explicit zone tomorrow", timezone: "UTC" },
+    });
+    expect(explicitRes.statusCode, explicitRes.body).toBe(201);
+    const explicitId = (explicitRes.json() as { task: { id: string } }).task
+      .id;
+
+    type Row = {
+      timezone: string | null;
+      due_date: string;
+      reminder_time_local: string;
+      remind_at: string;
+    };
+    const readRow = (id: string): Row =>
+      getDb()
+        .prepare(
+          "SELECT timezone, due_date, reminder_time_local, remind_at FROM tasks WHERE id = ?",
+        )
+        .get(id) as Row;
+    const quickBefore = readRow(quickId);
+    const emailBefore = readRow(emailId);
+    const explicitBefore = readRow(explicitId);
+    expect(quickBefore.timezone).toBeNull();
+    expect(emailBefore.timezone).toBeNull();
+    expect(explicitBefore.timezone).toBe("UTC");
+    expect(quickBefore.remind_at).toBe(
+      resolveAllDayReminder(
+        quickBefore.due_date,
+        quickBefore.reminder_time_local,
+        "UTC",
+      ).instantIso,
+    );
+
+    try {
+      const patched = await api("PATCH", "/api/me", {
+        payload: { timezone: "Asia/Tokyo" },
+      });
+      expect(patched.statusCode).toBe(200);
+      const quickAfter = readRow(quickId);
+      const emailAfter = readRow(emailId);
+      expect(quickAfter.timezone).toBeNull();
+      expect(emailAfter.timezone).toBeNull();
+      expect(quickAfter.remind_at).toBe(
+        resolveAllDayReminder(
+          quickAfter.due_date,
+          quickAfter.reminder_time_local,
+          "Asia/Tokyo",
+        ).instantIso,
+      );
+      expect(emailAfter.remind_at).toBe(
+        resolveAllDayReminder(
+          emailAfter.due_date,
+          emailAfter.reminder_time_local,
+          "Asia/Tokyo",
+        ).instantIso,
+      );
+      expect(readRow(explicitId)).toEqual(explicitBefore);
+    } finally {
+      await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    }
   });
 });

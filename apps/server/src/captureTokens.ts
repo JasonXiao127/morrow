@@ -247,7 +247,15 @@ function createCapturedTask(
       "That timezone is not a recognized IANA timezone.",
     );
   }
-  const tz = timezone || user.timezone || "UTC";
+  const explicitTimezone =
+    typeof timezone === "string" && timezone.trim() !== ""
+      ? timezone
+      : undefined;
+  const tz = explicitTimezone || user.timezone || "UTC";
+  // Only an explicitly supplied capture timezone pins the task. Without one,
+  // the resolved account zone is used for parsing/derivation but the stored
+  // task inherits future account timezone changes (timezone = NULL).
+  const storedTimezone = explicitTimezone ?? null;
   let capture: ReturnType<typeof parseCapture>;
   try {
     capture = parseCapture(text, tz);
@@ -311,7 +319,7 @@ function createCapturedTask(
     dueAt: capture.dueAt,
     dueDate: capture.dueDate,
     allDay: capture.allDay,
-    timezone: tz,
+    timezone: storedTimezone,
     fallbackTimezone: tz,
     reminderTimeLocal: effectiveReminderTimeLocal,
     // A parsed `remind me 15m before` offset (-15) must survive into
@@ -340,7 +348,7 @@ function createCapturedTask(
     due_at: capture.dueAt,
     due_date: capture.dueDate,
     all_day: capture.allDay ? 1 : 0,
-    timezone: tz,
+    timezone: storedTimezone,
     remind_at: capture.remindAt ?? derived.remindAt,
     reminder_time_local: effectiveReminderTimeLocal,
     remind_offset_minutes:
