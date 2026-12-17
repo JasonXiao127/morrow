@@ -194,11 +194,13 @@ function createFixedOffsetDayResolver(
     if (cache.has(date)) return cache.get(date) ?? null;
     let offsetMs: number | null = null;
     try {
-      const start = resolveWallTime(`${date}T00:00:00`, timezone);
-      if (start.wall.slice(0, 10) === date) {
+      const startWall = `${date}T00:00:00`;
+      const start = resolveWallTime(startWall, timezone);
+      if (start.wall === startWall) {
         const nextDate = addWallDays(date, 1);
-        const end = resolveWallTime(`${nextDate}T00:00:00`, timezone);
-        if (end.wall.slice(0, 10) === nextDate) {
+        const endWall = `${nextDate}T00:00:00`;
+        const end = resolveWallTime(endWall, timezone);
+        if (end.wall === endWall) {
           const startOffset = Number(start.zoned.offsetNanoseconds);
           const endOffset = Number(end.zoned.offsetNanoseconds);
           const transition = start.zoned.getTimeZoneTransition("next");

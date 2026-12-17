@@ -300,6 +300,50 @@ describe("last-day clamp exact-date and multi-value fills", () => {
     ]);
   });
 
+  it("does not fast-count days whose local midnight falls in a DST gap", () => {
+    const daily = generateOccurrences(
+      {
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "2026-09-01T00:00:00",
+        timezone: "America/Santiago",
+      },
+      { after: "2026-09-06T03:30:00.000Z", limit: 2 },
+    );
+    expect(daily.map((o) => [o.index, o.local, o.wall, o.instantIso])).toEqual([
+      [
+        5,
+        "2026-09-06T00:00:00",
+        "2026-09-06T01:00:00",
+        "2026-09-06T04:00:00.000Z",
+      ],
+      [
+        6,
+        "2026-09-07T00:00:00",
+        "2026-09-07T00:00:00",
+        "2026-09-07T03:00:00.000Z",
+      ],
+    ]);
+    const clamped = generateOccurrences(
+      {
+        rrule: "FREQ=MONTHLY;BYMONTH=4;BYMONTHDAY=31;BYHOUR=0",
+        dtstartLocal: "2026-04-30T00:00:00",
+        timezone: "Africa/Cairo",
+        clampPolicy: "last-day",
+      },
+      { after: "2027-04-29T21:30:00.000Z", limit: 1 },
+    );
+    expect(
+      clamped.map((o) => [o.index, o.local, o.wall, o.instantIso]),
+    ).toEqual([
+      [
+        1,
+        "2027-04-30T00:00:00",
+        "2027-04-30T01:00:00",
+        "2027-04-29T22:00:00.000Z",
+      ],
+    ]);
+  });
+
   it("fills multi-value BYMONTH, BYMONTHDAY, and BYHOUR rules", () => {
     expect(
       listOccurrences(
