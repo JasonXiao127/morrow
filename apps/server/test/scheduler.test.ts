@@ -1843,6 +1843,33 @@ describe("scheduler enqueue", () => {
     ).toBe("2026-11-03T17:00:00.000Z");
   });
 
+  it("does not duplicate an all-day due-date fallback after a snooze expires", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "All-day snoozed one-off",
+      allDay: true,
+      dueDate: "2026-11-02",
+      timezone: "UTC",
+      snoozedUntil: "2026-11-02T20:00:00.000Z",
+    });
+    const snoozeTick = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T20:00:00.000Z"),
+    });
+    expect(snoozeTick.deliveriesInserted).toBe(1);
+    expect(getTask(database, taskId)["snoozed_until"]).toBeNull();
+    const afterSnooze = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T20:00:15.000Z"),
+    });
+    expect(afterSnooze.deliveriesInserted).toBe(0);
+    const rows = database.sqlite
+      .prepare("SELECT occurrence_key FROM deliveries WHERE task_id = ?")
+      .all(taskId) as Array<{ occurrence_key: string }>;
+    expect(rows.map((row) => row.occurrence_key)).toEqual([
+      "snooze:2026-11-02T20:00:00.000Z",
+    ]);
+  });
+
   it("evaluates quiet hours in each recipient's timezone", () => {
     const database = setup();
     const memberId = "01900000-0000-7000-8000-000000000003";

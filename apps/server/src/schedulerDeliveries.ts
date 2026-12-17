@@ -276,13 +276,32 @@ export function hasArmedReminderHistory(
   db: BetterDb,
   task: TaskRow,
 ): boolean {
-  // All-day one-off occurrences share one fallback key per due date, so the
-  // eligibility/coverage check in `isDischargedFallback` already retires a
-  // discharged occurrence without blocking the next recipient's local 09:00
-  // tick. Only timed occurrences need the armed-source history check because
-  // their armed delivery key (remind_at/next_occurrence_at) differs from the
-  // due_at fallback key.
-  if (task.all_day === 1 || !task.due_at) return false;
+  // All-day one-off occurrences use one fallback key per due date, so the
+  // eligibility/coverage check in `isDischargedFallback` retires an armed
+  // remind/next occurrence without blocking the next recipient's local 09:00
+  // tick. Snoozes are the exception: their distinct `snooze:<instant>` key is
+  // not covered by the due-date row, so an all-day snooze history must still
+  // suppress a duplicate fallback after expiry (scoped to the current date so
+  // a new due date remains eligible).
+  if (task.all_day === 1) {
+    if (!task.due_date) return false;
+    try {
+      const row = db
+        .prepare(
+          `SELECT 1 AS found FROM activity
+            WHERE entity_type = 'task' AND entity_id = ?
+              AND action = 'reminder.enqueued'
+              AND json_extract(after_json, '$.source') = 'snooze'
+              AND json_extract(after_json, '$.dueDate') = ?
+            LIMIT 1`,
+        )
+        .get(task.id, task.due_date) as { found: number } | undefined;
+      return row !== undefined;
+    } catch {
+      return false;
+    }
+  }
+  if (!task.due_at) return false;
   try {
     const row = db
       .prepare(
