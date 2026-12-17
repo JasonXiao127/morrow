@@ -255,20 +255,32 @@ describe("undo stack", () => {
   });
 
   it("waitForOutboxReplayToSettle resolves true once replaying flips false", async () => {
-    let replaying = true;
-    setTimeout(() => {
+    vi.useFakeTimers();
+    try {
+      let replaying = true;
+      const settled = waitForOutboxReplayToSettle(
+        () => replaying,
+        3_000,
+        5,
+      );
+      await vi.advanceTimersByTimeAsync(5);
       replaying = false;
-    }, 20);
-
-    await expect(
-      waitForOutboxReplayToSettle(() => replaying, 3_000, 5),
-    ).resolves.toBe(true);
+      await vi.advanceTimersByTimeAsync(5);
+      await expect(settled).resolves.toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("waitForOutboxReplayToSettle resolves false after the bounded poll", async () => {
-    await expect(
-      waitForOutboxReplayToSettle(() => true, 30, 5),
-    ).resolves.toBe(false);
+    vi.useFakeTimers();
+    try {
+      const settled = waitForOutboxReplayToSettle(() => true, 30, 5);
+      await vi.advanceTimersByTimeAsync(30);
+      await expect(settled).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("surfaces a non-conflict fallback failure and keeps the entry", async () => {

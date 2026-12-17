@@ -119,6 +119,10 @@ function sseFrames(body: string): Array<{
 function postSseStream(payload: unknown) {
   let buffer = "";
   let responseRaw: http.IncomingMessage | null = null;
+  const waiters = new Set<() => void>();
+  const notify = () => {
+    for (const waiter of [...waiters]) waiter();
+  };
   let resolveEnded = (): void => {};
   const ended = new Promise<void>((resolve) => {
     resolveEnded = resolve;
@@ -137,6 +141,7 @@ function postSseStream(payload: unknown) {
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => {
         buffer += chunk;
+        notify();
       });
       res.once("end", resolveEnded);
       res.once("close", resolveEnded);
@@ -149,17 +154,27 @@ function postSseStream(payload: unknown) {
     });
   });
   request.end(JSON.stringify(payload));
-  const waitFor = async (needle: string, timeoutMs = 2_000): Promise<string> => {
-    const started = Date.now();
-    while (!buffer.includes(needle)) {
-      if (Date.now() - started > timeoutMs) {
-        throw new Error(
-          `stream did not receive ${needle}; got ${buffer.slice(0, 400)}`,
+  const waitFor = (needle: string, timeoutMs = 5_000): Promise<string> => {
+    if (buffer.includes(needle)) return Promise.resolve(buffer);
+    return new Promise<string>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const check = () => {
+        if (!buffer.includes(needle)) return;
+        if (timer !== undefined) clearTimeout(timer);
+        waiters.delete(check);
+        resolve(buffer);
+      };
+      timer = setTimeout(() => {
+        waiters.delete(check);
+        reject(
+          new Error(
+            `stream did not receive ${needle}; got ${buffer.slice(0, 400)}`,
+          ),
         );
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
-    }
-    return buffer;
+      }, timeoutMs);
+      timer.unref?.();
+      waiters.add(check);
+    });
   };
   return {
     response,
@@ -1337,13 +1352,17 @@ describe("v1.1 settings and Hermes", () => {
       });
     });
     vi.stubGlobal("fetch", fetchMock);
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
-      const started = Date.now();
       const res = await api("POST", "/api/hermes/ask", {
         prompt: "Drip slowly",
         context: { activeView: "today" },
       });
-      expect(Date.now() - started).toBeLessThan(4_000);
+      // The 100ms test budget (not the 20s production default) armed the
+      // upstream timeout.
+      expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 100)).toBe(
+        true,
+      );
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(res.statusCode).toBe(502);
       expect(res.json()).toMatchObject({
@@ -1352,6 +1371,7 @@ describe("v1.1 settings and Hermes", () => {
           "The configured model endpoint timed out waiting for a response.",
       });
     } finally {
+      setTimeoutSpy.mockRestore();
       vi.unstubAllGlobals();
       delete process.env["HERMES_LLM_API_KEY"];
       delete process.env["HERMES_UPSTREAM_TIMEOUT_MS"];
@@ -1364,13 +1384,17 @@ describe("v1.1 settings and Hermes", () => {
     process.env["HERMES_UPSTREAM_TIMEOUT_MS"] = "100";
     await enableGateway();
     stubGatewaySlowDrip();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
-      const started = Date.now();
       const res = await api("POST", "/api/hermes/ask", {
         prompt: "Drip slowly",
         context: { activeView: "today" },
       });
-      expect(Date.now() - started).toBeLessThan(4_000);
+      // The 100ms test budget (not the 20s production default) armed the
+      // upstream timeout.
+      expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 100)).toBe(
+        true,
+      );
       expect(gatewayRequests).toHaveLength(1);
       expect(res.statusCode).toBe(502);
       expect(res.json()).toMatchObject({
@@ -1378,6 +1402,7 @@ describe("v1.1 settings and Hermes", () => {
         detail: "The Hermes gateway timed out waiting for a response.",
       });
     } finally {
+      setTimeoutSpy.mockRestore();
       delete process.env["HERMES_UPSTREAM_TIMEOUT_MS"];
       await disableGateway();
     }

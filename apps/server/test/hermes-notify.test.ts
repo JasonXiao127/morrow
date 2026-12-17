@@ -494,7 +494,10 @@ function callsForProposal(proposalId: string): PushTransportRequest[] {
 }
 
 async function flushNotifications(): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, 75));
+  // With the injected fake transport every notification step settles through
+  // promises/microtasks; one event-loop turn drains that whole chain without
+  // guessing a wall-clock delay.
+  await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 function cookieOf(res: { headers: Record<string, unknown> }): string {
@@ -656,6 +659,10 @@ async function enableGateway(): Promise<void> {
 function postSseStream(payload: unknown) {
   let buffer = "";
   let responseRaw: http.IncomingMessage | null = null;
+  const waiters = new Set<() => void>();
+  const notify = () => {
+    for (const waiter of [...waiters]) waiter();
+  };
   let resolveEnded = (): void => {};
   const ended = new Promise<void>((resolve) => {
     resolveEnded = resolve;
@@ -674,6 +681,7 @@ function postSseStream(payload: unknown) {
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => {
         buffer += chunk;
+        notify();
       });
       res.once("end", resolveEnded);
       res.once("close", resolveEnded);
@@ -685,17 +693,27 @@ function postSseStream(payload: unknown) {
     });
   });
   request.end(JSON.stringify(payload));
-  const waitFor = async (needle: string, timeoutMs = 3_000): Promise<string> => {
-    const started = Date.now();
-    while (!buffer.includes(needle)) {
-      if (Date.now() - started > timeoutMs) {
-        throw new Error(
-          `stream did not receive ${needle}; got ${buffer.slice(0, 400)}`,
+  const waitFor = (needle: string, timeoutMs = 5_000): Promise<string> => {
+    if (buffer.includes(needle)) return Promise.resolve(buffer);
+    return new Promise<string>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const check = () => {
+        if (!buffer.includes(needle)) return;
+        if (timer !== undefined) clearTimeout(timer);
+        waiters.delete(check);
+        resolve(buffer);
+      };
+      timer = setTimeout(() => {
+        waiters.delete(check);
+        reject(
+          new Error(
+            `stream did not receive ${needle}; got ${buffer.slice(0, 400)}`,
+          ),
         );
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
-    }
-    return buffer;
+      }, timeoutMs);
+      timer.unref?.();
+      waiters.add(check);
+    });
   };
   return {
     ended,
@@ -876,9 +894,12 @@ describe("hermes proposal notifications (integration)", () => {
     });
     expect(proposed.isError).toBeFalsy();
     const proposalId = proposalIdFromMcpText(proposed.text);
-    await vi.waitFor(() => {
-      expect(callsForProposal(proposalId)).toHaveLength(2);
-    });
+    await vi.waitFor(
+      () => {
+        expect(callsForProposal(proposalId)).toHaveLength(2);
+      },
+      { timeout: 5_000 },
+    );
     expect(pushCalls.length).toBe(before + 2);
     const calls = callsForProposal(proposalId);
     expect(calls.map((c) => c.subscription.endpoint).sort()).toEqual([
@@ -905,14 +926,20 @@ describe("hermes proposal notifications (integration)", () => {
     };
     const first = await mcpCall(ownerToken, "morrow_propose_changes", args);
     const idA = proposalIdFromMcpText(first.text);
-    await vi.waitFor(() => expect(callsForProposal(idA)).toHaveLength(2));
+    await vi.waitFor(
+      () => expect(callsForProposal(idA)).toHaveLength(2),
+      { timeout: 5_000 },
+    );
 
     const second = await mcpCall(ownerToken, "morrow_propose_changes", {
       summary: "Coalesce B",
       operations: [{ kind: "create_item", title: "Coalesce B item" }],
     });
     const idB = proposalIdFromMcpText(second.text);
-    await vi.waitFor(() => expect(callsForProposal(idB)).toHaveLength(2));
+    await vi.waitFor(
+      () => expect(callsForProposal(idB)).toHaveLength(2),
+      { timeout: 5_000 },
+    );
     expect(callsForProposal(idB)[0]!.topic).toBe(
       callsForProposal(idA)[0]!.topic,
     );
@@ -989,7 +1016,10 @@ describe("hermes proposal notifications (integration)", () => {
     });
     expect(proposed.isError).toBeFalsy();
     const proposalId = proposalIdFromMcpText(proposed.text);
-    await vi.waitFor(() => expect(callsForProposal(proposalId)).toHaveLength(1));
+    await vi.waitFor(
+      () => expect(callsForProposal(proposalId)).toHaveLength(1),
+      { timeout: 5_000 },
+    );
     expect(callsForProposal(proposalId)[0]!.subscription.endpoint).toBe(
       MEMBER_ENDPOINT,
     );
@@ -1028,8 +1058,9 @@ describe("hermes proposal notifications (integration)", () => {
     };
     const proposalId = askedBody.proposal?.proposalId ?? askedBody.proposal?.id;
     expect(proposalId).toBeTruthy();
-    await vi.waitFor(() =>
-      expect(callsForProposal(proposalId!)).toHaveLength(2),
+    await vi.waitFor(
+      () => expect(callsForProposal(proposalId!)).toHaveLength(2),
+      { timeout: 5_000 },
     );
     for (const call of callsForProposal(proposalId!)) {
       expect(call.payload).not.toContain(SECRET_SUMMARY);
@@ -1063,11 +1094,14 @@ describe("hermes proposal notifications (integration)", () => {
     } finally {
       stream.destroy();
     }
-    await vi.waitFor(() => {
-      const done = stream.text();
-      const match = /"proposalId"\s*:\s*"([^"]+)"/.exec(done);
-      expect(match?.[1]).toBeTruthy();
-      expect(callsForProposal(match![1]!)).toHaveLength(2);
-    });
+    await vi.waitFor(
+      () => {
+        const done = stream.text();
+        const match = /"proposalId"\s*:\s*"([^"]+)"/.exec(done);
+        expect(match?.[1]).toBeTruthy();
+        expect(callsForProposal(match![1]!)).toHaveLength(2);
+      },
+      { timeout: 5_000 },
+    );
   });
 });

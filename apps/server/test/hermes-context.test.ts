@@ -306,24 +306,21 @@ describe("hermes prompt context", () => {
 describe("hermes upstream body read timeout", () => {
   it("rejects a slow-drip body when the signal aborts mid-read", async () => {
     // Headers-equivalent is already available: one chunk arrives, then the
-    // body never finishes. Only the abort ends the read.
+    // body never finishes. The stream aborts as soon as the read loop asks
+    // for the next chunk, deterministically ending the mid-read await.
+    const controller = new AbortController();
     const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode("partial"));
+      start(streamController) {
+        streamController.enqueue(new TextEncoder().encode("partial"));
+      },
+      pull() {
+        controller.abort();
       },
     });
     const response = new Response(stream);
-    const controller = new AbortController();
-    const started = Date.now();
-    const abortTimer = setTimeout(() => controller.abort(), 100);
-    try {
-      await expect(
-        readCappedUpstreamText(response, controller.signal),
-      ).rejects.toMatchObject({ name: "AbortError" });
-    } finally {
-      clearTimeout(abortTimer);
-    }
-    expect(Date.now() - started).toBeLessThan(2_000);
+    await expect(
+      readCappedUpstreamText(response, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("reads a complete chunked body unchanged while the signal stays armed", async () => {

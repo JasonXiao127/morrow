@@ -663,10 +663,13 @@ describe("complete / snooze / skip", () => {
     expect(done.statusCode).toBe(200);
     const body = done.json() as Record<string, unknown>;
     expect(body["status"]).toBe("open");
+    expect(typeof body["completed_at"]).toBe("string");
     const next = String(body["next_occurrence_at"]);
     // The next boundary is the first 09:00 grid slot after the completion, not
     // the day after the original (already overdue) occurrence.
-    expect(Date.parse(next)).toBeGreaterThan(Date.now());
+    expect(Date.parse(next)).toBeGreaterThan(
+      Date.parse(String(body["completed_at"])),
+    );
     expect(next.slice(11, 19)).toBe("09:00:00");
     expect(next).not.toBe(`${shiftDay(-2)}T09:00:00.000Z`);
   });

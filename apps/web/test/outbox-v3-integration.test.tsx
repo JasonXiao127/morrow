@@ -349,12 +349,39 @@ describe("outbox v3 offline probe (real queue, mocked network)", () => {
     await started;
     expect(outboxIsReplaying()).toBe(true);
 
-    const undoPromise = undoLast();
-    // Give undo its settle poll chance to (incorrectly) cancel; it must wait.
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    release?.({ rev: 2 });
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    let undoDone = false;
+    try {
+      const undoPromise = undoLast();
+      undoPromise.then(
+        () => {
+          undoDone = true;
+        },
+        () => {
+          undoDone = true;
+        },
+      );
+      // Advance to the next scheduled timer rather than hardcoding the poll
+      // interval: fake-timer microtasks let undo reach its settle poll while
+      // the replay is held, and the poll must keep waiting.
+      await vi.advanceTimersToNextTimerAsync();
+      expect(undoDone).toBe(false);
 
-    await expect(undoPromise).resolves.toBe(true);
+      release?.({ rev: 2 });
+      // Drive timers/microtasks until undo settles; no fixed poll count.
+      // 50 is only a safety cap against an endless loop, not the expected
+      // number of poll turns (normal completion takes 1-2 turns).
+      for (let turn = 0; turn < 50 && !undoDone; turn += 1) {
+        await vi.advanceTimersToNextTimerAsync();
+      }
+      expect(undoDone).toBe(true);
+      await expect(undoPromise).resolves.toBe(true);
+    } finally {
+      stopOutboxBackoffRetry();
+      vi.useRealTimers();
+    }
     await replayPromise;
     // Drain the inverse undo enqueued after the source applied.
     await replayOutbox();
@@ -408,13 +435,39 @@ describe("outbox v3 offline probe (real queue, mocked network)", () => {
     await started;
     expect(outboxIsReplaying()).toBe(true);
 
-    const undoPromise = undoLast();
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    // Replay fails offline and stops with the op still queued; undo then
-    // re-reads, finds it queued with no dependents, and cancels in place.
-    rejectFetch?.(new TypeError("Failed to fetch"));
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    let undoDone = false;
+    try {
+      const undoPromise = undoLast();
+      undoPromise.then(
+        () => {
+          undoDone = true;
+        },
+        () => {
+          undoDone = true;
+        },
+      );
+      // Advance to the next scheduled timer rather than hardcoding the poll
+      // interval: fake-timer microtasks let undo reach its settle poll while
+      // the replay is held.
+      await vi.advanceTimersToNextTimerAsync();
+      expect(undoDone).toBe(false);
 
-    await expect(undoPromise).resolves.toBe(true);
+      // Replay fails offline and stops with the op still queued; undo then
+      // re-reads, finds it queued with no dependents, and cancels in place.
+      rejectFetch?.(new TypeError("Failed to fetch"));
+      // Safety-capped timer drive (normal completion takes 1-2 turns).
+      for (let turn = 0; turn < 50 && !undoDone; turn += 1) {
+        await vi.advanceTimersToNextTimerAsync();
+      }
+      expect(undoDone).toBe(true);
+      await expect(undoPromise).resolves.toBe(true);
+    } finally {
+      stopOutboxBackoffRetry();
+      vi.useRealTimers();
+    }
     await expect(replayPromise).resolves.toMatchObject({ stoppedBy: "offline" });
     await expect(getOutboxCount()).resolves.toBe(0);
     // Only the failed complete attempt reached the network layer; no inverse.

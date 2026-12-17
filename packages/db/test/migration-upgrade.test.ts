@@ -206,7 +206,6 @@ describe("migration upgrade matrix", () => {
     }
 
     for (const count of [2, 3, 4]) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
       const handle = openDatabase({
         path: dbPath,
         migrationsFolder: prefixFolder(count),

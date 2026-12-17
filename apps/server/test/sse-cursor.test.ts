@@ -15,12 +15,13 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 import {
+  connectedSseClients,
   REPLAY_SCAN_CAP,
   resolveSseCursor,
   visibleBacklogExceedsReplayMax,
@@ -44,7 +45,10 @@ interface Stream {
 
 function openStream(opts: { lastEventId?: string; query?: string } = {}): Stream {
   let buffer = "";
-  let resolveWait: (() => void) | null = null;
+  const waiters = new Set<() => void>();
+  const notify = () => {
+    for (const waiter of [...waiters]) waiter();
+  };
   const headers: Record<string, string> = {
     cookie,
     accept: "text/event-stream",
@@ -57,30 +61,34 @@ function openStream(opts: { lastEventId?: string; query?: string } = {}): Stream
       response.setEncoding("utf8");
       response.on("data", (chunk: string) => {
         buffer += chunk;
-        resolveWait?.();
+        notify();
       });
     },
   );
   request.on("error", () => {
     // destroy() from test teardown is expected
   });
-  const waitFor = async (needle: string, timeoutMs = 5_000): Promise<string> => {
-    const started = Date.now();
-    while (!buffer.includes(needle)) {
-      if (Date.now() - started > timeoutMs) {
-        throw new Error(
-          `stream did not receive ${needle}; got ${buffer.slice(0, 600)}`,
+  const waitFor = (needle: string, timeoutMs = 5_000): Promise<string> => {
+    if (buffer.includes(needle)) return Promise.resolve(buffer);
+    return new Promise<string>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const check = () => {
+        if (!buffer.includes(needle)) return;
+        if (timer !== undefined) clearTimeout(timer);
+        waiters.delete(check);
+        resolve(buffer);
+      };
+      timer = setTimeout(() => {
+        waiters.delete(check);
+        reject(
+          new Error(
+            `stream did not receive ${needle}; got ${buffer.slice(0, 600)}`,
+          ),
         );
-      }
-      await new Promise<void>((resolve) => {
-        resolveWait = resolve;
-        setTimeout(() => {
-          resolveWait = null;
-          resolve();
-        }, 25).unref?.();
-      });
-    }
-    return buffer;
+      }, timeoutMs);
+      timer.unref?.();
+      waiters.add(check);
+    });
   };
   return {
     text: () => buffer,
@@ -141,7 +149,10 @@ function seedInvisible(n: number, prefix: string): void {
 }
 
 async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await vi.waitFor(
+    () => expect(connectedSseClients()).toBe(0),
+    { timeout: 5_000 },
+  );
 }
 
 beforeAll(async () => {
@@ -288,11 +299,12 @@ describe("SSE cursor integrity over HTTP", () => {
   });
 
   it("negative cursor clamps to 0 and replays visible history", async () => {
+    const top = maxSeq();
     const stream = openStream({ lastEventId: "-5" });
     try {
       await stream.waitFor("event: hello");
-      // Give the (small) replay a moment to finish, then check shape.
-      await new Promise((r) => setTimeout(r, 200));
+      // The newest replayed row arriving means the ordered replay finished.
+      await stream.waitFor(`"v":1,"id":"${top}"`);
       const seqs = activitySeqs(stream.text());
       expect(seqs.length).toBeGreaterThan(0);
       expect(seqs).toEqual([...seqs].sort((a, b) => a - b));

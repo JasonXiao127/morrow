@@ -147,6 +147,12 @@ function makeOutboxRecord(overrides: Partial<OutboxRecord> = {}): OutboxRecord {
   };
 }
 
+const flushMicrotasks = async (rounds = 30): Promise<void> => {
+  for (let index = 0; index < rounds; index += 1) {
+    await Promise.resolve();
+  }
+};
+
 describe("offline outbox", () => {
   let db: FakeDb;
   let storage: MemoryStorage;
@@ -694,7 +700,6 @@ describe("offline outbox", () => {
       entityId: "task-chain",
       payload: { rev: 1, patch: { title: "A" } },
     });
-    await new Promise((resolve) => setTimeout(resolve, 2));
     await enqueueOutbox({
       kind: "delete",
       entityId: "task-chain",
@@ -895,7 +900,7 @@ describe("offline outbox", () => {
       // Flush microtasks (the re-kick chain runs on already-resolved
       // promises) without issuing a new replay trigger: only the settle-
       // window re-kick can drain the dirtied op now.
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushMicrotasks();
       expect(
         apiMocks.apiFetch.mock.calls.map((call) => call[0]),
       ).toEqual(["/tasks/task-1/complete", "/tasks/task-2/snooze"]);
@@ -938,7 +943,7 @@ describe("offline outbox", () => {
 
       // Flush any erroneous re-kick microtasks: a settle-window re-kick on a
       // conflicted head would retry it and re-mark the attempt.
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushMicrotasks();
       expect(apiMocks.apiFetch).toHaveBeenCalledTimes(1);
       const records = await listOutbox();
       expect(records).toHaveLength(2);
@@ -950,12 +955,6 @@ describe("offline outbox", () => {
   });
 
   describe("backoff retry and background sync", () => {
-    const flushMicrotasks = async (rounds = 30): Promise<void> => {
-      for (let index = 0; index < rounds; index += 1) {
-        await Promise.resolve();
-      }
-    };
-
     it("computes exponential backoff delays capped at 30s", () => {
       expect(outboxBackoffDelayMs(0, () => 0)).toBe(1_000);
       expect(outboxBackoffDelayMs(1, () => 0)).toBe(2_000);

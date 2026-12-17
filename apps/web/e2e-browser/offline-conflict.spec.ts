@@ -7,6 +7,7 @@
  */
 import { E2E_PASSWORD, expect, test } from "./fixtures";
 import { ensureAuth } from "./auth";
+import { beginOfflineWindow, endOfflineWindow } from "./oracles";
 
 // The replay deliberately stops on 409/412; those are expected statuses for
 // this pack, not oracle failures.
@@ -66,31 +67,43 @@ test("offline edit stops on a newer server revision and requires a decision", as
 
   await page.goto(`/tasks/${taskId}`);
   await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
-  await page.context().setOffline(true);
-  await page.getByRole("button", { name: /edit task/i }).click();
-  const localTitle = `${title} local`;
-  await page.locator("#task-title").fill(localTitle);
-  await page.getByRole("button", { name: /save changes/i }).click();
-  await expect(page.getByText(/saved on this device/i).first()).toBeVisible({
-    timeout: 15_000,
-  });
+  // Deliberate offline transitions abort fetches; the shared oracle ignores
+  // only Chromium's net::ERR_* console noise inside this bracket.
+  let offlineCookie = "";
+  beginOfflineWindow();
+  try {
+    await page.context().setOffline(true);
+    await page.getByRole("button", { name: /edit task/i }).click();
+    const localTitle = `${title} local`;
+    await page.locator("#task-title").fill(localTitle);
+    await page.getByRole("button", { name: /save changes/i }).click();
+    await expect(page.getByText(/saved on this device/i).first()).toBeVisible({
+      timeout: 15_000,
+    });
 
-  // A second session changes the same task while the browser is offline.
-  const serverCookie = await bumpTaskOnServer(
-    server.url,
-    taskId,
-    `${title} server`,
-  );
+    // A second session changes the same task while the browser is offline.
+    offlineCookie = await bumpTaskOnServer(
+      server.url,
+      taskId,
+      `${title} server`,
+    );
 
-  await page.context().setOffline(false);
-  await expect(page.getByText(/needs a decision before syncing/i)).toBeVisible({
-    timeout: 20_000,
-  });
-  await expect(page.getByText(/1 change needs a decision/i)).toBeVisible();
+    await page.context().setOffline(false);
+    await expect(page.getByText(/needs a decision before syncing/i)).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(page.getByText(/1 change needs a decision/i)).toBeVisible();
+    // Let failed offline fetches finish reporting before closing the window.
+    await page.waitForTimeout(100);
+  } finally {
+    await page.context().setOffline(false).catch(() => undefined);
+    await page.waitForTimeout(100);
+    endOfflineWindow();
+  }
 
   // The queued change was not applied: the server still has its revision.
   const serverCopy = (await fetch(`${server.url}/api/tasks/${taskId}`, {
-    headers: { cookie: serverCookie },
+    headers: { cookie: offlineCookie },
   }).then((response) => response.json())) as { title: string };
   expect(serverCopy.title).toBe(`${title} server`);
 

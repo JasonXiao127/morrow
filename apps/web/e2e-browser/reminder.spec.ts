@@ -25,28 +25,31 @@ test("reminder: due-now task enqueues a delivery and ledger is honest", async ({
   // Scheduler ticks every 15s; poll the ledger/activity for an enqueue row.
   // "No devices" is acceptable when push is off — the reminder still armed.
   // Check the VALUE (last_status), not key names (last_sent contains "sent").
-  let found = false;
-  for (let i = 0; i < 12; i++) {
-    const state = await page.evaluate(async (id) => {
-      const ledgerRes = await fetch(
-        `/api/tasks/${encodeURIComponent(id)}/ledger`,
-      );
-      const ledger = await ledgerRes.json().catch(() => null);
-      return { ledgerStatus: ledgerRes.status, ledger };
-    }, taskId);
-    if (
-      state.ledgerStatus === 200 &&
-      state.ledger?.last_status != null &&
-      /enqueued|queued|sent|skipped|no devices/i.test(
-        String(state.ledger.last_status),
-      )
-    ) {
-      found = true;
-      break;
-    }
-    await page.waitForTimeout(5_000);
-  }
-  expect(found).toBe(true);
+  await expect
+    .poll(
+      async () => {
+        const state = await page.evaluate(async (id) => {
+          const ledgerRes = await fetch(
+            `/api/tasks/${encodeURIComponent(id)}/ledger`,
+          );
+          const ledger = await ledgerRes.json().catch(() => null);
+          return { ledgerStatus: ledgerRes.status, ledger };
+        }, taskId);
+        return (
+          state.ledgerStatus === 200 &&
+          state.ledger?.last_status != null &&
+          /enqueued|queued|sent|skipped|no devices/i.test(
+            String(state.ledger.last_status),
+          )
+        );
+      },
+      {
+        message: "reminder delivery ledger should record an enqueue",
+        timeout: 90_000,
+        intervals: [2_000],
+      },
+    )
+    .toBe(true);
 
   // In-app ledger renders without a fake "All set".
   await page.goto(`/tasks/${taskId}`);

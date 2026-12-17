@@ -145,39 +145,61 @@ describe("IndexedDB blocked-open handling", () => {
     const opening = getDb();
     await blocked;
 
-    const started = Date.now();
-    await closeDb(150);
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(3_000);
-    expect(elapsed).toBeGreaterThanOrEqual(100);
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    try {
+      let closed = false;
+      const closing = closeDb(150).then(() => {
+        closed = true;
+      });
+      expect(closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(149);
+      expect(closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await closing;
+      expect(closed).toBe(true);
 
-    // The cache was nulled despite the pending open: the next getDb starts
-    // a fresh open instead of replaying the still-blocked promise.
-    const reopened = getDb();
-    expect(reopened).not.toBe(opening);
+      // The cache was nulled despite the pending open: the next getDb starts
+      // a fresh open instead of replaying the still-blocked promise.
+      const reopened = getDb();
+      expect(reopened).not.toBe(opening);
 
-    holder.close();
-    const db = await reopened;
-    expect(db.version).toBe(OUTBOX_DB_VERSION);
-    // The abandoned open completes too; closeDb's fire-and-forget handler
-    // closes its late handle (no hang, no unhandled rejection).
-    await opening;
+      holder.close();
+      const db = await reopened;
+      expect(db.version).toBe(OUTBOX_DB_VERSION);
+      // The abandoned open completes too; closeDb's fire-and-forget handler
+      // closes its late handle (no hang, no unhandled rejection).
+      await opening;
+    } finally {
+      holder.close();
+      vi.useRealTimers();
+    }
   });
 
   it("clearLocalTaskState settles by timeout while a v1 connection blocks the open", async () => {
     const holder = await openRawDatabase(1, true);
-
-    const started = Date.now();
-    await expect(clearLocalTaskState(200)).rejects.toBeInstanceOf(
-      IdbTimeoutError,
-    );
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(3_000);
-    expect(elapsed).toBeGreaterThanOrEqual(100);
+    let outcome: unknown;
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    try {
+      const purge = clearLocalTaskState(200);
+      const settled = purge.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(1);
+      outcome = await settled;
+    } finally {
+      vi.useRealTimers();
+      holder.close();
+    }
+    expect(outcome).toBeInstanceOf(IdbTimeoutError);
     // A timed-out purge is a failed purge, exactly like a rejected open.
     expect(consumeClearLocalTaskStateFailure()).toBe(true);
 
-    holder.close();
     const db = await getDb();
     expect(db.version).toBe(OUTBOX_DB_VERSION);
   });
@@ -192,13 +214,19 @@ describe("IndexedDB blocked-open handling", () => {
       });
     });
 
-    const started = Date.now();
-    // Resolves (the IDB failure is swallowed inside purgeLocalData) — this
-    // is the await the login redirect waits on in endSession.
-    await purgeLocalData(200);
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(3_000);
-    expect(elapsed).toBeGreaterThanOrEqual(100);
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    try {
+      // Resolves (the IDB failure is swallowed inside purgeLocalData) — this
+      // is the await the login redirect waits on in endSession.
+      const purge = purgeLocalData(200);
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(1);
+      await purge;
+    } finally {
+      vi.useRealTimers();
+    }
     expect((await blocked).detail).toMatchObject({
       currentVersion: 1,
       blockedVersion: OUTBOX_DB_VERSION,
@@ -218,15 +246,21 @@ describe("IndexedDB blocked-open handling", () => {
     );
     const { endSession } = await import("@/lib/session");
 
-    const started = Date.now();
-    await endSession({ expired: true });
-    const elapsed = Date.now() - started;
-    // Default purge budget is 2s; push/badge steps are fast in this env.
-    expect(elapsed).toBeLessThan(4_000);
-    expect(elapsed).toBeGreaterThanOrEqual(1_000);
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    try {
+      // Default purge budget is 2s; push/badge steps are fast in this env.
+      const session = endSession({ expired: true });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(1);
+      await session;
+    } finally {
+      vi.useRealTimers();
+      holder.close();
+    }
     expect(consumeClearLocalTaskStateFailure()).toBe(true);
 
-    holder.close();
     const db = await getDb();
     expect(db.version).toBe(OUTBOX_DB_VERSION);
   }, 15_000);

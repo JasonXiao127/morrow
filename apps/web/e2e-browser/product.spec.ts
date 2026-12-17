@@ -50,7 +50,13 @@ test("product: tag, subtask, attachment, calendar, integrations", async ({ page 
   await expect(page.getByRole("heading", { level: 1, name: "Upcoming" })).toBeVisible();
   // Month cells render only the first 3 chips, so a busy day can hide this title in overflow.
   const todayKey = new Date().toISOString().slice(0, 10);
-  await page.getByRole("button", { name: new RegExp(`^${todayKey},`) }).click();
+  const todayCell = page.getByRole("button", { name: new RegExp(`^${todayKey},`) });
+  // Wait for bootstrap/live tasks to populate the cell; clicking before the
+  // task payload arrives would treat today as an empty day and open capture.
+  await expect(todayCell).toHaveAccessibleName(
+    new RegExp(`^${todayKey}, [1-9]\\d* task`),
+  );
+  await todayCell.click();
   await expect(page.getByText(title).first()).toBeVisible();
   await page.goto("/upcoming?view=month");
 

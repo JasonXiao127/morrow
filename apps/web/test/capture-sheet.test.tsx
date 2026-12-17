@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
-  waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   create: {
@@ -16,12 +16,16 @@ const mocks = vi.hoisted(() => ({
   },
   parse: vi.fn(),
   online: false,
+  // Stable references across renders (matching the real query cache), so the
+  // parse effect's dependency array does not churn and abort its own request.
+  user: { id: "u1", timezone: "UTC" },
+  lists: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@/lib/queries", () => ({
   useAppData: () => ({
-    user: { id: "u1", timezone: "UTC" },
-    lists: [],
+    user: mocks.user,
+    lists: mocks.lists,
   }),
   useCreateTask: () => mocks.create,
 }));
@@ -52,6 +56,26 @@ import { todayKeyInZone } from "@/lib/format";
 
 const today = () => todayKeyInZone("UTC");
 
+// Mirrors the capture parser's 450ms debounce in CaptureSheet.
+const PARSE_DEBOUNCE_MS = 450;
+
+/** Flush chained promise continuations and React updates without timers. */
+async function settle(): Promise<void> {
+  await act(async () => {
+    for (let turn = 0; turn < 10; turn += 1) {
+      await Promise.resolve();
+    }
+  });
+}
+
+/** Fire the debounced parse timer and let its promise continuation settle. */
+async function advanceParseDebounce(): Promise<void> {
+  act(() => {
+    vi.advanceTimersByTime(PARSE_DEBOUNCE_MS);
+  });
+  await settle();
+}
+
 function renderSheet() {
   const onOpenChange = vi.fn();
   render(<CaptureSheet open onOpenChange={onOpenChange} />);
@@ -72,18 +96,29 @@ function allDayCheckbox() {
 
 async function submitCapture() {
   fireEvent.click(screen.getByRole("button", { name: /^Capture$/ }));
-  await waitFor(() =>
-    expect(mocks.create.mutateAsync).toHaveBeenCalledTimes(1),
-  );
+  await settle();
+  expect(mocks.create.mutateAsync).toHaveBeenCalledTimes(1);
   return mocks.create.mutateAsync.mock.calls[0]![0] as Record<string, unknown>;
 }
 
 describe("CaptureSheet scheduling defaults", () => {
+  beforeEach(() => {
+    // Only the component's debounce timers matter here; leaving framework
+    // internals (setImmediate/interval) real keeps getTimerCount scoped to them.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
   afterEach(() => {
     cleanup();
-    mocks.create.mutateAsync.mockClear();
-    mocks.parse.mockReset();
-    mocks.online = false;
+    try {
+      // Unmounting must clear the debounce timer; no fake timer may leak.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      mocks.create.mutateAsync.mockClear();
+      mocks.parse.mockReset();
+      mocks.online = false;
+    }
   });
 
   it("sets Today (no time) to an all-day date in one click", async () => {
@@ -201,19 +236,18 @@ describe("CaptureSheet scheduling defaults", () => {
     });
   }
 
-  async function waitForParsedSchedule() {
+  async function parseSchedule() {
     fireEvent.change(titleField(), {
       target: { value: "Call Sam tomorrow at 9am remind me 15m before #p2" },
     });
-    await waitFor(() => expect(whenField().value).toBe("2026-12-02T09:00"), {
-      timeout: 10000,
-    });
+    await advanceParseDebounce();
+    expect(whenField().value).toBe("2026-12-02T09:00");
   }
 
   it("applies the parsed reminder offset and priority when the schedule is untouched", async () => {
     mockParsedWithOffset();
     renderSheet();
-    await waitForParsedSchedule();
+    await parseSchedule();
 
     const input = await submitCapture();
     expect(input["dueAt"]).toBe("2026-12-02T09:00:00.000Z");
@@ -223,12 +257,12 @@ describe("CaptureSheet scheduling defaults", () => {
     // Timed outcomes keep an explicit timezone (the parsed one here).
     expect(input["timezone"]).toBe("UTC");
     expect(screen.queryByRole("alert")).toBeNull();
-  }, 20_000);
+  });
 
   it("drops the parsed reminder offset once the schedule is touched manually", async () => {
     mockParsedWithOffset();
     renderSheet();
-    await waitForParsedSchedule();
+    await parseSchedule();
 
     // Touching a manual schedule field (markScheduleManual) means the
     // parsed absolute/relative reminder fields no longer apply; priority
@@ -242,7 +276,7 @@ describe("CaptureSheet scheduling defaults", () => {
     expect("remindAt" in input).toBe(false);
     expect(input["priority"]).toBe(3);
     expect(screen.queryByRole("alert")).toBeNull();
-  }, 20_000);
+  });
 
   it("omits remindAt for a manually timed create so the server derives it", async () => {
     renderSheet();
@@ -282,9 +316,8 @@ describe("CaptureSheet scheduling defaults", () => {
     fireEvent.change(titleField(), {
       target: { value: "Dentist tomorrow" },
     });
-    await waitFor(() => expect(whenField().value).toBe("2026-12-02"), {
-      timeout: 10000,
-    });
+    await advanceParseDebounce();
+    expect(whenField().value).toBe("2026-12-02");
 
     const input = await submitCapture();
     expect(input["dueDate"]).toBe("2026-12-02");
@@ -297,7 +330,7 @@ describe("CaptureSheet scheduling defaults", () => {
     // key at all in the payload.
     expect("timezone" in input).toBe(false);
     expect(screen.queryByRole("alert")).toBeNull();
-  }, 20_000);
+  });
 
   it("leaves a non-recurring task without a date in the Inbox", async () => {
     renderSheet();
@@ -342,14 +375,29 @@ describe("CaptureSheet scheduling defaults", () => {
     fireEvent.change(titleField(), {
       target: { value: "Buy milk tomorrow" },
     });
-    await waitFor(() => expect(whenField().value).toBe("2026-12-02"), {
-      timeout: 10000,
+    // Prove the debounce boundary: nothing at 449ms, parse at 450ms.
+    act(() => {
+      vi.advanceTimersByTime(PARSE_DEBOUNCE_MS - 1);
     });
+    await settle();
+    expect(mocks.parse).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    await settle();
+    expect(mocks.parse).toHaveBeenCalledTimes(1);
+    expect(whenField().value).toBe("2026-12-02");
 
-    // Edit + submit immediately: the debounced re-parse has not fired yet.
+    // Edit and submit just inside the debounce window: the re-parse has not
+    // fired at 449ms.
     fireEvent.change(titleField(), {
       target: { value: "Buy milk Friday" },
     });
+    act(() => {
+      vi.advanceTimersByTime(PARSE_DEBOUNCE_MS - 1);
+    });
+    await settle();
+    expect(mocks.parse).toHaveBeenCalledTimes(1);
     const input = await submitCapture();
 
     expect(mocks.parse.mock.calls.map((call) => call[0])).toContain(
@@ -358,7 +406,7 @@ describe("CaptureSheet scheduling defaults", () => {
     expect(input["title"]).toBe("Buy milk");
     expect(input["dueDate"]).toBe("2026-12-04");
     expect(screen.queryByRole("alert")).toBeNull();
-  }, 20_000);
+  });
 
   it("awaits an in-flight parse for the current title instead of submitting the previous suggestion", async () => {
     mocks.online = true;
@@ -383,29 +431,42 @@ describe("CaptureSheet scheduling defaults", () => {
     fireEvent.change(titleField(), {
       target: { value: "Buy milk tomorrow" },
     });
-    await waitFor(() => expect(whenField().value).toBe("2026-12-02"), {
-      timeout: 10000,
-    });
+    await advanceParseDebounce();
+    expect(whenField().value).toBe("2026-12-02");
 
     // Edit and let the debounce fire so the new parse is in flight, then
     // submit while it is still pending.
     fireEvent.change(titleField(), {
       target: { value: "Buy milk Friday" },
     });
-    await waitFor(
-      () =>
-        expect(mocks.parse).toHaveBeenCalledWith(
-          "Buy milk Friday",
-          expect.any(String),
-          expect.anything(),
-        ),
-      { timeout: 10000 },
+    act(() => {
+      vi.advanceTimersByTime(PARSE_DEBOUNCE_MS - 1);
+    });
+    await settle();
+    expect(mocks.parse).toHaveBeenCalledTimes(1);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    await settle();
+    expect(mocks.parse).toHaveBeenCalledTimes(2);
+    expect(mocks.parse).toHaveBeenLastCalledWith(
+      "Buy milk Friday",
+      expect.any(String),
+      expect.anything(),
     );
+    expect(mocks.create.mutateAsync).not.toHaveBeenCalled();
+
     fireEvent.click(screen.getByRole("button", { name: /^Capture$/ }));
     // The create must wait for the current-title parse, not fire with the
-    // stale suggestion.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // stale suggestion, even after all async continuations and timers flush.
+    await settle();
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    await settle();
     expect(mocks.create.mutateAsync).not.toHaveBeenCalled();
+    // Submitting must reuse the in-flight parse instead of racing a second.
+    expect(mocks.parse).toHaveBeenCalledTimes(2);
 
     resolveSecond({
       title: "Buy milk",
@@ -416,16 +477,15 @@ describe("CaptureSheet scheduling defaults", () => {
       dtstartLocal: "2026-12-04",
       timezone: "UTC",
     });
-    await waitFor(() =>
-      expect(mocks.create.mutateAsync).toHaveBeenCalledTimes(1),
-    );
+    await settle();
+    expect(mocks.create.mutateAsync).toHaveBeenCalledTimes(1);
     const input = mocks.create.mutateAsync.mock.calls[0]![0] as Record<
       string,
       unknown
     >;
     expect(input["title"]).toBe("Buy milk");
     expect(input["dueDate"]).toBe("2026-12-04");
-  }, 20_000);
+  });
 
   it("submits unparsed with the new title (and no stale date) when the re-parse fails", async () => {
     mocks.online = true;
@@ -445,9 +505,8 @@ describe("CaptureSheet scheduling defaults", () => {
     fireEvent.change(titleField(), {
       target: { value: "Buy milk tomorrow" },
     });
-    await waitFor(() => expect(whenField().value).toBe("2026-12-02"), {
-      timeout: 10000,
-    });
+    await advanceParseDebounce();
+    expect(whenField().value).toBe("2026-12-02");
 
     fireEvent.change(titleField(), {
       target: { value: "Buy milk Friday" },
@@ -458,5 +517,5 @@ describe("CaptureSheet scheduling defaults", () => {
     expect(input["dueDate"]).toBeNull();
     expect(input["dueAt"]).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
-  }, 20_000);
+  });
 });

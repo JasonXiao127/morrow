@@ -163,6 +163,17 @@ function submit(message: string): void {
   fireEvent.submit(input.closest("form") as HTMLFormElement);
 }
 
+/** Flush the two nested animation frames scheduled by the Escape restore. */
+async function flushDeferredRestore(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => resolve());
+      });
+    });
+  });
+}
+
 interface CapturedAskPayload {
   prompt: string;
   turns?: Array<{ role: string; text: string }>;
@@ -1185,9 +1196,7 @@ describe("HermesPocketBar Escape close", () => {
     expect(document.activeElement).toBe(opener);
     // Flush the deferred second restore while the opener is still mounted
     // so it cannot leak into a later test.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 80));
-    });
+    await flushDeferredRestore();
     expect(document.activeElement).toBe(opener);
   });
 
@@ -1203,9 +1212,7 @@ describe("HermesPocketBar Escape close", () => {
 
     expect(state.shellCloseRail).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(elsewhere);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 80));
-    });
+    await flushDeferredRestore();
     expect(document.activeElement).toBe(elsewhere);
   });
 
@@ -1249,9 +1256,7 @@ describe("HermesPocketBar Escape close", () => {
     expect(state.shellCloseRail).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(heading);
     // Flush the deferred second restore.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 80));
-    });
+    await flushDeferredRestore();
     expect(document.activeElement).toBe(heading);
     expect(
       screen.getByRole("button", { name: "First task row" }),

@@ -136,6 +136,7 @@ test("mobile 390px: row Actions snooze items stay in viewport and snooze applies
     expect(box!.x + box!.width, name).toBeLessThanOrEqual(390);
   }
 
+  const snoozeStartedAt = Date.now();
   await snoozeItems[1][1].tap();
   await expect(
     page.locator("[data-sonner-toast]", { hasText: "Snoozed." }).first(),
@@ -153,5 +154,5 @@ test("mobile 390px: row Actions snooze items stay in viewport and snooze applies
   const body = raw.task ?? raw;
   const snoozedUntil = body.snoozedUntil ?? body.snoozed_until;
   expect(snoozedUntil).toBeTruthy();
-  expect(new Date(snoozedUntil!).getTime()).toBeGreaterThan(Date.now());
+  expect(new Date(snoozedUntil!).getTime()).toBeGreaterThan(snoozeStartedAt);
 });

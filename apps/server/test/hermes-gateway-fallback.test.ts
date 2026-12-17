@@ -615,57 +615,49 @@ describe("pinned gateway transport", () => {
   });
 
   it("aborts a hanging gateway when the signal fires", async () => {
-    gatewayResponder = () => {
-      // Never respond: only the abort can end the exchange.
-    };
     const controller = new AbortController();
-    const started = Date.now();
-    const timer = setTimeout(() => controller.abort(), 100);
-    try {
-      await expect(
-        postPinnedGateway({
-          url: stubUrl(),
-          address: "127.0.0.1",
-          payload: "{}",
-          signal: controller.signal,
-        }),
-      ).rejects.toMatchObject({
-        status: 502,
-        code: "hermes_upstream_error",
-        message: "The Hermes gateway could not be reached.",
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-    expect(Date.now() - started).toBeLessThan(3_000);
+    gatewayResponder = () => {
+      // Never respond: abort once the request has reached the stub so only
+      // the abort can end the exchange, without a wall-clock delay.
+      controller.abort();
+    };
+    await expect(
+      postPinnedGateway({
+        url: stubUrl(),
+        address: "127.0.0.1",
+        payload: "{}",
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "hermes_upstream_error",
+      message: "The Hermes gateway could not be reached.",
+    });
   });
 
   it("words a budget-expiry abort as a timeout, distinct from a client abort", async () => {
-    gatewayResponder = () => {
-      // Never respond: only the abort can end the exchange.
-    };
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 100);
-    try {
-      await expect(
-        postPinnedGateway({
-          url: stubUrl(),
-          address: "127.0.0.1",
-          payload: "{}",
-          signal: controller.signal,
-          // Same abort as the client-disconnect test above, but the upstream
-          // budget expired: wording changes, taxonomy (502 /
-          // hermes_upstream_error) does not.
-          timedOut: () => true,
-        }),
-      ).rejects.toMatchObject({
-        status: 502,
-        code: "hermes_upstream_error",
-        message: "The Hermes gateway timed out waiting for a response.",
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+    gatewayResponder = () => {
+      // Never respond: abort once the request has reached the stub so only
+      // the abort can end the exchange, without a wall-clock delay.
+      controller.abort();
+    };
+    await expect(
+      postPinnedGateway({
+        url: stubUrl(),
+        address: "127.0.0.1",
+        payload: "{}",
+        signal: controller.signal,
+        // Same abort as the client-disconnect test above, but the upstream
+        // budget expired: wording changes, taxonomy (502 /
+        // hermes_upstream_error) does not.
+        timedOut: () => true,
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "hermes_upstream_error",
+      message: "The Hermes gateway timed out waiting for a response.",
+    });
   });
 
   it("rejects an over-cap gateway body with the too-large error", async () => {

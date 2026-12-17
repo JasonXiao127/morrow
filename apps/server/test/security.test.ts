@@ -14,7 +14,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const PASSWORD = "supersecretpw01"; // ≥12 chars per setup schema
 const SETUP_TOKEN = "test-token-123";
@@ -1327,10 +1327,10 @@ describe("SSE connection caps", () => {
           reject(err);
         });
       });
-      for (let i = 0; i < 100 && connectedSseClients() < 1; i++) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(connectedSseClients()).toBe(1);
+      await vi.waitFor(
+        () => expect(connectedSseClients()).toBe(1),
+        { timeout: 5_000 },
+      );
       const second = await new Promise<{
         status: number;
         headers: http.IncomingHttpHeaders;
@@ -1361,7 +1361,12 @@ describe("SSE connection caps", () => {
       expect(second.headers["retry-after"]).toBe("30");
     } finally {
       firstReq?.destroy();
-      await new Promise((r) => setTimeout(r, 25));
+      if (firstReq) {
+        await vi.waitFor(
+          () => expect(connectedSseClients()).toBe(0),
+          { timeout: 5_000 },
+        );
+      }
       resetSseSlots();
       if (previous === undefined) delete process.env["SSE_MAX_CONNECTIONS"];
       else process.env["SSE_MAX_CONNECTIONS"] = previous;
