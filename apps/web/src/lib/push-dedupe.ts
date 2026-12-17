@@ -97,6 +97,50 @@ export function dedupeKey(deliveryId: string): string {
 }
 
 /**
+ * Check whether a delivery id has already been shown. Returns true only for a
+ * positive cache hit; an unavailable cache fails open (showing a duplicate is
+ * better than silently dropping a reminder).
+ */
+export async function hasSeenDelivery(
+  cacheFactory: DedupeCacheFactory,
+  deliveryId: string,
+): Promise<boolean> {
+  if (!deliveryId) return false;
+  try {
+    const cache = await cacheFactory(PUSH_DEDUPE_CACHE);
+    return Boolean(await cache.match(dedupeKey(deliveryId)));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Record a delivery id as shown, pruning the oldest entries beyond `limit`.
+ * Best-effort: cache failures leave dedupe disabled rather than blocking the
+ * notification. Callers should invoke this only after `showNotification`
+ * resolves so a failed show can still be retried on replay.
+ */
+export async function markDeliverySeen(
+  cacheFactory: DedupeCacheFactory,
+  deliveryId: string,
+  limit = MAX_SEEN_DELIVERIES,
+): Promise<void> {
+  if (!deliveryId) return;
+  try {
+    const cache = await cacheFactory(PUSH_DEDUPE_CACHE);
+    const key = dedupeKey(deliveryId);
+    await cache.put(key, new Response("1"));
+    const keys = await cache.keys();
+    if (keys.length > limit) {
+      const excess = keys.slice(0, keys.length - limit);
+      await Promise.all(excess.map((entry) => cache.delete(entry)));
+    }
+  } catch {
+    // Dedupe is best-effort; the push was still shown.
+  }
+}
+
+/**
  * Remember a delivery id. Returns false when it was already seen.
  * If Cache Storage is unavailable, returns true: showing a duplicate is
  * better than silently dropping a reminder.
@@ -107,20 +151,9 @@ export async function rememberDelivery(
   limit = MAX_SEEN_DELIVERIES,
 ): Promise<boolean> {
   if (!deliveryId) return true;
-  try {
-    const cache = await cacheFactory(PUSH_DEDUPE_CACHE);
-    const key = dedupeKey(deliveryId);
-    if (await cache.match(key)) return false;
-    await cache.put(key, new Response("1"));
-    const keys = await cache.keys();
-    if (keys.length > limit) {
-      const excess = keys.slice(0, keys.length - limit);
-      await Promise.all(excess.map((entry) => cache.delete(entry)));
-    }
-    return true;
-  } catch {
-    return true;
-  }
+  if (await hasSeenDelivery(cacheFactory, deliveryId)) return false;
+  await markDeliverySeen(cacheFactory, deliveryId, limit);
+  return true;
 }
 
 /**

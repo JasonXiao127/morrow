@@ -25,9 +25,12 @@ import {
 } from "workbox-routing";
 import { NetworkOnly } from "workbox-strategies";
 import {
+  hasSeenDelivery,
+  markDeliverySeen,
   normalizePushPayload,
-  rememberDelivery,
   urlBase64ToUint8Array,
+  type DedupeCacheFactory,
+  type DedupeCacheLike,
   type NormalizedPushPayload,
 } from "./lib/push-dedupe";
 
@@ -312,61 +315,78 @@ async function runNotificationAction(
   await focusOrOpen(new URL(target, sw.location.origin).href, target);
 }
 
+const inFlightPushDeliveries = new Map<string, Promise<void>>();
+
 sw.addEventListener("push", (event: PushEvent) => {
   event.waitUntil(
     (async () => {
       const data = parsePushData(event);
+      const cacheFactory: DedupeCacheFactory = (name) =>
+        caches.open(name) as unknown as Promise<DedupeCacheLike>;
 
-      // Dedupe replayed deliveries. No id means an older sender: show it.
+      // Dedupe replayed deliveries. Check before showing, but persist the
+      // marker only after showNotification resolves so a failed show can be
+      // retried on replay. The in-flight map coalesces concurrent duplicates.
+      let releaseInFlight: (() => void) | null = null;
       if (data.deliveryId) {
-        const fresh = await rememberDelivery(
-          (name) => caches.open(name) as unknown as Promise<{
-            match: (key: string) => Promise<unknown>;
-            put: (key: string, response: unknown) => Promise<void>;
-            keys: () => Promise<unknown[]>;
-            delete: (key: unknown) => Promise<boolean>;
-          }>,
-          data.deliveryId,
-        );
-        if (!fresh) return;
+        const deliveryId = data.deliveryId;
+        if (inFlightPushDeliveries.has(deliveryId)) return;
+        if (await hasSeenDelivery(cacheFactory, deliveryId)) return;
+        if (inFlightPushDeliveries.has(deliveryId)) return;
+        let resolveGate!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          resolveGate = resolve;
+        });
+        inFlightPushDeliveries.set(deliveryId, gate);
+        releaseInFlight = () => {
+          inFlightPushDeliveries.delete(deliveryId);
+          resolveGate();
+        };
       }
 
-      // `tag` is the server's Topic (<=32 chars). Same-tag notifications
-      // replace/coalesce on most platforms; iOS may ignore it, so the server
-      // also keeps the burst small and prefers one digest. An untagged digest
-      // falls back to "morrow-digest" in normalizePushPayload so digests
-      // coalesce instead of stacking; singles fall back to their deliveryId.
-      const tag = (data.tag || data.deliveryId || "morrow-reminder").slice(0, 64);
+      try {
+        // `tag` is the server's Topic (<=32 chars). Same-tag notifications
+        // replace/coalesce on most platforms; iOS may ignore it, so the server
+        // also keeps the burst small and prefers one digest. An untagged digest
+        // falls back to "morrow-digest" in normalizePushPayload so digests
+        // coalesce instead of stacking; singles fall back to their deliveryId.
+        const tag = (data.tag || data.deliveryId || "morrow-reminder").slice(0, 64);
 
-      const actions =
-        data.taskId && data.kind === "reminder" && data.taskRev !== undefined
-          ? [
-              { action: "complete", title: "Complete" },
-              { action: "snooze", title: "Snooze 10m" },
-            ]
-          : [];
-      await sw.registration.showNotification(data.title, {
-        body: data.body,
-        tag,
-        renotify: false,
-        data: {
-          url: data.url,
-          taskId: data.taskId,
-          taskRev: data.taskRev,
-          deliveryId: data.deliveryId || undefined,
-          badgeCount: data.badgeCount,
-          kind: data.kind,
-        },
-        actions,
-        icon: "/icons/icon-192.png",
-        badge: "/icons/icon-192.png",
-        timestamp: Date.now(),
-      } as NotificationOptions & {
-        renotify?: boolean;
-        actions?: Array<{ action: string; title: string }>;
-      });
+        const actions =
+          data.taskId && data.kind === "reminder" && data.taskRev !== undefined
+            ? [
+                { action: "complete", title: "Complete" },
+                { action: "snooze", title: "Snooze 10m" },
+              ]
+            : [];
+        await sw.registration.showNotification(data.title, {
+          body: data.body,
+          tag,
+          renotify: false,
+          data: {
+            url: data.url,
+            taskId: data.taskId,
+            taskRev: data.taskRev,
+            deliveryId: data.deliveryId || undefined,
+            badgeCount: data.badgeCount,
+            kind: data.kind,
+          },
+          actions,
+          icon: "/icons/icon-192.png",
+          badge: "/icons/icon-192.png",
+          timestamp: Date.now(),
+        } as NotificationOptions & {
+          renotify?: boolean;
+          actions?: Array<{ action: string; title: string }>;
+        });
 
-      await setBadge(data.badgeCount ?? 1);
+        if (data.deliveryId) {
+          await markDeliverySeen(cacheFactory, data.deliveryId);
+        }
+        await setBadge(data.badgeCount ?? 1);
+      } finally {
+        releaseInFlight?.();
+      }
     })(),
   );
 });

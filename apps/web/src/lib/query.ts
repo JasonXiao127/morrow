@@ -50,6 +50,14 @@ export async function invalidateTaskQueries(client: QueryClient): Promise<void> 
     client.invalidateQueries({ queryKey: queryKeys.tasks }),
     client.invalidateQueries({ queryKey: queryKeys.bootstrap }),
     client.invalidateQueries({ queryKey: queryKeys.search }),
+    // Live product caches are separate queries that prefer their own data
+    // over the bootstrap snapshot, so a shared-task tag change, a tag
+    // edit/delete from another client, or an outbox replay must refresh them
+    // too (active queries only refetch; unmounted ones stay stale-marked).
+    client.invalidateQueries({ queryKey: ["tags"] }),
+    client.invalidateQueries({ queryKey: ["task-tags"] }),
+    client.invalidateQueries({ queryKey: ["subtasks"] }),
+    client.invalidateQueries({ queryKey: ["attachments"] }),
   ]);
 }
 

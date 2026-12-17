@@ -696,7 +696,7 @@ export function useCompleteTask() {
       }));
       return { snapshot };
     },
-    onError: (error, { task }, context) => {
+    onError: (error, { task, occurrenceKey }, context) => {
       restoreTaskCaches(queryClient, context?.snapshot);
       if (isConcurrencyError(error)) {
         reportWriteConflict(queryClient, error, {
@@ -706,7 +706,7 @@ export function useCompleteTask() {
             const latest = await freshTask(queryClient, task.id);
             const completed = await taskApi.complete(
               latest,
-              taskOccurrenceKey(latest),
+              occurrenceKey ?? taskOccurrenceKey(latest),
             );
             upsertTaskInCaches(queryClient, completed);
             await invalidateTaskQueries(queryClient);

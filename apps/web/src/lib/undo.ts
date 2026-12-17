@@ -289,6 +289,7 @@ async function undoEntry(entry: UndoEntry): Promise<boolean> {
       };
       let records = await listRecords();
       let source = findSource(records);
+      let sourceStillQueued = source !== undefined;
       // Queued-undo race: a replay in flight may be applying this very op.
       // Defer (bounded settle poll) and re-read before deciding — cancelling
       // + rolling back an op the server is about to apply would diverge.
@@ -298,6 +299,7 @@ async function undoEntry(entry: UndoEntry): Promise<boolean> {
         await waitForOutboxReplayToSettle(isReplaying, 3_000);
         records = await listRecords();
         source = findSource(records);
+        sourceStillQueued = source !== undefined;
       }
       if (source) {
         // Cancel-in-place is only sound when no later queued op depends on
@@ -315,7 +317,12 @@ async function undoEntry(entry: UndoEntry): Promise<boolean> {
           const cancelIfStillQueued = async (): Promise<void> => {
             const freshRecords = await listRecords();
             const fresh = findSource(freshRecords);
-            if (!fresh || hasDependentsOf(freshRecords, fresh)) return;
+            if (!fresh) {
+              sourceStillQueued = false;
+              return;
+            }
+            sourceStillQueued = true;
+            if (hasDependentsOf(freshRecords, fresh)) return;
             if (typeof outbox.deleteOutbox === "function") {
               await outbox.deleteOutbox(fresh.opId);
             }
@@ -336,6 +343,19 @@ async function undoEntry(entry: UndoEntry): Promise<boolean> {
       }
       if (entry.queuedOp) {
         let inverse = entry.queuedOp;
+        if (
+          !sourceStillQueued &&
+          inverse.payload &&
+          typeof inverse.payload === "object" &&
+          Object.prototype.hasOwnProperty.call(inverse.payload, "rev")
+        ) {
+          // The source op already drained (e.g. replayed after reconnect),
+          // so its parked revision is stale. Strip it: the outbox resolves
+          // the current task/collection revision at replay time instead of
+          // sending an old If-Match that 412s and wedges the whole queue.
+          const { rev: _staleRev, ...rest } = inverse.payload;
+          inverse = { ...inverse, payload: rest };
+        }
         if (inverse.kind === "settings.patch") {
           // A before-value may be absent (key was unset pre-edit); dropping
           // undefined entries keeps the inverse queueable. With nothing

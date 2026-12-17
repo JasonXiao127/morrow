@@ -253,6 +253,12 @@ interface ApiFetchOptions extends Omit<RequestInit, "body" | "headers"> {
   headers?: Record<string, string>;
   /** Auth endpoints must never trigger the global session-expired redirect. */
   suppressAuthEvent?: boolean;
+  /**
+   * Suppress the session-expired event only for these expected credential
+   * failure codes; any other 401 (e.g. expired/revoked session) still
+   * dispatches so the shell purges local state and returns to login.
+   */
+  suppressAuthCodes?: string[];
 }
 
 let sessionExpiredDispatched = false;
@@ -286,7 +292,8 @@ export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
 ): Promise<T> {
-  const { body, headers, suppressAuthEvent, ...init } = options;
+  const { body, headers, suppressAuthEvent, suppressAuthCodes, ...init } =
+    options;
   const requestHeaders: Record<string, string> = {
     Accept: "application/json",
     ...headers,
@@ -320,8 +327,14 @@ export async function apiFetch<T>(
 
   if (!response.ok) {
     const problem = await readProblem(response);
-    if (response.status === 401 && !suppressAuthEvent) {
-      dispatchSessionExpired();
+    if (response.status === 401) {
+      const code = problem?.code;
+      const suppressed =
+        suppressAuthEvent === true ||
+        (typeof code === "string" &&
+          suppressAuthCodes !== undefined &&
+          suppressAuthCodes.includes(code));
+      if (!suppressed) dispatchSessionExpired();
     }
     throw new ApiError(
       response.status,
@@ -1544,8 +1557,9 @@ export const authApi = {
     return apiFetch("/auth/password", {
       method: "POST",
       body: { password },
-      // A wrong password is an expected inline error, not an expired session.
-      suppressAuthEvent: true,
+      // A wrong password is an expected inline error, not an expired session;
+      // a 401 with code "unauthorized" still means the session expired.
+      suppressAuthCodes: ["step_up_failed"],
     });
   },
 
@@ -1556,7 +1570,7 @@ export const authApi = {
     return apiFetch("/auth/change-password", {
       method: "POST",
       body: { currentPassword, newPassword },
-      suppressAuthEvent: true,
+      suppressAuthCodes: ["step_up_failed"],
     });
   },
 

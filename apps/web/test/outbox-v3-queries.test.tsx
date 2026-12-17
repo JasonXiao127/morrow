@@ -101,7 +101,11 @@ import {
   useSubtaskMutations,
   useUpdateTag,
 } from "@/lib/product";
-import { queryClient as singletonClient, queryKeys } from "@/lib/query";
+import {
+  invalidateTaskQueries,
+  queryClient as singletonClient,
+  queryKeys,
+} from "@/lib/query";
 import { clearUndo, peekUndo, undoLast } from "@/lib/undo";
 import { makeTask } from "./helpers.js";
 
@@ -371,6 +375,54 @@ describe("outbox v3 mutation hooks (offline)", () => {
         .getQueryData<Array<{ id: string }>>(["task-tags", "task-1"])!
         .map((tag) => tag.id),
     ).toEqual(["tag-2"]);
+  });
+
+  it("queues clearing all task tags with a pending undo snapshot", async () => {
+    const client = new QueryClient();
+    seedBootstrap(client);
+    client.setQueryData(["tags"], [
+      { id: "tag-1", name: "Work", color: null, rev: 1 },
+    ]);
+    client.setQueryData(["task-tags", "task-1"], [
+      { id: "tag-1", name: "Work", color: null, rev: 1 },
+    ]);
+    const hook = renderHook(() => useSetTaskTags(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await hook.result.current.mutateAsync({ taskId: "task-1", tagIds: [] });
+    });
+
+    expect(enqueueCall()).toMatchObject({
+      kind: "task-tags.set",
+      entityId: "task-1",
+      payload: { taskId: "task-1", tagIds: [], beforeTagIds: ["tag-1"] },
+    });
+    expect(client.getQueryData(["task-tags", "task-1"])).toEqual([]);
+    expect(peekUndo()).toMatchObject({
+      label: "tag change",
+      queuedOp: {
+        kind: "task-tags.set",
+        entityId: "task-1",
+        payload: { taskId: "task-1", tagIds: ["tag-1"] },
+      },
+    });
+  });
+
+  it("invalidates tag, task-tag, subtask, and attachment caches with task queries", async () => {
+    const client = new QueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    await invalidateTaskQueries(client);
+    const keys = invalidate.mock.calls.map(
+      (call) => (call[0] as { queryKey?: unknown })?.queryKey,
+    );
+    expect(keys).toContainEqual(queryKeys.tasks);
+    expect(keys).toContainEqual(queryKeys.bootstrap);
+    expect(keys).toContainEqual(["tags"]);
+    expect(keys).toContainEqual(["task-tags"]);
+    expect(keys).toContainEqual(["subtasks"]);
+    expect(keys).toContainEqual(["attachments"]);
   });
 
   it("queues list create/update/delete/clear-checked and patches bootstrap", async () => {

@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   MAX_SEEN_DELIVERIES,
   dedupeKey,
+  hasSeenDelivery,
+  markDeliverySeen,
   normalizePushPayload,
   rememberDelivery,
   urlBase64ToUint8Array,
@@ -44,6 +46,15 @@ describe("service worker push dedupe", () => {
     expect(await rememberDelivery(factory(cache), deliveryId)).toBe(true);
     expect(await rememberDelivery(factory(cache), deliveryId)).toBe(false);
     expect(cache.size()).toBe(1);
+  });
+
+  it("checks and records a delivery only when the show succeeds", async () => {
+    const cache = new FakeCache();
+    expect(await hasSeenDelivery(factory(cache), "delivery-late")).toBe(false);
+    // A failed show leaves the id unrecorded, so a replay can try again.
+    expect(await hasSeenDelivery(factory(cache), "delivery-late")).toBe(false);
+    await markDeliverySeen(factory(cache), "delivery-late");
+    expect(await hasSeenDelivery(factory(cache), "delivery-late")).toBe(true);
   });
 
   it("fails open when Cache Storage is unavailable", async () => {

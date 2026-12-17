@@ -170,6 +170,9 @@ describe("outbox v3 offline probe (real queue, mocked network)", () => {
         serverCalls.push({ path, method: init["method"] as string, body });
         if (path === "/lists") return { ...(body ?? {}), rev: 1 };
         if (path.endsWith("/subtasks")) return { ...(body ?? {}), rev: 1 };
+        if (path === "/tasks/task-1" && !init["method"]) {
+          return { id: "task-1", title: "Task", status: "open", rev: 2 };
+        }
         if (path.startsWith("/daily-notes/")) {
           return { date: "2026-07-15", content: body?.["content"], rev: 2 };
         }
@@ -387,12 +390,21 @@ describe("outbox v3 offline probe (real queue, mocked network)", () => {
     await replayOutbox();
     await expect(getOutboxCount()).resolves.toBe(0);
     // The held complete reached the network once; undo then enqueued the
-    // FIFO inverse (PATCH) instead of cancelling + rolling back locally.
-    expect(mocks.apiFetch.mock.calls.map((call) => call[0])).toEqual([
-      "/tasks/task-1/complete",
-      "/tasks/task-1",
+    // FIFO inverse (PATCH) instead of cancelling + rolling back locally. The
+    // inverse dropped its stale parked rev, so replay reads the current task
+    // revision before PATCHing.
+    expect(
+      mocks.apiFetch.mock.calls.map(
+        (call) =>
+          `${String((call[1] as { method?: string } | undefined)?.method ?? "GET")} ${String(call[0])}`,
+      ),
+    ).toEqual([
+      "POST /tasks/task-1/complete",
+      "GET /tasks/task-1",
+      "PATCH /tasks/task-1",
     ]);
-    expect(serverCalls.map((call) => `${call.method} ${call.path}`)).toEqual([
+    expect(serverCalls.map((call) => `${call.method ?? "GET"} ${call.path}`)).toEqual([
+      "GET /tasks/task-1",
       "PATCH /tasks/task-1",
     ]);
   });

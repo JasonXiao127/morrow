@@ -174,17 +174,20 @@ export function useTaskNoteEditor({
   // editor stays open on failure, so this effect does not run — instead of
   // the close-then-reset path silently discarding the draft.
   useEffect(() => {
-    if (noteEditing) return;
+    if (noteEditing || noteFocused) return;
     const state = noteStateRef.current;
     if (state.id !== task.id) return;
     if (state.pumping) return;
+    // A dirty draft means a debounced/in-flight/failed local edit owns the
+    // textarea; an external rev bump (complete/snooze/SSE) must not wipe it.
+    if (state.draft !== state.saved) return;
     state.draft = task.notes ?? "";
     state.saved = task.notes ?? "";
     if (typeof task.rev === "number") state.rev = task.rev;
     noteSavedRef.current = state.saved;
     setNoteDraft(state.draft);
     setNoteError(null);
-  }, [noteEditing, task.id, task.notes, task.rev]);
+  }, [noteEditing, noteFocused, task.id, task.notes, task.rev]);
 
   useEffect(() => {
     if (!noteEditing) return;
@@ -230,6 +233,7 @@ export function useTaskNoteEditor({
       setNoteDraft(task.notes ?? "");
     }
     setNoteEditing(false);
+    setNoteFocused(false);
     setNoteError(null);
     setNoteStatus("idle");
   }, [task.id]);
@@ -304,6 +308,13 @@ export function useTaskNoteEditor({
     }, 500);
   };
 
+  const handleNoteBlur = () => {
+    setNoteFocused(false);
+    clearNoteTimer();
+    const state = noteStateRef.current;
+    if (state.draft !== state.saved) void flushNoteState(state);
+  };
+
   return {
     noteEditing,
     noteDraft,
@@ -320,6 +331,7 @@ export function useTaskNoteEditor({
     saveNote,
     openHermesForNote,
     scheduleNoteSave,
+    handleNoteBlur,
   };
 }
 
@@ -353,6 +365,7 @@ export function TaskDetailNotesSection({
     saveNote,
     openHermesForNote,
     scheduleNoteSave,
+    handleNoteBlur,
   } = notes;
 
   return (
@@ -444,7 +457,7 @@ export function TaskDetailNotesSection({
             autoFocus={noteEditing}
             placeholder="A thought, place, or detail…"
             onFocus={() => setNoteFocused(true)}
-            onBlur={() => setNoteFocused(false)}
+            onBlur={handleNoteBlur}
             onChange={(event) => scheduleNoteSave(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape") {

@@ -69,24 +69,35 @@ export function ListPage() {
   const [shareError, setShareError] = useState<string | null>(null);
   const [shareBusy, setShareBusy] = useState(false);
 
+  const resolvedListId = list?.id;
   useEffect(() => {
-    if (renameOpen && list) {
-      setName(listDisplayName(list));
-      setColor(listColorSlug(list.color));
-      setFormError(null);
-    }
-  }, [list, renameOpen]);
+    if (!renameOpen || !list) return;
+    // Reinitialize only when the dialog opens or the route switches lists;
+    // a background prop refresh must not wipe the in-progress form.
+    setName(listDisplayName(list));
+    setColor(listColorSlug(list.color));
+    setFormError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renameOpen, resolvedListId]);
 
   useEffect(() => {
-    if (!shareOpen || !list) return;
+    if (!shareOpen || !resolvedListId) return;
+    let ignore = false;
     setShareError(null);
     setShareUsername("");
     setSharePassword("");
     void listApi
-      .members(list.id)
-      .then(setMembers)
-      .catch((error) => setShareError(apiErrorMessage(error)));
-  }, [list, shareOpen]);
+      .members(resolvedListId)
+      .then((rows) => {
+        if (!ignore) setMembers(rows);
+      })
+      .catch((error) => {
+        if (!ignore) setShareError(apiErrorMessage(error));
+      });
+    return () => {
+      ignore = true;
+    };
+  }, [shareOpen, resolvedListId]);
 
   const addMember = async () => {
     if (!list || !shareUsername.trim()) return;

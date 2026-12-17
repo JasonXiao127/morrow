@@ -347,6 +347,16 @@ export function useDeleteTag() {
   });
 }
 
+interface QueuedTagSetMeta {
+  pendingOpId?: string | undefined;
+  beforeTagIds: string[];
+  beforeTags: Tag[];
+}
+
+/** Outbox-v3 queued task-tag results carry metadata out-of-band so the empty
+ * selection (`tagIds: []`) still reaches the pending toast/undo branch. */
+const queuedTagSetResults = new WeakMap<Tag[], QueuedTagSetMeta>();
+
 export function useSetTaskTags() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -389,6 +399,11 @@ export function useSetTaskTags() {
               beforeTags,
             }) as Tag,
         );
+        queuedTagSetResults.set(optimistic, {
+          pendingOpId: record?.opId,
+          beforeTagIds,
+          beforeTags,
+        });
         setTaskTagsInCaches(queryClient, taskId, optimistic);
         return optimistic;
       };
@@ -409,8 +424,9 @@ export function useSetTaskTags() {
       return { snapshot };
     },
     onSuccess: async (tags, { taskId }) => {
+      const queuedMeta = queuedTagSetResults.get(tags);
       const pending = tags.find((tag) => tag.pendingSync === true);
-      if (pending) {
+      if (queuedMeta || pending) {
         const clean = tags.map((tag) => {
           const { beforeTagIds: _b, beforeTags: _bt, ...rest } = tag;
           return withoutPendingOpId(rest as Tag);
@@ -419,12 +435,16 @@ export function useSetTaskTags() {
         toast("Saved on this device", {
           description: "Tag changes will sync when Morrow reconnects.",
         });
-        const beforeTagIds = Array.isArray(pending.beforeTagIds)
-          ? (pending.beforeTagIds as string[])
-          : [];
-        const beforeTags = Array.isArray(pending.beforeTags)
-          ? (pending.beforeTags as Tag[])
-          : [];
+        const beforeTagIds = queuedMeta
+          ? queuedMeta.beforeTagIds
+          : Array.isArray(pending?.beforeTagIds)
+            ? (pending.beforeTagIds as string[])
+            : [];
+        const beforeTags = queuedMeta
+          ? queuedMeta.beforeTags
+          : Array.isArray(pending?.beforeTags)
+            ? (pending.beforeTags as Tag[])
+            : [];
         pushPendingUndo(
           "tag change",
           {
@@ -438,7 +458,10 @@ export function useSetTaskTags() {
               beforeTags: clean,
             },
           },
-          pending.pendingOpId as string | undefined,
+          queuedMeta?.pendingOpId ??
+            (typeof pending?.pendingOpId === "string"
+              ? pending.pendingOpId
+              : undefined),
         );
         return;
       }
@@ -803,7 +826,6 @@ export function useSessionMutations() {
 }
 
 export function useBackupImport() {
-  const queryClient = useQueryClient();
   const importBackup = useMutation({
     mutationFn: ({
       file,
@@ -816,7 +838,10 @@ export function useBackupImport() {
     }) => backupApi.import(file, { dryRun, confirm }),
     onSuccess: async (result, variables) => {
       if (!variables.dryRun) {
-        await queryClient.invalidateQueries();
+        // A real restore revokes every session server-side. Do not invalidate
+        // mounted queries here: they would refetch with the now-dead cookie,
+        // fire spurious 401 session-expired events, and race the caller's
+        // deterministic endSession purge + redirect.
         toast.success("Backup restored.", {
           description: "Sign in again on other devices; push re-subscribes on this one.",
         });

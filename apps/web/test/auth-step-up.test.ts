@@ -35,6 +35,35 @@ describe("step-up auth errors", () => {
     window.removeEventListener("morrow:session-expired", expired);
   });
 
+  it("expires the session for an unauthorized 401 during step-up", async () => {
+    const expired = vi.fn();
+    window.addEventListener("morrow:session-expired", expired);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 401,
+        headers: new Headers({ "content-type": "application/problem+json" }),
+        json: async () => ({
+          type: "about:blank",
+          title: "Unauthorized",
+          status: 401,
+          detail: "Authentication required.",
+          code: "unauthorized",
+        }),
+      }),
+    );
+    try {
+      await expect(authApi.stepUp("pw")).rejects.toMatchObject({
+        status: 401,
+        code: "unauthorized",
+      });
+      expect(expired).toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("morrow:session-expired", expired);
+    }
+  });
+
   it("does not expire the session for a wrong current password on change-password", async () => {
     const expired = vi.fn();
     window.addEventListener("morrow:session-expired", expired);

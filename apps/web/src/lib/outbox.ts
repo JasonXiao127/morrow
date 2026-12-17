@@ -473,8 +473,10 @@ function numericRev(value: unknown): number | undefined {
 async function revisionFor(record: OutboxRecord): Promise<number | undefined> {
   const stored = numericRev(record.payload["rev"]);
   if (stored !== undefined) return stored;
-  const task = await taskApi.get(record.entityId);
-  return task.rev;
+  const raw = await apiFetch<unknown>(
+    `/tasks/${encodeURIComponent(record.entityId)}`,
+  );
+  return revFromResponse(raw);
 }
 
 /** Read the revision from a mutation response, falling back to a fresh GET. */
