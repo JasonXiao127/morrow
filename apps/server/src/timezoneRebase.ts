@@ -18,9 +18,11 @@ import {
   applyReminderOffset,
   isValidTimeZone,
   newId,
+  normalizeWallTime,
   nowIso,
   resolveWallTime,
 } from "@morrow/shared";
+import { TASK_ACCESS_SQL } from "./access.js";
 import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import { deletePendingDeliveriesForTask } from "./deliveries.js";
 import { taskMutationService } from "./taskWrites.js";
@@ -65,16 +67,21 @@ export function applyUserTimezone(
       "UPDATE users SET timezone = ?, rev = rev + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
     ).run(timezone, now, userId);
 
+    // Only rebase tasks the caller currently has access to. A removed list
+    // member still created tasks whose row.user_id points at them; without
+    // the access predicate PATCH /api/me could rewrite the owner's schedule
+    // and cancel their queued deliveries after an unshare.
     const rows = db
       .prepare(
-        `SELECT id, all_day, due_date, reminder_time_local,
-                remind_offset_minutes, remind_at, rrule,
-                next_occurrence_at, next_occurrence_local, rev
-           FROM tasks
-          WHERE user_id = ? AND deleted_at IS NULL AND timezone IS NULL
-            AND (rrule IS NOT NULL OR (all_day = 1 AND due_date IS NOT NULL))`,
+        `SELECT t.id, t.all_day, t.due_date, t.reminder_time_local,
+                t.remind_offset_minutes, t.remind_at, t.rrule,
+                t.next_occurrence_at, t.next_occurrence_local, t.rev
+           FROM tasks t
+          WHERE (${TASK_ACCESS_SQL})
+            AND t.user_id = ? AND t.deleted_at IS NULL AND t.timezone IS NULL
+            AND (t.rrule IS NOT NULL OR (t.all_day = 1 AND t.due_date IS NOT NULL))`,
       )
-      .all(userId) as RebaseRow[];
+      .all(userId, userId, userId, userId) as RebaseRow[];
 
     for (const row of rows) {
       let nextAt = row.next_occurrence_at;
@@ -87,7 +94,7 @@ export function applyUserTimezone(
       if (row.rrule && row.next_occurrence_local) {
         try {
           const wall = row.all_day
-            ? `${row.next_occurrence_local.slice(0, 10)}T${row.reminder_time_local ?? "09:00:00"}`
+            ? `${row.next_occurrence_local.slice(0, 10)}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`
             : row.next_occurrence_local;
           nextAt = resolveWallTime(wall, timezone).instantIso;
           remindAt = hasReminderIntent
@@ -102,7 +109,7 @@ export function applyUserTimezone(
           remindAt = hasReminderIntent
             ? applyReminderOffset(
                 resolveWallTime(
-                  `${row.due_date}T${row.reminder_time_local ?? "09:00:00"}`,
+                  `${row.due_date}T${normalizeWallTime(row.reminder_time_local ?? "09:00:00")}`,
                   timezone,
                 ).instantIso,
                 row.remind_offset_minutes,

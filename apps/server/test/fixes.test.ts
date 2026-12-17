@@ -242,6 +242,42 @@ describe("account timezone rebase", () => {
     expect(activity.n).toBeGreaterThan(0);
   });
 
+  it("normalizes HH:mm stored reminder times during account timezone rebase", async () => {
+    const resetTz = await api("PATCH", "/api/me", {
+      payload: { timezone: "UTC" },
+    });
+    expect(resetTz.statusCode).toBe(200);
+    const id = newId();
+    const dueDate = shiftDay(1);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "HH:mm all-day reminder",
+        allDay: true,
+        dueDate,
+        reminderTimeLocal: "09:00:00",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    // Simulate a legacy/API writer that stored HH:mm without seconds.
+    getDb()
+      .prepare("UPDATE tasks SET reminder_time_local = '09:00' WHERE id = ?")
+      .run(id);
+    const before = getDb()
+      .prepare("SELECT remind_at FROM tasks WHERE id = ?")
+      .get(id) as { remind_at: string };
+    expect(before.remind_at).toBe(`${dueDate}T09:00:00.000Z`);
+
+    const patched = await api("PATCH", "/api/me", {
+      payload: { timezone: "Asia/Tokyo" },
+    });
+    expect(patched.statusCode).toBe(200);
+    const after = getDb()
+      .prepare("SELECT remind_at FROM tasks WHERE id = ?")
+      .get(id) as { remind_at: string };
+    expect(after.remind_at).toBe(`${dueDate}T00:00:00.000Z`);
+  });
+
   it("re-resolves a task-level timezone change without rewinding the series", async () => {
     const id = newId();
     const tomorrow = shiftDay(1);

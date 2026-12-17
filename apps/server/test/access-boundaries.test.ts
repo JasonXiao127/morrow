@@ -569,6 +569,75 @@ describe("MKCALENDAR collection-name opacity", () => {
 });
 
 describe("post-revocation creator access", () => {
+  it("does not rebase a removed member's shared-list task via PATCH /api/me", async () => {
+    const listId = await sharedListId(ownerCookie, "Revoked rebase list");
+    const id = newId();
+    const dueDate = "2030-06-15";
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Member-created all-day reminder",
+        listId,
+        allDay: true,
+        dueDate,
+        reminderTimeLocal: "09:00:00",
+      },
+      cookie: memberCookie,
+    });
+    expect(created.statusCode).toBe(201);
+    const before = getDb()
+      .prepare(
+        "SELECT remind_at, rev, next_occurrence_at FROM tasks WHERE id = ?",
+      )
+      .get(id) as {
+      remind_at: string | null;
+      rev: number;
+      next_occurrence_at: string | null;
+    };
+    expect(before.remind_at).toBe(`${dueDate}T09:00:00.000Z`);
+
+    const now = new Date().toISOString();
+    const deliveryId = newId();
+    getDb()
+      .prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, subscription_id,
+            status, attempts, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 'reminder', 'webpush', '', 'pending', 0, 1, ?, ?)`,
+      )
+      .run(deliveryId, id, newId(), now, now);
+
+    unshareList(listId);
+    const hidden = await api("GET", `/api/tasks/${id}`, {
+      cookie: memberCookie,
+    });
+    expect(hidden.statusCode).toBe(404);
+
+    const rebased = await api("PATCH", "/api/me", {
+      cookie: memberCookie,
+      payload: { timezone: "Pacific/Auckland" },
+    });
+    expect(rebased.statusCode).toBe(200);
+    expect((rebased.json() as { rebased?: { tasks: number } }).rebased).toMatchObject({
+      tasks: 0,
+    });
+
+    const after = getDb()
+      .prepare(
+        "SELECT remind_at, rev, next_occurrence_at FROM tasks WHERE id = ?",
+      )
+      .get(id) as {
+      remind_at: string | null;
+      rev: number;
+      next_occurrence_at: string | null;
+    };
+    expect(after).toEqual(before);
+    const pending = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE id = ? AND status = 'pending'")
+      .get(deliveryId) as { n: number };
+    expect(pending.n).toBe(1);
+  });
+
   it("scopes a shared-list task to the list, not its creator", async () => {
     const listId = await sharedListId(ownerCookie, "Revoked creator list");
     const id = newId();
