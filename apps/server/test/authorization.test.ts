@@ -740,6 +740,102 @@ describe("activity authorization", () => {
     expect(restoredDelete.statusCode).toBe(200);
   });
 
+  it("hides member-private tasks from the owner feed and blocks direct owner undo", async () => {
+    const memberTask = await api("POST", "/api/tasks", {
+      cookie: memberCookie,
+      payload: { id: newId(), title: "Member private activity task" },
+    });
+    expect(memberTask.statusCode).toBe(201);
+    const memberTaskId = (memberTask.json() as { id: string }).id;
+    const updated = await api("PATCH", `/api/tasks/${memberTaskId}`, {
+      cookie: memberCookie,
+      headers: { "if-match": '"rev-1"' },
+      payload: { title: "Member private activity task v2" },
+    });
+    expect(updated.statusCode).toBe(200);
+    const seq = await activitySeq(
+      memberCookie,
+      "task.update",
+      memberTaskId,
+    );
+
+    const ownerView = await api("GET", "/api/activity?cursor=0&limit=500");
+    expect(ownerView.statusCode).toBe(200);
+    const ownerRows = (
+      ownerView.json() as {
+        activities: Array<{ seq: number; entityId: string }>;
+      }
+    ).activities;
+    expect(ownerRows.some((row) => row.seq === seq)).toBe(false);
+    expect(ownerRows.some((row) => row.entityId === memberTaskId)).toBe(false);
+
+    const denied = await api("POST", `/api/activity/${seq}/undo`);
+    expect(denied.statusCode).toBe(404);
+    const row = getDb()
+      .prepare("SELECT title FROM tasks WHERE id = ?")
+      .get(memberTaskId) as { title: string };
+    expect(row.title).toBe("Member private activity task v2");
+  });
+
+  it("scopes task.tags.update activity to its actor over REST and SSE", async () => {
+    const ownerTag = await api("POST", "/api/tags", {
+      payload: { name: "Private tag activity" },
+    });
+    expect(ownerTag.statusCode).toBe(201);
+    const ownerTagId = (ownerTag.json() as { id: string }).id;
+    const memberTag = await api("POST", "/api/tags", {
+      cookie: memberCookie,
+      payload: { name: "Member private tag activity" },
+    });
+    expect(memberTag.statusCode).toBe(201);
+    const memberTagId = (memberTag.json() as { id: string }).id;
+    const attached = await api(
+      "PUT",
+      `/api/tasks/${ownerSharedTaskId}/tags`,
+      { cookie: memberCookie, payload: { tagIds: [memberTagId] } },
+    );
+    expect(attached.statusCode).toBe(200);
+    const memberSeq = await activitySeq(
+      memberCookie,
+      "task.tags.update",
+      ownerSharedTaskId,
+    );
+
+    const ownerView = await api("GET", "/api/activity?cursor=0&limit=500");
+    const ownerRows = (
+      ownerView.json() as {
+        activities: Array<{ seq: number; after?: { tagIds?: string[] } }>;
+      }
+    ).activities;
+    expect(ownerRows.some((row) => row.seq === memberSeq)).toBe(false);
+    expect(JSON.stringify(ownerRows)).not.toContain(memberTagId);
+    expect(ownerTagId).toBeTruthy();
+
+    const { activityVisibleTo } = await import("../src/sse.js");
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: memberId,
+          action: "task.tags.update",
+          entity_type: "task",
+          entity_id: ownerSharedTaskId,
+        },
+        ownerId,
+      ),
+    ).toBe(false);
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: memberId,
+          action: "task.tags.update",
+          entity_type: "task",
+          entity_id: ownerSharedTaskId,
+        },
+        memberId,
+      ),
+    ).toBe(true);
+  });
+
   it("blocks a member from undoing an owner action on a shared list", async () => {
     // The owner-gated-surface test above runs plan-my-day apply/undo, which
     // bumps this task's revision. Read the current ETag instead of assuming

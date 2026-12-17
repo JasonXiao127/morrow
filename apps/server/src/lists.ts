@@ -771,6 +771,14 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getList(auth.user.id, id);
     if (!existing || existing.deleted_at !== null) return notFound(req, reply);
+    if (existing.is_inbox === 1 || existing.is_inbox === true) {
+      return conflict(
+        req,
+        reply,
+        "inbox_protected",
+        "The Inbox is virtual and cannot be deleted.",
+      );
+    }
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     // Unlinking members into the Inbox must not collide with a live UID/href
@@ -950,6 +958,31 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       // Access is checked against the now-deleted membership. Queued
       // reminders for this member become skipped before the next tick.
       cancelPendingDeliveriesForList(getDb(), id, new Date(nowIso()));
+      // Legacy flat-collection sync (`morrow`) is scoped to current access;
+      // without explicit per-member tombstones, every task (and exception)
+      // in this list would silently vanish from the removed member's sync
+      // delta instead of producing 404 tombstones for previously synced hrefs.
+      try {
+        const now = nowIso();
+        getDb()
+          .prepare(
+            `INSERT INTO caldav_changes
+               (collection, user_id, task_id, href, change_type, changed_at,
+                exception_id)
+             SELECT 'morrow', ?, 'unshare:' || ? || ':' || c.task_id,
+                    c.href, 'delete', ?, c.exception_id
+               FROM caldav_changes c
+               JOIN (
+                 SELECT task_id, href, exception_id, MAX(seq) AS max_seq
+                   FROM caldav_changes
+                  WHERE collection = ?
+                  GROUP BY task_id, href, exception_id
+               ) latest ON latest.max_seq = c.seq`,
+          )
+          .run(userId, userId, now, id);
+      } catch {
+        // Journal best-effort: a DB error must not fail the unshare itself.
+      }
     }
     // Only a real removal is undoable; a no-op unshare must not later restore
     // a membership that never existed.

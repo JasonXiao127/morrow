@@ -113,6 +113,8 @@ interface UpstreamCallOptions {
   onProgress?: ProgressListener;
   /** Aborted when the client disconnects; combined with the upstream timeout. */
   signal?: AbortSignal;
+  /** Hide the owner-configured direct-LLM model name from a non-owner. */
+  concealModel?: boolean;
   /**
    * Request logger for server-side diagnostics that must never reach the
    * client (e.g. the original gateway guard error behind a generic detail).
@@ -799,7 +801,10 @@ async function callDirectLlm(
     })),
     { role: "user", content: input.prompt },
   ];
-  report("connecting", `Contacting ${config.model}…`);
+  report(
+    "connecting",
+    options.concealModel ? "Contacting model…" : `Contacting ${config.model}…`,
+  );
   const { signal, clear, timedOut } = upstreamSignal(options.signal);
   let text = "";
   // The timeout stays armed across the fetch AND the body read: `clear()`
@@ -894,7 +899,9 @@ async function callDirectLlm(
   }
   return {
     reply: parsed.data.reply,
-    proposal: await proposalFromResult(store, parsed.data, options.signal),
+    proposal: await withGatewayProposal(() =>
+      proposalFromResult(store, parsed.data, options.signal),
+    ),
   };
 }
 
@@ -1606,6 +1613,7 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
           ? await callDirectLlm(store, input, {
               onProgress: report,
               signal: controller.signal,
+              concealModel: !isOwner(auth.user),
             })
           : await callGateway(store, input, settings.gatewayUrl as string, {
               onProgress: report,

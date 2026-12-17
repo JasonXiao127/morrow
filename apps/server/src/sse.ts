@@ -88,6 +88,7 @@ interface SseClient {
 /** The only row fields visibility needs; full activity rows satisfy this. */
 export interface ActivityVisibilityRow {
   actor_id?: string | null;
+  action?: string | null;
   entity_type?: string | null;
   entity_id?: string | null;
 }
@@ -144,6 +145,9 @@ export function activityVisibleTo(
   userId: string,
 ): boolean {
   if (row.actor_id === userId) return true;
+  // Tag ids are account-private; another shared-task viewer must not receive
+  // the actor's tag-id snapshots over SSE. Only the actor sees their row.
+  if (row.action === "task.tags.update") return false;
   const db = getDb();
   try {
     if (row.entity_type === "task" && row.entity_id) {

@@ -269,7 +269,7 @@ describe("trash restore access", () => {
     ).toBe(listId);
   });
 
-  it("returns a task to the inbox when the caller lost the list", async () => {
+  it("hides and blocks restoring a shared-list task after the caller loses the list", async () => {
     const listId = await sharedListId(ownerCookie, "Shared trash");
 
     const id = newId();
@@ -285,30 +285,26 @@ describe("trash restore access", () => {
     });
     expect(deleted.statusCode).toBe(200);
 
-    // The owner revokes access while the task sits in the trash.
+    // The owner revokes access while the task sits in the trash. Access
+    // follows the list, so the member must no longer see or restore the
+    // row (the owner can edit its notes/attachments before deleting it).
     unshareList(listId);
+
+    const trash = await api("GET", "/api/trash", { cookie: memberCookie });
+    expect(trash.statusCode).toBe(200);
+    const trashIds = (
+      (trash.json() as { tasks?: Array<{ id: string }> }).tasks ?? []
+    ).map((task) => task.id);
+    expect(trashIds).not.toContain(id);
 
     const restored = await api("POST", `/api/trash/tasks/${id}/restore`, {
       cookie: memberCookie,
     });
-    expect(restored.statusCode).toBe(200);
-    const task = (restored.json() as { task: { list_id: string | null } }).task;
-    expect(task.list_id).toBeNull();
-
-    const activity = await api("GET", "/api/activity?order=desc&limit=50", {
-      cookie: memberCookie,
-    });
-    const rows = (activity.json() as {
-      activities: Array<{
-        entityId: string;
-        action: string;
-        batchId: string | null;
-      }>;
-    }).activities;
-    const restoreRow = rows.find(
-      (row) => row.entityId === id && row.action === "task.restore",
-    );
-    expect(restoreRow?.batchId).toBeTruthy();
+    expect(restored.statusCode).toBe(404);
+    const row = getDb()
+      .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+      .get(id) as { deleted_at: string | null };
+    expect(row.deleted_at).not.toBeNull();
   });
 });
 
@@ -330,6 +326,35 @@ describe("virtual inbox", () => {
     });
     expect(created.statusCode).toBe(201);
     expect((created.json() as { list_id?: string | null }).list_id).toBeNull();
+  });
+
+  it("protects the virtual inbox and repairs a missing one on bootstrap", async () => {
+    const inboxId = await inboxListId(ownerCookie);
+    const rev = (
+      getDb()
+        .prepare("SELECT rev FROM lists WHERE id = ?")
+        .get(inboxId) as { rev: number }
+    ).rev;
+    const denied = await api("DELETE", `/api/lists/${inboxId}`, {
+      cookie: ownerCookie,
+      headers: { "if-match": `"rev-${rev}"` },
+    });
+    expect(denied.statusCode).toBe(409);
+    expect((denied.json() as { code?: string }).code).toBe("inbox_protected");
+
+    // Simulate a legacy database whose Inbox was soft-deleted while another
+    // list still exists: bootstrap must recreate a live Inbox row.
+    getDb()
+      .prepare("UPDATE lists SET deleted_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), inboxId);
+    const repaired = await inboxListId(ownerCookie);
+    expect(repaired).not.toBe(inboxId);
+    const live = getDb()
+      .prepare(
+        "SELECT COUNT(*) AS n FROM lists WHERE user_id = ? AND is_inbox = 1 AND deleted_at IS NULL",
+      )
+      .get(ownerId) as { n: number };
+    expect(live.n).toBe(1);
   });
 
   it("accepts a CalDAV-style list id from the REST API", async () => {

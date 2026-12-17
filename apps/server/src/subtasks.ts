@@ -172,6 +172,12 @@ export async function registerSubtaskRoutes(app: FastifyInstance): Promise<void>
     if (parsed.data.id) {
       const existing = getSubtask(auth.user.id, parsed.data.id);
       if (existing && existing.deleted_at === null) {
+        if (existing.task_id !== taskId) {
+          return sendProblem(req, reply, 409, "Conflict", {
+            detail: "That subtask ID already belongs to another task.",
+            code: "subtask_exists",
+          });
+        }
         // Record the key against this payload so later reuse of the key
         // with a different payload conflicts (same shape as task create).
         if (opId && payloadHash) {

@@ -226,7 +226,18 @@ export async function registerProposalRoutes(
     }
     const plan = buildPlanMyDay(store, { timezone });
     if (plan.operations.length === 0) {
-      return reply.send({ proposal: null, summary: plan.summary, plan });
+      const result = { proposal: null, summary: plan.summary, plan };
+      if (opId && payloadHash) {
+        storeOperationTx({
+          opId,
+          kind: "plan-my-day-create",
+          entityId: null,
+          baseRev: null,
+          payloadHash,
+          result,
+        });
+      }
+      return reply.send(result);
     }
     try {
       const proposal = createProposal(store, {

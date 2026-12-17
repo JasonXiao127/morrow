@@ -290,6 +290,30 @@ describe("tags and subtasks", () => {
     expect(retry.statusCode).toBe(409);
     expect((retry.json() as { code?: string }).code).toBe("tombstoned");
   });
+
+  it("rejects reusing a subtask id on a different task", async () => {
+    const id = newId();
+    const created = await api("POST", `/api/tasks/${taskId}/subtasks`, {
+      payload: { id, title: "Belongs to first task" },
+    });
+    expect(created.statusCode).toBe(201);
+    const other = await api("POST", "/api/tasks", {
+      payload: { id: newId(), title: "Other parent task" },
+    });
+    expect(other.statusCode).toBe(201);
+    const otherId = (other.json() as { id: string }).id;
+    const collision = await api("POST", `/api/tasks/${otherId}/subtasks`, {
+      payload: { id, title: "Wrong parent" },
+    });
+    expect(collision.statusCode).toBe(409);
+    expect((collision.json() as { code?: string }).code).toBe(
+      "subtask_exists",
+    );
+    const list = await api("GET", `/api/tasks/${otherId}/subtasks`);
+    expect(
+      (list.json() as { subtasks: unknown[] }).subtasks,
+    ).toHaveLength(0);
+  });
 });
 
 describe("capture tokens and email ingestion", () => {

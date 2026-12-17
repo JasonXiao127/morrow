@@ -297,7 +297,7 @@ function createCapturedTask(
   // callers (`parsed`) is left as-is.
   const effectiveReminderTimeLocal = effectiveCaptureReminderTimeLocal(
     capture,
-    defaultRemindTimeSetting(),
+    defaultRemindTimeSetting(user.id),
   );
   const derived = deriveReminder({
     dueAt: capture.dueAt,

@@ -121,6 +121,11 @@ import {
 } from "./errors.js";
 import { requireOwner } from "./authz.js";
 import { isMaintenanceActive } from "./maintenance.js";
+import {
+  PER_USER_PREFERENCE_KEYS,
+  readUserPreferenceOverrides,
+  userPreferenceStorageKey,
+} from "./userPrefs.js";
 import { sseHandler } from "./sse.js";
 import { readWorkspaceEpoch } from "./workspaceEpoch.js";
 
@@ -312,19 +317,6 @@ const OWNER_ONLY_SETTING_KEYS = new Set([
 ]);
 
 /**
- * Preferences a member may change for themselves. Hermes/MCP configuration,
- * quiet hours, and the workspace timezone are owner-only even under
- * `MCP_TENANCY=per_user`: they live in the single global settings table and
- * directly affect the owner's assistant and notification behavior.
- */
-const PER_USER_PREFERENCE_KEYS = new Set([
-  "weekStartsOn",
-  "defaultRemindTime",
-  "locale",
-  "theme",
-]);
-
-/**
  * Hermes configuration keys writable through PATCH /api/settings. Changing
  * any of them to a different stored value requires a fresh step-up, like the
  * dedicated MCP/backup routes; a same-value write is a no-op and does not.
@@ -353,6 +345,7 @@ function decodedStoredSetting(raw: string): unknown {
 function settingsForUser(
   settings: Record<string, unknown>,
   owner: boolean,
+  userId?: string,
 ): Record<string, unknown> {
   if (owner) return settings;
   const out: Record<string, unknown> = {};
@@ -362,11 +355,59 @@ function settingsForUser(
     if (key.startsWith("vapid")) continue;
     out[key] = value;
   }
+  if (userId) {
+    const overrides = readUserPreferenceOverrides(getDb(), userId);
+    for (const key of PER_USER_PREFERENCE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(overrides, key)) {
+        out[key] = overrides[key];
+      }
+    }
+  }
   return out;
 }
 
-function visibleSettings(owner: boolean): Record<string, unknown> {
-  return settingsForUser(stripSecretSettings(readSettings()), owner);
+function visibleSettings(owner: boolean, userId?: string): Record<string, unknown> {
+  return settingsForUser(stripSecretSettings(readSettings()), owner, userId);
+}
+
+/**
+ * Per-viewer activity visibility. Own actions are always visible; a proposal
+ * or private member row is visible only to the account it belongs to; shared
+ * task/list rows are visible to anyone who can currently read that entity
+ * (including trashed rows). Private tag ids embedded in `task.tags.update`
+ * snapshots stay actor-only.
+ */
+function canViewActivityRow(
+  row: {
+    actor_id: string | null;
+    user_id?: string | null;
+    action: string;
+    entity_type: string | null;
+    entity_id: string | null;
+  },
+  user: { id: string; role?: string | null },
+): boolean {
+  const owner = isOwner(user);
+  if (!owner && row.actor_id !== user.id) return false;
+  if (row.action === "task.tags.update" && row.actor_id !== user.id) {
+    return false;
+  }
+  if (row.actor_id === user.id) return true;
+  if (!owner) return false;
+  const type = row.entity_type?.toLowerCase() ?? "";
+  const entityId = row.entity_id ?? "";
+  if (type === "task" || type === "tasks") {
+    return Boolean(entityId) && canAccessTask(user.id, entityId, { includeDeleted: true });
+  }
+  if (type === "list" || type === "lists") {
+    return Boolean(entityId) && canAccessList(user.id, entityId, { includeDeleted: true });
+  }
+  if (type === "proposal" || row.action.startsWith("proposal.")) {
+    if (row.user_id != null) return row.user_id === user.id;
+    return true;
+  }
+  if (row.user_id != null && row.user_id !== user.id) return false;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,7 +1183,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     // it. ensureInboxList is the same helper user creation uses; the partial
     // unique index makes concurrent bootstrap calls converge instead of
     // racing two Inbox rows into existence.
-    if (lists.length === 0) {
+    if (
+      lists.length === 0 ||
+      !lists.some(
+        (list) => list["is_inbox"] === 1 || list["is_inbox"] === true,
+      )
+    ) {
       try {
         ensureInboxList(auth.user.id);
         lists = readLists();
@@ -1164,7 +1210,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // Secret-like keys (mcp.tokens.v1, vapid_private_key, …) must never
       // leave the server. Members additionally do not receive workspace-global
       // notification/admin settings (Round 3).
-      settings: visibleSettings(isOwner(auth.user)),
+      settings: visibleSettings(isOwner(auth.user), auth.user.id),
       lists,
       tasks,
       // Additive cap signal: the list above is capped at
@@ -1570,7 +1616,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/settings", async (req, reply) => {
     const auth = authenticateRequest(req, reply);
     if (!auth) return unauthorized(req, reply);
-    return reply.send({ settings: visibleSettings(isOwner(auth.user)) });
+    return reply.send({ settings: visibleSettings(isOwner(auth.user), auth.user.id) });
   });
 
   app.patch("/api/settings", async (req, reply) => {
@@ -1703,10 +1749,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const tx = db.transaction(() => {
       for (const [key, value] of Object.entries(body)) {
         const encoded = typeof value === "string" ? value : JSON.stringify(value);
+        // Members write allowlisted UI preferences into their own internal
+        // namespace so changing them cannot alter the owner's workspace
+        // defaults; owner edits keep the global settings keys.
+        const storageKey =
+          !owner && PER_USER_PREFERENCE_KEYS.has(key)
+            ? userPreferenceStorageKey(auth.user.id, key)
+            : key;
         db.prepare(
           `INSERT INTO settings (key, value, rev, updated_at) VALUES (?, ?, 1, ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value, rev = rev + 1, updated_at = excluded.updated_at, deleted_at = NULL`,
-        ).run(key, encoded, now);
+        ).run(storageKey, encoded, now);
       }
     });
     tx();
@@ -1719,7 +1772,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       summary: `Updated ${Object.keys(body).length} setting(s)`,
     });
     return reply.send({
-      settings: visibleSettings(isOwner(auth.user)),
+      settings: visibleSettings(isOwner(auth.user), auth.user.id),
     });
   });
 
@@ -1756,15 +1809,52 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         code: "invalid_cursor",
       });
     }
-    const { rows, cursor: next } = listActivity(m3db(), {
-      cursor,
-      limit: Number.isSafeInteger(limit) ? limit : 200,
-      order,
-      // Members see only their own actions. Owner sees the workspace feed.
-      ...(isOwner(auth.user) ? {} : { actorId: auth.user.id }),
-    });
+    const requestedLimit = Math.min(
+      Math.max(Number.isSafeInteger(limit) ? limit : 200, 1),
+      500,
+    );
+    const seedCursor =
+      cursor !== undefined
+        ? cursor
+        : order === "desc"
+          ? Number.MAX_SAFE_INTEGER
+          : 0;
+    const results: ReturnType<typeof listActivity>["rows"] = [];
+    let scanCursor = seedCursor;
+    let next = seedCursor;
+    for (;;) {
+      const remaining = requestedLimit - results.length;
+      if (remaining <= 0) break;
+      const batch = listActivity(m3db(), {
+        cursor: scanCursor,
+        limit: remaining,
+        order,
+        // Members see only their own actions; the visibility helper still
+        // checks entity access and keeps actor-only rows private.
+        ...(isOwner(auth.user) ? {} : { actorId: auth.user.id }),
+      });
+      if (batch.rows.length === 0) {
+        next = batch.cursor;
+        break;
+      }
+      let consumed = 0;
+      for (const row of batch.rows) {
+        consumed += 1;
+        if (canViewActivityRow(row, auth.user)) {
+          results.push(row);
+          next = row.seq;
+        }
+        if (results.length >= requestedLimit) break;
+      }
+      if (consumed < batch.rows.length || results.length >= requestedLimit) {
+        break;
+      }
+      next = batch.cursor;
+      scanCursor = batch.cursor;
+      if (batch.rows.length < remaining) break;
+    }
     return reply.send({
-      activities: rows.map((r) => activityToJson(r)),
+      activities: results.map((r) => activityToJson(r)),
       cursor: next,
     });
   });
@@ -1782,23 +1872,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       });
     }
     const activityRow = getActivity(m3db(), seq);
-    if (!isOwner(auth.user)) {
+    const isOwnerUser = isOwner(auth.user);
+    const entityType = activityRow?.entity_type?.toLowerCase() ?? "";
+    const entityId = activityRow?.entity_id ?? "";
+    const accessible =
+      entityType === "task" || entityType === "tasks"
+        ? Boolean(entityId) &&
+          canAccessTask(auth.user.id, entityId, { includeDeleted: true })
+        : entityType === "list" || entityType === "lists"
+          ? Boolean(entityId) &&
+            canAccessList(auth.user.id, entityId, { includeDeleted: true })
+          : false;
+    if (!isOwnerUser) {
       // Direct-seq authorization, not just list filtering: a member can undo
       // only an action they performed on a task/list they can still access.
       // A mismatch is a 404 so the row's existence is not disclosed.
       if (!activityRow || activityRow.actor_id !== auth.user.id) {
         return notFound(req, reply);
       }
-      const entityType = activityRow.entity_type?.toLowerCase() ?? "";
-      const entityId = activityRow.entity_id ?? "";
-      const accessible =
-        entityType === "task" || entityType === "tasks"
-          ? Boolean(entityId) &&
-            canAccessTask(auth.user.id, entityId, { includeDeleted: true })
-          : entityType === "list" || entityType === "lists"
-            ? Boolean(entityId) &&
-              canAccessList(auth.user.id, entityId, { includeDeleted: true })
-            : false;
+      if (!accessible) return notFound(req, reply);
+    } else if (activityRow && activityRow.actor_id !== auth.user.id) {
+      // Owner can view the workspace feed but still needs current/historical
+      // task/list access to undo another account's action; private member
+      // tasks and proposals stay 404. Own rows (including purge rows whose
+      // entity is gone) fall through so undo reports its specific 409.
       if (!accessible) return notFound(req, reply);
     }
     // Sharing mutations change who can see a list, so undo has the same
@@ -1897,9 +1994,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const tasks = db
       .prepare(
-        "SELECT * FROM tasks WHERE user_id = ? AND deleted_at IS NOT NULL ORDER BY updated_at DESC LIMIT 200",
+        `SELECT t.* FROM tasks t
+          WHERE t.deleted_at IS NOT NULL AND (${TASK_ACCESS_SQL})
+          ORDER BY t.updated_at DESC LIMIT 200`,
       )
-      .all(auth.user.id);
+      .all(auth.user.id, auth.user.id, auth.user.id);
     const lists = db
       .prepare(
         "SELECT * FROM lists WHERE user_id = ? AND deleted_at IS NOT NULL ORDER BY updated_at DESC LIMIT 200",
@@ -1918,10 +2017,21 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string })?.id ?? "";
     if (!id || id.length > 64) return notFound(req, reply);
     const db = getDb();
-    const before = db
-      .prepare(`SELECT * FROM "${table}" WHERE id = ? AND user_id = ?`)
-      .get(id, auth.user.id) as Record<string, unknown> | undefined;
+    const before =
+      table === "tasks"
+        ? (db
+            .prepare("SELECT * FROM tasks WHERE id = ?")
+            .get(id) as Record<string, unknown> | undefined)
+        : (db
+            .prepare("SELECT * FROM lists WHERE id = ? AND user_id = ?")
+            .get(id, auth.user.id) as Record<string, unknown> | undefined);
     if (!before) return notFound(req, reply);
+    if (
+      table === "tasks" &&
+      !canAccessTask(auth.user.id, id, { includeDeleted: true })
+    ) {
+      return notFound(req, reply);
+    }
     if (before["deleted_at"] == null) {
       return conflict(req, reply, "not_deleted", "Item is not in trash.");
     }
@@ -1964,7 +2074,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
                   (value): value is string => typeof value === "string",
                 )
               : [];
-            reattachTasksToList(db, id, taskIds, now);
+            reattachTasksToList(db, id, taskIds, now, auth.user.id);
           } catch {
             // A malformed legacy activity row must not block the list restore.
           }
@@ -2019,10 +2129,21 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string })?.id ?? "";
     if (!id || id.length > 64) return notFound(req, reply);
     const db = getDb();
-    const before = db
-      .prepare(`SELECT * FROM "${table}" WHERE id = ? AND user_id = ?`)
-      .get(id, auth.user.id) as Record<string, unknown> | undefined;
+    const before =
+      table === "tasks"
+        ? (db
+            .prepare("SELECT * FROM tasks WHERE id = ?")
+            .get(id) as Record<string, unknown> | undefined)
+        : (db
+            .prepare("SELECT * FROM lists WHERE id = ? AND user_id = ?")
+            .get(id, auth.user.id) as Record<string, unknown> | undefined);
     if (!before) return notFound(req, reply);
+    if (
+      table === "tasks" &&
+      !canAccessTask(auth.user.id, id, { includeDeleted: true })
+    ) {
+      return notFound(req, reply);
+    }
     if (before["deleted_at"] == null) {
       return conflict(
         req,

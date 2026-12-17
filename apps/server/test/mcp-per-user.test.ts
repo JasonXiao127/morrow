@@ -9,8 +9,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { closeDb, getDb } from "@morrow/db";
+import { newId } from "@morrow/shared";
 import { buildApp } from "../src/index.js";
 import { buildMcpApp, mcpTenancyMode } from "../src/mcp.js";
 import { activityVisibleTo } from "../src/sse.js";
@@ -627,6 +628,135 @@ describe("per-user MCP tenancy", () => {
     expect(settings["hermesGatewayUrl"]).toBeUndefined();
     expect(settings["quietHours"]).toBeUndefined();
     expect(settings["timezone"]).toBeUndefined();
+  });
+
+  it("isolates member UI preferences from the workspace owner", async () => {
+    const beforeOwner = (
+      (await api("GET", "/api/settings")).json() as {
+        settings: Record<string, unknown>;
+      }
+    ).settings;
+    const patched = await api("PATCH", "/api/settings", {
+      cookie: memberCookie,
+      payload: { weekStartsOn: 1, defaultRemindTime: "06:45" },
+    });
+    expect(patched.statusCode).toBe(200);
+    const memberSettings = (patched.json() as { settings: Record<string, unknown> })
+      .settings;
+    expect(memberSettings["weekStartsOn"]).toBe(1);
+    expect(memberSettings["defaultRemindTime"]).toBe("06:45");
+
+    const afterOwner = (
+      (await api("GET", "/api/settings")).json() as {
+        settings: Record<string, unknown>;
+      }
+    ).settings;
+    expect(afterOwner["weekStartsOn"]).toBe(beforeOwner["weekStartsOn"]);
+    expect(afterOwner["defaultRemindTime"]).toBe(
+      beforeOwner["defaultRemindTime"],
+    );
+
+    const memberTask = await api("POST", "/api/tasks", {
+      cookie: memberCookie,
+      payload: {
+        id: newId(),
+        title: "Member all-day default",
+        allDay: true,
+        dueDate: "2026-12-20",
+      },
+    });
+    expect(memberTask.statusCode).toBe(201);
+    expect(
+      (memberTask.json() as { reminder_time_local?: string | null })
+        .reminder_time_local,
+    ).toBe("06:45:00");
+    const ownerTask = await api("POST", "/api/tasks", {
+      payload: {
+        id: newId(),
+        title: "Owner all-day default",
+        allDay: true,
+        dueDate: "2026-12-20",
+      },
+    });
+    expect(ownerTask.statusCode).toBe(201);
+    expect(
+      (ownerTask.json() as { reminder_time_local?: string | null })
+        .reminder_time_local,
+    ).not.toBe("06:45:00");
+  });
+
+  it("redacts the direct-LLM model from member stream progress and maps malformed direct proposals to 502", async () => {
+    const savedModel = process.env["HERMES_LLM_MODEL"];
+    const savedKey = process.env["HERMES_LLM_API_KEY"];
+    const savedBase = process.env["HERMES_LLM_BASE_URL"];
+    process.env["HERMES_LLM_MODEL"] = "owner-secret-model";
+    process.env["HERMES_LLM_API_KEY"] = "owner-llm-key-redact";
+    process.env["HERMES_LLM_BASE_URL"] = "https://llm.example/v1";
+    await stepUp(ownerCookie, OWNER_PASSWORD);
+    const db = getDb();
+    db.prepare(
+      "DELETE FROM settings WHERE key IN ('hermesMode', 'hermesApprovalPolicy')",
+    ).run();
+    const enabled = await api("PATCH", "/api/settings", {
+      cookie: ownerCookie,
+      payload: {
+        hermesMode: "direct_llm",
+        hermesApprovalPolicy: "always_review",
+      },
+    });
+    expect(enabled.statusCode).toBe(200);
+    let content = JSON.stringify({
+      reply: "Direct reply",
+      proposalSummary: null,
+      operations: [],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    try {
+      const streamed = await api("POST", "/api/hermes/ask/stream", {
+        cookie: memberCookie,
+        payload: { prompt: "Hello", context: { activeView: "today" } },
+      });
+      expect(streamed.statusCode).toBe(200);
+      expect(streamed.body).toContain("Contacting model");
+      expect(streamed.body).not.toContain("owner-secret-model");
+
+      content = JSON.stringify({
+        reply: "Malformed proposal",
+        proposalSummary: "Malformed direct proposal",
+        operations: [
+          { kind: "complete_item", itemId: "missing-task-id", completed: true },
+        ],
+      });
+      const malformed = await api("POST", "/api/hermes/ask", {
+        cookie: memberCookie,
+        payload: { prompt: "Try bad ops", context: { activeView: "today" } },
+      });
+      expect(malformed.statusCode).toBe(502);
+      expect((malformed.json() as { code?: string }).code).toBe(
+        "hermes_bad_response",
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      db.prepare(
+        "DELETE FROM settings WHERE key IN ('hermesMode', 'hermesApprovalPolicy')",
+      ).run();
+      if (savedModel === undefined) delete process.env["HERMES_LLM_MODEL"];
+      else process.env["HERMES_LLM_MODEL"] = savedModel;
+      if (savedKey === undefined) delete process.env["HERMES_LLM_API_KEY"];
+      else process.env["HERMES_LLM_API_KEY"] = savedKey;
+      if (savedBase === undefined) delete process.env["HERMES_LLM_BASE_URL"];
+      else process.env["HERMES_LLM_BASE_URL"] = savedBase;
+    }
   });
 
   it("shows proposal activity only to the proposing account", () => {

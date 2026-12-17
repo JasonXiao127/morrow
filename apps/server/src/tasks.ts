@@ -73,6 +73,7 @@ import {
   sendProblem,
 } from "./errors.js";
 import { taskMutationService } from "./taskWrites.js";
+import { readUserPreferenceValue } from "./userPrefs.js";
 import {
   checkIdempotencyKey,
   checkIfMatch,
@@ -336,20 +337,28 @@ function liveList(userId: string, listId: string): boolean {
  * Exported for captureTokens.ts, which applies the same creation-time
  * default to parser-produced all-day tasks.
  */
-export function defaultRemindTimeSetting(): string | null {
+export function defaultRemindTimeSetting(userId?: string): string | null {
   try {
-    const row = getDb()
-      .prepare(
-        "SELECT value FROM settings WHERE key = 'defaultRemindTime' AND deleted_at IS NULL",
-      )
-      .get() as { value: string } | undefined;
-    if (!row) return null;
-    let raw = row.value.trim();
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed === "string") raw = parsed.trim();
-    } catch {
-      // Raw stored form — keep `raw` as-is.
+    const db = getDb();
+    let raw: string | null = null;
+    if (userId) {
+      const pref = readUserPreferenceValue(db, userId, "defaultRemindTime");
+      if (typeof pref === "string") raw = pref.trim();
+    }
+    if (raw === null) {
+      const row = db
+        .prepare(
+          "SELECT value FROM settings WHERE key = 'defaultRemindTime' AND deleted_at IS NULL",
+        )
+        .get() as { value: string } | undefined;
+      if (!row) return null;
+      raw = row.value.trim();
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === "string") raw = parsed.trim();
+      } catch {
+        // Raw stored form — keep `raw` as-is.
+      }
     }
     if (!wallTimeSchema.safeParse(raw).success) return null;
     return normalizeWallTime(raw);
@@ -832,7 +841,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const effectiveReminderTimeLocal =
       data.reminderTimeLocal ??
       (allDay && data.remindAt === undefined
-        ? defaultRemindTimeSetting()
+        ? defaultRemindTimeSetting(auth.user.id)
         : null);
     const derived = deriveReminder({
       dueAt: data.dueAt ?? null,

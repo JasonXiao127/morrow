@@ -68,8 +68,13 @@ async function stepUp(): Promise<void> {
 async function latestActivity(
   action: string,
   entityId: string,
+  queryCookie?: string,
 ): Promise<number> {
-  const res = await api("GET", "/api/activity?cursor=0&limit=500");
+  const res = await api(
+    "GET",
+    "/api/activity?cursor=0&limit=500",
+    queryCookie ? { cookie: queryCookie } : {},
+  );
   expect(res.statusCode).toBe(200);
   const rows = (
     res.json() as {
@@ -432,7 +437,7 @@ describe("shared-list task move undo", () => {
     );
     expect(unshared.statusCode).toBe(200);
 
-    const seq = await latestActivity("task.update", taskId);
+    const seq = await latestActivity("task.update", taskId, partnerCookie);
     const undone = await api("POST", `/api/activity/${seq}/undo`, {
       cookie: partnerCookie,
     });
@@ -465,7 +470,7 @@ describe("shared-list task move undo", () => {
     });
     expect(moved.statusCode).toBe(200);
 
-    const seq = await latestActivity("task.update", taskId);
+    const seq = await latestActivity("task.update", taskId, partnerCookie);
     const undone = await api("POST", `/api/activity/${seq}/undo`, {
       cookie: partnerCookie,
     });
@@ -663,9 +668,16 @@ describe("list delete undo", () => {
       payload: { id: otherTask, title: "Unrelated" },
     });
     // A task created by a shared-list member: the list owner did not create
-    // it, but undoing the list delete must still restore its membership.
+    // it, but undoing the list delete must still restore its membership while
+    // that creator remains a member of the list.
     const memberTask = newId();
     const now = new Date().toISOString();
+    getDb()
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(listId, partnerId, now);
     getDb()
       .prepare(
         `INSERT INTO tasks
