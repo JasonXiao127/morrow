@@ -228,6 +228,41 @@ function getList(userId: string, id: string): ListRow | null {
   return row ?? null;
 }
 
+/** Owner-or-member list lookup for shared collaboration routes. */
+function getAccessibleList(userId: string, id: string): ListRow | null {
+  const row = getDb()
+    .prepare(
+      `SELECT l.* FROM lists l
+        WHERE l.id = ?
+          AND (l.user_id = ? OR EXISTS (
+            SELECT 1 FROM list_members lm
+             WHERE lm.list_id = l.id AND lm.user_id = ?
+          ))`,
+    )
+    .get(id, userId, userId) as ListRow | undefined;
+  return row ?? null;
+}
+
+/**
+ * Shared-list members may edit the informational/presentation fields the UI
+ * exposes to them (header note/collapse, pin). Structure, naming, ordering,
+ * deletion, and sharing stay owner-only.
+ */
+const MEMBER_WRITABLE_LIST_PATCH_KEYS = new Set([
+  "headerNote",
+  "headerNoteCollapsed",
+  "pinned",
+]);
+
+const OWNER_ONLY_LIST_PATCH_KEYS = [
+  "name",
+  "color",
+  "icon",
+  "sortKey",
+  "mode",
+  "pinnedOrder",
+] as const;
+
 /** List header notes are contextual prose, not attachments. */
 const MAX_HEADER_NOTE_CHARS = 100_000;
 
@@ -305,7 +340,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const auth = authed(req, reply);
     if (!auth) return reply;
     const id = (req.params as { id?: string }).id ?? "";
-    const existing = getList(auth.user.id, id);
+    const existing = getAccessibleList(auth.user.id, id);
     if (!existing || existing.deleted_at !== null) return notFound(req, reply);
     // ETag is honoured when supplied; older clients may clear without one.
     if (req.headers["if-match"] !== undefined) {
@@ -352,7 +387,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       // would not be replayable and would produce a broken Undo affordance.
     });
     tx();
-    const after = getList(auth.user.id, id) as ListRow;
+    const after = getAccessibleList(auth.user.id, id) as ListRow;
     publishAfterCommit({
       type: "list.update",
       entityKind: "list",
@@ -602,7 +637,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const auth = authed(req, reply);
     if (!auth) return reply;
     const id = (req.params as { id?: string }).id ?? "";
-    const existing = getList(auth.user.id, id);
+    const existing = getAccessibleList(auth.user.id, id);
     if (!existing || existing.deleted_at !== null) return notFound(req, reply);
 
     // Idempotency checks follow body validation: the payload hash must cover
@@ -612,6 +647,20 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
         ? (req.body as Record<string, unknown>)
         : null;
     if (!body) return badRequest(req, reply, "Invalid list patch.");
+    if (existing.user_id !== auth.user.id) {
+      for (const key of Object.keys(body)) {
+        if (body[key] === undefined) continue;
+        if (MEMBER_WRITABLE_LIST_PATCH_KEYS.has(key)) continue;
+        if ((OWNER_ONLY_LIST_PATCH_KEYS as readonly string[]).includes(key)) {
+          return forbidden(
+            req,
+            reply,
+            "owner_only",
+            `Only the list owner can change "${key}".`,
+          );
+        }
+      }
+    }
 
     const patch: Partial<
       Pick<
@@ -713,7 +762,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
                   pinned = ?, pinned_order = ?, header_note = ?,
                   header_note_collapsed = ?, updated_by = 'user',
                   rev = rev + 1, updated_at = ?
-            WHERE id = ?`,
+            WHERE id = ? AND user_id = ?`,
         )
         .run(
           patch.name ?? existing.name,
@@ -733,8 +782,9 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
             : existing.header_note_collapsed,
           now,
           id,
+          existing.user_id,
         );
-      const after = getList(auth.user.id, id) as ListRow;
+      const after = getAccessibleList(auth.user.id, id) as ListRow;
       writeActivityTx({
         batchId,
         opId: key,
@@ -758,7 +808,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       }
     });
     tx();
-    const after = getList(auth.user.id, id) as ListRow;
+    const after = getAccessibleList(auth.user.id, id) as ListRow;
     publishAfterCommit({
       type: "list.update",
       entityKind: "list",

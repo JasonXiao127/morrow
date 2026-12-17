@@ -568,6 +568,102 @@ describe("MKCALENDAR collection-name opacity", () => {
   });
 });
 
+describe("shared-list member collaboration", () => {
+  it("lets a member update the header note and pin, but not owner-only fields", async () => {
+    const created = await api("POST", "/api/lists", {
+      cookie: ownerCookie,
+      payload: { id: newId(), name: "Shared notes list", mode: "checklist" },
+    });
+    expect(created.statusCode).toBe(201);
+    const list = created.json() as { id: string; rev: number };
+    shareList(list.id);
+
+    const patched = await api("PATCH", `/api/lists/${list.id}`, {
+      cookie: memberCookie,
+      payload: {
+        headerNote: "Packed by member",
+        headerNoteCollapsed: false,
+        pinned: true,
+      },
+      headers: { "if-match": `"rev-${list.rev}"` },
+    });
+    expect(patched.statusCode).toBe(200);
+    const updated = patched.json() as {
+      rev: number;
+      header_note: string | null;
+      header_note_collapsed: number;
+      pinned: number;
+    };
+    expect(updated).toMatchObject({
+      header_note: "Packed by member",
+      header_note_collapsed: 0,
+      pinned: 1,
+    });
+
+    for (const payload of [
+      { name: "Member rename" },
+      { color: "red" },
+      { mode: "tasks" },
+      { pinnedOrder: 2 },
+    ]) {
+      const denied = await api("PATCH", `/api/lists/${list.id}`, {
+        cookie: memberCookie,
+        payload,
+        headers: { "if-match": `"rev-${updated.rev}"` },
+      });
+      expect(denied.statusCode).toBe(403);
+      expect((denied.json() as { code?: string }).code).toBe("owner_only");
+    }
+
+    const ownerView = await api("GET", "/api/lists", { cookie: ownerCookie });
+    const owned = (
+      (ownerView.json() as { lists: Array<Record<string, unknown>> }).lists
+    ).find((row) => row["id"] === list.id);
+    expect(owned).toMatchObject({
+      name: "Shared notes list",
+      mode: "checklist",
+      header_note: "Packed by member",
+      pinned: 1,
+    });
+  });
+
+  it("lets a shared-list member clear checked items", async () => {
+    const created = await api("POST", "/api/lists", {
+      cookie: ownerCookie,
+      payload: { id: newId(), name: "Shared checklist", mode: "checklist" },
+    });
+    expect(created.statusCode).toBe(201);
+    const listId = (created.json() as { id: string }).id;
+    shareList(listId);
+
+    const task = await api("POST", "/api/tasks", {
+      cookie: ownerCookie,
+      payload: { id: newId(), title: "Shared checked item", listId },
+    });
+    expect(task.statusCode).toBe(201);
+    const taskBody = task.json() as { id: string; rev: number };
+    const completed = await api(
+      "POST",
+      `/api/tasks/${taskBody.id}/complete`,
+      {
+        cookie: memberCookie,
+        headers: { "if-match": `"rev-${taskBody.rev}"` },
+      },
+    );
+    expect(completed.statusCode).toBe(200);
+
+    const cleared = await api("POST", `/api/lists/${listId}/clear-checked`, {
+      cookie: memberCookie,
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect((cleared.json() as { cleared: number }).cleared).toBe(1);
+    const row = getDb()
+      .prepare("SELECT deleted_at FROM tasks WHERE id = ?")
+      .get(taskBody.id) as { deleted_at: string | null };
+    expect(row.deleted_at).not.toBeNull();
+  });
+});
+
 describe("post-revocation creator access", () => {
   it("does not rebase a removed member's shared-list task via PATCH /api/me", async () => {
     const listId = await sharedListId(ownerCookie, "Revoked rebase list");
