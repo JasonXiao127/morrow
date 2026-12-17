@@ -1249,12 +1249,22 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const invariant = invariantError(merged);
     if (invariant) return badRequest(req, reply, invariant, "invalid_task");
 
+    // All-day tasks resolve their reminder clock against the account/fallback
+    // timezone. Converting a timed task to all-day without an explicit timezone
+    // clears any legacy pinned zone; omitted patches otherwise retain fields.
+    const nextTimezone =
+      patch.timezone !== undefined
+        ? patch.timezone
+        : patch.allDay === true
+          ? null
+          : existing.timezone;
+
     const userTz = auth.user.timezone ?? "UTC";
     const probe: TaskRow = {
       ...existing,
       rrule: merged.rrule,
       dtstart_local: merged.dtstart_local,
-      timezone: patch.timezone !== undefined ? patch.timezone : existing.timezone,
+      timezone: nextTimezone,
       recurrence_count: merged.recurrence_count,
       recurrence_until_utc: merged.recurrence_until_utc,
       recurrence_until_date: merged.recurrence_until_date,
@@ -1354,8 +1364,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         dueAt: merged.due_at,
         dueDate: merged.due_date,
         allDay: merged.all_day,
-        timezone:
-          patch.timezone !== undefined ? patch.timezone : existing.timezone,
+        timezone: nextTimezone,
         fallbackTimezone: userTz,
         reminderTimeLocal:
           patch.reminderTimeLocal !== undefined
@@ -1471,8 +1480,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       ) {
         finalRemindAt = remindAtForExplicitNext({
           allDay: merged.all_day,
-          timezone:
-            patch.timezone !== undefined ? patch.timezone : existing.timezone,
+          timezone: nextTimezone,
           fallbackTimezone: userTz,
           reminderTimeLocal:
             patch.reminderTimeLocal !== undefined
@@ -1490,7 +1498,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         finalRemindAt = null;
       }
       const beforeKey = `${existing.due_at}|${existing.due_date}|${existing.all_day}|${existing.timezone}|${existing.reminder_time_local}|${existing.remind_offset_minutes}|${existing.rrule}|${existing.dtstart_local}|${existing.next_occurrence_at}`;
-      const afterKey = `${merged.due_at}|${merged.due_date}|${merged.all_day ? 1 : 0}|${patch.timezone !== undefined ? patch.timezone : existing.timezone}|${patch.reminderTimeLocal !== undefined ? patch.reminderTimeLocal : existing.reminder_time_local}|${patch.remindOffsetMinutes !== undefined ? patch.remindOffsetMinutes : existing.remind_offset_minutes}|${merged.rrule}|${merged.dtstart_local}|${finalNextAt}`;
+      const afterKey = `${merged.due_at}|${merged.due_date}|${merged.all_day ? 1 : 0}|${nextTimezone}|${patch.reminderTimeLocal !== undefined ? patch.reminderTimeLocal : existing.reminder_time_local}|${patch.remindOffsetMinutes !== undefined ? patch.remindOffsetMinutes : existing.remind_offset_minutes}|${merged.rrule}|${merged.dtstart_local}|${finalNextAt}`;
       rescheduled =
         beforeKey !== afterKey ||
         finalRemindAt !== existing.remind_at;
@@ -1554,8 +1562,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       due_date:
         patch.dueDate !== undefined ? patch.dueDate : existing.due_date,
       all_day: merged.all_day ? 1 : 0,
-      timezone:
-        patch.timezone !== undefined ? patch.timezone : existing.timezone,
+      timezone: nextTimezone,
       remind_at: finalRemindAt,
       reminder_disabled: nextReminderDisabled,
       reminder_time_local:
