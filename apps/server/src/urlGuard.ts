@@ -36,6 +36,8 @@ export interface UrlGuardOptions {
   skipDns?: boolean;
   /** Require the default HTTPS port (or an explicit 443). */
   allowPort443Only?: boolean;
+  /** Abort a pending DNS resolution (upstream timeout / client disconnect). */
+  signal?: AbortSignal;
 }
 
 export class UrlGuardError extends Error {
@@ -58,7 +60,14 @@ export class UrlGuardError extends Error {
 function ipv4Class(ip: string): HostClass {
   const parts = ip.split(".").map((part) => Number.parseInt(part, 10));
   const [a = 0, b = 0] = parts;
-  if (ip === "169.254.169.254" || ip === "100.100.100.200") return "metadata";
+  if (
+    ip === "169.254.169.254" ||
+    ip === "169.254.170.2" || // ECS task metadata
+    ip === "100.100.100.200" ||
+    ip === "192.0.0.192" // Oracle Cloud legacy metadata
+  ) {
+    return "metadata";
+  }
   if (a === 127) return "loopback";
   if (a === 0 || a === 10) return "private";
   if (a === 172 && b >= 16 && b <= 31) return "private";
@@ -66,7 +75,12 @@ function ipv4Class(ip: string): HostClass {
   if (a === 169 && b === 254) return "link_local";
   if (a === 100 && b >= 64 && b <= 127) return "private"; // CGNAT
   // Documentation, benchmarking, and reserved blocks are not valid fetch
-  // targets even though they are globally routable in principle.
+  // targets even though they are globally routable in principle. 192.0.0.0/24
+  // (except the metadata address above) and AS112/site-local ranges are IANA
+  // special-purpose; never classify them as public.
+  if (a === 192 && b === 0 && parts[2] === 0) return "reserved";
+  if (a === 192 && b === 88 && parts[2] === 99) return "reserved";
+  if (a === 192 && b === 175 && parts[2] === 48) return "reserved";
   if (a === 192 && b === 0 && parts[2] === 2) return "reserved";
   if (a === 198 && (b === 18 || b === 19)) return "reserved";
   if (a === 198 && b === 51 && parts[2] === 100) return "reserved";
@@ -107,6 +121,7 @@ function ipv6Class(raw: string): HostClass {
     return "reserved";
   }
   if (ip.startsWith("fc") || ip.startsWith("fd")) return "private";
+  if (/^fe[c-f]/.test(ip)) return "reserved"; // deprecated site-local fec0::/10
   if (/^fe[89ab]/.test(ip)) return "link_local";
   if (ip.startsWith("ff")) return "reserved";
   return "public";
@@ -202,6 +217,37 @@ export function guardUrl(raw: string | URL, options: UrlGuardOptions = {}): URL 
   return url;
 }
 
+function abortErrorForSignal(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (
+    reason !== null &&
+    typeof reason === "object" &&
+    typeof (reason as { name?: unknown }).name === "string"
+  ) {
+    return reason as Error;
+  }
+  const error = new Error("The URL guard resolution was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function raceWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortErrorForSignal(signal));
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(abortErrorForSignal(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    onAbort = undefined;
+  });
+}
+
 /**
  * Resolve every answer for the URL's host and reject the URL if any address is
  * disallowed. Returns the parsed URL plus the first validated address, which
@@ -213,6 +259,7 @@ export async function resolveGuardedUrl(
   options: UrlGuardOptions = {},
 ): Promise<{ url: URL; address: string; family: 4 | 6 }> {
   const url = guardUrl(raw, options);
+  if (options.signal?.aborted) throw abortErrorForSignal(options.signal);
   if (options.skipDns) {
     const literal = url.hostname.replace(/^\[|\]$/g, "");
     if (net.isIP(literal)) {
@@ -236,8 +283,10 @@ export async function resolveGuardedUrl(
           (entry) => entry.address,
         ));
     try {
-      addresses = await resolver(hostname);
-    } catch {
+      addresses = await raceWithSignal(resolver(hostname), options.signal);
+    } catch (error) {
+      if (options.signal?.aborted) throw abortErrorForSignal(options.signal);
+      if (error instanceof UrlGuardError) throw error;
       throw new UrlGuardError(
         "dns_failed",
         `Host ${hostname} could not be resolved.`,

@@ -36,6 +36,8 @@ async function asyncCode(fn: () => Promise<unknown>): Promise<string | null> {
 describe("classifyHost", () => {
   it("recognises metadata endpoints", () => {
     expect(classifyHost("169.254.169.254")).toBe("metadata");
+    expect(classifyHost("169.254.170.2")).toBe("metadata");
+    expect(classifyHost("192.0.0.192")).toBe("metadata");
     expect(classifyHost("100.100.100.200")).toBe("metadata");
     expect(classifyHost("metadata.google.internal")).toBe("metadata");
     expect(classifyHost("metadata")).toBe("metadata");
@@ -72,13 +74,22 @@ describe("classifyHost", () => {
       "2001:0:4136:e378::1",
       "2001::4136:e378:0:1",
       "2001:db8::1",
+      "fec0::1",
+      "fed0::1",
     ]) {
       expect(classifyHost(host)).toBe("reserved");
     }
-    expect(classifyHost("192.0.2.10")).toBe("reserved");
-    expect(classifyHost("198.18.0.1")).toBe("reserved");
-    expect(classifyHost("198.51.100.10")).toBe("reserved");
-    expect(classifyHost("203.0.113.10")).toBe("reserved");
+    for (const host of [
+      "192.0.0.1",
+      "192.0.2.10",
+      "192.88.99.1",
+      "192.175.48.10",
+      "198.18.0.1",
+      "198.51.100.10",
+      "203.0.113.10",
+    ]) {
+      expect(classifyHost(host)).toBe("reserved");
+    }
   });
 
   it("leaves a public FQDN public", () => {
@@ -95,6 +106,16 @@ describe("guardUrl", () => {
           allowPrivate: true,
         }),
       ),
+    ).toBe("blocked_metadata_url");
+    expect(
+      code(() =>
+        guardUrl("https://169.254.170.2/v2/credentials", {
+          allowPrivate: true,
+        }),
+      ),
+    ).toBe("blocked_metadata_url");
+    expect(
+      code(() => guardUrl("https://192.0.0.192/", { allowPrivate: true })),
     ).toBe("blocked_metadata_url");
     expect(
       code(() =>
@@ -131,6 +152,16 @@ describe("guardUrl", () => {
     expect(
       code(() => guardUrl("https://224.0.0.1", { allowPrivate: true })),
     ).toBe("blocked_url");
+    for (const host of [
+      "192.0.0.1",
+      "192.88.99.1",
+      "192.175.48.10",
+      "[fec0::1]",
+    ]) {
+      expect(
+        code(() => guardUrl(`https://${host}/`, { allowPrivate: true })),
+      ).toBe("blocked_url");
+    }
   });
 });
 
@@ -154,6 +185,24 @@ describe("resolveGuardedUrl", () => {
         }),
       ),
     ).toBe("blocked_metadata_url");
+    for (const address of ["192.0.0.192", "169.254.170.2"]) {
+      expect(
+        await asyncCode(() =>
+          resolveGuardedUrl("https://evil.example", {
+            allowPrivate: true,
+            resolveHost: async () => [address],
+          }),
+        ),
+      ).toBe("blocked_metadata_url");
+    }
+    expect(
+      await asyncCode(() =>
+        resolveGuardedUrl("https://evil.example", {
+          allowPrivate: true,
+          resolveHost: async () => ["192.88.99.1"],
+        }),
+      ),
+    ).toBe("blocked_url");
   });
 
   it("rejects a name resolving to link-local unless private is allowed", async () => {
@@ -226,5 +275,31 @@ describe("resolveGuardedUrl", () => {
         }),
       ),
     ).toBe("dns_failed");
+  });
+
+  it("aborts a stalled DNS lookup when the signal fires", async () => {
+    const controller = new AbortController();
+    const pending = resolveGuardedUrl("https://stalled.example", {
+      signal: controller.signal,
+      resolveHost: () => new Promise<string[]>(() => {}),
+    });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("rejects an already-aborted signal before resolving", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let called = false;
+    await expect(
+      resolveGuardedUrl("https://stalled.example", {
+        signal: controller.signal,
+        resolveHost: async () => {
+          called = true;
+          return ["93.184.216.34"];
+        },
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(called).toBe(false);
   });
 });

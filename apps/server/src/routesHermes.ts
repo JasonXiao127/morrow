@@ -1266,37 +1266,45 @@ async function callGateway(
   report("preparing", "Reading workspace context…");
   const snapshot = new SnapshotService(store).getWorkspace();
   report("connecting", "Checking Hermes gateway…");
-  let validated: Awaited<ReturnType<typeof resolveGuardedUrl>>;
-  try {
-    const guardOptions = gatewayGuardOptions();
-    // A public-looking hostname can still resolve to loopback, a private
-    // range, or a cloud metadata endpoint. Resolve and classify every DNS
-    // answer at send time, then pin the single validated address into the
-    // socket lookup (see postPinnedGateway) so a rebinding name cannot swap
-    // in an internal address between this check and the connect.
-    validated = await resolveGuardedUrl(gatewayUrl, guardOptions);
-  } catch (error) {
-    if (error instanceof UrlGuardError) {
-      // Fixed client detail per guard-code class — never the hostname or
-      // the guard's own message (those can name the configured gateway).
-      // The original error goes to the server log only.
-      options.logger?.warn(
-        { err: error, guardCode: error.code },
-        "hermes gateway URL guard rejected the configured gateway",
-      );
-      throw Object.assign(
-        new Error(gatewayGuardClientDetail(error.code)),
-        { status: 400, code: "hermes_gateway_blocked" },
-      );
-    }
-    throw error;
-  }
+  // Start the upstream budget (and client-disconnect signal) before DNS
+  // resolution: a stalled lookup must time out / abort like the request and
+  // body read, not outlive the caller.
   const { signal, clear, timedOut } = upstreamSignal(options.signal);
+  let validated: Awaited<ReturnType<typeof resolveGuardedUrl>>;
   let payload: unknown;
-  // The timeout stays armed across the request AND the body read:
-  // `clear()` runs only once both have settled, so a slow-drip body times
-  // out instead of hanging the request after the headers arrived.
+  // The timeout stays armed across DNS, the request, AND the body read:
+  // `clear()` runs only once all have settled, so a slow-drip body times out
+  // instead of hanging the request after the headers arrived.
   try {
+    try {
+      const guardOptions = { ...gatewayGuardOptions(), signal };
+      // A public-looking hostname can still resolve to loopback, a private
+      // range, or a cloud metadata endpoint. Resolve and classify every DNS
+      // answer at send time, then pin the single validated address into the
+      // socket lookup (see postPinnedGateway) so a rebinding name cannot swap
+      // in an internal address between this check and the connect.
+      validated = await resolveGuardedUrl(gatewayUrl, guardOptions);
+    } catch (error) {
+      if (error instanceof UrlGuardError) {
+        // Fixed client detail per guard-code class — never the hostname or
+        // the guard's own message (those can name the configured gateway).
+        // The original error goes to the server log only.
+        options.logger?.warn(
+          { err: error, guardCode: error.code },
+          "hermes gateway URL guard rejected the configured gateway",
+        );
+        throw Object.assign(
+          new Error(gatewayGuardClientDetail(error.code)),
+          { status: 400, code: "hermes_gateway_blocked" },
+        );
+      }
+      if (signal.aborted || isAbortLikeError(error)) {
+        throw isTimeoutAbort(timedOut, error, signal)
+          ? gatewayTimeoutError()
+          : gatewayUnreachableError();
+      }
+      throw error;
+    }
     report("waiting", "Waiting for Hermes…");
     let rawText: string;
     try {
@@ -1338,6 +1346,9 @@ async function callGateway(
         { status: 502, code: "hermes_bad_response" },
       );
     }
+  } catch (error) {
+    clear();
+    throw error;
   } finally {
     clear();
   }
@@ -1519,6 +1530,7 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
     let disconnected = false;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
     let waitingLabel = "Waiting for Hermes…";
+    let activeStage: HermesProgressStage = "waiting";
     const controller = new AbortController();
 
     const stopHeartbeat = (): void => {
@@ -1567,12 +1579,13 @@ export async function registerHermesRoutes(app: FastifyInstance): Promise<void> 
 
     const report = (update: HermesProgressUpdate): void => {
       if (ended || disconnected) return;
-      if (update.stage === "waiting") {
+      if (update.stage === "waiting" || update.stage === "connecting") {
+        activeStage = update.stage;
         waitingLabel = update.label;
         if (!heartbeat) {
           heartbeat = setInterval(() => {
             writeEvent("progress", {
-              stage: "waiting",
+              stage: activeStage,
               label: waitingLabel,
               elapsedMs: Date.now() - startedAt,
             });

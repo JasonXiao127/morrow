@@ -15,6 +15,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import dnsPromises from "node:dns/promises";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { closeDb, getDb } from "@morrow/db";
@@ -569,6 +570,31 @@ describe("hermes gateway fallback taxonomy", () => {
       delete process.env["HERMES_LLM_API_KEY"];
       await stepUp();
       await api("PATCH", "/api/settings", { hermesMode: "off" });
+    }
+  });
+
+  it("includes a stalled gateway DNS lookup in the upstream timeout budget", async () => {
+    process.env["HERMES_UPSTREAM_TIMEOUT_MS"] = "50";
+    await enableGateway();
+    const lookup = dnsPromises.lookup as unknown as {
+      mockImplementationOnce: (fn: () => Promise<unknown>) => void;
+    };
+    lookup.mockImplementationOnce(() => new Promise(() => {}));
+    const startedAt = Date.now();
+    try {
+      const res = await api("POST", "/api/hermes/ask", {
+        prompt: "Stalled DNS check",
+        context: { activeView: "today" },
+      });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toMatchObject({
+        code: "hermes_upstream_error",
+        detail: "The Hermes gateway timed out waiting for a response.",
+      });
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+    } finally {
+      delete process.env["HERMES_UPSTREAM_TIMEOUT_MS"];
+      await disableGateway();
     }
   });
 });
