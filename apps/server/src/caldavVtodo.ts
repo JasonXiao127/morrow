@@ -406,7 +406,7 @@ export function taskToVtodo(task: CalDavTask, tags: CalDavTag[] = []): string {
   const timezone = icalTimezoneForTask(task);
   const lines: string[] = [
     "BEGIN:VTODO",
-    `UID:${icalUidFor(task)}`,
+    `UID:${escapeIcs(icalUidFor(task))}`,
     ...(task.recurrence_id
       ? [recurrenceIdLine(task) as string]
       : []),
@@ -981,6 +981,12 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
     }
     if (name === "END") {
       const component = value.trim().toUpperCase();
+      if (stack.length === 0 || stack[stack.length - 1] !== component) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "Calendar components are not properly balanced.",
+        );
+      }
       if (component === "VALARM" && inAlarm) {
         if (alarm.action !== null || alarm.triggerMinutes !== null || alarm.triggerAt !== null) {
           parsed.alarms.push(alarm);
@@ -989,9 +995,7 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
       } else if (component === "VTODO") {
         inVtodo = false;
       }
-      // Pop to the matching component; malformed nesting is simply ignored.
-      const index = stack.lastIndexOf(component);
-      if (index >= 0) stack.length = index;
+      stack.pop();
       continue;
     }
 
@@ -1040,7 +1044,16 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
       continue;
     }
 
-    if (name === "UID") parsed.uid = unescapeIcsText(value).trim() || null;
+    if (name === "UID") {
+      const uidValue = unescapeIcsText(value).trim();
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(uidValue)) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "UID must not contain control or line-break characters.",
+        );
+      }
+      parsed.uid = uidValue || null;
+    }
     else if (name === "SUMMARY") parsed.summary = unescapeIcsText(value).trim();
     else if (name === "DESCRIPTION") {
       parsed.description = unescapeIcsText(value).trim();
@@ -1109,6 +1122,12 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
     }
   }
 
+  if (stack.length > 0) {
+    throw new CalDavIcsError(
+      "invalid_calendar_data",
+      "Calendar component is not closed.",
+    );
+  }
   if (!sawCalendar) {
     throw new CalDavIcsError(
       "invalid_calendar_data",

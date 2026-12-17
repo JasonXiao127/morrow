@@ -103,6 +103,47 @@ describe("CalDAV change journal", () => {
     }
   });
 
+  it("keeps the tombstone when a shared task moves out of the member's access", () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      insertUser(database, USER_A, "owner", "owner");
+      insertUser(database, USER_B, "member", "member");
+      const listId = "01900000-0000-7000-8000-0000000000c2";
+      database.sqlite
+        .prepare(
+          `INSERT INTO lists
+             (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+           VALUES (?, ?, 'Shared list', 'V00000000000000', 0, 1, ?, ?)`,
+        )
+        .run(listId, USER_A, NOW, NOW);
+      database.sqlite
+        .prepare(
+          `INSERT INTO list_members (list_id, user_id, role, created_at)
+           VALUES (?, ?, 'member', ?)`,
+        )
+        .run(listId, USER_B, NOW);
+      insertTask(database, "task-moved", USER_A, "Moved task");
+      database.sqlite
+        .prepare("UPDATE tasks SET list_id = ? WHERE id = ?")
+        .run(listId, "task-moved");
+      const initial = changesSince(database.sqlite, USER_B, 0);
+      const seenSeq = Math.max(0, ...initial.map((row) => row.seq));
+      const moved = database.sqlite
+        .prepare("UPDATE tasks SET list_id = NULL WHERE id = ?")
+        .run("task-moved");
+      expect(Number(moved.changes)).toBe(1);
+      const delta = changesSince(database.sqlite, USER_B, seenSeq);
+      expect(
+        delta.some(
+          (row) =>
+            row.task_id === "task-moved" && row.change_type === "delete",
+        ),
+      ).toBe(true);
+    } finally {
+      database.close();
+    }
+  });
+
   it("journals tag renames for every linked task", () => {
     const database = openDatabase({ path: ":memory:" });
     try {

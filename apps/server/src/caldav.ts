@@ -676,8 +676,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
         const existing = existingException ? null : (existingResource?.task ?? null);
 
         if (parsed.recurrenceId) {
-          const recurrenceId = canonicalRecurrenceId(parsed.recurrenceId);
-          if (!recurrenceId) {
+          if (!parsed.recurrenceId.date && !parsed.recurrenceId.instant) {
             return caldavError(
               reply,
               400,
@@ -710,6 +709,18 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
               404,
               "valid-calendar-data",
               "The recurring series for this RECURRENCE-ID does not exist.",
+            );
+          }
+          const recurrenceId = canonicalRecurrenceId(parsed.recurrenceId, {
+            allDay: base.all_day === 1 || base.all_day === true,
+            timezone: base.timezone,
+          });
+          if (!recurrenceId) {
+            return caldavError(
+              reply,
+              400,
+              "valid-calendar-data",
+              "RECURRENCE-ID is not a valid date or date-time.",
             );
           }
           if (!uid) uid = icalUidFor(base);

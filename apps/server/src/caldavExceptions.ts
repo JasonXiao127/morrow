@@ -4,7 +4,7 @@
  */
 import crypto from "node:crypto";
 import { getDb } from "@morrow/db";
-import { newId, nowIso } from "@morrow/shared";
+import { isValidTimeZone, newId, nowIso } from "@morrow/shared";
 import {
   cancelPendingDeliveriesForOccurrence,
   resetExceptionSkippedDeliveriesForOccurrence,
@@ -14,6 +14,7 @@ import { taskMutationService } from "./taskWrites.js";
 import {
   CalDavIcsError,
   MAX_ICAL_SEQUENCE,
+  parseDurationMinutes,
   priorityFromIcal,
   type ParsedDateValue,
   type ParsedVtodo,
@@ -29,10 +30,26 @@ import {
   exceptionResourceForId,
   taskForCollectionHref,
 } from "./caldavStore.js";
+import { utcTimezone } from "./vtimezone.js";
 
-export function canonicalRecurrenceId(value: ParsedDateValue | null): string | null {
+export function canonicalRecurrenceId(
+  value: ParsedDateValue | null,
+  options: { allDay?: boolean; timezone?: string | null } = {},
+): string | null {
   if (!value) return null;
-  return value.date ?? value.instant;
+  if (value.date) return value.date;
+  if (!value.instant) return null;
+  if (options.allDay) {
+    // All-day series use wall-date occurrence keys; canonicalize a datetime
+    // EXDATE/RECURRENCE-ID into the task's local date so it matches them.
+    return wallFor(
+      value.instant,
+      options.timezone && isValidTimeZone(options.timezone)
+        ? options.timezone
+        : "UTC",
+    ).slice(0, 10);
+  }
+  return value.instant;
 }
 
 function exceptionPatchFromParsed(
@@ -47,7 +64,18 @@ function exceptionPatchFromParsed(
   if (parsed.priority !== null) {
     patch["priority"] = priorityFromIcal(parsed.priority);
   }
-  let allDay = base.all_day === 1;
+  const clientZone = [parsed.dtstart?.tzid, parsed.due?.tzid].find(
+    (value): value is string =>
+      Boolean(value) &&
+      isValidTimeZone(value as string) &&
+      !utcTimezone(value as string),
+  );
+  const tz =
+    clientZone ??
+    (base.timezone && isValidTimeZone(base.timezone)
+      ? base.timezone
+      : "UTC");
+  let allDay = base.all_day === 1 || base.all_day === true;
   let dueAt = base.due_at;
   let dueDate = base.due_date;
   if (parsed.due?.date) {
@@ -67,16 +95,57 @@ function exceptionPatchFromParsed(
     dueAt = parsed.dtstart.instant;
     dueDate = null;
   }
+  if (!parsed.due && parsed.duration && parsed.dtstart) {
+    const minutes = parseDurationMinutes(parsed.duration);
+    if (
+      minutes === null ||
+      minutes < 0 ||
+      Object.is(minutes, -0) ||
+      parsed.duration.trim().startsWith("-")
+    ) {
+      throw new CalDavIcsError(
+        "invalid_duration",
+        "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
+      );
+    }
+    try {
+      const addDuration = (baseMs: number): string => {
+        const result = new Date(baseMs + minutes * 60_000);
+        if (
+          !Number.isFinite(baseMs) ||
+          Number.isNaN(result.getTime()) ||
+          result.getUTCFullYear() > 9999
+        ) {
+          throw new RangeError("DURATION result out of calendar range");
+        }
+        return result.toISOString();
+      };
+      if (parsed.dtstart.instant) {
+        allDay = false;
+        dueAt = addDuration(Date.parse(parsed.dtstart.instant));
+        dueDate = null;
+      } else if (parsed.dtstart.date) {
+        allDay = true;
+        dueDate = addDuration(
+          Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`),
+        ).slice(0, 10);
+        dueAt = null;
+      }
+    } catch {
+      throw new CalDavIcsError(
+        "invalid_duration",
+        "DURATION cannot be applied to DTSTART.",
+      );
+    }
+  }
   patch["dueAt"] = dueAt;
   patch["dueDate"] = dueDate;
   patch["allDay"] = allDay ? 1 : 0;
+  if (clientZone) patch["timezone"] = clientZone;
   if (parsed.dtstart?.date) {
     patch["dtstartLocal"] = parsed.dtstart.date;
   } else if (parsed.dtstart?.instant) {
-    patch["dtstartLocal"] = wallFor(
-      parsed.dtstart.instant,
-      base.timezone ?? "UTC",
-    );
+    patch["dtstartLocal"] = wallFor(parsed.dtstart.instant, tz);
   }
   return patch;
 }
@@ -191,15 +260,25 @@ function uniqueExdateHref(
  */
 export function syncExdates(
   collection: CalDavCollection,
-  base: { id: string; user_id: string },
+  base: {
+    id: string;
+    user_id: string;
+    all_day?: number | boolean;
+    timezone?: string | null;
+  },
   exdates: ParsedDateValue[],
   baseHref: string,
 ): void {
   const db = getDb();
   const now = nowIso();
+  const allDay =
+    base.all_day === 1 || base.all_day === true;
   const desired = new Map<string, ParsedDateValue>();
   for (const value of exdates) {
-    const recurrenceId = canonicalRecurrenceId(value);
+    const recurrenceId = canonicalRecurrenceId(value, {
+      allDay,
+      timezone: base.timezone,
+    });
     if (recurrenceId) desired.set(recurrenceId, value);
   }
   const existing = db

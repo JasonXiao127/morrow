@@ -4,6 +4,7 @@
  */
 import { getDb } from "@morrow/db";
 import {
+  applyReminderOffset,
   assertValidRecurrence,
   deriveReminder,
   initialSortKey,
@@ -11,6 +12,7 @@ import {
   newId,
   nowIso,
   planRecurrenceAdvance,
+  resolveWallTime,
 } from "@morrow/shared";
 import { taskMutationService } from "./taskWrites.js";
 import type { TaskRow } from "./tasks.js";
@@ -118,6 +120,10 @@ export function upsertTask(
         : "UTC");
   const now = nowIso();
   const id = existing?.id ?? idFromHref(href) ?? newId();
+  const existingFull = existing
+    ? (db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined) ??
+      null
+    : null;
 
   let allDay = false;
   let dueDate: string | null = null;
@@ -280,6 +286,8 @@ export function upsertTask(
   }
   const absoluteAlarm =
     chosenAlarm && chosenAlarm.triggerAt !== null ? chosenAlarm : null;
+  const relativeAlarm =
+    chosenAlarm !== null && chosenAlarm.triggerMinutes !== null;
   const offset = chosenAlarm?.triggerMinutes ?? null;
   // Relative alarm: leave explicitRemindAt undefined so deriveReminder
   // computes due+offset. Absolute alarm or no alarm at all: supply the value
@@ -301,6 +309,15 @@ export function upsertTask(
     explicitRemindAt,
     rrule,
     dtstartLocal,
+    recurrenceCount: normalizedRule.count,
+    recurrenceUntilUtc: normalizedRule.untilUtc,
+    recurrenceUntilDate: normalizedRule.untilDate,
+    wkst: existingFull?.wkst ?? null,
+    recurrenceMode:
+      existingFull?.recurrence_mode === "completion"
+        ? "completion"
+        : "schedule",
+    clampPolicy: existingFull?.clamp_policy === "last-day" ? "last-day" : "skip",
   });
   const remindAt = absoluteAlarm
     ? absoluteAlarm.triggerAt
@@ -327,6 +344,62 @@ export function upsertTask(
   let nextLocal = derived.nextOccurrenceLocal;
   let occurrenceSeq = derived.occurrenceSeq;
   let effectiveRemindAt = remindAt;
+  const seriesAnchorChanged =
+    !existingFull ||
+    existingFull.rrule !== rrule ||
+    existingFull.due_at !== dueAt ||
+    existingFull.due_date !== dueDate ||
+    Number(existingFull.all_day) !== (allDay ? 1 : 0) ||
+    existingFull.dtstart_local !== dtstartLocal ||
+    existingFull.recurrence_until_utc !== normalizedRule.untilUtc ||
+    existingFull.recurrence_until_date !== normalizedRule.untilDate ||
+    existingFull.recurrence_count !== normalizedRule.count;
+  if (
+    status === "open" &&
+    existingFull?.rrule &&
+    rrule &&
+    !seriesAnchorChanged
+  ) {
+    // A non-schedule edit (SUMMARY/DESCRIPTION/STATUS/PRIORITY/CATEGORIES)
+    // must not restart the series from DTSTART and rewind occurrence
+    // progress. Mirror REST PATCH: preserve the current boundary/sequence,
+    // re-resolving its instant only when the timezone or all-day reminder
+    // clock changed, then recompute a relative VALARM from that boundary.
+    let preservedNextAt = existingFull.next_occurrence_at;
+    const preservedNextLocal = existingFull.next_occurrence_local;
+    occurrenceSeq = existingFull.occurrence_seq;
+    const tzChanged = existingFull.timezone !== tz;
+    const reminderClockChanged =
+      allDay && existingFull.reminder_time_local !== reminderTimeLocal;
+    if (
+      preservedNextLocal &&
+      (tzChanged || reminderClockChanged)
+    ) {
+      try {
+        preservedNextAt = allDay
+          ? resolveWallTime(
+              `${preservedNextLocal.slice(0, 10)}T${
+                reminderTimeLocal ?? "09:00:00"
+              }`,
+              tz,
+            ).instantIso
+          : resolveWallTime(preservedNextLocal, tz).instantIso;
+      } catch {
+        // Keep the stored instant when the wall clock cannot be resolved.
+      }
+    }
+    nextAt = preservedNextAt;
+    nextLocal = preservedNextLocal;
+    if (relativeAlarm) {
+      effectiveRemindAt = nextAt
+        ? applyReminderOffset(nextAt, offset ?? 0)
+        : null;
+    } else if (absoluteAlarm) {
+      effectiveRemindAt = absoluteAlarm.triggerAt;
+    } else {
+      effectiveRemindAt = null;
+    }
+  }
   let completion: { key: string; at: string } | null = null;
   if (status === "done" && existing?.rrule && existing.dtstart_local) {
     let key = completedOccurrenceKey(parsed, existing, tz, dueAt, dueDate);
@@ -480,9 +553,6 @@ export function upsertTask(
     updated_at: now,
   };
 
-  const existingFull = existing
-    ? (db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined) ?? null
-    : null;
   const after: TaskRow = {
     id,
     user_id: existingFull?.user_id ?? values.user_id,
@@ -563,7 +633,12 @@ export function upsertTask(
       if (reconcileExdates) {
         syncExdates(
           collection,
-          { id, user_id: after.user_id },
+          {
+            id,
+            user_id: after.user_id,
+            all_day: after.all_day,
+            timezone: after.timezone,
+          },
           parsed.exdates,
           href,
         );
@@ -603,7 +678,14 @@ export function normalizeCalDavRrule(raw: string | null): {
     const countMatch = /^COUNT=(\d+)$/i.exec(value);
     if (countMatch) {
       const parsed = Number.parseInt(countMatch[1] as string, 10);
-      if (Number.isSafeInteger(parsed) && parsed > 0) count = parsed;
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        count = parsed;
+      } else {
+        // Keep invalid/overflowing COUNT in the rule text so recurrence
+        // validation rejects it instead of silently turning it into an
+        // infinite series.
+        kept.push(value);
+      }
       continue;
     }
     const untilMatch = /^UNTIL=([^;]+)$/i.exec(value);

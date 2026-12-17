@@ -95,11 +95,21 @@ function whereForCollection(
 ): { where: string; params: unknown[] } {
   if (collection === LEGACY_COLLECTION) {
     // The legacy flat collection is "every task the viewer can access", not
-    // just rows the viewer created. Keep sync scoped to the same access SQL
-    // used by the full read, or shared-list edits are silently missed.
+    // just rows the viewer created. Also include:
+    //  - rows scoped to a list the viewer can currently read (so a task moved
+    //    from a shared list to the owner's private list still yields the old
+    //    href tombstone), and
+    //  - rows explicitly scoped to the viewer (unshare tombstones).
     return {
-      where: `task_id IN (SELECT t.id FROM tasks t WHERE ${TASK_ACCESS_SQL})`,
-      params: [userId, userId, userId],
+      where: `(task_id IN (SELECT t.id FROM tasks t WHERE ${TASK_ACCESS_SQL})
+        OR user_id = ?
+        OR collection IN (SELECT l.id FROM lists l
+          WHERE l.deleted_at IS NULL
+            AND (l.user_id = ? OR EXISTS (
+              SELECT 1 FROM list_members lm
+               WHERE lm.list_id = l.id AND lm.user_id = ?
+            ))))`,
+      params: [userId, userId, userId, userId, userId, userId],
     };
   }
   if (collection === INBOX_COLLECTION) {

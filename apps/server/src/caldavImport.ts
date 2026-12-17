@@ -6,6 +6,7 @@ import { getDb } from "@morrow/db";
 import { isValidTimeZone, newId, resolveWallTime } from "@morrow/shared";
 import { canAccessList } from "./access.js";
 import {
+  canonicalFingerprintRrule,
   fingerprintParts,
   importFingerprint,
   type ImportedIcsObject,
@@ -153,6 +154,8 @@ function importFingerprintForTask(
   if (task.dtstart_local) {
     if (/^\d{4}-\d{2}-\d{2}$/.test(task.dtstart_local)) {
       dtstartDate = task.dtstart_local;
+    } else if (allDay) {
+      dtstartDate = task.dtstart_local.slice(0, 10);
     } else {
       const tz =
         task.timezone && isValidTimeZone(task.timezone)
@@ -176,7 +179,12 @@ function importFingerprintForTask(
     completed: task.completed_at,
     priority: task.priority,
     categories: tagNames,
-    rrule: task.rrule,
+    rrule: canonicalFingerprintRrule(
+      task.rrule,
+      task.recurrence_count,
+      task.recurrence_until_utc,
+      task.recurrence_until_date,
+    ),
     alarmRelative:
       task.remind_offset_minutes !== null
         ? task.remind_offset_minutes

@@ -5097,3 +5097,348 @@ describe("CalDAV calendar-query time-range (round 7)", () => {
     expect(empty.body).toContain("valid-calendar-query");
   });
 });
+
+describe("CalDAV review-wave regressions", () => {
+  const reportQuery = (range: string) =>
+    dav("REPORT", "/calendars/inbox/", {
+      body: [
+        '<cal:calendar-query xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">',
+        "<d:prop><d:getetag/><cal:calendar-data/></d:prop>",
+        `<cal:filter><cal:comp-filter name="VCALENDAR"><cal:comp-filter name="VTODO"><cal:time-range ${range}/></cal:comp-filter></cal:comp-filter></cal:filter>`,
+        "</cal:calendar-query>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+
+  it("preserves recurring progress on non-schedule edits and advances later completions", async () => {
+    const uid = "rw-progress@example.test";
+    const href = "/calendars/inbox/rw-progress.ics";
+    const baseLines = [
+      "DTSTART:20261110T090000Z",
+      "DUE:20261110T093000Z",
+      "RRULE:FREQ=DAILY;COUNT=5",
+    ];
+    expect(
+      (
+        await dav("PUT", href, {
+          body: vtodo(uid, "RW progress", baseLines),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", href, {
+          body: vtodo(uid, "RW progress", [
+            ...baseLines,
+            "STATUS:COMPLETED",
+            "COMPLETED:20261110T090500Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const taskId = taskIdForUid(uid);
+    const rowAfterFirst = getDb()
+      .prepare(
+        "SELECT next_occurrence_at, occurrence_seq, status FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+      status: string;
+    };
+    expect(rowAfterFirst).toEqual({
+      next_occurrence_at: "2026-11-11T09:00:00.000Z",
+      occurrence_seq: 1,
+      status: "open",
+    });
+
+    const current = await dav("GET", href);
+    expect(current.statusCode).toBe(200);
+    const edited = current.body.replace(
+      /^SUMMARY:.*$/m,
+      "SUMMARY:RW progress edited",
+    );
+    expect(edited).not.toBe(current.body);
+    expect((await dav("PUT", href, { body: edited })).statusCode).toBe(204);
+    const rowAfterEdit = getDb()
+      .prepare(
+        "SELECT next_occurrence_at, occurrence_seq, status, title FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+      status: string;
+      title: string;
+    };
+    expect(rowAfterEdit.title).toBe("RW progress edited");
+    expect(rowAfterEdit.next_occurrence_at).toBe(
+      "2026-11-11T09:00:00.000Z",
+    );
+    expect(rowAfterEdit.occurrence_seq).toBe(1);
+    expect(rowAfterEdit.status).toBe("open");
+
+    expect(
+      (
+        await dav("PUT", href, {
+          body: vtodo(uid, "RW progress edited", [
+            ...baseLines,
+            "STATUS:COMPLETED",
+            "COMPLETED:20261111T090500Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const rowAfterSecond = getDb()
+      .prepare(
+        "SELECT next_occurrence_at, occurrence_seq FROM tasks WHERE id = ?",
+      )
+      .get(taskId) as {
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+    };
+    expect(rowAfterSecond.next_occurrence_at).toBe(
+      "2026-11-12T09:00:00.000Z",
+    );
+    expect(rowAfterSecond.occurrence_seq).toBe(2);
+  });
+
+  it("rejects zero and overflowing COUNT instead of creating an infinite series", async () => {
+    for (const [index, rule] of [
+      "RRULE:FREQ=DAILY;COUNT=0",
+      "RRULE:FREQ=DAILY;COUNT=99999999999999999999",
+    ].entries()) {
+      const uid = `rw-count-${index}@example.test`;
+      const href = `/calendars/inbox/rw-count-${index}.ics`;
+      const put = await dav("PUT", href, {
+        body: vtodo(uid, "Bad count", [
+          "DTSTART:20261110T090000Z",
+          "DUE:20261110T093000Z",
+          rule,
+        ]),
+      });
+      expect(put.statusCode).toBe(400);
+      expect(
+        getDb()
+          .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+          .get(uid),
+      ).toBeUndefined();
+    }
+  });
+
+  it("canonicalizes all-day EXDATE and RECURRENCE-ID datetime keys to dates", async () => {
+    const uid = "rw-allday-exdate@example.test";
+    const href = "/calendars/inbox/rw-allday-exdate.ics";
+    const put = await dav("PUT", href, {
+      body: vtodo(uid, "RW all-day EXDATE", [
+        "DTSTART;VALUE=DATE:20260115",
+        "DUE;VALUE=DATE:20260115",
+        "RRULE:FREQ=DAILY;COUNT=3",
+        "EXDATE:20260116T090000Z",
+      ]),
+    });
+    expect(put.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    expect(
+      liveExceptionRows(taskId).map((row) => row["recurrence_id"]),
+    ).toEqual(["2026-01-16"]);
+    const base = await dav("GET", href);
+    expect(base.body).toContain("EXDATE;VALUE=DATE:20260116");
+    // The cancelled occurrence is excluded from the base expansion, while the
+    // exception resource itself matches the Jan 16 range.
+    const range = await reportQuery(
+      'start="20260116T000000Z" end="20260117T000000Z"',
+    );
+    expect(range.statusCode).toBe(207);
+    expect(range.body.match(/SUMMARY:RW all-day EXDATE/g) ?? []).toHaveLength(
+      1,
+    );
+    expect(range.body).toContain("RECURRENCE-ID;VALUE=DATE:20260116");
+    expect(range.body).toContain("STATUS:CANCELLED");
+  });
+
+  it("honors DURATION and preserves TZID on an exception PUT", async () => {
+    const uid = "rw-ex-duration-tz@example.test";
+    const seriesHref = "/calendars/inbox/rw-ex-series.ics";
+    const exceptionHref = "/calendars/inbox/rw-ex-override.ics";
+    expect(
+      (
+        await dav("PUT", seriesHref, {
+          body: vtodo(uid, "RW override series", [
+            "DTSTART:20260115T140000Z",
+            "DUE:20260115T150000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const overrideText = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Morrow test//EN",
+      "BEGIN:VTODO",
+      `UID:${uid}`,
+      "RECURRENCE-ID;TZID=America/New_York:20260116T090000",
+      "SUMMARY:RW override",
+      "DTSTART;TZID=America/New_York:20260116T100000",
+      "DURATION:PT1H",
+      "STATUS:NEEDS-ACTION",
+      "END:VTODO",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    const put = await dav("PUT", exceptionHref, { body: overrideText });
+    expect(put.statusCode).toBe(201);
+    const got = await dav("GET", exceptionHref);
+    expect(got.statusCode).toBe(200);
+    expect(got.body).toContain(
+      "RECURRENCE-ID;TZID=America/New_York:20260116T090000",
+    );
+    expect(got.body).toContain("DUE;TZID=America/New_York:20260116T110000");
+  });
+
+  it("journals exception updates when inherited base fields change", async () => {
+    const uid = "rw-inherit-sync@example.test";
+    const seriesHref = "/calendars/inbox/rw-inherit-series.ics";
+    const overrideHref = "/calendars/inbox/rw-inherit-override.ics";
+    const baseLines = [
+      "DTSTART:20260115T090000Z",
+      "DUE:20260115T093000Z",
+      "RRULE:FREQ=DAILY;COUNT=3",
+    ];
+    expect(
+      (
+        await dav("PUT", seriesHref, {
+          body: vtodo(uid, "RW inherited title", baseLines),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", overrideHref, {
+          body: vtodo(uid, "RW inherited title", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "STATUS:NEEDS-ACTION",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const taskId = taskIdForUid(uid);
+    const initial = await dav("REPORT", "/calendars/inbox/", {
+      body: syncBody(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(initial.statusCode).toBe(207);
+    const token = syncTokenOf(initial.body);
+    expect(token).toBeTruthy();
+    const seqBefore = (
+      getDb()
+        .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM caldav_changes")
+        .get() as { seq: number }
+    ).seq;
+    expect(
+      (
+        await dav("PUT", seriesHref, {
+          body: vtodo(uid, "RW inherited title v2", baseLines),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const exceptionChanges = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM caldav_changes
+          WHERE exception_id IS NOT NULL AND task_id = ? AND seq > ?`,
+      )
+      .get(taskId, seqBefore) as { n: number };
+    expect(exceptionChanges.n).toBeGreaterThan(0);
+    const delta = await dav("REPORT", "/calendars/inbox/", {
+      body: syncBody(token),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(delta.statusCode).toBe(207);
+    expect(delta.body).toContain("rw-inherit-override.ics");
+  });
+
+  it("rejects UID line-break injection and unclosed VTODO bodies", async () => {
+    const injected = await dav("PUT", "/calendars/inbox/rw-uid-inject.ics", {
+      body: vtodo("rw-inject\\nSTATUS:CANCELLED@example.test", "Injected", [
+        "DTSTART:20261110T090000Z",
+      ]),
+    });
+    expect(injected.statusCode).toBe(400);
+
+    const unclosed = await dav("PUT", "/calendars/inbox/rw-unclosed.ics", {
+      body: [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "BEGIN:VTODO",
+        "UID:rw-unclosed@example.test",
+        "SUMMARY:Unclosed",
+      ].join("\r\n"),
+    });
+    expect(unclosed.statusCode).toBe(400);
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+        .get("rw-unclosed@example.test"),
+    ).toBeUndefined();
+  });
+
+  it("keeps ICS import equal-SEQUENCE idempotency for normalized recurring tasks", async () => {
+    const timedUid = "rw-import-timed@example.test";
+    const timedBody = vtodo(timedUid, "RW import timed", [
+      "DTSTART:20261110T090000Z",
+      "DUE:20261110T093000Z",
+      "RRULE:FREQ=DAILY;COUNT=2",
+      "SEQUENCE:3",
+    ]);
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/rw-import-timed.ics", {
+          body: timedBody,
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const allDayUid = "rw-import-allday@example.test";
+    const allDayBody = vtodo(allDayUid, "RW import all-day", [
+      "DTSTART;VALUE=DATE:20261110",
+      "DUE;VALUE=DATE:20261110",
+      "RRULE:FREQ=DAILY;COUNT=2",
+      "SEQUENCE:2",
+    ]);
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/rw-import-allday.ics", {
+          body: allDayBody,
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const calendar = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Morrow test//EN",
+      "BEGIN:VTODO",
+      ...timedBody.split("\r\n").slice(4, -2),
+      "END:VTODO",
+      "BEGIN:VTODO",
+      ...allDayBody.split("\r\n").slice(4, -2),
+      "END:VTODO",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    const imported = await app.inject({
+      method: "POST",
+      url: "/api/import/ics",
+      headers: {
+        cookie,
+        "content-type": "text/calendar; charset=utf-8",
+      },
+      payload: calendar,
+    });
+    expect(imported.statusCode).toBe(200);
+    const json = imported.json() as {
+      totals: { imported: number; unchanged: number; conflict: number };
+    };
+    expect(json.totals.unchanged).toBe(2);
+    expect(json.totals.conflict).toBe(0);
+    expect(json.totals.imported).toBe(0);
+  });
+});

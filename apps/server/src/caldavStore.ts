@@ -197,6 +197,7 @@ function virtualExceptionTask(
     due_at: pick("dueAt", base.due_at),
     due_date: pick("dueDate", base.due_date),
     all_day: pick("allDay", base.all_day),
+    timezone: pick("timezone", base.timezone),
     priority: pick("priority", base.priority),
     dtstart_local: pick("dtstartLocal", base.dtstart_local),
     status: exception.status ?? "open",

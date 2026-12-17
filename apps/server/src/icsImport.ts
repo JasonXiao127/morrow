@@ -24,6 +24,7 @@ import {
   type ParsedAlarm,
   type ParsedDateValue,
 } from "./caldavVtodo.js";
+import { normalizeCalDavRrule } from "./caldavTaskWrites.js";
 
 export const MAX_ICS_BYTES = 1024 * 1024;
 export const MAX_ICS_COMPONENTS = 1000;
@@ -577,6 +578,33 @@ export function fingerprintParts(parts: ImportFingerprintParts): string {
   });
 }
 
+/**
+ * Canonical RRULE+COUNT/UNTIL text for import idempotency. CalDAV stores
+ * COUNT/UNTIL in first-class task columns (and strips them from `rrule`), so
+ * comparing the raw imported rule against the stored rule falsely conflicted
+ * for normalized recurring tasks. Normalize both sides the same way.
+ */
+export function canonicalFingerprintRrule(
+  raw: string | null,
+  count: number | null = null,
+  untilUtc: string | null = null,
+  untilDate: string | null = null,
+): string | null {
+  const normalized = normalizeCalDavRrule(raw);
+  const effectiveCount = count ?? normalized.count;
+  const effectiveUntilUtc = untilUtc ?? normalized.untilUtc;
+  const effectiveUntilDate = untilDate ?? normalized.untilDate;
+  const tokens: string[] = [];
+  if (normalized.rrule) tokens.push(normalized.rrule);
+  if (effectiveCount !== null) tokens.push(`COUNT=${effectiveCount}`);
+  if (effectiveUntilUtc !== null) {
+    tokens.push(`UNTIL=${effectiveUntilUtc}`);
+  } else if (effectiveUntilDate !== null) {
+    tokens.push(`UNTIL=${effectiveUntilDate}`);
+  }
+  return tokens.length > 0 ? tokens.join(";") : null;
+}
+
 /** Normalized fields used for equal-sequence conflict/idempotency checks. */
 export function importFingerprint(object: ImportedIcsObject): string {
   const relative = object.alarms.find(
@@ -600,7 +628,7 @@ export function importFingerprint(object: ImportedIcsObject): string {
     priority:
       object.priority === null ? 0 : priorityFromIcal(object.priority),
     categories: object.categories ?? [],
-    rrule: object.rrule,
+    rrule: canonicalFingerprintRrule(object.rrule),
     alarmRelative: relative?.triggerMinutes ?? null,
     alarmAbsolute: absolute?.triggerAt ?? null,
   });
