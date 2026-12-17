@@ -9,13 +9,14 @@
  * six operations (click, fill, select, press, goto, finish); each persona only
  * changes the weighting and the values it enters. A 30–40 step budget applies.
  * On any console error, page error, 5xx, or unexpected 4xx it saves a trace,
- * ARIA snapshot, screenshot, console/network log, and action JSON under
- * /tmp/morrow-qa/<run-id>/.
+ * ARIA snapshot, screenshot, console/network log, and action JSON in a
+ * private mkdtemp directory under the system temp dir.
  *
  * A cheap model can be plugged in later by replacing chooseAction(); CI and
  * `pnpm test` never call a paid model.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 
@@ -39,8 +40,6 @@ if (!personas.includes(persona)) {
   process.exit(2);
 }
 const steps = Math.min(40, Math.max(30, Number(process.env["QA_STEPS"] ?? 40)));
-const runId = new Date().toISOString().replace(/[:.]/g, "-");
-const outDir = path.join("/tmp/morrow-qa", runId);
 const routes = [
   "/today",
   "/upcoming",
@@ -320,7 +319,7 @@ try {
     throw new Error(issues.join("\n"));
   }
 } catch (error) {
-  fs.mkdirSync(outDir, { recursive: true });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-qa-"));
   await page.screenshot({ path: path.join(outDir, "failure.png") }).catch(() => {});
   const aria = await page.locator("body").ariaSnapshot().catch(() => "");
   fs.writeFileSync(path.join(outDir, "aria.txt"), aria);

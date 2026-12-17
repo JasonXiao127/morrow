@@ -56,8 +56,18 @@ Check the stack:
 sg docker -c 'docker compose ps'
 ./deploy/healthcheck.sh https://morrow.example.com
 curl -fsS https://morrow.example.com/healthz
-# Caddy blocks /readyz publicly; probe the app directly from the host.
-curl -fsS -H "X-Readyz-Token: $READYZ_TOKEN" http://127.0.0.1:3300/readyz
+# Caddy blocks /readyz publicly; probe the app inside its container (the
+# default stack does not publish port 3300 to the host). SECRETS_DIR/readyz_token
+# wins over READYZ_TOKEN, matching the server.
+sg docker -c 'docker compose exec -T app node -e "
+const fs = require(\"node:fs\");
+let token = \"\";
+try { token = fs.readFileSync((process.env.SECRETS_DIR || \"/data/secrets\") + \"/readyz_token\", \"utf8\").trim(); } catch {}
+if (!token) token = process.env.READYZ_TOKEN || \"\";
+fetch(\"http://127.0.0.1:3000/readyz\", { headers: token ? { \"x-readyz-token\": token } : {} })
+  .then((r) => { console.log(r.status); process.exit(r.ok ? 0 : 1); })
+  .catch(() => process.exit(1));
+"'
 ```
 
 `/healthz` is liveness (no auth, no DB). `/readyz` reports DB, schema, and
@@ -350,7 +360,7 @@ stack is stopped instead of using the API:
 
 ```sh
 sg docker -c 'docker compose down'
-sg docker -c 'docker run --rm -v morrow_app-data:/data -v /var/backups/morrow:/backup:ro alpine sh -c "cp /backup/morrow-<stamp>.db /data/morrow.db && rm -f /data/morrow.db-wal /data/morrow.db-shm"'
+sg docker -c 'docker compose run --rm --no-deps --user 0:0 --entrypoint sh -v /var/backups/morrow:/backup:ro app -c "set -e; rm -f /data/morrow.db-journal /data/morrow.db-wal /data/morrow.db-shm; cp /backup/morrow-<stamp>.db /data/morrow.db; chown 10001:10001 /data/morrow.db; chmod 600 /data/morrow.db"'
 sg docker -c 'docker compose up -d'
 ```
 

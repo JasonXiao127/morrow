@@ -9,6 +9,7 @@
 # The script does not source .env: export DATABASE_PATH (and BACKUP_DIR to
 # override) explicitly in the crontab.
 set -euo pipefail
+umask 077
 
 DATABASE_PATH="${DATABASE_PATH:-/data/morrow.db}"
 # Mirror upgrade.sh: backups default next to the effective database path
@@ -31,6 +32,7 @@ if [[ ! -f "$DATABASE_PATH" ]]; then
 fi
 
 mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
 
 # -wal/-shm safe copy: sqlite3 .backup when the CLI is new enough, else
 # better-sqlite3's online backup. Migration 0023 uses unixepoch(...,'subsec')

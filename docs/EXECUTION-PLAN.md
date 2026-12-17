@@ -315,7 +315,7 @@ Starts alongside Phase 1A.
 - Exploratory bug-finder only; never the security or release oracle.
 - Thin Playwright ARIA-snapshot runner (`scripts/qa-explore.mjs`) with six constrained actions (`click`, `fill`, `select`, `press`, `goto`, `finish`), 30–40 step budget, isolated server/DB/port per worker, screenshots only on failure.
 - Five personas: Impatient Double-Clicker, Flaky Commuter, Boundary Fuzzer, Nosy Member, Keyboard-Only User.
-- Every failure saves `/tmp/morrow-qa/<run-id>/` (`trace.zip`, ARIA snapshot, screenshot, console/network log, action JSON). Every confirmed P0/P1 becomes a permanent deterministic Playwright test before closing.
+- Every failure saves `a private `morrow-qa-*` directory under the system temp dir` (`trace.zip`, ARIA snapshot, screenshot, console/network log, action JSON). Every confirmed P0/P1 becomes a permanent deterministic Playwright test before closing.
 
 **Gate 5:** deterministic suite and chaos fuzzer pass on fresh seeded DB; cheap-model personas run with zero unfiled P0/P1s; zero P0/P1 bugs closed on reports alone.
 

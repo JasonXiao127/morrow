@@ -24,6 +24,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -161,6 +162,9 @@ describe("deploy/backup-cron.sh", () => {
       const dest = path.join(derivedDir, files[0]!);
       expect(readFileSync(`${dest}.sha256`, "utf8").trim()).toMatch(/^[0-9a-f]{64}$/);
       expect(readProbe(dest)).toEqual(["cron-probe"]);
+      expect(statSync(derivedDir).mode & 0o777).toBe(0o700);
+      expect(statSync(dest).mode & 0o777).toBe(0o600);
+      expect(statSync(`${dest}.sha256`).mode & 0o777).toBe(0o600);
     },
   );
 

@@ -3,7 +3,12 @@
 # Usage: E2E_BASE=http://127.0.0.1:4591 ./e2e.sh   (PORT default 4591)
 set -euo pipefail
 PORT="${PORT:-4591}"
-E2E_BASE="${E2E_BASE:-http://127.0.0.1:${PORT}}"
+LOCAL_E2E_BASE="http://127.0.0.1:${PORT}"
+E2E_BASE="${E2E_BASE:-${LOCAL_E2E_BASE}}"
+if [[ "${E2E_BASE}" != "${LOCAL_E2E_BASE}" ]]; then
+  echo "FAIL E2E_BASE must target the throwaway server at ${LOCAL_E2E_BASE}; got ${E2E_BASE}" >&2
+  exit 1
+fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DB_DIR=""
 
@@ -102,6 +107,7 @@ done
 
 export E2E_BASE
 
+CODE=0
 env -i \
   PATH="${PATH}" \
   HOME="${DB_DIR}/home" \
@@ -109,8 +115,7 @@ env -i \
   E2E_BASE="${E2E_BASE}" \
   SETUP_TOKEN="${SETUP_TOKEN}" \
   E2E_PASSWORD="${E2E_PASSWORD:-e2e-password-12345}" \
-  "${NODE_BIN}" "${ROOT}/apps/web/e2e/run.mjs"
-CODE=$?
+  "${NODE_BIN}" "${ROOT}/apps/web/e2e/run.mjs" || CODE=$?
 if [ "${CODE}" -ne 0 ]; then
   echo "node e2e failed with ${CODE}; skipping browser suite"
   echo "rerun: E2E_BASE=${E2E_BASE} ./e2e.sh"
@@ -137,13 +142,14 @@ esac
 echo "PASS first-run routing flips to sign-in after setup"
 
 # Real browser gate (§4): Playwright proves the UI, not just the API.
-# Artifacts go to /tmp/morrow-playwright (outside the repo).
+# Artifacts stay inside the private throwaway DB_DIR (kept on failure).
+export E2E_OUTPUT_DIR="${DB_DIR}/playwright"
 if [ "${SKIP_BROWSER:-0}" != "1" ]; then
   echo "browser: per-worker playwright suite (first-run + core + reminder + product + mobile + proposals-mcp + offline-conflict)"
-  (cd "${ROOT}/apps/web" && npx playwright test --config=playwright.config.ts)
-  BROWSER_CODE=$?
+  BROWSER_CODE=0
+  (cd "${ROOT}/apps/web" && npx playwright test --config=playwright.config.ts) || BROWSER_CODE=$?
   if [ "${BROWSER_CODE}" -ne 0 ]; then
-    echo "FAIL browser suite (${BROWSER_CODE}); see /tmp/morrow-playwright"
+    echo "FAIL browser suite (${BROWSER_CODE}); see ${E2E_OUTPUT_DIR}"
     exit "${BROWSER_CODE}"
   fi
 else

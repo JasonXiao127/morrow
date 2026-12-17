@@ -4,12 +4,13 @@
 #   ./scripts/qa-personas.sh
 #
 # Each persona gets its own temp directory, free port, and fresh SQLite DB.
-# Artifacts from a failed persona stay in /tmp/morrow-qa/<run-id>/; the server
-# log stays beside the temp DB when a persona fails. This is exploratory QA,
-# not a release oracle.
-set -uo pipefail
+# Artifacts from a failed persona stay in a private mkdtemp directory; the
+# server log stays beside the temp DB when a persona fails. This is exploratory
+# QA, not a release oracle.
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
 PASSWORD="${E2E_PASSWORD:-e2e-password-12345}"
 PERSONAS=(
   "Impatient Double-Clicker"
@@ -56,6 +57,10 @@ for persona in "${PERSONAS[@]}"; do
   dir="$(mktemp -d "${TMPDIR:-/tmp}/morrow-qa-server.XXXXXX")"
   current_dir="${dir}"
   keep_current_dir=0
+  if [[ -z "${dir}" || ! -d "${dir}" ]]; then
+    echo "FAIL could not create a private temporary directory" >&2
+    exit 1
+  fi
   mkdir -p "${dir}/secrets" "${dir}/backups" "${dir}/attachments" "${dir}/tmp"
   port="$(node -e '
     const net = require("node:net");
@@ -65,6 +70,10 @@ for persona in "${PERSONAS[@]}"; do
       server.close();
     });
   ')"
+  if [[ ! "${port}" =~ ^[0-9]+$ ]]; then
+    echo "FAIL could not allocate a free local port" >&2
+    exit 1
+  fi
   base="http://127.0.0.1:${port}"
   env -i \
     PATH="${PATH}" \
@@ -107,9 +116,9 @@ for persona in "${PERSONAS[@]}"; do
   fi
 
   echo "--- ${persona} ---"
+  code=0
   QA_BASE="${base}" E2E_PASSWORD="${PASSWORD}" \
-    node "${ROOT}/scripts/qa-explore.mjs" "${persona}"
-  code=$?
+    node "${ROOT}/scripts/qa-explore.mjs" "${persona}" || code=$?
 
   kill "${server_pid}" 2>/dev/null || true
   wait "${server_pid}" 2>/dev/null || true

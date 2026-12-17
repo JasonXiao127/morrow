@@ -83,11 +83,21 @@ run_timed() {
 }
 
 existing_app_container_id() {
-  compose ps -a -q app 2>/dev/null | head -n 1 || true
+  local out=""
+  if ! out="$(compose ps -a -q app)"; then
+    echo "FAIL: could not inspect the existing app container (docker compose ps failed); refusing to continue." >&2
+    return 1
+  fi
+  printf '%s\n' "${out}" | head -n 1
 }
 
 running_app_container_id() {
-  compose ps -q app 2>/dev/null | head -n 1 || true
+  local out=""
+  if ! out="$(compose ps -q app)"; then
+    echo "FAIL: could not inspect the running app container (docker compose ps failed); refusing to continue." >&2
+    return 1
+  fi
+  printf '%s\n' "${out}" | head -n 1
 }
 
 container_revision() {
@@ -116,10 +126,10 @@ wait_for_readyz() {
     if run_timed docker compose "${COMPOSE_ARGS[@]}" exec -T app node -e '
       const fs = require("node:fs");
       const dir = process.env.SECRETS_DIR || "/data/secrets";
-      let token = process.env.READYZ_TOKEN;
-      if (!token) {
-        try { token = fs.readFileSync(`${dir}/readyz_token`, "utf8").trim(); } catch {}
-      }
+      // Match readSecret(): SECRETS_DIR/readyz_token wins over READYZ_TOKEN.
+      let token = "";
+      try { token = fs.readFileSync(`${dir}/readyz_token`, "utf8").trim(); } catch {}
+      if (!token) token = process.env.READYZ_TOKEN || "";
       fetch("http://127.0.0.1:3000/readyz", {
         headers: token ? { "x-readyz-token": token } : {},
         signal: AbortSignal.timeout(3000),
@@ -343,7 +353,9 @@ rollback_after_cutover_failure() {
     failed_image_id="$(docker image inspect --format '{{.Id}}' "${APP_IMAGE}" 2>/dev/null || true)"
   fi
   if [[ -z "${failed_image_id}" ]]; then
-    failed_container_id="$(running_app_container_id)"
+    if ! failed_container_id="$(running_app_container_id)"; then
+      failed_container_id=""
+    fi
     if [[ -n "${failed_container_id}" ]]; then
       failed_image_id="$(docker inspect --format '{{.Image}}' "${failed_container_id}" 2>/dev/null || true)"
     fi
@@ -384,7 +396,9 @@ rollback_after_cutover_failure() {
     return 1
   fi
 
-  rollback_app_id="$(running_app_container_id)"
+  if ! rollback_app_id="$(running_app_container_id)"; then
+    rollback_app_id=""
+  fi
   if [[ -z "${rollback_app_id}" ]]; then
     echo "ROLLBACK FAILED: could not find the app container after restoring the previous image." >&2
     ROLLBACK_FAILED=1
@@ -483,11 +497,17 @@ echo "Compose app image: ${APP_IMAGE}"
 # Capture the previous app container and image even if it is stopped, so a
 # failed cutover can be rolled back to the exact image that was serving
 # traffic. Only a running app is snapshotted.
-if compose ps --status running --services 2>/dev/null | grep -qx "app"; then
+if ! RUNNING_SERVICES="$(compose ps --status running --services)"; then
+  echo "FAIL: could not determine whether the app is running (docker compose ps failed); refusing to upgrade because the snapshot and rollback image could not be captured." >&2
+  exit 1
+fi
+if printf '%s\n' "${RUNNING_SERVICES}" | grep -qx "app"; then
   APP_WAS_RUNNING=1
 fi
 
-PREV_APP_ID="$(existing_app_container_id)"
+if ! PREV_APP_ID="$(existing_app_container_id)"; then
+  exit 1
+fi
 if [[ -n "${PREV_APP_ID}" ]]; then
   APP_CONTAINER_EXISTS=1
   PREV_APP_IMAGE_ID="$(docker inspect --format '{{.Image}}' "${PREV_APP_ID}" 2>/dev/null || true)"
@@ -655,7 +675,10 @@ if ! compose up -d --remove-orphans; then
 fi
 
 echo "5/5 waiting for /readyz and verifying image revision..."
-APP_ID="$(running_app_container_id)"
+if ! APP_ID="$(running_app_container_id)"; then
+  rollback_after_cutover_failure "could not query the app container after compose up" || true
+  exit 1
+fi
 if [[ -z "${APP_ID}" ]]; then
   rollback_after_cutover_failure "could not find the app container after compose up" || true
   exit 1

@@ -177,43 +177,13 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function stripEnv() {
-  const env = { ...process.env };
-  for (const key of [
-    "DATABASE_PATH",
-    "SECRETS_DIR",
-    "BACKUP_DIR",
-    "BACKUP_MAX_MB",
-    "BACKUP_HMAC_KEY",
-    "BACKUP_AGE_RECIPIENT",
-    "BACKUP_AGE_IDENTITY",
-    "PORT",
-    "HOST",
-    "APP_URL",
-    "SETUP_MODE",
-    "SETUP_TOKEN",
-    "MCP_ENABLED",
-    "MCP_PORT",
-    "MCP_HOST",
-    "MCP_ALLOWED_HOSTS",
-    "REMINDERS_MCP_TOKEN",
-    "OPENCODE_URL",
-    "OPENCODE_PASSWORD",
-    "MORROW_OPENCODE_PASSWORD",
-    "PROVIDERS_ENABLED",
-    "PROVIDER_OVERLAY_PATH",
-    "ALLOW_PRIVATE_PROVIDER_URLS",
-    "CALDAV_TOKEN",
-    "READYZ_TOKEN",
-    "TRUST_PROXY",
-    "SITE_ADDRESS",
-    "LOG_LEVEL",
-    "NODE_ENV",
-    "TZ",
-  ]) {
-    delete env[key];
-  }
-  return env;
+function childBaseEnv() {
+  // Explicit allowlist: never inherit ambient app/data/provider secrets or
+  // paths from the developer shell into the throwaway benchmark server.
+  return {
+    PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+    LANG: process.env["LANG"] ?? "C.UTF-8",
+  };
 }
 
 class CookieJar {
@@ -268,7 +238,9 @@ class Server {
     this.url = `http://127.0.0.1:${this.port}`;
     const dbPath = path.join(this.dir, "morrow.db");
     const env = {
-      ...stripEnv(),
+      ...childBaseEnv(),
+      HOME: path.join(this.dir, "home"),
+      TMPDIR: path.join(this.dir, "tmp"),
       NODE_ENV: this.nodeEnv,
       HOST: "127.0.0.1",
       PORT: String(this.port),
@@ -276,6 +248,7 @@ class Server {
       DATABASE_PATH: dbPath,
       SECRETS_DIR: path.join(this.dir, "secrets"),
       BACKUP_DIR: path.join(this.dir, "backups"),
+      ATTACHMENTS_DIR: path.join(this.dir, "attachments"),
       SETUP_MODE: "open",
       MCP_ENABLED: "false",
       LOG_LEVEL: "error",
@@ -283,8 +256,15 @@ class Server {
       ...(this.backupMaxMb ? { BACKUP_MAX_MB: String(this.backupMaxMb) } : {}),
       ...this.extraEnv,
     };
-    fs.mkdirSync(env.SECRETS_DIR, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(env.BACKUP_DIR, { recursive: true, mode: 0o700 });
+    for (const dir of [
+      env.HOME,
+      env.TMPDIR,
+      env.SECRETS_DIR,
+      env.BACKUP_DIR,
+      env.ATTACHMENTS_DIR,
+    ]) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
 
     this.proc = spawn(process.execPath, [SERVER_ENTRY], {
       cwd: ROOT,
@@ -301,9 +281,9 @@ class Server {
 
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      if (this.proc.exitCode !== null) {
+      if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
         throw new Error(
-          `server exited during startup (code ${this.proc.exitCode})\n${this.stderr}`,
+          `server exited during startup (code ${this.proc.exitCode}, signal ${this.proc.signalCode})\n${this.stderr}`,
         );
       }
       try {
@@ -321,8 +301,15 @@ class Server {
   }
 
   async stop(exited = null) {
-    if (!this.proc || this.proc.exitCode !== null) return;
-    const done = exited ?? new Promise((resolve) => this.proc.once("exit", resolve));
+    if (
+      !this.proc ||
+      this.proc.exitCode !== null ||
+      this.proc.signalCode !== null
+    ) {
+      return;
+    }
+    const done =
+      exited ?? new Promise((resolve) => this.proc.once("exit", resolve));
     this.proc.kill("SIGTERM");
     const timer = setTimeout(() => {
       try {
@@ -332,7 +319,9 @@ class Server {
       }
     }, 10_000);
     timer.unref?.();
-    await done;
+    // A signal death leaves exitCode null, and an already-fired exit event
+    // never resolves a late listener; bound the wait after SIGKILL too.
+    await Promise.race([done, sleep(12_000)]);
     clearTimeout(timer);
   }
 

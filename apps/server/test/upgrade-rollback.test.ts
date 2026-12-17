@@ -83,6 +83,7 @@ interface FakeState {
   cutoverRevisionOverride: string | null;
   builtRevisionOverride: string | null;
   resolveImageFails: boolean;
+  composePsFails: boolean;
   buildFails: boolean;
   runFails: boolean;
   cutoverUpFails: boolean;
@@ -211,6 +212,10 @@ if (args[0] === "compose") {
   const rest = parsed.rest;
 
   if (command === "ps") {
+    if (state.composePsFails === true) {
+      process.stderr.write("fake docker: compose ps failed\n");
+      process.exit(1);
+    }
     const app = getAppContainer(state);
     if (rest.indexOf("--services") !== -1) {
       if (app && app.running) process.stdout.write("app\n");
@@ -569,6 +574,7 @@ function baseState(
     cutoverRevisionOverride?: string | null;
     builtRevisionOverride?: string | null;
     resolveImageFails?: boolean;
+    composePsFails?: boolean;
     buildFails?: boolean;
     runFails?: boolean;
     cutoverUpFails?: boolean;
@@ -613,6 +619,7 @@ function baseState(
     cutoverRevisionOverride: options.cutoverRevisionOverride ?? null,
     builtRevisionOverride: options.builtRevisionOverride ?? null,
     resolveImageFails: options.resolveImageFails ?? false,
+    composePsFails: options.composePsFails ?? false,
     buildFails: options.buildFails ?? false,
     runFails: options.runFails ?? false,
     cutoverUpFails: options.cutoverUpFails ?? false,
@@ -1176,6 +1183,24 @@ describe("deploy/upgrade.sh rollback", () => {
     const app = run.state.containers[run.state.composeAppId ?? ""];
     expect(app?.image).toBe(PREV_IMAGE_ID);
     expect(app?.revision).toBe(PREV_REVISION);
+  });
+
+  it("fails closed before building when compose ps cannot report app state", () => {
+    const run = runUpgrade(baseState({ composePsFails: true }));
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain("could not determine whether the app is running");
+    expect(
+      hasInvocation(
+        run,
+        (args) => args[0] === "compose" && args.includes("build"),
+      ),
+    ).toBe(false);
+    expect(
+      hasInvocation(
+        run,
+        (args) => args[0] === "compose" && args.includes("up"),
+      ),
+    ).toBe(false);
   });
 
   it("cleans the rollback tag and restores the previous image when compose build fails", () => {

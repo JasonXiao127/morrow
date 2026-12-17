@@ -185,7 +185,11 @@ jobs:
           set -euo pipefail
           docker run -d --name morrow-ci \
             -p 127.0.0.1:3300:3000 \
+            --read-only \
             --tmpfs /data:rw,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
             -e NODE_ENV=production \
             -e APP_URL=http://127.0.0.1:3300 \
             -e SETUP_MODE=token \
@@ -220,7 +224,11 @@ jobs:
           set -euo pipefail
           docker run -d --name morrow-ci-defaults \
             -p 127.0.0.1:3301:3000 \
+            --read-only \
             --tmpfs /data:rw,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
             -e APP_URL=http://127.0.0.1:3301 \
             -e SETUP_MODE=token \
             -e SETUP_TOKEN=ci-setup-token \

@@ -372,6 +372,86 @@ describe("release tooling", () => {
     }
   });
 
+  it("polls /readyz with the secret-file token taking precedence over env", () => {
+    const upgrade = readText("deploy/upgrade.sh");
+    const match = /node -e '([\s\S]*?)' >\/dev\/null/.exec(upgrade);
+    expect(match?.[1]).toBeTruthy();
+    const probe = match![1]!;
+    const root = mkdtempSync(path.join(tmpdir(), "morrow-readyz-probe-"));
+    try {
+      const secrets = path.join(root, "secrets");
+      mkdirSync(secrets, { recursive: true });
+      writeFileSync(path.join(secrets, "readyz_token"), "file-token\n");
+      const wrapped =
+        'globalThis.fetch = (url, opts) => { console.log(opts.headers["x-readyz-token"] || ""); return Promise.resolve({ ok: true }); };\n' +
+        probe;
+      const result = spawnSync(process.execPath, ["-e", wrapped], {
+        env: {
+          PATH: process.env.PATH ?? "",
+          SECRETS_DIR: secrets,
+          READYZ_TOKEN: "stale-env-token",
+        },
+        encoding: "utf8",
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe("file-token");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a mismatched E2E_BASE before starting a throwaway server", () => {
+    const result = spawnSync("/bin/bash", [path.join(REPO_ROOT, "e2e.sh")], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        PORT: "4591",
+        E2E_BASE: "http://127.0.0.1:4592",
+      },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("E2E_BASE must target the throwaway server");
+  });
+
+  it("mirrors production container hardening in CI boot checks", () => {
+    const ci = readText(".github/workflows/ci.yml");
+    const bootBlocks = ci.match(/docker run -d --name morrow-ci[\s\S]*?morrow-ci[^\n]*:test/g) ?? [];
+    expect(bootBlocks.length).toBeGreaterThanOrEqual(2);
+    for (const block of bootBlocks) {
+      for (const flag of [
+        "--read-only",
+        "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
+        "--cap-drop ALL",
+        "--security-opt no-new-privileges:true",
+      ]) {
+        expect(block).toContain(flag);
+      }
+    }
+  });
+
+  it("keeps QA/benchmark artifacts and child environments private", () => {
+    const playwright = readText("apps/web/playwright.config.ts");
+    expect(playwright).toContain("mkdtempSync");
+    expect(playwright).not.toContain('"/tmp/morrow-playwright"');
+    const qaExplore = readText("scripts/qa-explore.mjs");
+    expect(qaExplore).toContain("mkdtempSync");
+    expect(qaExplore).not.toContain('path.join("/tmp/morrow-qa"');
+    const qaPersonas = readText("scripts/qa-personas.sh");
+    expect(qaPersonas).toContain("set -euo pipefail");
+    expect(qaPersonas).toContain('cd "${ROOT}"');
+    const bench = readText("scripts/bench-baseline.mjs");
+    expect(bench).not.toContain("function stripEnv");
+    expect(bench).toContain("function childBaseEnv");
+    expect(bench).toContain("ATTACHMENTS_DIR");
+    expect(bench).toContain("signalCode !== null");
+    const runbook = readText("docs/RUNBOOK.md");
+    expect(runbook).toContain("chown 10001:10001 /data/morrow.db");
+    expect(runbook).not.toContain("docker run --rm -v morrow_app-data:/data");
+    expect(runbook).toContain("docker compose exec -T app node -e");
+  });
+
   it("labels app images with the source revision and verifies it on deploy", () => {
     const dockerfile = readText("Dockerfile.app");
     expect(dockerfile).toContain("ARG GIT_SHA=unknown");

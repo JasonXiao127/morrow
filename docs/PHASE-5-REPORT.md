@@ -76,7 +76,7 @@ budget. It now:
 - records console errors, page errors, 5xx, and unexpected 4xx, and fails on
   any of them;
 - saves `failure.png`, `aria.txt`, `actions.json`, `console.log`,
-  `network.log`, and `trace.zip` under `/tmp/morrow-qa/<run-id>/` on failure;
+  `network.log`, and `trace.zip` under `a private `morrow-qa-*` directory under the system temp dir` on failure;
 - gives each persona distinct weighting and input values.
 
 `scripts/qa-personas.sh` starts an isolated server + temp DB per persona and
