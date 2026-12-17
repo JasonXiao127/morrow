@@ -6,7 +6,16 @@ import type { PushStatus } from "@/lib/push";
 const mocks = vi.hoisted(() => ({
   endSession: vi.fn(async (): Promise<void> => {}),
   stepUp: vi.fn(async () => ({ ok: true })),
-  backupRuns: vi.fn(async () => ({ runs: [] })),
+  backupRuns: vi.fn(
+    async (): Promise<{
+      runs: Array<{
+        id: string;
+        name: string;
+        createdAt: string;
+        status: string;
+      }>;
+    }> => ({ runs: [] }),
+  ),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }));
@@ -117,8 +126,93 @@ describe("Settings hook lifecycle guards", () => {
       ...(baseProps as object),
       settings: { weekStartsOn: 0, defaultRemindTime: "10:30" },
     } as never);
-    expect(result.current.weekStartsOn).toBe(0);
+    expect(result.current.weekStartsOn).toBe(1);
     expect(result.current.defaultRemindTime).toBe("10:30");
+  });
+
+  it("updates only the saved settings field whose value changed", () => {
+    const baseProps = {
+      settings: { weekStartsOn: 0, defaultRemindTime: "09:00" },
+      user: { timezone: "UTC" },
+      detected: "UTC",
+      updateSettings: { mutateAsync: vi.fn() } as never,
+      navigate: vi.fn(),
+    } as never;
+    const { result, rerender } = renderHook(
+      (props) => useSettingsAccount(props),
+      { initialProps: baseProps },
+    );
+    act(() => {
+      result.current.setDefaultRemindTime("18:00");
+    });
+    rerender({
+      ...(baseProps as object),
+      settings: { weekStartsOn: 1, defaultRemindTime: "09:00" },
+    } as never);
+    expect(result.current.weekStartsOn).toBe(1);
+    expect(result.current.defaultRemindTime).toBe("18:00");
+  });
+
+  it("ignores a stale backup-runs response after the section changes", async () => {
+    const first = deferred<{
+      runs: Array<{
+        id: string;
+        name: string;
+        createdAt: string;
+        status: string;
+      }>;
+    }>();
+    const second = deferred<{
+      runs: Array<{
+        id: string;
+        name: string;
+        createdAt: string;
+        status: string;
+      }>;
+    }>();
+    mocks.backupRuns
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const queryClient = {
+      invalidateQueries: vi.fn(async () => undefined),
+    } as never;
+    const { result, rerender } = renderHook(
+      ({ section }: { section: "backup" | "devices" }) =>
+        useSettingsBackup({ isOwner: true, section, queryClient }),
+      { initialProps: { section: "backup" as "backup" | "devices" } },
+    );
+    expect(mocks.backupRuns).toHaveBeenCalledTimes(1);
+    rerender({ section: "devices" });
+    rerender({ section: "backup" });
+    expect(mocks.backupRuns).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      second.resolve({
+        runs: [
+          {
+            id: "new",
+            name: "new.json",
+            createdAt: "2026-12-17T00:00:00.000Z",
+            status: "ok",
+          },
+        ],
+      });
+    });
+    await waitFor(() =>
+      expect(result.current.backupRuns.map((run) => run.id)).toEqual(["new"]),
+    );
+    await act(async () => {
+      first.resolve({
+        runs: [
+          {
+            id: "old",
+            name: "old.json",
+            createdAt: "2026-12-16T00:00:00.000Z",
+            status: "ok",
+          },
+        ],
+      });
+    });
+    expect(result.current.backupRuns.map((run) => run.id)).toEqual(["new"]);
   });
 
   it("prevents overlapping backup downloads", async () => {
@@ -211,6 +305,49 @@ describe("Settings hook lifecycle guards", () => {
         "Registration failed",
         expect.objectContaining({
           description: "Specific registration failure",
+        }),
+      ),
+    );
+  });
+
+  it("reads the latest push status error after async device removal settles", async () => {
+    const removed = deferred<boolean>();
+    const push: PushStatus = {
+      loading: false,
+      supported: true,
+      configured: true,
+      unconfigured: false,
+      standalone: false,
+      ios: false,
+      busy: false,
+      secureContext: true,
+      permission: "granted",
+      subscribed: true,
+      error: null,
+      requestPermission: vi.fn(async () => "granted" as const),
+      subscribe: vi.fn(async () => null),
+      unsubscribe: vi.fn(() => removed.promise),
+      refresh: vi.fn(async () => false),
+      sendTest: vi.fn(async () => ({})),
+    };
+    const { result, rerender } = renderHook(
+      (status) => useSettingsPushActions(status),
+      { initialProps: push },
+    );
+    let pending: Promise<void>;
+    act(() => {
+      pending = result.current.removeDevice();
+    });
+    rerender({ ...push, error: "Specific removal failure" });
+    await act(async () => {
+      removed.resolve(false);
+      await pending!;
+    });
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "Could not remove this device.",
+        expect.objectContaining({
+          description: "Specific removal failure",
         }),
       ),
     );

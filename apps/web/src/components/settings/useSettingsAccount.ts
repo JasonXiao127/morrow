@@ -49,8 +49,11 @@ export function useSettingsAccount({
 
   useEffect(() => {
     setWeekStartsOn(savedWeekStartsOn);
+  }, [savedWeekStartsOn]);
+
+  useEffect(() => {
     setDefaultRemindTime(savedDefaultRemindTime);
-  }, [savedDefaultRemindTime, savedWeekStartsOn]);
+  }, [savedDefaultRemindTime]);
 
   // Account timezone queues offline (settings.patch target "me") via the
   // shared hook; online behavior (toast + bootstrap refresh) is unchanged.

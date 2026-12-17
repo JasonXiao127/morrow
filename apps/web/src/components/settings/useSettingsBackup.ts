@@ -46,6 +46,7 @@ export function useSettingsBackup({
     void refreshBackupRuns();
     return () => {
       backupRunsSeqRef.current += 1;
+      setBackupRunsPending(false);
     };
   }, [isOwner, section]);
 
