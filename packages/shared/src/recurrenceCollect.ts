@@ -253,7 +253,7 @@ export function collectOccurrences(
   // consumed, local UNTIL passed, UTC floating bound passed, or the
   // requested output count filled) and no later segment may produce
   // more occurrences for this query.
-  const processDates = (dates: Date[]): boolean => {
+  const processDates = (dates: Iterable<Date>): boolean => {
     if (parsed.count !== null && validCount >= parsed.count) return true;
     for (const date of dates) {
     // Fast pre-window counting: a candidate provably resolving at or

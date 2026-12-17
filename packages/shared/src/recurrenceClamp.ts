@@ -41,16 +41,26 @@ function dateTimeKey(date: Date): string {
  * considered, and existing occurrences are matched by exact date+time key
  * (not by month/year presence, which skipped a clamped date whenever DTSTART
  * or another occurrence landed in the same month/year).
+ *
+ * Returns a lazy sorted stream: huge time expansions are only synthesized as
+ * the collector consumes candidates and stops at its output/window bound,
+ * instead of materializing a full cross-product of Dates per invalid month.
  */
-export function applyLastDayClamp(
+export function* applyLastDayClamp(
   dates: Date[],
   parsed: ParsedRecurrence,
   fillHorizonMs: number | null = null,
-): Date[] {
-  if (parsed.clampPolicy !== "last-day" || dates.length === 0) return dates;
+): Generator<Date, void, void> {
+  if (parsed.clampPolicy !== "last-day" || dates.length === 0) {
+    yield* dates;
+    return;
+  }
   const options = parsed.options;
   const freq = options.freq;
-  if (freq !== Frequency.MONTHLY && freq !== Frequency.YEARLY) return dates;
+  if (freq !== Frequency.MONTHLY && freq !== Frequency.YEARLY) {
+    yield* dates;
+    return;
+  }
   const interval = Math.max(1, Math.floor(options.interval ?? 1));
 
   // Rules that select by weekday/position never produce an invalid date.
@@ -61,7 +71,8 @@ export function applyLastDayClamp(
     isSet(options.byyearday) ||
     isSet(options.byweekno)
   ) {
-    return dates;
+    yield* dates;
+    return;
   }
 
   const dtstart = floatingFromWall(parsed.dtstart);
@@ -72,29 +83,50 @@ export function applyLastDayClamp(
   const candidateDays: number[] = [];
   if (isSet(options.bymonthday)) {
     const days = numberList(options.bymonthday);
-    if (!days) return dates;
+    if (!days) {
+      yield* dates;
+      return;
+    }
     for (const day of days) {
-      if (!Number.isInteger(day)) return dates;
+      if (!Number.isInteger(day)) {
+        yield* dates;
+        return;
+      }
       // Negative BYMONTHDAY means "from the end" and is always valid;
       // 1..28 always exist. Only 29..31 can need clamping.
       if (day >= 29 && day <= 31) candidateDays.push(day);
-      else if (day > 31) return dates;
+      else if (day > 31) {
+        yield* dates;
+        return;
+      }
     }
   } else if (dtstartDay > 28) {
     candidateDays.push(dtstartDay);
   }
   const targetDays = [...new Set(candidateDays)].sort((a, b) => a - b);
-  if (targetDays.length === 0) return dates;
+  if (targetDays.length === 0) {
+    yield* dates;
+    return;
+  }
 
   let targetMonths: number[] | null = null;
   if (isSet(options.bymonth)) {
     const months = numberList(options.bymonth);
-    if (!months) return dates;
+    if (!months) {
+      yield* dates;
+      return;
+    }
     for (const month of months) {
-      if (!Number.isInteger(month) || month < 1 || month > 12) return dates;
+      if (!Number.isInteger(month) || month < 1 || month > 12) {
+        yield* dates;
+        return;
+      }
     }
     targetMonths = [...new Set(months)].sort((a, b) => a - b);
-    if (targetMonths.length === 0) return dates;
+    if (targetMonths.length === 0) {
+      yield* dates;
+      return;
+    }
   }
 
   const baseHour = dtstart.getUTCHours();
@@ -120,59 +152,70 @@ export function applyLastDayClamp(
   const hours = expandTime(options.byhour, baseHour, 0, 23);
   const minutes = expandTime(options.byminute, baseMinute, 0, 59);
   const seconds = expandTime(options.bysecond, baseSecond, 0, 59);
-  if (!hours || !minutes || !seconds) return dates;
+  if (!hours || !minutes || !seconds) {
+    yield* dates;
+    return;
+  }
 
   const sorted = [...dates].sort((a, b) => a.getTime() - b.getTime());
   const existingKeys = new Set(sorted.map(dateTimeKey));
-  const additions: Date[] = [];
   const last = sorted[sorted.length - 1];
-  if (!last) return dates;
+  if (!last) {
+    yield* dates;
+    return;
+  }
+  const lastDate = last;
   const horizon =
     fillHorizonMs !== null && Number.isFinite(fillHorizonMs)
       ? new Date(fillHorizonMs)
       : null;
 
-  const emitClamped = (year: number, month: number): void => {
-    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
-    if (!targetDays.some((day) => day > lastDay)) return;
-    for (const hour of hours) {
-      for (const minute of minutes) {
-        for (const second of seconds) {
-          const candidate = new Date(
-            Date.UTC(year, month - 1, lastDay, hour, minute, second),
-          );
-          const key = dateTimeKey(candidate);
-          if (!existingKeys.has(key)) {
-            existingKeys.add(key);
-            additions.push(candidate);
+  function* syntheticCandidates(): Generator<Date, void, void> {
+    function* emitClamped(
+      year: number,
+      month: number,
+    ): Generator<Date, void, void> {
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      if (!targetDays.some((day) => day > lastDay)) return;
+      for (const hour of hours!) {
+        for (const minute of minutes!) {
+          for (const second of seconds!) {
+            const candidate = new Date(
+              Date.UTC(year, month - 1, lastDay, hour, minute, second),
+            );
+            const key = dateTimeKey(candidate);
+            if (!existingKeys.has(key)) {
+              yield candidate;
+            }
           }
         }
       }
     }
-  };
 
-  if (freq === Frequency.MONTHLY) {
-    const startYear = dtstart.getUTCFullYear();
-    const startMonth = dtstart.getUTCMonth() + 1;
-    let lastKey = last.getUTCFullYear() * 12 + last.getUTCMonth();
-    if (horizon !== null) {
-      const horizonKey =
-        horizon.getUTCFullYear() * 12 + horizon.getUTCMonth();
-      if (horizonKey > lastKey) lastKey = horizonKey;
-    }
-    const maxKey = MAX_CLAMP_YEAR * 12 + 11;
-    if (lastKey > maxKey) lastKey = maxKey;
-    let keyNumber = startYear * 12 + (startMonth - 1);
-    while (keyNumber <= lastKey) {
-      const year = Math.floor(keyNumber / 12);
-      const month = (keyNumber % 12) + 1;
-      if (targetMonths === null || targetMonths.includes(month)) {
-        emitClamped(year, month);
+    if (freq === Frequency.MONTHLY) {
+      const startYear = dtstart.getUTCFullYear();
+      const startMonth = dtstart.getUTCMonth() + 1;
+      let lastKey = lastDate.getUTCFullYear() * 12 + lastDate.getUTCMonth();
+      if (horizon !== null) {
+        const horizonKey =
+          horizon.getUTCFullYear() * 12 + horizon.getUTCMonth();
+        if (horizonKey > lastKey) lastKey = horizonKey;
       }
-      keyNumber += interval;
+      const maxKey = MAX_CLAMP_YEAR * 12 + 11;
+      if (lastKey > maxKey) lastKey = maxKey;
+      let keyNumber = startYear * 12 + (startMonth - 1);
+      while (keyNumber <= lastKey) {
+        const year = Math.floor(keyNumber / 12);
+        const month = (keyNumber % 12) + 1;
+        if (targetMonths === null || targetMonths.includes(month)) {
+          yield* emitClamped(year, month);
+        }
+        keyNumber += interval;
+      }
+      return;
     }
-  } else {
-    let lastYear = last.getUTCFullYear();
+
+    let lastYear = lastDate.getUTCFullYear();
     if (horizon !== null && horizon.getUTCFullYear() > lastYear) {
       lastYear = horizon.getUTCFullYear();
     }
@@ -183,18 +226,53 @@ export function applyLastDayClamp(
       year <= lastYear;
       year += interval
     ) {
-      for (const month of months) emitClamped(year, month);
+      for (const month of months) {
+        yield* emitClamped(year, month);
+      }
     }
   }
 
-  if (additions.length === 0) return sorted;
-  const all = [...sorted, ...additions].sort((a, b) => a.getTime() - b.getTime());
-  const deduped: Date[] = [];
-  for (const date of all) {
-    const previous = deduped[deduped.length - 1];
-    if (previous === undefined || previous.getTime() !== date.getTime()) {
-      deduped.push(date);
+  const synthetic = syntheticCandidates();
+  const firstSynth = synthetic.next();
+  if (firstSynth.done) {
+    // Match the eager implementation: with no clamp additions the sorted
+    // base list is returned as-is (no extra base-duplicate pass).
+    yield* sorted;
+    return;
+  }
+
+  // Merge the sorted base dates with lazily generated synthetic dates,
+  // deduping equal instants exactly as the eager sorted-union did.
+  const syntheticOnce = [firstSynth.value];
+  let baseIndex = 0;
+  let lastYieldedMs: number | null = null;
+  for (;;) {
+    const baseDate =
+      baseIndex < sorted.length ? sorted[baseIndex] : undefined;
+    const synthDate =
+      syntheticOnce.length > 0 ? syntheticOnce[0] : undefined;
+    let next: Date;
+    if (
+      baseDate !== undefined &&
+      (synthDate === undefined || baseDate.getTime() <= synthDate.getTime())
+    ) {
+      baseIndex += 1;
+      next = baseDate;
+    } else if (synthDate !== undefined) {
+      syntheticOnce.pop();
+      next = synthDate;
+    } else {
+      break;
+    }
+    const nextMs = next.getTime();
+    if (lastYieldedMs !== null && nextMs === lastYieldedMs) continue;
+    lastYieldedMs = nextMs;
+    yield next;
+    // Only pull another synthetic date after the consumer asks for the next
+    // candidate, so an early stop never materializes further expansions.
+    if (syntheticOnce.length === 0) {
+      const pulled = synthetic.next();
+      if (!pulled.done) syntheticOnce.push(pulled.value);
     }
   }
-  return deduped;
 }

@@ -280,9 +280,10 @@ describe("last-day clamp exact-date and multi-value fills", () => {
   it("bounds synthetic fills when time expansions are large", () => {
     const hours = Array.from({ length: 24 }, (_, index) => index).join(",");
     const minutes = Array.from({ length: 60 }, (_, index) => index).join(",");
+    const seconds = Array.from({ length: 60 }, (_, index) => index).join(",");
     const occurrences = listOccurrences(
       {
-        rrule: `FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=31;BYHOUR=${hours};BYMINUTE=${minutes}`,
+        rrule: `FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=31;BYHOUR=${hours};BYMINUTE=${minutes};BYSECOND=${seconds}`,
         dtstartLocal: "2026-02-28T09:00:00",
         timezone: "UTC",
         clampPolicy: "last-day",

@@ -11,6 +11,7 @@ import {
   type Occurrence,
   type RecurrenceInput,
 } from "@morrow/shared";
+import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
 import { safeTimezone, type TaskRow } from "./schedulerCore.js";
 
 // ---------------------------------------------------------------------------
@@ -99,16 +100,53 @@ export function exceptionForOccurrence(
   occurrenceKey: string,
 ): { status: string; completedAt: string | null } | null {
   try {
-    const row = db
-      .prepare(
-        `SELECT status, completed_at FROM task_recurrence_exceptions
-          WHERE task_id = ? AND recurrence_id = ? AND deleted_at IS NULL
-          LIMIT 1`,
-      )
-      .get(taskId, occurrenceKey) as
-      | { status: string | null; completed_at: string | null }
+    const task = db
+      .prepare("SELECT all_day, timezone FROM tasks WHERE id = ?")
+      .get(taskId) as
+      | { all_day: number; timezone: string | null }
       | undefined;
-    return row ? { status: row.status ?? "open", completedAt: row.completed_at } : null;
+    const keyOptions = {
+      allDay: task?.all_day === 1,
+      timezone: task?.timezone,
+    };
+    const target = canonicalStoredRecurrenceKey(occurrenceKey, keyOptions);
+    if (!keyOptions.allDay) {
+      const row = db
+        .prepare(
+          `SELECT status, completed_at FROM task_recurrence_exceptions
+            WHERE task_id = ? AND recurrence_id = ? AND deleted_at IS NULL
+            LIMIT 1`,
+        )
+        .get(taskId, target) as
+        | { status: string | null; completed_at: string | null }
+        | undefined;
+      return row
+        ? { status: row.status ?? "open", completedAt: row.completed_at }
+        : null;
+    }
+    const rows = db
+      .prepare(
+        `SELECT recurrence_id, status, completed_at
+           FROM task_recurrence_exceptions
+          WHERE task_id = ? AND deleted_at IS NULL
+          ORDER BY created_at ASC, id ASC`,
+      )
+      .all(taskId) as Array<{
+      recurrence_id: string;
+      status: string | null;
+      completed_at: string | null;
+    }>;
+    for (const row of rows) {
+      if (
+        canonicalStoredRecurrenceKey(row.recurrence_id, keyOptions) === target
+      ) {
+        return {
+          status: row.status ?? "open",
+          completedAt: row.completed_at,
+        };
+      }
+    }
+    return null;
   } catch {
     return null;
   }

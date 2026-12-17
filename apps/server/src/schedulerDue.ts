@@ -1,6 +1,10 @@
 import type { BetterDb } from "@morrow/db";
 import { addWallDays, wallDateInZone } from "@morrow/shared";
 import type { TaskRow } from "./schedulerCore.js";
+import {
+  enabledSubscriptionsFor,
+  hasRevivableLostAccessDelivery,
+} from "./schedulerDeliveries.js";
 
 // ---------------------------------------------------------------------------
 // Enqueue
@@ -611,18 +615,59 @@ export function selectLostAccessRevivalTasks(
             AND t.status = 'open'
             AND EXISTS (
               SELECT 1 FROM deliveries d
+               JOIN push_subscriptions s
+                 ON s.id = d.subscription_id
+                AND s.deleted_at IS NULL AND s.enabled = 1
+               JOIN users su ON su.id = s.user_id AND su.deleted_at IS NULL
                WHERE d.task_id = t.id
                  AND d.status = 'skipped'
                  AND d.channel = 'webpush'
                  AND d.subscription_id <> ''
                  AND d.last_error = 'recipient no longer has task access'
                  AND d.updated_at >= ?
+                 AND (
+                   (t.list_id IS NULL AND s.user_id = t.user_id)
+                   OR (t.list_id IS NOT NULL AND (
+                     EXISTS (
+                       SELECT 1 FROM lists lo
+                        WHERE lo.id = t.list_id AND lo.user_id = s.user_id
+                          AND lo.deleted_at IS NULL
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM list_members lm
+                        JOIN lists l ON l.id = lm.list_id
+                        WHERE lm.list_id = t.list_id
+                          AND lm.user_id = s.user_id
+                          AND l.deleted_at IS NULL
+                     )
+                   ))
+                 )
             )
-          ORDER BY t.updated_at DESC, t.id ASC
-          LIMIT ?`,
+          ORDER BY t.updated_at DESC, t.id ASC`,
       )
-      .all(lookback, limit + excludeIds.size) as TaskRow[];
-    return rows.filter((row) => !excludeIds.has(row.id)).slice(0, limit);
+      .iterate(lookback) as IterableIterator<TaskRow>;
+    const selected: TaskRow[] = [];
+    const excluded = new Set(excludeIds);
+    for (const row of rows) {
+      if (excluded.has(row.id)) continue;
+      try {
+        if (
+          !hasRevivableLostAccessDelivery(
+            db,
+            row,
+            nowIso,
+            enabledSubscriptionsFor(db, row),
+          )
+        ) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      selected.push(row);
+      if (selected.length >= limit) break;
+    }
+    return selected;
   } catch {
     return [];
   }

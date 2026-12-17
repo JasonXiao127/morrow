@@ -108,10 +108,9 @@ export function isQuietHoursAt(
   if (!configuredWrap) {
     return start < end && wallTime >= start && wallTime < end;
   }
-  if (start === end) return false;
   if (start > end) return wallTime >= start || wallTime < end;
-  // The gap shifted the overnight window's end past its start: the shifted
-  // window overlaps the next day's start and covers the clock.
+  // The gap shifted the overnight window's end onto/past its start: the
+  // shifted window overlaps the next day's start and covers the clock.
   return true;
 }
 

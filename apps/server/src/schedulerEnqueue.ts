@@ -90,15 +90,16 @@ export function enqueueDueWork(
   const run = db.transaction(() => {
     const selection = selectDueTasksWithCursor(db, nowIso, taskLimit);
     let tasks = selection.tasks;
-    if (tasks.length < taskLimit) {
-      const revival = selectLostAccessRevivalTasks(
-        db,
-        nowIso,
-        taskLimit - tasks.length,
-        new Set(tasks.map((task) => task.id)),
-      );
-      if (revival.length > 0) tasks = [...tasks, ...revival];
-    }
+    // Always give consumed armed/snoozed one-offs a bounded revival pass,
+    // even when the normal due window is full of discharged fallbacks; the
+    // total loop work stays bounded at 2 * taskLimit.
+    const revival = selectLostAccessRevivalTasks(
+      db,
+      nowIso,
+      taskLimit,
+      new Set(tasks.map((task) => task.id)),
+    );
+    if (revival.length > 0) tasks = [...tasks, ...revival];
     for (const task of tasks) {
       const cacheKey = `${task.user_id}|${task.list_id ?? ""}`;
       let subscriptions = subscriptionCache.get(cacheKey);
