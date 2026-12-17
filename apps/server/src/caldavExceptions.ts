@@ -52,6 +52,30 @@ export function canonicalRecurrenceId(
   return value.instant;
 }
 
+/**
+ * Canonical occurrence key for an already-stored exception recurrence_id.
+ * Pre-upgrade all-day rows may hold a UTC instant instead of the date key;
+ * reads/lookups compare via this helper so legacy rows still match.
+ */
+export function canonicalStoredRecurrenceKey(
+  key: string,
+  options: { allDay?: boolean; timezone?: string | null } = {},
+): string {
+  if (
+    options.allDay &&
+    /^\d{4}-\d{2}-\d{2}T/.test(key) &&
+    /Z$/i.test(key)
+  ) {
+    return wallFor(
+      key,
+      options.timezone && isValidTimeZone(options.timezone)
+        ? options.timezone
+        : "UTC",
+    ).slice(0, 10);
+  }
+  return key;
+}
+
 function exceptionPatchFromParsed(
   parsed: ParsedVtodo,
   base: CalTask,
@@ -141,7 +165,10 @@ function exceptionPatchFromParsed(
   patch["dueAt"] = dueAt;
   patch["dueDate"] = dueDate;
   patch["allDay"] = allDay ? 1 : 0;
-  if (clientZone) patch["timezone"] = clientZone;
+  // A timezone override must not reinterpret an inherited base DTSTART wall
+  // clock. Only store it when the override resource carries its own DTSTART;
+  // otherwise the virtual exception inherits base fields in base timezone.
+  if (clientZone && parsed.dtstart) patch["timezone"] = clientZone;
   if (parsed.dtstart?.date) {
     patch["dtstartLocal"] = parsed.dtstart.date;
   } else if (parsed.dtstart?.instant) {
@@ -290,7 +317,13 @@ export function syncExdates(
     )
     .all(base.id) as StoredException[];
   const byRecurrence = new Map(
-    existing.map((row) => [row.recurrence_id, row]),
+    existing.map((row) => [
+      canonicalStoredRecurrenceKey(row.recurrence_id, {
+        allDay,
+        timezone: base.timezone,
+      }),
+      row,
+    ]),
   );
 
   const remove = db.prepare(
@@ -299,12 +332,16 @@ export function syncExdates(
       WHERE id = ?`,
   );
   for (const row of existing) {
-    if (isExdateException(row) && !desired.has(row.recurrence_id)) {
+    const rowKey = canonicalStoredRecurrenceKey(row.recurrence_id, {
+      allDay,
+      timezone: base.timezone,
+    });
+    if (isExdateException(row) && !desired.has(rowKey)) {
       remove.run(now, now, row.id);
       resetExceptionSkippedDeliveriesForOccurrence(
         db,
         base.id,
-        row.recurrence_id,
+        rowKey,
         new Date(now),
       );
     }
@@ -348,14 +385,35 @@ export function liveExceptionByRecurrence(
   taskId: string,
   recurrenceId: string,
 ): CalDavExceptionRow | null {
-  const row = getDb()
+  const db = getDb();
+  const task = db
+    .prepare("SELECT all_day, timezone FROM tasks WHERE id = ?")
+    .get(taskId) as
+    | { all_day: number; timezone: string | null }
+    | undefined;
+  const allDay = task?.all_day === 1;
+  const canonicalInput = canonicalStoredRecurrenceKey(recurrenceId, {
+    allDay,
+    timezone: task?.timezone,
+  });
+  const rows = db
     .prepare(
       `SELECT * FROM task_recurrence_exceptions
-        WHERE task_id = ? AND recurrence_id = ? AND deleted_at IS NULL
-        LIMIT 1`,
+        WHERE task_id = ? AND deleted_at IS NULL
+        ORDER BY created_at ASC, id ASC`,
     )
-    .get(taskId, recurrenceId) as CalDavExceptionRow | undefined;
-  return row ?? null;
+    .all(taskId) as CalDavExceptionRow[];
+  for (const row of rows) {
+    if (
+      canonicalStoredRecurrenceKey(row.recurrence_id, {
+        allDay,
+        timezone: task?.timezone,
+      }) === canonicalInput
+    ) {
+      return row;
+    }
+  }
+  return null;
 }
 
 export function upsertException(
@@ -463,7 +521,12 @@ export function upsertException(
     // exception to terminal) reverses only those marker rows below. If a
     // terminal resource moves to a different RECURRENCE-ID, the old occurrence
     // reopens even when the new target is also terminal.
-    const priorRecurrenceId = existing?.exception.recurrence_id ?? null;
+    const priorRecurrenceId = existing
+      ? canonicalStoredRecurrenceKey(existing.exception.recurrence_id, {
+          allDay: base.all_day === 1 || base.all_day === true,
+          timezone: base.timezone,
+        })
+      : null;
     const priorTerminal =
       existing !== null &&
       (existing.exception.status === "done" ||

@@ -344,16 +344,37 @@ export function upsertTask(
   let nextLocal = derived.nextOccurrenceLocal;
   let occurrenceSeq = derived.occurrenceSeq;
   let effectiveRemindAt = remindAt;
+  const existingRuleNormalized = normalizeCalDavRrule(
+    existingFull?.rrule ?? null,
+  );
+  const existingRrule = existingRuleNormalized.rrule;
+  const existingUntilUtc =
+    existingFull?.recurrence_until_utc ?? existingRuleNormalized.untilUtc;
+  const existingUntilDate =
+    existingFull?.recurrence_until_date ?? existingRuleNormalized.untilDate;
+  const existingCount =
+    existingFull?.recurrence_count ?? existingRuleNormalized.count;
+  const existingDtstart = (() => {
+    const raw = existingFull?.dtstart_local ?? null;
+    if (!raw) return null;
+    if (
+      (existingFull?.all_day === 1 || existingFull?.all_day === true) &&
+      /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ) {
+      return `${raw}T09:00:00`;
+    }
+    return raw;
+  })();
   const seriesAnchorChanged =
     !existingFull ||
-    existingFull.rrule !== rrule ||
+    existingRrule !== rrule ||
     existingFull.due_at !== dueAt ||
     existingFull.due_date !== dueDate ||
     Number(existingFull.all_day) !== (allDay ? 1 : 0) ||
-    existingFull.dtstart_local !== dtstartLocal ||
-    existingFull.recurrence_until_utc !== normalizedRule.untilUtc ||
-    existingFull.recurrence_until_date !== normalizedRule.untilDate ||
-    existingFull.recurrence_count !== normalizedRule.count;
+    existingDtstart !== dtstartLocal ||
+    existingUntilUtc !== normalizedRule.untilUtc ||
+    existingUntilDate !== normalizedRule.untilDate ||
+    existingCount !== normalizedRule.count;
   if (
     status === "open" &&
     existingFull?.rrule &&

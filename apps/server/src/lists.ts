@@ -884,6 +884,14 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getList(auth.user.id, id);
     if (!existing || existing.deleted_at !== null) return notFound(req, reply);
+    if (existing.is_inbox === 1 || existing.is_inbox === true) {
+      return conflict(
+        req,
+        reply,
+        "inbox_not_shareable",
+        "The virtual Inbox cannot be shared.",
+      );
+    }
     if (!isStepUpFresh(auth.session)) {
       return forbidden(
         req,

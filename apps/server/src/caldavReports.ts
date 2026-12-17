@@ -43,6 +43,7 @@ import type {
   CalTask,
 } from "./caldavCore.js";
 import { etagFor } from "./caldavEtag.js";
+import { canonicalStoredRecurrenceKey } from "./caldavExceptions.js";
 import { resourceHref, resourceHrefFor } from "./caldavCollections.js";
 import {
   exceptionResourceForId,
@@ -338,13 +339,24 @@ function excludedOccurrenceKeys(
   task: CalTask,
   overrideKeys: ReadonlySet<string> | undefined,
 ): Set<string> {
-  const excluded = new Set<string>(overrideKeys ?? []);
+  const allDay =
+    task.all_day === 1 ||
+    task.all_day === true ||
+    (task.due_date !== null && task.due_at === null);
+  const options = { allDay, timezone: task.timezone };
+  const excluded = new Set<string>(
+    [...(overrideKeys ?? [])].map((value) =>
+      canonicalStoredRecurrenceKey(value, options),
+    ),
+  );
   if (task.exdates_json) {
     try {
       const parsed: unknown = JSON.parse(task.exdates_json);
       if (Array.isArray(parsed)) {
         for (const value of parsed) {
-          if (typeof value === "string" && value !== "") excluded.add(value);
+          if (typeof value === "string" && value !== "") {
+            excluded.add(canonicalStoredRecurrenceKey(value, options));
+          }
         }
       }
     } catch {
@@ -450,12 +462,21 @@ function recurrenceIdTimeRangeInterval(
   task: CalTask,
   baseInterval: { startMs: number; endMs: number } | null,
 ): { startMs: number; endMs: number } | null {
-  const canonical = task.recurrence_id;
-  if (!canonical) return null;
   const allDay =
     task.all_day === 1 ||
     task.all_day === true ||
     (task.due_date !== null && task.due_at === null);
+  const rawCanonical = task.recurrence_id;
+  if (!rawCanonical) return null;
+  // Legacy all-day exceptions may store a UTC instant instead of a DATE key;
+  // treat it as its date for slot matching.
+  const canonical =
+    allDay && /^\d{4}-\d{2}-\d{2}T/.test(rawCanonical)
+      ? canonicalStoredRecurrenceKey(rawCanonical, {
+          allDay: true,
+          timezone: task.timezone,
+        })
+      : rawCanonical;
   let startMs: number | null = null;
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(canonical);
   const compactDate = /^(\d{4})(\d{2})(\d{2})$/.exec(canonical);
@@ -690,7 +711,15 @@ export function handleReport(
     for (const task of tasks) {
       if (!task.recurrence_id) continue;
       const keys = overridesByTask.get(task.id) ?? new Set<string>();
-      keys.add(task.recurrence_id);
+      keys.add(
+        canonicalStoredRecurrenceKey(task.recurrence_id, {
+          allDay:
+            task.all_day === 1 ||
+            task.all_day === true ||
+            (task.due_date !== null && task.due_at === null),
+          timezone: task.timezone,
+        }),
+      );
       overridesByTask.set(task.id, keys);
     }
     tasks = tasks.filter((task) =>

@@ -12,10 +12,12 @@ import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { closeDb, getDb } from "@morrow/db";
+import { recordActivity } from "@morrow/domain";
 import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 import { startMcpServer, stopMcpServer } from "../src/mcp.js";
+import { activityVisibleTo } from "../src/sse.js";
 
 const OWNER_PASSWORD = "owner-password-owner-password-01";
 const MEMBER_PASSWORD = "member-password-member-password-01";
@@ -834,6 +836,90 @@ describe("activity authorization", () => {
         memberId,
       ),
     ).toBe(true);
+  });
+
+  it("hides sidecar tag data and unscoped push metadata from other accounts", async () => {
+    const sidecarJson = JSON.stringify({
+      id: ownerSharedTaskId,
+      __txWork: {
+        v: 1,
+        addedTagIds: ["secret-sidecar-tag"],
+        removedTagIds: [],
+        exdateAdded: [],
+        exdateRemoved: [],
+        addedExceptions: [],
+        removedExceptions: [],
+      },
+    });
+    const sidecarSeq = recordActivity(getDb(), {
+      actor: "caldav",
+      actorId: memberId,
+      userId: memberId,
+      action: "task.update",
+      entityType: "task",
+      entityId: ownerSharedTaskId,
+      before: { id: ownerSharedTaskId },
+      after: JSON.parse(sidecarJson),
+      summary: "sidecar secret",
+    });
+    const pushSeq = recordActivity(getDb(), {
+      actor: "scheduler",
+      actorId: null,
+      userId: null,
+      action: "push.subscription_disabled",
+      entityType: "push_subscription",
+      entityId: "sub-secret-id",
+      after: { reason: "secret-push-reason" },
+      summary: "secret push reason",
+    });
+
+    const ownerView = await api("GET", "/api/activity?cursor=0&limit=500");
+    expect(ownerView.statusCode).toBe(200);
+    const ownerBody = ownerView.body;
+    expect(ownerBody).not.toContain("secret-sidecar-tag");
+    expect(ownerBody).not.toContain("sub-secret-id");
+    expect(ownerBody).not.toContain("secret-push-reason");
+    const ownerRows = (
+      ownerView.json() as { activities: Array<{ seq: number }> }
+    ).activities;
+    expect(ownerRows.some((row) => row.seq === sidecarSeq)).toBe(false);
+    expect(ownerRows.some((row) => row.seq === pushSeq)).toBe(false);
+
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: memberId,
+          action: "task.update",
+          entity_type: "task",
+          entity_id: ownerSharedTaskId,
+          after_json: sidecarJson,
+        },
+        ownerId,
+      ),
+    ).toBe(false);
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: memberId,
+          action: "task.update",
+          entity_type: "task",
+          entity_id: ownerSharedTaskId,
+          after_json: sidecarJson,
+        },
+        memberId,
+      ),
+    ).toBe(true);
+    expect(
+      activityVisibleTo(
+        {
+          actor_id: null,
+          action: "push.subscription_disabled",
+          entity_type: "push_subscription",
+          entity_id: "sub-secret-id",
+        },
+        ownerId,
+      ),
+    ).toBe(false);
   });
 
   it("blocks a member from undoing an owner action on a shared list", async () => {

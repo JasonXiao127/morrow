@@ -126,7 +126,10 @@ import {
   readUserPreferenceOverrides,
   userPreferenceStorageKey,
 } from "./userPrefs.js";
-import { sseHandler } from "./sse.js";
+import {
+  activityHasPrivateSidecar,
+  sseHandler,
+} from "./sse.js";
 import { readWorkspaceEpoch } from "./workspaceEpoch.js";
 
 const APP_VERSION = "1.1.0";
@@ -384,6 +387,7 @@ function canViewActivityRow(
     action: string;
     entity_type: string | null;
     entity_id: string | null;
+    after_json?: string | null;
   },
   user: { id: string; role?: string | null },
 ): boolean {
@@ -393,6 +397,7 @@ function canViewActivityRow(
     return false;
   }
   if (row.actor_id === user.id) return true;
+  if (activityHasPrivateSidecar(row.after_json)) return false;
   if (!owner) return false;
   const type = row.entity_type?.toLowerCase() ?? "";
   const entityId = row.entity_id ?? "";
@@ -406,8 +411,11 @@ function canViewActivityRow(
     if (row.user_id != null) return row.user_id === user.id;
     return true;
   }
-  if (row.user_id != null && row.user_id !== user.id) return false;
-  return true;
+  if (row.user_id != null) return row.user_id === user.id;
+  // Unscoped legacy/system rows for unknown entity types (e.g. another
+  // account's push_subscription failure) are default-denied rather than
+  // leaking to the owner's workspace feed; SSE already denies them.
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1194,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (
       lists.length === 0 ||
       !lists.some(
-        (list) => list["is_inbox"] === 1 || list["is_inbox"] === true,
+        (list) =>
+          (list["is_inbox"] === 1 || list["is_inbox"] === true) &&
+          list["user_id"] === auth.user.id,
       )
     ) {
       try {

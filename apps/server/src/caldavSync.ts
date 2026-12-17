@@ -102,7 +102,7 @@ function whereForCollection(
     //  - rows explicitly scoped to the viewer (unshare tombstones).
     return {
       where: `(task_id IN (SELECT t.id FROM tasks t WHERE ${TASK_ACCESS_SQL})
-        OR user_id = ?
+        OR (user_id = ? AND collection = 'morrow')
         OR collection IN (SELECT l.id FROM lists l
           WHERE l.deleted_at IS NULL
             AND (l.user_id = ? OR EXISTS (

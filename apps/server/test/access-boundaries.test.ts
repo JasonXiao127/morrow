@@ -342,6 +342,15 @@ describe("virtual inbox", () => {
     expect(denied.statusCode).toBe(409);
     expect((denied.json() as { code?: string }).code).toBe("inbox_protected");
 
+    const shared = await api("POST", `/api/lists/${inboxId}/share`, {
+      cookie: ownerCookie,
+      payload: { username: "member" },
+    });
+    expect(shared.statusCode).toBe(409);
+    expect((shared.json() as { code?: string }).code).toBe(
+      "inbox_not_shareable",
+    );
+
     // Simulate a legacy database whose Inbox was soft-deleted while another
     // list still exists: bootstrap must recreate a live Inbox row.
     getDb()
@@ -355,6 +364,35 @@ describe("virtual inbox", () => {
       )
       .get(ownerId) as { n: number };
     expect(live.n).toBe(1);
+
+    // A shared owner Inbox in the bootstrap list must not suppress repair of
+    // the member's own missing Inbox.
+    const memberInbox = await inboxListId(memberCookie);
+    getDb()
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(repaired, memberId, new Date().toISOString());
+    try {
+      getDb()
+        .prepare("UPDATE lists SET deleted_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), memberInbox);
+      const repairedMemberInbox = await inboxListId(memberCookie);
+      expect(repairedMemberInbox).not.toBe(memberInbox);
+      const owned = getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM lists WHERE user_id = ? AND is_inbox = 1 AND deleted_at IS NULL",
+        )
+        .get(memberId) as { n: number };
+      expect(owned.n).toBe(1);
+    } finally {
+      getDb()
+        .prepare(
+          "DELETE FROM list_members WHERE list_id = ? AND user_id = ?",
+        )
+        .run(repaired, memberId);
+    }
   });
 
   it("accepts a CalDAV-style list id from the REST API", async () => {

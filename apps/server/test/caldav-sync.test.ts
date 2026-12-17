@@ -144,6 +144,50 @@ describe("CalDAV change journal", () => {
     }
   });
 
+  it("does not leak post-unshare task rows through the viewer user_id arm", () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      insertUser(database, USER_A, "owner", "owner");
+      insertUser(database, USER_B, "member", "member");
+      const listId = "01900000-0000-7000-8000-0000000000c3";
+      database.sqlite
+        .prepare(
+          `INSERT INTO lists
+             (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+           VALUES (?, ?, 'Unshared list', 'V00000000000000', 0, 1, ?, ?)`,
+        )
+        .run(listId, USER_A, NOW, NOW);
+      insertTask(database, "task-b-in-shared", USER_B, "B task in A list");
+      database.sqlite
+        .prepare("UPDATE tasks SET list_id = ? WHERE id = ?")
+        .run(listId, "task-b-in-shared");
+      // Post-unshare owner edit: journal row has user_id=B (creator) but
+      // collection=listId, and B no longer has list access.
+      database.sqlite
+        .prepare("UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?")
+        .run("Owner edited", NOW, "task-b-in-shared");
+      const leaked = changesSince(database.sqlite, USER_B, 0);
+      expect(
+        leaked.some((row) => row.task_id === "task-b-in-shared"),
+      ).toBe(false);
+
+      // The explicit unshare tombstone (collection 'morrow') is still seen.
+      const seq = maxChangeSeq(database.sqlite, USER_B);
+      database.sqlite
+        .prepare(
+          `INSERT INTO caldav_changes
+             (collection, user_id, task_id, href, change_type, changed_at)
+           VALUES ('morrow', ?, ?, 'task-b-in-shared.ics', 'delete', ?)`,
+        )
+        .run(USER_B, `unshare:${USER_B}:task-b-in-shared`, NOW);
+      const tombstones = changesSince(database.sqlite, USER_B, seq);
+      expect(tombstones).toHaveLength(1);
+      expect(tombstones[0]?.href).toBe("task-b-in-shared.ics");
+    } finally {
+      database.close();
+    }
+  });
+
   it("journals tag renames for every linked task", () => {
     const database = openDatabase({ path: ":memory:" });
     try {

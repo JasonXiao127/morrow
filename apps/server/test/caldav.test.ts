@@ -5441,4 +5441,227 @@ describe("CalDAV review-wave regressions", () => {
     expect(json.totals.conflict).toBe(0);
     expect(json.totals.imported).toBe(0);
   });
+
+  it("preserves progress for web-shaped RRULE prefixes and all-day DTSTART dates", async () => {
+    const owner = getDb()
+      .prepare("SELECT id FROM users WHERE username = 'owner'")
+      .get() as { id: string };
+    const now = new Date().toISOString();
+    const timedId = newId();
+    const timedUid = "rw-web-rrule@example.test";
+    const timedHref = "rw-web-rrule.ics";
+    getDb()
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, status, priority, all_day, timezone, due_at,
+            due_date, dtstart_local, next_occurrence_at,
+            next_occurrence_local, occurrence_seq, rrule, recurrence_mode,
+            clamp_policy, missed_count, sort_key, ical_uid, caldav_href,
+            created_by, updated_by, rev, created_at, updated_at)
+         VALUES (?, ?, 'Web rule', 'open', 0, 0, 'UTC', ?, NULL, ?, ?, ?, 1,
+                 'RRULE:FREQ=DAILY', 'schedule', 'skip', 0,
+                 'V00000000000000', ?, ?, 'user', 'user', 1, ?, ?)`,
+      )
+      .run(
+        timedId,
+        owner.id,
+        "2026-12-01T09:00:00.000Z",
+        "2026-12-01T09:00:00",
+        "2026-12-02T09:00:00.000Z",
+        "2026-12-02T09:00:00",
+        timedUid,
+        timedHref,
+        now,
+        now,
+      );
+    const timedGet = await dav("GET", `/calendars/inbox/${timedHref}`);
+    expect(timedGet.statusCode).toBe(200);
+    const timedEdited = timedGet.body.replace(
+      /^SUMMARY:.*$/m,
+      "SUMMARY:Web rule edited",
+    );
+    expect(
+      (await dav("PUT", `/calendars/inbox/${timedHref}`, { body: timedEdited }))
+        .statusCode,
+    ).toBe(204);
+    const timedRow = getDb()
+      .prepare(
+        "SELECT next_occurrence_at, occurrence_seq, rrule FROM tasks WHERE id = ?",
+      )
+      .get(timedId) as {
+      next_occurrence_at: string | null;
+      occurrence_seq: number;
+      rrule: string | null;
+    };
+    expect(timedRow).toEqual({
+      next_occurrence_at: "2026-12-02T09:00:00.000Z",
+      occurrence_seq: 1,
+      rrule: "FREQ=DAILY",
+    });
+
+    const allDayId = newId();
+    const allDayUid = "rw-web-allday-rule@example.test";
+    const allDayHref = "rw-web-allday-rule.ics";
+    getDb()
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, status, priority, all_day, timezone, due_at,
+            due_date, dtstart_local, next_occurrence_at,
+            next_occurrence_local, occurrence_seq, rrule, recurrence_mode,
+            clamp_policy, missed_count, sort_key, ical_uid, caldav_href,
+            created_by, updated_by, rev, created_at, updated_at)
+         VALUES (?, ?, 'Web all-day rule', 'open', 0, 1, 'UTC', NULL, ?,
+                 ?, ?, ?, 1, 'RRULE:FREQ=DAILY', 'schedule', 'skip', 0,
+                 'V00000000000000', ?, ?, 'user', 'user', 1, ?, ?)`,
+      )
+      .run(
+        allDayId,
+        owner.id,
+        "2026-12-01",
+        "2026-12-01",
+        "2026-12-02T09:00:00.000Z",
+        "2026-12-02T09:00:00",
+        allDayUid,
+        allDayHref,
+        now,
+        now,
+      );
+    const allDayGet = await dav("GET", `/calendars/inbox/${allDayHref}`);
+    expect(allDayGet.statusCode).toBe(200);
+    const allDayEdited = allDayGet.body.replace(
+      /^SUMMARY:.*$/m,
+      "SUMMARY:Web all-day rule edited",
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${allDayHref}`, {
+          body: allDayEdited,
+        })
+      ).statusCode,
+    ).toBe(204);
+    const allDayRow = getDb()
+      .prepare(
+        "SELECT next_occurrence_local, occurrence_seq FROM tasks WHERE id = ?",
+      )
+      .get(allDayId) as {
+      next_occurrence_local: string | null;
+      occurrence_seq: number;
+    };
+    expect(allDayRow).toEqual({
+      next_occurrence_local: "2026-12-02T09:00:00",
+      occurrence_seq: 1,
+    });
+  });
+
+  it("does not shift an inherited DTSTART when an override changes DUE timezone", async () => {
+    const uid = "rw-ex-tz-inherit@example.test";
+    const seriesHref = "/calendars/inbox/rw-ex-tz-series.ics";
+    const overrideHref = "/calendars/inbox/rw-ex-tz-override.ics";
+    expect(
+      (
+        await dav("PUT", seriesHref, {
+          body: vtodo(uid, "RW tz inherit series", [
+            "DTSTART:20260115T140000Z",
+            "DUE:20260115T150000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const override = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Morrow test//EN",
+      "BEGIN:VTODO",
+      `UID:${uid}`,
+      "RECURRENCE-ID:20260116T140000Z",
+      "SUMMARY:RW tz inherit override",
+      "DUE;TZID=America/New_York:20260116T100000",
+      "STATUS:NEEDS-ACTION",
+      "END:VTODO",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    expect(
+      (
+        await dav("PUT", overrideHref, { body: override })
+      ).statusCode,
+    ).toBe(201);
+    const got = await dav("GET", overrideHref);
+    expect(got.statusCode).toBe(200);
+    expect(got.body).toContain("DTSTART:20260115T140000Z");
+    expect(got.body).toContain("DUE:20260116T150000Z");
+  });
+
+  it("canonicalizes legacy all-day exception keys on lookup and reports", async () => {
+    const owner = getDb()
+      .prepare("SELECT id FROM users WHERE username = 'owner'")
+      .get() as { id: string };
+    const now = new Date().toISOString();
+    const taskId = newId();
+    const uid = "rw-legacy-allday-ex@example.test";
+    const href = "rw-legacy-allday-ex.ics";
+    getDb()
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, title, status, priority, all_day, timezone,
+            due_date, dtstart_local, next_occurrence_at,
+            next_occurrence_local, occurrence_seq, rrule, recurrence_count,
+            recurrence_mode, clamp_policy, missed_count, sort_key, ical_uid,
+            caldav_href, created_by, updated_by, rev, created_at, updated_at)
+         VALUES (?, ?, 'Legacy all-day exception', 'open', 0, 1, 'UTC', ?,
+                 ?, ?, ?, 0, 'FREQ=DAILY', 3, 'schedule', 'skip', 0,
+                 'V00000000000000', ?, ?, 'user', 'user', 1, ?, ?)`,
+      )
+      .run(
+        taskId,
+        owner.id,
+        "2026-01-15",
+        "2026-01-15",
+        "2026-01-15T09:00:00.000Z",
+        "2026-01-15T09:00:00",
+        uid,
+        href,
+        now,
+        now,
+      );
+    getDb()
+      .prepare(
+        `INSERT INTO task_recurrence_exceptions
+           (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+            patch_json, status, completed_at, ical_extra_json, rev, created_at,
+            updated_at, deleted_at)
+         VALUES (?, ?, ?, '2026-01-16T09:00:00.000Z', 'legacy-ex.ics', 0,
+                 '{}', 'cancelled', NULL, NULL, 1, ?, ?, NULL)`,
+      )
+      .run(newId(), taskId, owner.id, now, now);
+
+    const range = await reportQuery(
+      'start="20260116T000000Z" end="20260117T000000Z"',
+    );
+    expect(range.statusCode).toBe(207);
+    expect(
+      range.body.match(/SUMMARY:Legacy all-day exception/g) ?? [],
+    ).toHaveLength(1);
+
+    const put = await dav("PUT", "/calendars/inbox/legacy-ex-new.ics", {
+      body: [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Morrow test//EN",
+        "BEGIN:VTODO",
+        `UID:${uid}`,
+        "RECURRENCE-ID;VALUE=DATE:20260116",
+        "SUMMARY:Replaced legacy override",
+        "STATUS:COMPLETED",
+        "COMPLETED:20260116T090500Z",
+        "END:VTODO",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    });
+    expect(put.statusCode).toBe(204);
+    const rows = liveExceptionRows(taskId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.["recurrence_id"]).toBe("2026-01-16");
+    expect(rows[0]?.["caldav_href"]).toBe("legacy-ex-new.ics");
+  });
 });

@@ -957,7 +957,12 @@ async function withGatewayProposal<T>(
   try {
     return await create();
   } catch (error) {
-    if (error instanceof AgentError) throw gatewayBadResponseError();
+    if (error instanceof AgentError) {
+      // Quota/rate-limit failures are real proposal policy outcomes, not a
+      // malformed model/gateway response; keep their 429 and code intact.
+      if (error.status === 429 || error.code.startsWith("quota")) throw error;
+      throw gatewayBadResponseError();
+    }
     throw error;
   }
 }

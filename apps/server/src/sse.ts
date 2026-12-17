@@ -91,6 +91,20 @@ export interface ActivityVisibilityRow {
   action?: string | null;
   entity_type?: string | null;
   entity_id?: string | null;
+  after_json?: string | null;
+  /** Computed in the light replay scan to avoid loading full snapshots. */
+  private_sidecar?: number | boolean | null;
+}
+
+/**
+ * Internal persistTask sidecars can contain account-private data (tag ids,
+ * delivery/exception snapshots). Only the actor may see a row that carries
+ * one; everyone else gets the activity row withheld.
+ */
+export function activityHasPrivateSidecar(
+  afterJson: string | null | undefined,
+): boolean {
+  return typeof afterJson === "string" && afterJson.includes('"__txWork"');
 }
 
 type DbHandle = ReturnType<typeof getDb>;
@@ -146,8 +160,16 @@ export function activityVisibleTo(
 ): boolean {
   if (row.actor_id === userId) return true;
   // Tag ids are account-private; another shared-task viewer must not receive
-  // the actor's tag-id snapshots over SSE. Only the actor sees their row.
+  // the actor's tag-id snapshots over SSE, nor a persistTask sidecar that
+  // carries private tag/delivery/exception data. Only the actor sees them.
   if (row.action === "task.tags.update") return false;
+  if (
+    row.private_sidecar === 1 ||
+    row.private_sidecar === true ||
+    activityHasPrivateSidecar(row.after_json)
+  ) {
+    return false;
+  }
   const db = getDb();
   try {
     if (row.entity_type === "task" && row.entity_id) {
@@ -553,8 +575,10 @@ export const REPLAY_SCAN_CAP = 25_000;
 interface ActivityLightRow {
   seq: number;
   actor_id: string | null;
+  action: string | null;
   entity_type: string | null;
   entity_id: string | null;
+  private_sidecar: number;
 }
 
 function loadActivityRowsLight(
@@ -563,7 +587,9 @@ function loadActivityRowsLight(
 ): ActivityLightRow[] {
   return getDb()
     .prepare(
-      `SELECT seq, actor_id, entity_type, entity_id
+      `SELECT seq, actor_id, action, entity_type, entity_id,
+              CASE WHEN instr(COALESCE(after_json, ''), '"__txWork"') > 0
+                   THEN 1 ELSE 0 END AS private_sidecar
        FROM activity WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
     )
     .all(since, limit) as ActivityLightRow[];
