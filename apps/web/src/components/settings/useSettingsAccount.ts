@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import {
@@ -28,13 +28,15 @@ export function useSettingsAccount({
     () => user?.timezone || detected,
   );
   const [signingOut, setSigningOut] = useState(false);
-  const [weekStartsOn, setWeekStartsOn] = useState(
-    settings["weekStartsOn"] === 1 ? 1 : 0,
-  );
-  const [defaultRemindTime, setDefaultRemindTime] = useState(
+  const signingOutRef = useRef(false);
+  const savedWeekStartsOn = settings["weekStartsOn"] === 1 ? 1 : 0;
+  const savedDefaultRemindTime =
     typeof settings["defaultRemindTime"] === "string"
       ? (settings["defaultRemindTime"] as string)
-      : "09:00",
+      : "09:00";
+  const [weekStartsOn, setWeekStartsOn] = useState(savedWeekStartsOn);
+  const [defaultRemindTime, setDefaultRemindTime] = useState(
+    savedDefaultRemindTime,
   );
 
   useEffect(() => {
@@ -46,13 +48,9 @@ export function useSettingsAccount({
   }, [detected, user?.timezone]);
 
   useEffect(() => {
-    setWeekStartsOn(settings["weekStartsOn"] === 1 ? 1 : 0);
-    setDefaultRemindTime(
-      typeof settings["defaultRemindTime"] === "string"
-        ? (settings["defaultRemindTime"] as string)
-        : "09:00",
-    );
-  }, [settings]);
+    setWeekStartsOn(savedWeekStartsOn);
+    setDefaultRemindTime(savedDefaultRemindTime);
+  }, [savedDefaultRemindTime, savedWeekStartsOn]);
 
   // Account timezone queues offline (settings.patch target "me") via the
   // shared hook; online behavior (toast + bootstrap refresh) is unchanged.
@@ -67,12 +65,19 @@ export function useSettingsAccount({
   };
 
   const signOut = async () => {
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
     setSigningOut(true);
     try {
       await endSession();
       toast.success("Signed out.");
       void navigate({ to: "/login", replace: true });
+    } catch {
+      toast.error("Could not sign out", {
+        description: "Check your connection and try again.",
+      });
     } finally {
+      signingOutRef.current = false;
       setSigningOut(false);
     }
   };

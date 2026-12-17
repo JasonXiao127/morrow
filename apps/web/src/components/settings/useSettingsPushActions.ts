@@ -1,10 +1,14 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import type { PushStatus } from "@/lib/push";
 
 export function useSettingsPushActions(push: PushStatus) {
   const [testBusy, setTestBusy] = useState(false);
+  // Async subscribe/unsubscribe resolves after the hook publishes its latest
+  // error, so read the newest prop instead of the pre-await closure.
+  const pushRef = useRef(push);
+  pushRef.current = push;
 
   const enableNotifications = async () => {
     // Never re-prompt after denial: Notification.requestPermission() after a
@@ -55,7 +59,7 @@ export function useSettingsPushActions(push: PushStatus) {
     } else {
       toast.error("Registration failed", {
         description:
-          push.error ??
+          pushRef.current.error ??
           "Push permission was not granted or no service worker is active.",
       });
     }
@@ -70,7 +74,7 @@ export function useSettingsPushActions(push: PushStatus) {
       });
     } else {
       toast.error("Could not remove this device.", {
-        description: push.error ?? undefined,
+        description: pushRef.current.error ?? undefined,
       });
     }
   };
