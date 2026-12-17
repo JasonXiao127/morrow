@@ -1,0 +1,727 @@
+/**
+ * Backup import/apply data layer: scratch and direct apply, owner remap, stub
+ * users, Inbox dedupe, SQLite constraint mapping, and settings secret helpers.
+ */
+import { randomBytes } from "node:crypto";
+import { openDatabase } from "@morrow/db";
+import {
+  BACKUP_SETTINGS_ALLOWLIST,
+  BACKUP_TABLE_ALLOWLIST,
+  BackupVerificationError,
+  SECRET_KEY_PATTERN,
+  backupActivityTruncation,
+  backupActivityWarnings,
+  type BackupData,
+  type BackupDocument,
+  type BackupRow,
+  type BackupTableKey,
+  type BackupVerification,
+} from "./backupFormat.js";
+import { sanitizeBackupData } from "./backupValidation.js";
+import {
+  verifyBackupBytes,
+  type VerifyBackupOptions,
+} from "./backupVerification.js";
+import {
+  BACKUP_PHYSICAL_TABLE,
+  quoteIdent,
+  type BackupDb,
+} from "./backupDb.js";
+import { resolveHmacKey } from "./backupPaths.js";
+
+// ---------------------------------------------------------------------------
+// Import: verify → counts (dryRun) or apply to a DB handle
+// ---------------------------------------------------------------------------
+
+export interface ImportBackupOptions extends VerifyBackupOptions {
+  dryRun?: boolean;
+  /** DB handle to apply into when dryRun is false (tests, temp-DB flow). */
+  db?: BackupDb;
+}
+
+/** Kept compatible with the M0 stub: verify always, apply only on demand. */
+export interface ImportBackupResult {
+  dryRun: boolean;
+  verification: BackupVerification;
+  counts: Record<BackupTableKey | "settings", number>;
+  /** Signed metadata proves the export cap cut older activity rows. */
+  activityTruncated: boolean;
+  /** Operator-facing warnings (truncation, or unknown completeness). */
+  warnings: string[];
+  applied?: { tables: BackupTableKey[]; settingsKeys: number };
+}
+
+/**
+ * Scratch-DB apply used by dry-run paths (`importBackup` and the HTTP
+ * `POST /api/backup/import?dryRun=1` route): applying the verified document
+ * to a throwaway migrated `:memory:` database exercises the same FK / CHECK
+ * / UNIQUE / NOT NULL constraints (and the same integrity + foreign-key
+ * checks inside `applyBackupDocument`) that the live restore would hit,
+ * without touching any real handle. Constraint failures surface as
+ * BackupVerificationError, which callers map to 400 `invalid_backup` — so a
+ * dry-run no longer gives false assurance for constraint-doomed backups.
+ *
+ * The scratch database starts empty, so `applyBackupDocument` stubs the
+ * referenced users there instead of remapping to a live owner; the route
+ * passes the document after its own owner remap (the same shape it diffs),
+ * matching what the live apply would insert. Cost is a full apply: seconds
+ * on multi-thousand-task backups, with no dedicated timeout — callers gate
+ * this behind auth/step-up and rate limits first.
+ */
+export function assertDocumentAppliesToScratchDb(document: BackupDocument): void {
+  const scratch = openDatabase({ path: ":memory:" });
+  try {
+    applyBackupDocument(scratch.sqlite as unknown as BackupDb, document);
+  } finally {
+    scratch.close();
+  }
+}
+
+/**
+ * Verify an upload. `dryRun` (default true) returns counts only after a
+ * scratch-DB apply check — the caller's DB is never touched.
+ * `dryRun: false` requires `options.db` and replaces
+ * that handle's allowlisted tables in one transaction (with
+ * integrity_check + foreign_key_check inside the transaction, so a corrupt
+ * payload rolls back instead of landing). Live-file swap, pre-restore
+ * backup, and session revocation live in restore.ts.
+ */
+export async function importBackup(
+  input: string | Uint8Array,
+  options: ImportBackupOptions = {},
+): Promise<ImportBackupResult> {
+  const hmacKey = options.hmacKey ?? resolveHmacKey() ?? undefined;
+  const verification = verifyBackupBytes(input, { ...options, hmacKey });
+  if (!verification.ok || !verification.document) {
+    throw new BackupVerificationError(verification.errors);
+  }
+  const document = verification.document;
+  const counts: Record<BackupTableKey | "settings", number> = {
+    lists: document.data.lists.length,
+    listMembers: (document.data.listMembers ?? []).length,
+    tags: (document.data.tags ?? []).length,
+    dailyNotes: (document.data.dailyNotes ?? []).length,
+    tasks: document.data.tasks.length,
+    taskTags: (document.data.taskTags ?? []).length,
+    subtasks: (document.data.subtasks ?? []).length,
+    taskCompletions: document.data.taskCompletions.length,
+    taskRecurrenceExceptions: (
+      document.data.taskRecurrenceExceptions ?? []
+    ).length,
+    settings: Object.keys(document.data.settings).length,
+    conversations: (document.data.conversations ?? []).length,
+    activity: document.data.activity.length,
+  };
+  const activityTruncated = backupActivityTruncation(document).truncated;
+  const warnings = backupActivityWarnings(document);
+  if (options.dryRun ?? true) {
+    assertDocumentAppliesToScratchDb(document);
+    return { dryRun: true, verification, counts, activityTruncated, warnings };
+  }
+  if (!options.db) {
+    throw new Error(
+      "importBackup with dryRun:false requires options.db; live restores go through restore.ts",
+    );
+  }
+  applyBackupDocument(options.db, document);
+  return {
+    dryRun: false,
+    verification,
+    counts,
+    activityTruncated,
+    warnings,
+    applied: {
+      tables: [
+        "lists",
+        "listMembers",
+        "tags",
+        "dailyNotes",
+        "tasks",
+        "taskTags",
+        "subtasks",
+        "taskCompletions",
+        "taskRecurrenceExceptions",
+        "conversations",
+        "activity",
+      ],
+      settingsKeys: counts.settings,
+    },
+  };
+}
+
+function pragmaRows(db: BackupDb, name: string): unknown[] {
+  const out = db.pragma(name) as unknown;
+  if (Array.isArray(out)) return out;
+  return [];
+}
+
+const BACKUP_USER_REFERENCE_COLUMNS = [
+  "user_id",
+  "created_by",
+  "updated_by",
+  "actor_id",
+] as const;
+
+function backupReferencedUserIds(data: BackupData): Set<string> {
+  const ids = new Set<string>();
+  for (const rows of [
+    data.lists,
+    data.listMembers ?? [],
+    data.tags ?? [],
+    data.dailyNotes ?? [],
+    data.tasks,
+    data.subtasks ?? [],
+    data.taskRecurrenceExceptions ?? [],
+    data.conversations ?? [],
+    data.activity,
+  ]) {
+    for (const row of rows) {
+      for (const column of BACKUP_USER_REFERENCE_COLUMNS) {
+        const value = row[column];
+        if (typeof value === "string" && value !== "") ids.add(value);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Remap the backup's primary owner onto the live workspace owner.
+ *
+ * Backups carry data rows but not the `users` table. Restoring a backup from a
+ * different instance into an existing workspace used to preserve the target
+ * owner while inserting the source owner as an unusable `restored-…` member:
+ * every restored list/task stayed owned by that stub and disappeared from the
+ * signed-in owner's views. The source owner's rows are remapped here before
+ * stubbing any remaining members, so a fresh-host restore keeps working while
+ * a same-workspace restore stays untouched.
+ */
+export function remapBackupPrimaryOwner(
+  db: BackupDb,
+  data: BackupData,
+): BackupData {
+  const liveOwner = db
+    .prepare(
+      "SELECT id FROM users WHERE role = 'owner' AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .get() as { id: string } | undefined;
+  if (!liveOwner) return data;
+
+  const referenced = backupReferencedUserIds(data);
+  if (referenced.size === 0 || referenced.has(liveOwner.id)) return data;
+
+  const ownerOf = (row: BackupRow): string | null =>
+    typeof row["user_id"] === "string" ? row["user_id"] : null;
+  const earliest = (
+    rows: readonly BackupRow[],
+  ): string | null => {
+    let best: BackupRow | null = null;
+    for (const row of rows) {
+      if (!ownerOf(row)) continue;
+      if (
+        !best ||
+        String(row["created_at"] ?? "") < String(best["created_at"] ?? "")
+      ) {
+        best = row;
+      }
+    }
+    return best ? ownerOf(best) : null;
+  };
+  const sourceOwnerId =
+    ownerOf(
+      data.lists.find(
+        (row) => row["is_inbox"] === 1 || row["is_inbox"] === true,
+      ) ?? {},
+    ) ??
+    earliest(data.lists) ??
+    earliest(data.dailyNotes ?? []) ??
+    earliest(data.conversations ?? []) ??
+    // Tasks-only backups (no lists/daily notes/conversations to identify
+    // the source owner from) still carry user_id on every task row: fall
+    // back to the earliest task's owner so they remap onto the live owner
+    // instead of stubbing her out.
+    earliest(data.tasks);
+  if (!sourceOwnerId || !referenced.has(sourceOwnerId)) return data;
+
+  const remapRow = (row: BackupRow): BackupRow => {
+    const next = { ...row };
+    for (const column of BACKUP_USER_REFERENCE_COLUMNS) {
+      if (next[column] === sourceOwnerId) next[column] = liveOwner.id;
+    }
+    return next;
+  };
+  return {
+    ...data,
+    lists: data.lists.map(remapRow),
+    listMembers: (data.listMembers ?? []).map(remapRow),
+    tags: (data.tags ?? []).map(remapRow),
+    dailyNotes: (data.dailyNotes ?? []).map(remapRow),
+    tasks: data.tasks.map(remapRow),
+    subtasks: (data.subtasks ?? []).map(remapRow),
+    taskRecurrenceExceptions: (data.taskRecurrenceExceptions ?? []).map(
+      remapRow,
+    ),
+    conversations: (data.conversations ?? []).map(remapRow),
+    activity: data.activity.map(remapRow),
+  };
+}
+
+/**
+ * Users are excluded from backups (password hashes must never export), but
+ * lists/tasks/conversations reference `users.id`. Collect every referenced
+ * user id and INSERT a stub for the missing ones: unique username, an
+ * UNUSABLE password hash (never valid argon2 → login impossible), timezone
+ * from the backup settings. A live restore additionally sets the
+ * `login_reset_required` flag (restore.ts) — the operator completes the
+ * loop with `reset-password` (CLI), which is the §8 password-reset path.
+ *
+ * Returns the `restored-…` usernames created for additional accounts (never
+ * the promoted workspace owner) so the restore response can tell the operator
+ * which member accounts need a password reset.
+ */
+function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
+  const ids = new Set<string>();
+  for (const row of data.lists) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.tasks) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.conversations ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.listMembers ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.tags ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.dailyNotes ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  for (const row of data.subtasks ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  // CalDAV recurrence exceptions belong to a shared list's member: without
+  // their account stubbed, `foreign_key_check` fails on a fresh-DB restore.
+  for (const row of data.taskRecurrenceExceptions ?? []) {
+    if (typeof row["user_id"] === "string") ids.add(row["user_id"]);
+  }
+  if (ids.size === 0) return [];
+  const settingsTz = data.settings["timezone"];
+  const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
+  const now = new Date().toISOString();
+  // On a fresh-database restore there is no live owner to remap to. Use the
+  // backup's Inbox owner (or its earliest list owner) so the original owner
+  // is promoted, not whichever UUID happens to sort first.
+  const inboxOwner = data.lists.find(
+    (row) => row["is_inbox"] === 1 || row["is_inbox"] === true,
+  )?.["user_id"];
+  const earliestList = [...data.lists].sort((a, b) =>
+    String(a["created_at"] ?? "").localeCompare(String(b["created_at"] ?? "")),
+  )[0]?.["user_id"];
+  const preferredOwnerId =
+    typeof inboxOwner === "string"
+      ? inboxOwner
+      : typeof earliestList === "string"
+        ? earliestList
+        : null;
+  const preferred =
+    preferredOwnerId && ids.has(preferredOwnerId) ? preferredOwnerId : null;
+  const orderedIds = [...ids].sort((a, b) => {
+    if (a === preferred) return -1;
+    if (b === preferred) return 1;
+    return a.localeCompare(b);
+  });
+  const ownerRoleTaken = Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS found FROM users WHERE role = 'owner' AND deleted_at IS NULL",
+      )
+      .get(),
+  );
+  let ownerAssigned = ownerRoleTaken;
+  const stubbedUsers: string[] = [];
+  for (const id of orderedIds) {
+    const existing = db
+      .prepare("SELECT id, deleted_at FROM users WHERE id = ?")
+      .get(id) as { id: string; deleted_at: string | null } | undefined;
+    if (existing && !existing.deleted_at) continue;
+    // An existing-but-soft-deleted user is treated as absent: the rows she
+    // owned would otherwise stay attached to an invisible account. She is
+    // revived through the same stub path below (UPDATE instead of INSERT,
+    // since the primary key already exists), becoming a `restored-…`
+    // member with an unusable password that `stubbedUsers` reports.
+    const reviving = Boolean(existing);
+    const shouldOwn = !ownerAssigned && (preferred ? id === preferred : true);
+    if (shouldOwn) ownerAssigned = true;
+    const usernameTaken = (name: string): boolean =>
+      Boolean(
+        reviving
+          ? db
+              .prepare(
+                "SELECT 1 AS found FROM users WHERE username = ? AND id <> ?",
+              )
+              .get(name, id)
+          : db
+              .prepare("SELECT 1 AS found FROM users WHERE username = ?")
+              .get(name),
+      );
+    const ownerNameTaken = usernameTaken("owner");
+    const dashlessId = id.replaceAll("-", "");
+    let username =
+      shouldOwn && !ownerNameTaken
+        ? "owner"
+        : `restored-${dashlessId.slice(0, 8)}`;
+    if (username !== "owner") {
+      // `newId()` is UUIDv7: ids minted within the same ~65s timestamp
+      // bucket share their first 8 hex chars, so two stubbed members can
+      // derive the same `restored-<8 hex>` name and collide on
+      // users.username (this made some multi-account backups unrestorable).
+      // Keep the short form when it is free; extend it deterministically
+      // until unique so the common single-stub name is unchanged. When
+      // even the full-length name is taken, append a random 8-hex suffix
+      // (bounded retries) instead of breaking with a taken name and
+      // leaking a raw UNIQUE violation from the INSERT.
+      let prefix = 8;
+      let suffixAttempts = 0;
+      while (usernameTaken(username)) {
+        if (prefix < dashlessId.length) {
+          prefix += 4;
+          username = `restored-${dashlessId.slice(0, Math.min(prefix, dashlessId.length))}`;
+        } else if (suffixAttempts < 16) {
+          suffixAttempts += 1;
+          username = `restored-${dashlessId}-${randomBytes(4).toString("hex")}`;
+        } else {
+          break;
+        }
+      }
+    }
+    const passwordHash = `UNUSABLE-RESTORED-${randomBytes(16).toString("hex")}`;
+    if (reviving) {
+      db.prepare(
+        `UPDATE users
+         SET username = ?, password_hash = ?, role = ?, timezone = ?,
+             deleted_at = NULL, updated_at = ?, rev = rev + 1
+         WHERE id = ?`,
+      ).run(
+        username,
+        passwordHash,
+        shouldOwn ? "owner" : "member",
+        timezone,
+        now,
+        id,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO users
+           (id, username, password_hash, role, timezone, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        id,
+        username,
+        passwordHash,
+        shouldOwn ? "owner" : "member",
+        timezone,
+        now,
+        now,
+      );
+    }
+    if (username.startsWith("restored-")) stubbedUsers.push(username);
+  }
+  return stubbedUsers;
+}
+
+/**
+ * Dedupe active Inbox rows in a legacy backup before insertion.
+ *
+ * The backup format predates the one-Inbox-per-user invariant. Keep the
+ * earliest active Inbox per user, reparent tasks and members, and soft-delete
+ * duplicates. A member row that would collide on the keeper's composite key
+ * is dropped; a task keeps its id and is reparented, so ids/hrefs survive.
+ */
+export function dedupeInboxLists(
+  data: BackupData,
+  deletedAt = new Date().toISOString(),
+): BackupData {
+  const groups = new Map<string, BackupRow[]>();
+  for (const row of data.lists) {
+    if (row["deleted_at"] != null) continue;
+    if (row["is_inbox"] !== 1 && row["is_inbox"] !== true) continue;
+    const userId = typeof row["user_id"] === "string" ? row["user_id"] : "";
+    const rows = groups.get(userId) ?? [];
+    rows.push(row);
+    groups.set(userId, rows);
+  }
+  const remap = new Map<string, string>();
+  for (const rows of groups.values()) {
+    if (rows.length < 2) continue;
+    rows.sort((left, right) => {
+      const created =
+        String(left["created_at"] ?? "").localeCompare(
+          String(right["created_at"] ?? ""),
+        );
+      return created !== 0
+        ? created
+        : String(left["id"] ?? "").localeCompare(String(right["id"] ?? ""));
+    });
+    const keeper = rows[0];
+    const keeperId = typeof keeper?.["id"] === "string" ? keeper["id"] : null;
+    if (!keeperId) continue;
+    for (const row of rows.slice(1)) {
+      if (typeof row["id"] === "string") remap.set(row["id"], keeperId);
+    }
+  }
+  if (remap.size === 0) return data;
+
+  const tasks = data.tasks.map((row) => {
+    const listId = typeof row["list_id"] === "string" ? row["list_id"] : null;
+    const keeper = listId ? remap.get(listId) : undefined;
+    return keeper ? { ...row, list_id: keeper } : row;
+  });
+  let listMembers = data.listMembers;
+  if (listMembers) {
+    const seen = new Set<string>();
+    const next: BackupRow[] = [];
+    for (const row of listMembers) {
+      const listId = typeof row["list_id"] === "string" ? row["list_id"] : "";
+      const keeper = remap.get(listId) ?? listId;
+      const key = `${keeper}:${String(row["user_id"] ?? "")}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      next.push(keeper === listId ? row : { ...row, list_id: keeper });
+    }
+    listMembers = next;
+  }
+  const lists = data.lists.map((row) => {
+    const id = typeof row["id"] === "string" ? row["id"] : "";
+    if (!remap.has(id)) return row;
+    const rev = row["rev"];
+    return {
+      ...row,
+      is_inbox: 0,
+      deleted_at: deletedAt,
+      ...(typeof rev === "number" ? { rev: rev + 1 } : {}),
+    };
+  });
+  return { ...data, lists, tasks, listMembers };
+}
+
+/**
+ * Map a SQLite constraint failure during backup apply to an operator-facing
+ * detail string, or return null when the error is not a constraint failure
+ * (genuinely unexpected errors must keep surfacing as 500s).
+ *
+ * A signed backup can still violate schema constraints the format layer does
+ * not check (a subtask pointing at a missing task, an out-of-enum task
+ * status, a NULL into a NOT NULL column). better-sqlite3 reports these with
+ * `code: "SQLITE_CONSTRAINT_*"`; matching the prefix broadly catches the
+ * UNIQUE / PRIMARYKEY / FOREIGNKEY / CHECK / NOTNULL family (and any future
+ * member) in one place. The detail names only the constraint kind (plus a
+ * sanitized check/constraint name when SQLite provides one) — never the raw
+ * SQL statement or a stack trace.
+ */
+function sqliteConstraintDetail(err: unknown): string | null {
+  if (!(err instanceof Error)) return null;
+  const codeValue = (err as unknown as { code?: unknown }).code;
+  const rawCode = typeof codeValue === "string" ? codeValue : "";
+  const suffix = rawCode.startsWith("SQLITE_CONSTRAINT")
+    ? rawCode.slice("SQLITE_CONSTRAINT".length).replace(/^_/, "")
+    : "";
+  const message = err.message;
+  const checkName =
+    /CHECK constraint failed:\s*([A-Za-z0-9_]+)/.exec(message)?.[1] ?? null;
+  const notNullTarget =
+    /NOT NULL constraint failed:\s*([A-Za-z0-9_.]+)/.exec(message)?.[1] ?? null;
+
+  const isUnique =
+    suffix === "UNIQUE" ||
+    suffix === "PRIMARYKEY" ||
+    /UNIQUE constraint failed/.test(message) ||
+    /PRIMARY KEY/.test(message);
+  if (isUnique) {
+    const collectionIdentity =
+      /UNIQUE constraint failed: .*(tasks\.(ical_uid|caldav_href)|tasks_collection_(ical_uid|caldav_href)_unique|task_recurrence_exceptions)/.test(
+        message,
+      );
+    return collectionIdentity
+      ? `backup contains a duplicate collection identity: ${message}`
+      : `backup contains conflicting unique values: ${message}`;
+  }
+  if (
+    suffix === "FOREIGNKEY" ||
+    /FOREIGN KEY constraint failed/.test(message)
+  ) {
+    return "backup violates a foreign key constraint (a referenced row is missing)";
+  }
+  if (suffix === "CHECK" || /CHECK constraint failed/.test(message)) {
+    return checkName
+      ? `backup violates a check constraint (${checkName})`
+      : "backup violates a check constraint";
+  }
+  if (suffix === "NOTNULL" || notNullTarget) {
+    return notNullTarget
+      ? `backup violates a not-null constraint (${notNullTarget})`
+      : "backup violates a not-null constraint";
+  }
+  if (rawCode.startsWith("SQLITE_CONSTRAINT")) {
+    // An unrecognised SQLITE_CONSTRAINT_* member is still a property of the
+    // backup payload, not a server fault. Report the kind word only.
+    const kind = /^[A-Z]+$/.test(suffix) ? ` (${suffix.toLowerCase()})` : "";
+    return `backup violates a sqlite constraint${kind}`;
+  }
+  return null;
+}
+
+/**
+ * Replace a handle's allowlisted tables with a verified backup document.
+ * Users/sessions/push/deliveries/scheduler state are preserved (excluded
+ * from the format); settings are replaced key-by-key for allowlisted keys
+ * only. integrity_check + foreign_key_check run INSIDE the transaction.
+ */
+export function applyBackupDocument(
+  db: BackupDb,
+  document: BackupDocument,
+): { stubbedUsers: string[] } {
+  const data = dedupeInboxLists(
+    remapBackupPrimaryOwner(
+      db,
+      // Import apply stays strict for settings: `verifyParsedBackup` is the
+      // primary gate, and this is defense in depth for direct callers. The
+      // lenient normalize/drop hygiene is export-only.
+      sanitizeBackupData(document.data, {
+        includeConversations: true,
+        settingsMode: "strict",
+      }),
+    ),
+    document.exportedAt,
+  );
+  let stubbedUsers: string[] = [];
+  const tx = db.transaction(() => {
+    // Users are excluded from the payload; stub the referenced ones first so
+    // the inserts below satisfy `users.id` foreign keys (fresh restores).
+    stubbedUsers = ensureBackupUsers(db, data);
+    // Deliveries are operational, not backed up: drop history for the tasks
+    // being replaced (leases/sending are cleared again in restore.ts).
+    try {
+      db.prepare("DELETE FROM deliveries").run();
+    } catch {
+      // deliveries may not exist on very old handles; non-fatal.
+    }
+    // Children first (task_completions → tasks → lists; messages cascade
+    // from conversations, which are import-only in the current format).
+    for (const table of [
+      "subtasks",
+      "task_tags",
+      "task_completions",
+      "task_recurrence_exceptions",
+      "tasks",
+      "tags",
+      "daily_notes",
+      "list_members",
+      "lists",
+      "agent_conversations",
+      "activity",
+    ] as const) {
+      db.prepare(`DELETE FROM ${quoteIdent(table)}`).run();
+    }
+
+    const insertRows = (table: BackupTableKey, rows: BackupRow[]): void => {
+      const physical = BACKUP_PHYSICAL_TABLE[table];
+      const columns = BACKUP_TABLE_ALLOWLIST[table];
+      for (const row of rows) {
+        const present = columns.filter((c) =>
+          Object.prototype.hasOwnProperty.call(row, c),
+        );
+        if (present.length === 0) continue;
+        db.prepare(
+          `INSERT INTO ${quoteIdent(physical)} (${present.map(quoteIdent).join(", ")}) VALUES (${present.map(() => "?").join(", ")})`,
+        ).run(...present.map((c) => (row[c] ?? null) as unknown));
+      }
+    };
+
+    insertRows("lists", data.lists);
+    insertRows("listMembers", data.listMembers ?? []);
+    insertRows("tags", data.tags ?? []);
+    insertRows("dailyNotes", data.dailyNotes ?? []);
+    insertRows("tasks", data.tasks);
+    insertRows("taskTags", data.taskTags ?? []);
+    insertRows("subtasks", data.subtasks ?? []);
+    insertRows("taskCompletions", data.taskCompletions);
+    insertRows(
+      "taskRecurrenceExceptions",
+      data.taskRecurrenceExceptions ?? [],
+    );
+    insertRows("conversations", data.conversations ?? []);
+    insertRows("activity", data.activity);
+
+    // Keep AUTOINCREMENT cursors above the re-inserted explicit seq values.
+    try {
+      db.prepare(
+        `UPDATE sqlite_sequence SET seq = (SELECT COALESCE(MAX(seq), 0) FROM activity) WHERE name = 'activity'`,
+      ).run();
+    } catch {
+      // sqlite_sequence may not exist on some handles; MAX(seq)+1 still works.
+    }
+
+    // Settings: replace allowlisted keys, preserve everything else (secrets).
+    for (const key of BACKUP_SETTINGS_ALLOWLIST) {
+      db.prepare("DELETE FROM settings WHERE key = ?").run(key);
+    }
+    const now = new Date().toISOString();
+    for (const [key, value] of Object.entries(data.settings)) {
+      db.prepare(
+        `INSERT INTO settings (key, value, rev, updated_at) VALUES (?, ?, 1, ?)`,
+      ).run(key, typeof value === "string" ? value : JSON.stringify(value), now);
+    }
+
+    const integrity = pragmaRows(db, "integrity_check") as Array<{
+      integrity_check?: string;
+    }>;
+    const integrityOk =
+      integrity.length === 1 && integrity[0]?.["integrity_check"] === "ok";
+    if (!integrityOk) {
+      throw new BackupVerificationError([
+        `restored DB failed integrity_check: ${JSON.stringify(integrity).slice(0, 200)}`,
+      ]);
+    }
+    const foreignKeys = pragmaRows(db, "foreign_key_check");
+    if (foreignKeys.length > 0) {
+      throw new BackupVerificationError([
+        `restored DB failed foreign_key_check (${foreignKeys.length} violation(s))`,
+      ]);
+    }
+  });
+  try {
+    tx();
+  } catch (err) {
+    if (err instanceof BackupVerificationError) throw err;
+    const constraint = sqliteConstraintDetail(err);
+    if (constraint) {
+      throw new BackupVerificationError([constraint]);
+    }
+    throw err;
+  }
+  return { stubbedUsers };
+}
+
+// ---------------------------------------------------------------------------
+// Non-secret settings surface (GET/PATCH /api/settings)
+// ---------------------------------------------------------------------------
+
+/** True for secret-like keys that must never cross the settings API. */
+export function isSecretLikeKey(key: string): boolean {
+  return SECRET_KEY_PATTERN.test(key);
+}
+
+/** Drop secret-like keys from a settings object (defense in depth). */
+export function stripSecretSettings(
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (!SECRET_KEY_PATTERN.test(key)) out[key] = value;
+  }
+  return out;
+}
+

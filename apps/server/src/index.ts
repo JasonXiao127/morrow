@@ -829,7 +829,7 @@ async function main(): Promise<void> {
         ratio: Number(memoryWarning.ratio.toFixed(3)),
         limitSource: memoryWarning.limitSource,
       },
-      "BACKUP_MAX_MB is above 10% of available memory; large imports may exhaust the container",
+      "BACKUP_MAX_MB is above 4% of available memory; large imports may exhaust the container",
     );
   }
   // M2-SCHEDULER-BEGIN: one loop per process; the scheduler_state lease is
