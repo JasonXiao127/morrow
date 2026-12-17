@@ -20,8 +20,8 @@ KEEP_DAILY="${KEEP_DAILY:-14}"
 # into shell arithmetic (`$((KEEP_DAILY + 1))`), where 0/-1 would delete
 # every snapshot (including the one just written) and non-numeric or
 # arithmetic-shaped values (foo, 2.5, 1-1) would misbehave or crash late.
-if ! [[ "$KEEP_DAILY" =~ ^[1-9][0-9]*$ ]]; then
-  echo "backup-cron: KEEP_DAILY must be a positive integer (got '$KEEP_DAILY')" >&2
+if ! [[ "$KEEP_DAILY" =~ ^[1-9][0-9]{0,5}$ ]]; then
+  echo "backup-cron: KEEP_DAILY must be a positive integer from 1 to 999999 (got '$KEEP_DAILY')" >&2
   exit 1
 fi
 

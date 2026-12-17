@@ -118,7 +118,12 @@ const child = spawn(
   {
     cwd: ROOT,
     env: {
-      ...process.env,
+      // Explicit allowlist: ambient TRUST_PROXY/BACKUP_AGE_*/VAPID_*/MCP_*
+      // values from the developer or CI shell must never alter the drill.
+      PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: process.env["HOME"] ?? os.homedir(),
+      TMPDIR: process.env["TMPDIR"] ?? os.tmpdir(),
+      LANG: process.env["LANG"] ?? "C.UTF-8",
       NODE_ENV: "development",
       HOST: "127.0.0.1",
       PORT: String(port),
@@ -138,6 +143,47 @@ const child = spawn(
 );
 child.stdout.on("data", (chunk) => serverLog.push(String(chunk)));
 child.stderr.on("data", (chunk) => serverLog.push(String(chunk)));
+
+let stopPromise = null;
+function stopChild() {
+  if (stopPromise) return stopPromise;
+  stopPromise = (async () => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(5_000)]);
+    if (child.exitCode === null && child.signalCode === null) {
+      const killed = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGKILL");
+      await Promise.race([killed, sleep(2_000)]);
+    }
+  })();
+  return stopPromise;
+}
+
+let signalExiting = false;
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+]) {
+  process.on(signal, () => {
+    if (signalExiting) return;
+    signalExiting = true;
+    void (async () => {
+      try {
+        await stopChild();
+      } finally {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // best-effort cleanup on signal
+        }
+        process.exit(code);
+      }
+    })();
+  });
+}
 
 const jar = new Map();
 function cookieHeader() {
@@ -376,12 +422,7 @@ try {
     lines.push(serverLog.join("").split("\n").slice(-30).join("\n"));
   }
 } finally {
-  child.kill("SIGTERM");
-  await Promise.race([
-    new Promise((resolve) => child.once("exit", resolve)),
-    sleep(5_000),
-  ]);
-  if (child.exitCode === null) child.kill("SIGKILL");
+  await stopChild();
 }
 
 for (const line of lines) console.log(line);

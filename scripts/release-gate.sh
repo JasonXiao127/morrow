@@ -146,7 +146,7 @@ env \
 
 if [[ "${RUN_CHAOS}" == "1" ]]; then
   step "State-machine chaos (200 sequences)"
-  QA_CHAOS=1 pnpm --filter @morrow/web exec playwright test \
+  env -u QA_CHAOS_RUNS QA_CHAOS=1 pnpm --filter @morrow/web exec playwright test \
     e2e-browser/chaos-state-machine.spec.ts --project=desktop
 fi
 

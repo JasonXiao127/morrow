@@ -177,7 +177,7 @@ describe("deploy/backup-cron.sh", () => {
     expect(backupFiles(derivedDir)).toEqual([]);
   });
 
-  it.each(["0", "abc"])(
+  it.each(["0", "abc", "18446744073709551615"])(
     "KEEP_DAILY=%s exits non-zero and prunes nothing",
     (keepDaily) => {
       const root = sandbox();

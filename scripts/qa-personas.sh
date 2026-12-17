@@ -27,10 +27,36 @@ fi
 passed=0
 failed=0
 failed_personas=()
+server_pid=""
+current_dir=""
+keep_current_dir=0
+
+cleanup_current() {
+  if [[ -n "${server_pid}" ]] && kill -0 "${server_pid}" 2>/dev/null; then
+    kill "${server_pid}" 2>/dev/null || true
+    wait "${server_pid}" 2>/dev/null || true
+  fi
+  server_pid=""
+  if [[ -n "${current_dir}" && -d "${current_dir}" && "${keep_current_dir}" != "1" ]]; then
+    rm -rf "${current_dir}"
+  fi
+  current_dir=""
+}
+on_signal() {
+  keep_current_dir=0
+  cleanup_current
+  exit "$1"
+}
+trap cleanup_current EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 for persona in "${PERSONAS[@]}"; do
   dir="$(mktemp -d "${TMPDIR:-/tmp}/morrow-qa-server.XXXXXX")"
-  mkdir -p "${dir}/secrets" "${dir}/backups"
+  current_dir="${dir}"
+  keep_current_dir=0
+  mkdir -p "${dir}/secrets" "${dir}/backups" "${dir}/attachments" "${dir}/tmp"
   port="$(node -e '
     const net = require("node:net");
     const server = net.createServer();
@@ -40,7 +66,11 @@ for persona in "${PERSONAS[@]}"; do
     });
   ')"
   base="http://127.0.0.1:${port}"
-  env \
+  env -i \
+    PATH="${PATH}" \
+    HOME="${dir}" \
+    TMPDIR="${dir}/tmp" \
+    LANG="${LANG:-C.UTF-8}" \
     NODE_ENV=test \
     HOST=127.0.0.1 \
     PORT="${port}" \
@@ -48,6 +78,7 @@ for persona in "${PERSONAS[@]}"; do
     DATABASE_PATH="${dir}/morrow.db" \
     SECRETS_DIR="${dir}/secrets" \
     BACKUP_DIR="${dir}/backups" \
+    ATTACHMENTS_DIR="${dir}/attachments" \
     SETUP_MODE=open \
     MCP_ENABLED=false \
     LOG_LEVEL=error \
@@ -67,8 +98,11 @@ for persona in "${PERSONAS[@]}"; do
     echo "FAIL ${persona}: server did not start"
     tail -20 "${dir}/server.log"
     kill "${server_pid}" 2>/dev/null || true
+    wait "${server_pid}" 2>/dev/null || true
+    server_pid=""
     failed=$((failed + 1))
     failed_personas+=("${persona}")
+    keep_current_dir=1
     continue
   fi
 
@@ -79,14 +113,17 @@ for persona in "${PERSONAS[@]}"; do
 
   kill "${server_pid}" 2>/dev/null || true
   wait "${server_pid}" 2>/dev/null || true
+  server_pid=""
 
   if [[ "${code}" -eq 0 ]]; then
     passed=$((passed + 1))
     rm -rf "${dir}"
+    current_dir=""
   else
     failed=$((failed + 1))
     failed_personas+=("${persona}")
     echo "server log kept at ${dir}/server.log"
+    keep_current_dir=1
   fi
 done
 

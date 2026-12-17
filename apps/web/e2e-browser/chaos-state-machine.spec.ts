@@ -10,8 +10,11 @@ import { expect, test } from "./fixtures";
 import { ensureAuth } from "./auth";
 import { beginOfflineWindow, endOfflineWindow } from "./oracles";
 
-const RUNS = Number(process.env["QA_CHAOS_RUNS"] ?? "200");
-const SEED = Number(process.env["QA_SEED"] ?? "20261126");
+const parsedRuns = Number(process.env["QA_CHAOS_RUNS"] ?? "200");
+const RUNS =
+  Number.isInteger(parsedRuns) && parsedRuns > 0 ? parsedRuns : 200;
+const parsedSeed = Number(process.env["QA_SEED"] ?? "20261126");
+const SEED = Number.isFinite(parsedSeed) ? parsedSeed : 20261126;
 
 // Undo can legitimately lose a race (404/409) and deleted tasks answer 410.
 test.use({ expectedStatuses: [401, 403, 404, 409, 410, 412, 413, 428] });
