@@ -120,6 +120,25 @@ describe("service worker push dedupe", () => {
     expect(safeInAppPath("//evil.example")).toBeNull();
   });
 
+  it("rejects dot-segment bypasses of the API/events URL denylist", () => {
+    for (const url of [
+      "/x/../api/events",
+      "/x/../api/tasks/task-1",
+      "/foo/%2e%2e/api/events",
+      "/foo/%2E%2E/api/secret",
+      "/x/../events",
+      "/x/../events?lastEventId=1",
+      "/api",
+      "/events/abc",
+    ]) {
+      expect(normalizePushPayload({ url }).url).toBe("/today");
+    }
+    expect(safeInAppPath("/x/../api/events")).toBe("/api/events");
+    expect(safeInAppPath("/foo/%2e%2e/api/events")).toBe("/api/events");
+    expect(normalizePushPayload({ url: "/tasks/../today" }).url).toBe("/today");
+    expect(normalizePushPayload({ url: "/tasks/abc" }).url).toBe("/tasks/abc");
+  });
+
   it("decodes the base64url VAPID key used by PushManager", () => {
     const bytes = urlBase64ToUint8Array("AQIDBA");
     expect([...bytes]).toEqual([1, 2, 3, 4]);

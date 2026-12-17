@@ -55,7 +55,12 @@ export function safeInAppPath(value: unknown): string | null {
     const resolved = new URL(value, base);
     if (resolved.origin !== base) return null;
     if (!resolved.pathname.startsWith("/")) return null;
-    return value;
+    // Return the normalized path: dot segments (including encoded %2e%2e)
+    // must not survive into a raw navigation target where callers checking
+    // prefixes like "/api/" would miss "/x/../api/events".
+    const normalized = `${resolved.pathname}${resolved.search}${resolved.hash}`;
+    if (!normalized.startsWith("/")) return null;
+    return normalized;
   } catch {
     return null;
   }
@@ -64,7 +69,17 @@ export function safeInAppPath(value: unknown): string | null {
 function safeNotificationUrl(value: unknown): string {
   const safe = safeInAppPath(value);
   if (!safe) return "/today";
-  if (safe === "/events" || safe.startsWith("/events?") || safe.startsWith("/api/")) {
+  try {
+    const pathname = new URL(safe, "https://morrow.invalid").pathname;
+    if (
+      pathname === "/api" ||
+      pathname.startsWith("/api/") ||
+      pathname === "/events" ||
+      pathname.startsWith("/events/")
+    ) {
+      return "/today";
+    }
+  } catch {
     return "/today";
   }
   return safe.slice(0, 512);
