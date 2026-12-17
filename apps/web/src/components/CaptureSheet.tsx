@@ -27,11 +27,13 @@ import {
 import { useAppData, useCreateTask } from "@/lib/queries";
 import {
   captureScheduleFromParsed,
+  extractRruleBounds,
   recurrenceLabelForValue,
   RECURRENCE_OPTIONS,
   recurrenceNeedsStart,
   rruleEndFields,
   rruleForValue,
+  rruleUntilUtc,
   scheduleFields,
   stripRruleBounds,
   toDateTimeLocalInZone,
@@ -472,14 +474,21 @@ export function CaptureSheet({
 
     // A custom RRULE may carry inline COUNT/UNTIL. The rule itself is stored
     // without those tokens, so carry them into the dedicated columns or the
-    // series would be saved unbounded.
-    const bounds = rruleEndFields(
-      useParsedSchedule
-        ? effectiveParsed?.rrule ?? null
-        : effectiveRecurrence === "custom"
-          ? customRrule
-          : null,
-    );
+    // series would be saved unbounded. Preserve the exact UTC/zoned instant
+    // for timed series instead of truncating a timestamp to a local date.
+    const rawBoundsRule = useParsedSchedule
+      ? effectiveParsed?.rrule ?? null
+      : effectiveRecurrence === "custom"
+        ? customRrule
+        : null;
+    const bounds = rruleEndFields(rawBoundsRule);
+    const rawUntil = extractRruleBounds(rawBoundsRule).until;
+    const boundsTimezone =
+      (schedule as { timezone?: string | null }).timezone ?? timezone;
+    const untilUtc =
+      schedule.rrule && !schedule.allDay && bounds.mode === "date"
+        ? rruleUntilUtc(rawUntil, boundsTimezone)
+        : null;
 
     const input = {
       id: uuidv7(),
@@ -520,7 +529,8 @@ export function CaptureSheet({
             recurrenceCount:
               bounds.mode === "count" ? Number(bounds.count) : null,
             recurrenceUntilDate:
-              bounds.mode === "date" ? bounds.untilDate : null,
+              bounds.mode === "date" && !untilUtc ? bounds.untilDate : null,
+            recurrenceUntilUtc: untilUtc,
           }
         : {}),
     };

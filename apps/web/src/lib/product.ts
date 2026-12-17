@@ -31,6 +31,7 @@ import {
   resolveTags,
   restoreTaskCaches,
   setTaskTagsInCaches,
+  snapshotTagMemberships,
   snapshotTaskCaches,
   upsertSubtaskInCaches,
   withoutPendingOpId,
@@ -297,11 +298,20 @@ export function useDeleteTag() {
     mutationFn: async (
       tag: Tag,
     ): Promise<{ queued: boolean; pendingOpId?: string }> => {
+      // Capture memberships, then remove optimistically inside mutationFn:
+      // TanStack runs onMutate before mutationFn, so a snapshot taken in the
+      // queue closure after onMutate removed the tag would always be empty.
+      const beforeTaskTags = snapshotTagMemberships(queryClient, tag.id);
+      removeTagFromCaches(queryClient, tag.id);
       const queue = async () => {
         const record = await enqueueOutbox({
           kind: "tag.delete",
           entityId: tag.id,
-          payload: { rev: tag.rev, before: tag },
+          payload: {
+            rev: tag.rev,
+            before: tag,
+            beforeTaskTags,
+          },
         });
         return { queued: true, pendingOpId: record?.opId };
       };
@@ -314,9 +324,8 @@ export function useDeleteTag() {
         throw error;
       }
     },
-    onMutate: async (tag) => {
+    onMutate: async () => {
       const snapshot = snapshotTaskCaches(queryClient);
-      removeTagFromCaches(queryClient, tag.id);
       return { snapshot };
     },
     onSuccess: async (result, tag) => {

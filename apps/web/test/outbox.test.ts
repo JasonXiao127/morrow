@@ -130,6 +130,7 @@ class FakeDb {
       getAll: async (): Promise<OutboxRecord[]> =>
         [...db.records.values()].map((record) => structuredClone(record)),
       add: async (record: OutboxRecord): Promise<string> => db.add("outbox", record),
+      put: async (record: OutboxRecord): Promise<string> => db.put("outbox", record),
     };
     return { store, done: Promise.resolve() };
   }
@@ -1541,6 +1542,50 @@ describe("offline outbox", () => {
         "PUT /daily-notes/2026-07-16",
       ]);
       expect(calls[0]?.body).toEqual({ content: "v2" });
+    });
+
+    it("serializes concurrent cross-tab daily-note coalescing under the outbox lock", async () => {
+      let tail: Promise<void> = Promise.resolve();
+      const locks = {
+        request: async <T,>(
+          _name: string,
+          fn: () => Promise<T>,
+        ): Promise<T> => {
+          const previous = tail;
+          let release!: () => void;
+          tail = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          await previous;
+          try {
+            return await fn();
+          } finally {
+            release();
+          }
+        },
+      };
+      vi.stubGlobal("navigator", { onLine: true, locks });
+      const [first, second] = await Promise.all([
+        enqueueOutbox({
+          kind: "daily-note.put",
+          entityId: "2026-07-15",
+          payload: { date: "2026-07-15", content: "v1", beforeContent: "orig" },
+        }),
+        enqueueOutbox({
+          kind: "daily-note.put",
+          entityId: "2026-07-15",
+          payload: { date: "2026-07-15", content: "v2", beforeContent: "v1" },
+        }),
+      ]);
+
+      expect(second.opId).toBe(first.opId);
+      expect(second.ord).toBe(first.ord);
+      const listed = await listOutbox();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]?.payload).toMatchObject({
+        content: "v2",
+        beforeContent: "orig",
+      });
     });
 
     it("stacks a daily-note put enqueued during an in-flight replay instead of rewriting the replaying op", async () => {

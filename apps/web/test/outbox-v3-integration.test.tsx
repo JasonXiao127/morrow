@@ -81,8 +81,8 @@ class FakeDb {
       }),
       getAll: async (): Promise<OutboxRecord[]> =>
         [...db.records.values()].map((record) => structuredClone(record)),
-      add: async (record: OutboxRecord): Promise<string> =>
-        db.add("outbox", record),
+      add: async (record: OutboxRecord): Promise<string> => db.add("outbox", record),
+      put: async (record: OutboxRecord): Promise<string> => db.put("outbox", record),
     };
     return { store, done: Promise.resolve() };
   }

@@ -6,6 +6,8 @@
  * the SW never calls skipWaiting on install.
  */
 
+import { safeInAppPath } from "./push-dedupe";
+
 export const SW_UPDATE_EVENT = "morrow:sw-update";
 
 export interface ServiceWorkerUpdateDetail {
@@ -228,10 +230,9 @@ export function registerServiceWorker(): void {
   // If a WindowClient cannot navigate itself, the SW asks the page to route.
   navigator.serviceWorker.addEventListener("message", (event) => {
     const data = event.data as { type?: string; url?: string } | null;
-    if (data?.type !== "MORROW_NAVIGATE" || typeof data.url !== "string") return;
-    const candidate = data.url;
-    if (!candidate.startsWith("/") || candidate.startsWith("//")) return;
-    if (candidate.startsWith("/\\")) return;
+    if (data?.type !== "MORROW_NAVIGATE") return;
+    const candidate = safeInAppPath(data.url);
+    if (!candidate) return;
     try {
       const resolved = new URL(candidate, window.location.origin);
       if (resolved.origin !== window.location.origin) return;

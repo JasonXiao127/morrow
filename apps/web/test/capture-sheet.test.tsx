@@ -244,6 +244,36 @@ describe("CaptureSheet scheduling defaults", () => {
     expect(whenField().value).toBe("2026-12-02T09:00");
   }
 
+  it("sends an exact UTC recurrenceUntilUtc for a parsed timed series", async () => {
+    mocks.online = true;
+    mocks.parse.mockResolvedValue({
+      title: "Stand up",
+      dueAt: "2026-12-02T09:00:00.000Z",
+      dueDate: null,
+      allDay: false,
+      remindAt: null,
+      reminderTimeLocal: null,
+      remindOffsetMinutes: null,
+      priority: 0,
+      listName: null,
+      rrule: "RRULE:FREQ=DAILY;UNTIL=20261231T235959Z",
+      dtstartLocal: "2026-12-02T09:00:00",
+      timezone: "UTC",
+    });
+    renderSheet();
+    fireEvent.change(titleField(), {
+      target: { value: "Stand up every day until Dec 31" },
+    });
+    await advanceParseDebounce();
+
+    const input = await submitCapture();
+    expect(input["rrule"]).toBe("RRULE:FREQ=DAILY");
+    expect(input["recurrenceUntilUtc"]).toBe("2026-12-31T23:59:59.000Z");
+    expect(input["recurrenceUntilDate"]).toBeNull();
+    expect(input["recurrenceCount"]).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("applies the parsed reminder offset and priority when the schedule is untouched", async () => {
     mockParsedWithOffset();
     renderSheet();

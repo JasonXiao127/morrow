@@ -40,6 +40,7 @@ import {
   todayKeyInZone,
 } from "./format";
 import {
+  collectDoneTasksForList,
   getCachedTask,
   mapTaskInCaches,
   patchListInCaches,
@@ -666,6 +667,10 @@ export function useCompleteTask() {
             rev: task.rev,
             occurrenceKey: occurrenceKey ?? taskOccurrenceKey(task),
             taskTitle: task.title,
+            before: {
+              status: task.status ?? "open",
+              completedAt: task.completedAt ?? null,
+            },
           },
         });
         return {
@@ -931,7 +936,12 @@ export function useSnoozeTask() {
         const record = await enqueueOutbox({
           kind: "snooze",
           entityId: task.id,
-          payload: { rev: task.rev, until, taskTitle: task.title },
+          payload: {
+            rev: task.rev,
+            until,
+            taskTitle: task.title,
+            before: { snoozedUntil: task.snoozedUntil ?? null },
+          },
         });
         return {
           ...task,
@@ -1281,11 +1291,13 @@ export function useClearCheckedList() {
       queued?: boolean;
       pendingOpId?: string;
     }> => {
+      const beforeTasks = collectDoneTasksForList(queryClient, list.id);
+      removeDoneTasksForList(queryClient, list.id);
       const queue = async () => {
         const record = await enqueueOutbox({
           kind: "list.clear-checked",
           entityId: list.id,
-          payload: { rev: list.rev },
+          payload: { rev: list.rev, beforeTasks },
         });
         return {
           cleared: 0,
@@ -1304,9 +1316,8 @@ export function useClearCheckedList() {
         throw error;
       }
     },
-    onMutate: async (list) => {
+    onMutate: async () => {
       const snapshot = snapshotTaskCaches(queryClient);
-      removeDoneTasksForList(queryClient, list.id);
       return { snapshot };
     },
     onSuccess: async (result) => {

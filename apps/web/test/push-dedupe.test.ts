@@ -6,6 +6,7 @@ import {
   markDeliverySeen,
   normalizePushPayload,
   rememberDelivery,
+  safeInAppPath,
   urlBase64ToUint8Array,
   type DedupeCacheLike,
 } from "../src/lib/push-dedupe.js";
@@ -101,6 +102,22 @@ describe("service worker push dedupe", () => {
     // navigation target (mirrors the pwa.ts MORROW_NAVIGATE guard).
     expect(normalizePushPayload({ url: "/\\evil.example" }).url).toBe("/today");
     expect(normalizePushPayload({ url: "/tasks\\abc" }).url).toBe("/today");
+    // Control characters are stripped by URL parsers and can turn a leading
+    // slash path into protocol-relative host syntax; reject them outright.
+    for (const raw of [
+      "/\t/evil.example",
+      "/\n/evil.example",
+      "/\r\n/evil.example",
+      "/tasks/\u0000abc",
+      "/tasks/\u001fabc",
+      "/tasks/\u007fabc",
+    ]) {
+      expect(safeInAppPath(raw)).toBeNull();
+      expect(normalizePushPayload({ url: raw }).url).toBe("/today");
+    }
+    expect(safeInAppPath("/tasks/abc")).toBe("/tasks/abc");
+    expect(safeInAppPath("https://evil.example")).toBeNull();
+    expect(safeInAppPath("//evil.example")).toBeNull();
   });
 
   it("decodes the base64url VAPID key used by PushManager", () => {

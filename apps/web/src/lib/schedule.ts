@@ -62,11 +62,81 @@ export function stripRruleBounds(rrule: string | null | undefined): string {
     .replace(/;;+/g, ";");
 }
 
-/** `YYYY-MM-DD` from an iCalendar UNTIL token, for `input[type=date]`. */
+/** `YYYY-MM-DD` from an iCalendar/ISO UNTIL token, for `input[type=date]`. */
 export function rruleUntilDate(until: string | null | undefined): string {
   if (!until) return "";
-  const match = /^(\d{4})(\d{2})(\d{2})/.exec(until.trim());
-  return match ? `${match[1]}-${match[2]}-${match[3]}` : "";
+  const token = until.trim();
+  let match = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(token);
+  if (!match) match = /^(\d{4})(\d{2})(\d{2})(?:T|$)/.exec(token);
+  if (!match) return "";
+  const [, year, month, day] = match;
+  const date = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day)),
+  );
+  if (
+    date.getUTCFullYear() !== Number(year) ||
+    date.getUTCMonth() !== Number(month) - 1 ||
+    date.getUTCDate() !== Number(day)
+  ) {
+    return "";
+  }
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Exact UTC instant for an inline UNTIL token, when it carries a time.
+ * Accepts compact iCalendar UTC (`20261231T235959Z`), ISO UTC/offset
+ * timestamps, and compact/ISO floating wall datetimes resolved in `timezone`.
+ * Date-only or midnight-floating tokens return null so callers persist them
+ * as an inclusive `recurrenceUntilDate` day instead of inventing an instant.
+ */
+export function rruleUntilUtc(
+  until: string | null | undefined,
+  timezone?: string,
+): string | null {
+  if (!until) return null;
+  const token = until.trim();
+  const date = rruleUntilDate(token);
+  if (!date) return null;
+
+  const compactUtc = /^\d{8}T(\d{2})(\d{2})(\d{2})Z$/i.exec(token);
+  if (compactUtc) {
+    const hour = Number(compactUtc[1]);
+    const minute = Number(compactUtc[2]);
+    const second = Number(compactUtc[3]);
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    const parsed = new Date(
+      `${date}T${compactUtc[1]}:${compactUtc[2]}:${compactUtc[3]}Z`,
+    );
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+  if (
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(
+      token,
+    )
+  ) {
+    const parsed = new Date(token);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+
+  const compactWall = /^\d{8}T(\d{2})(\d{2})(\d{2})$/.exec(token);
+  let wall: string | null = null;
+  if (compactWall) {
+    const hour = Number(compactWall[1]);
+    const minute = Number(compactWall[2]);
+    const second = Number(compactWall[3]);
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    wall = `${date}T${compactWall[1]}:${compactWall[2]}:${compactWall[3]}`;
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(token)) {
+    wall = token.length === 16 ? `${token}:00` : token;
+  }
+  if (!wall || !timezone) return null;
+  const base = wallDateTimeInZoneToIso(`${date}T${wall.slice(11, 16)}`, timezone);
+  if (!base) return null;
+  const seconds = Number(wall.slice(17, 19) || "0");
+  const ms = Date.parse(base);
+  if (Number.isNaN(ms) || !Number.isFinite(seconds)) return null;
+  return new Date(ms + seconds * 1000).toISOString();
 }
 
 /**
@@ -475,6 +545,42 @@ export interface CaptureSchedule {
   repeatCount?: string;
 }
 
+/** Dedicated recurrence-bound columns matching a task/editor schedule. */
+export function recurrenceBoundsPatch(
+  schedule: Pick<
+    CaptureSchedule,
+    "recurrence" | "repeatEndMode" | "repeatUntilDate" | "repeatCount"
+  >,
+): {
+  recurrenceCount: number | null;
+  recurrenceUntilDate: string | null;
+  recurrenceUntilUtc: string | null;
+} {
+  const mode =
+    schedule.recurrence === "none" ? "none" : (schedule.repeatEndMode ?? "none");
+  if (mode === "count") {
+    const count = Number.parseInt(schedule.repeatCount ?? "", 10);
+    return {
+      recurrenceCount:
+        Number.isSafeInteger(count) && count > 0 ? count : null,
+      recurrenceUntilDate: null,
+      recurrenceUntilUtc: null,
+    };
+  }
+  if (mode === "date") {
+    return {
+      recurrenceCount: null,
+      recurrenceUntilDate: schedule.repeatUntilDate || null,
+      recurrenceUntilUtc: null,
+    };
+  }
+  return {
+    recurrenceCount: null,
+    recurrenceUntilDate: null,
+    recurrenceUntilUtc: null,
+  };
+}
+
 function dateTimePart(parsed: ParsedCapture, timezone?: string): string {
   if (parsed.dueAt) {
     return timezone
@@ -511,6 +617,13 @@ export function scheduleForTask(
   const bounds = extractRruleBounds(task.rrule);
   const baseRule = stripRruleBounds(task.rrule);
   const recurrence = recurrenceValue(baseRule);
+  const untilFromUtc = task.recurrenceUntilUtc
+    ? (timezone
+        ? toDateTimeLocalInZone(task.recurrenceUntilUtc, timezone)
+        : toDateTimeLocal(task.recurrenceUntilUtc)
+      ).slice(0, 10)
+    : "";
+  const storedUntilDate = (task.recurrenceUntilDate ?? "").slice(0, 10);
   const repeatEndMode: "none" | "date" | "count" =
     bounds.count != null
       ? "count"
@@ -518,7 +631,7 @@ export function scheduleForTask(
         ? "date"
         : task.recurrenceCount != null
           ? "count"
-          : task.recurrenceUntilDate
+          : storedUntilDate || untilFromUtc
             ? "date"
             : "none";
   const common = {
@@ -528,7 +641,7 @@ export function scheduleForTask(
     repeatUntilDate:
       bounds.until != null
         ? rruleUntilDate(bounds.until)
-        : (task.recurrenceUntilDate ?? "").slice(0, 10),
+        : storedUntilDate || untilFromUtc,
     repeatCount:
       bounds.count != null
         ? String(bounds.count)

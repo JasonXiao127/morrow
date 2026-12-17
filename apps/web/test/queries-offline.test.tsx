@@ -80,6 +80,7 @@ describe("offline mutation fast path", () => {
         rev: 4,
         occurrenceKey: "2026-07-15",
         taskTitle: "Water",
+        before: { status: "open", completedAt: null },
       },
     });
     expect(optimistic!).toMatchObject({
@@ -114,6 +115,7 @@ describe("offline mutation fast path", () => {
         rev: 2,
         occurrenceKey: undefined,
         taskTitle: "Water plants",
+        before: { status: "open", completedAt: null },
       },
     });
     expect(optimistic!).toMatchObject({
@@ -145,6 +147,7 @@ describe("offline mutation fast path", () => {
         rev: 6,
         until: "2026-07-15T09:00:00.000Z",
         taskTitle: "Stretch",
+        before: { snoozedUntil: null },
       },
     });
     expect(optimistic!).toMatchObject({

@@ -38,17 +38,36 @@ function stringValue(value: unknown, fallback: string, max: number): string {
     : fallback;
 }
 
+/**
+ * Validate an in-app navigation target. Rejects control characters (the
+ * WHATWG URL parser strips tabs/newlines, so "/\t/evil.example" would
+ * otherwise become protocol-relative "//evil.example"), backslashes, and
+ * anything whose resolved origin is not the in-app base. Returns the original
+ * string only when it is a same-origin absolute path.
+ */
+export function safeInAppPath(value: unknown): string | null {
+  if (typeof value !== "string" || value === "") return null;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return null;
+  if (value.includes("\\")) return null;
+  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  try {
+    const base = "https://morrow.invalid";
+    const resolved = new URL(value, base);
+    if (resolved.origin !== base) return null;
+    if (!resolved.pathname.startsWith("/")) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
 function safeNotificationUrl(value: unknown): string {
-  const raw = typeof value === "string" && value ? value : "/today";
-  // Any backslash is rejected (mirrors the pwa.ts MORROW_NAVIGATE guard):
-  // "/\evil.example" can be normalized by some URL parsers to a
-  // protocol-relative/off-origin target even though it starts with "/".
-  if (raw.includes("\\")) return "/today";
-  if (!raw.startsWith("/") || raw.startsWith("//")) return "/today";
-  if (raw === "/events" || raw.startsWith("/events?") || raw.startsWith("/api/")) {
+  const safe = safeInAppPath(value);
+  if (!safe) return "/today";
+  if (safe === "/events" || safe.startsWith("/events?") || safe.startsWith("/api/")) {
     return "/today";
   }
-  return raw.slice(0, 512);
+  return safe.slice(0, 512);
 }
 
 export function normalizePushPayload(raw: unknown): NormalizedPushPayload {

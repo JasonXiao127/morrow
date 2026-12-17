@@ -1,7 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Activity } from "lucide-react";
 import { apiFetch } from "@/api";
+import { ACTIVITY_EVENT } from "@/lib/events";
 import { formatRelativeTime } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
 
@@ -35,17 +37,35 @@ function humanAction(action: string): string {
 /** Recent workspace activity in the top bar (v1.1 replaces the sticky card). */
 export function ActivityPopover() {
   const now = useNow(30_000);
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(false);
   const query = useQuery({
     queryKey: ["activity", "popover"],
     queryFn: () =>
       apiFetch<{ activities?: ActivityRow[] }>("/activity?limit=8&order=desc"),
-    staleTime: 15_000,
+    staleTime: 0,
+    refetchInterval: open ? 30_000 : false,
     retry: false,
   });
+  // SSE activity events invalidate the cached popover even while it stays
+  // mounted in the top bar.
+  useEffect(() => {
+    const onActivity = (): void => {
+      void queryClient.invalidateQueries({ queryKey: ["activity", "popover"] });
+    };
+    window.addEventListener(ACTIVITY_EVENT, onActivity);
+    return () => window.removeEventListener(ACTIVITY_EVENT, onActivity);
+  }, [queryClient]);
   const rows = query.data?.activities ?? [];
 
   return (
-    <DropdownMenu.Root>
+    <DropdownMenu.Root
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (next) void query.refetch();
+      }}
+    >
       <DropdownMenu.Trigger asChild>
         <button
           type="button"

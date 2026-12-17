@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
@@ -60,6 +60,15 @@ function PurgeDialog({
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Switching to another purge target (or closing via the Cancel button,
+  // which calls onClose directly rather than onOpenChange) must not carry
+  // the previous item's typed confirmation or step-up password forward.
+  useEffect(() => {
+    setConfirm("");
+    setPassword("");
+    setError(null);
+  }, [target?.kind, target?.id]);
 
   const expected = target?.title ?? "";
   const confirmOk =

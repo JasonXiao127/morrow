@@ -193,6 +193,28 @@ describe("offline outbox against real IndexedDB", () => {
     );
   });
 
+  it("coalesces concurrent daily-note enqueues against real IndexedDB", async () => {
+    const [first, second] = await Promise.all([
+      enqueueOutbox({
+        kind: "daily-note.put",
+        entityId: "2026-07-15",
+        payload: { date: "2026-07-15", content: "v1", beforeContent: "orig" },
+      }),
+      enqueueOutbox({
+        kind: "daily-note.put",
+        entityId: "2026-07-15",
+        payload: { date: "2026-07-15", content: "v2", beforeContent: "v1" },
+      }),
+    ]);
+    expect(second.opId).toBe(first.opId);
+    const listed = await listOutbox();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.payload).toMatchObject({
+      content: "v2",
+      beforeContent: "orig",
+    });
+  });
+
   it("enqueue after raw seeds with ords 7 and 3 gets ord 8", async () => {
     const db = await getDb();
     await db.put("outbox", {

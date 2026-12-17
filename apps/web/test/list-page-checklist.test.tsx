@@ -13,6 +13,9 @@ import { ListPage } from "@/pages/ListPage";
 const state = vi.hoisted(() => ({
   mode: "checklist" as string,
   tasks: [] as Task[],
+  isPending: false,
+  isError: false,
+  error: null as unknown,
   clearMutate: vi.fn(),
   complete: vi.fn(),
   reopen: vi.fn(),
@@ -77,9 +80,9 @@ vi.mock("@/lib/queries", () => ({
   }),
   useTaskListData: () => ({
     tasks: state.tasks,
-    isPending: false,
-    isError: false,
-    error: null,
+    isPending: state.isPending,
+    isError: state.isError,
+    error: state.error,
     refetch: vi.fn(),
     hasNextPage: false,
     isFetching: false,
@@ -118,13 +121,16 @@ vi.mock("@/components/TaskGroup", () => ({
 
 vi.mock("@/components/TaskListStates", () => ({
   LoadMoreButton: () => null,
-  TaskListError: () => null,
-  TaskListSkeleton: () => null,
+  TaskListError: () => <div>list-error-state</div>,
+  TaskListSkeleton: () => <div>list-skeleton-state</div>,
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
   state.mode = "checklist";
+  state.isPending = false;
+  state.isError = false;
+  state.error = null;
   state.tasks = [
     makeTask({ id: "t-open", title: "Buy milk", status: "open" }),
     makeTask({
@@ -180,5 +186,22 @@ describe("ListPage checklist clear-checked header button", () => {
     expect(
       screen.queryByRole("button", { name: /^Clear checked/ }),
     ).toBeNull();
+  });
+
+  it("shows loading and error states for checklist lists instead of a false empty state", () => {
+    state.tasks = [];
+    state.isPending = true;
+    const view = render(<ListPage />);
+    expect(screen.getByText("list-skeleton-state")).toBeTruthy();
+    expect(screen.queryByText(/Nothing here yet/)).toBeNull();
+    view.rerender(<ListPage />);
+
+    cleanup();
+    state.isPending = false;
+    state.isError = true;
+    state.error = new Error("offline");
+    render(<ListPage />);
+    expect(screen.getByText("list-error-state")).toBeTruthy();
+    expect(screen.queryByText(/Nothing here yet/)).toBeNull();
   });
 });

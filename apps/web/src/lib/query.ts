@@ -58,6 +58,7 @@ export async function invalidateTaskQueries(client: QueryClient): Promise<void> 
     client.invalidateQueries({ queryKey: ["task-tags"] }),
     client.invalidateQueries({ queryKey: ["subtasks"] }),
     client.invalidateQueries({ queryKey: ["attachments"] }),
+    client.invalidateQueries({ queryKey: ["activity"] }),
   ]);
 }
 

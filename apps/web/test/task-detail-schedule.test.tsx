@@ -1462,3 +1462,106 @@ describe("TaskDetail summary rows, panel-footer save actions, and editor Escape"
     ).toBeTruthy();
   });
 });
+
+describe("TaskDetail recurrence end bounds", () => {
+  beforeEach(() => {
+    mocks.update.mutateAsync.mockReset();
+    mocks.update.mutateAsync.mockImplementation(async (input: unknown) => input);
+  });
+
+  afterEach(() => {
+    cleanup();
+    mocks.update.mutateAsync.mockReset();
+    mocks.update.mutateAsync.mockImplementation(async (input: unknown) => input);
+    mocks.update.mutate.mockClear();
+    mocks.navigate.mockClear();
+    mocks.settings = {};
+  });
+
+  it("hydrates Ends from a UTC recurrenceUntilUtc and preserves it across schedule edits", async () => {
+    const task = makeTask({
+      id: "task-utc-until",
+      title: "Pay rent",
+      allDay: true,
+      dueDate: "2026-12-01",
+      rrule: "RRULE:FREQ=MONTHLY",
+      recurrenceUntilUtc: "2026-12-31T23:59:59.000Z",
+      dtstartLocal: "2026-12-01",
+    });
+    render(<TaskDetail task={task} lists={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit task" }));
+
+    expect((screen.getByLabelText("Ends") as HTMLSelectElement).value).toBe(
+      "date",
+    );
+    expect(
+      (screen.getByLabelText("Repeat end date") as HTMLInputElement).value,
+    ).toBe("2026-12-31");
+
+    fireEvent.change(screen.getByLabelText("When"), {
+      target: { value: "2026-12-02" },
+    });
+    const patch = await saveChanges();
+    expect(patch["recurrenceUntilUtc"]).toBe("2026-12-31T23:59:59.000Z");
+    expect(patch["recurrenceUntilDate"]).toBeNull();
+    expect(patch["recurrenceCount"]).toBeNull();
+  });
+
+  it("hydrates inline UNTIL bounds and keeps the exact UTC instant on save", async () => {
+    const task = makeTask({
+      id: "task-inline-until",
+      title: "Standup",
+      allDay: false,
+      dueAt: "2026-12-01T09:00:00.000Z",
+      rrule: "RRULE:FREQ=DAILY;UNTIL=20261231T235959Z",
+      dtstartLocal: "2026-12-01T09:00:00",
+    });
+    render(<TaskDetail task={task} lists={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit task" }));
+
+    expect((screen.getByLabelText("Ends") as HTMLSelectElement).value).toBe(
+      "date",
+    );
+    expect(
+      (screen.getByLabelText("Repeat end date") as HTMLInputElement).value,
+    ).toBe("2026-12-31");
+
+    fireEvent.change(screen.getByLabelText("When"), {
+      target: { value: "2026-12-02T09:00" },
+    });
+    const patch = await saveChanges();
+    expect(patch["rrule"]).toBe("RRULE:FREQ=DAILY");
+    expect(patch["recurrenceUntilUtc"]).toBe("2026-12-31T23:59:59.000Z");
+    expect(patch["recurrenceUntilDate"]).toBeNull();
+    expect(patch["recurrenceCount"]).toBeNull();
+  });
+
+  it("hydrates an inline COUNT and rewrites it into the column on schedule edits", async () => {
+    const task = makeTask({
+      id: "task-inline-count",
+      title: "Practice",
+      allDay: false,
+      dueAt: "2026-12-01T09:00:00.000Z",
+      rrule: "RRULE:FREQ=DAILY;COUNT=3",
+      dtstartLocal: "2026-12-01T09:00:00",
+    });
+    render(<TaskDetail task={task} lists={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit task" }));
+
+    expect((screen.getByLabelText("Ends") as HTMLSelectElement).value).toBe(
+      "count",
+    );
+    expect(
+      (screen.getByLabelText("Repeat count") as HTMLInputElement).value,
+    ).toBe("3");
+
+    fireEvent.change(screen.getByLabelText("When"), {
+      target: { value: "2026-12-02T09:00" },
+    });
+    const patch = await saveChanges();
+    expect(patch["rrule"]).toBe("RRULE:FREQ=DAILY");
+    expect(patch["recurrenceCount"]).toBe(3);
+    expect(patch["recurrenceUntilUtc"]).toBeNull();
+    expect(patch["recurrenceUntilDate"]).toBeNull();
+  });
+});

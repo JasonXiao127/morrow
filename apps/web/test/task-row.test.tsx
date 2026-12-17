@@ -566,6 +566,55 @@ describe("inline quick rename", () => {
     expect(document.activeElement).toBe(checkbox);
   });
 
+  it("reuses the latest revision for a second inline save after a stale parent echo", async () => {
+    const task = makeTask({
+      id: "task-1",
+      title: "Call Sam",
+      notes: "Old note",
+      status: "open",
+      rev: 1,
+    });
+    mocks.update.mutateAsync
+      .mockResolvedValueOnce({ ...task, title: "Call Samir", rev: 2 })
+      .mockResolvedValueOnce({
+        ...task,
+        title: "Call Samir",
+        notes: "New note",
+        rev: 3,
+      });
+    render(<TaskRow task={task} lists={[]} />);
+
+    fireEvent.doubleClick(screen.getByText("Call Sam"));
+    const titleEditor = screen.getByRole("textbox", {
+      name: "Rename Call Sam",
+    });
+    fireEvent.change(titleEditor, { target: { value: "Call Samir" } });
+    fireEvent.keyDown(titleEditor, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.update.mutateAsync).toHaveBeenCalledTimes(1),
+    );
+
+    // The parent still hands back the pre-save task (stale rev 1) while the
+    // first save already advanced the server row to rev 2.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit note: Call Sam" }),
+    );
+    const noteEditor = screen.getByRole("textbox", {
+      name: "Note for Call Sam",
+    });
+    fireEvent.change(noteEditor, { target: { value: "New note" } });
+    fireEvent.keyDown(noteEditor, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.update.mutateAsync).toHaveBeenCalledTimes(2),
+    );
+    const secondInput = mocks.update.mutateAsync.mock.calls[1]?.[0] as {
+      task: { rev?: number };
+      patch: Record<string, unknown>;
+    };
+    expect(secondInput.task.rev).toBe(2);
+    expect(secondInput.patch).toEqual({ notes: "New note" });
+  });
+
   it("keeps the editor and error for an empty title", async () => {
     render(<TaskRow task={makeTask({ title: "Call Sam" })} lists={[]} />);
 
@@ -803,6 +852,70 @@ describe("Inbox triage actions", () => {
         label: "Scheduled.",
       }),
     );
+  });
+
+  it("preserves inline COUNT bounds when rescheduling from the row menu", async () => {
+    render(
+      <TaskRow
+        task={makeTask({
+          title: "Practice",
+          allDay: true,
+          dueDate: "2026-12-06",
+          rrule: "RRULE:FREQ=WEEKLY;COUNT=3",
+          dtstartLocal: "2026-12-06",
+        })}
+        lists={[]}
+        triage
+      />,
+    );
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Schedule Practice" }),
+    );
+    fireEvent.click(await screen.findByText("Tomorrow"));
+
+    const call = mocks.update.mutate.mock.calls[0]![0] as {
+      patch: Record<string, unknown>;
+    };
+    expect(call.patch).toMatchObject({
+      rrule: "RRULE:FREQ=WEEKLY",
+      recurrenceCount: 3,
+      recurrenceUntilDate: null,
+      recurrenceUntilUtc: null,
+    });
+  });
+
+  it("carries a stored UTC UNTIL into the all-day date bound when rescheduling", async () => {
+    render(
+      <TaskRow
+        task={makeTask({
+          title: "Standup",
+          allDay: false,
+          dueAt: "2026-12-06T09:00:00.000Z",
+          rrule: "RRULE:FREQ=DAILY",
+          recurrenceUntilUtc: "2026-12-31T23:59:59.000Z",
+          dtstartLocal: "2026-12-06T09:00:00",
+        })}
+        lists={[]}
+        triage
+      />,
+    );
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Schedule Standup" }),
+    );
+    fireEvent.click(await screen.findByText("Tomorrow"));
+
+    const call = mocks.update.mutate.mock.calls[0]![0] as {
+      patch: Record<string, unknown>;
+    };
+    expect(call.patch).toMatchObject({
+      allDay: true,
+      rrule: "RRULE:FREQ=DAILY",
+      recurrenceCount: null,
+      recurrenceUntilDate: "2026-12-31",
+      recurrenceUntilUtc: null,
+    });
   });
 });
 

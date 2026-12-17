@@ -30,7 +30,12 @@ import {
   useUpdateTask,
   useAppData,
 } from "@/lib/queries";
-import { inMinutes, scheduleFields, scheduleForTask } from "@/lib/schedule";
+import {
+  inMinutes,
+  recurrenceBoundsPatch,
+  scheduleFields,
+  scheduleForTask,
+} from "@/lib/schedule";
 import { cn } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
 import { useShell } from "./shell-context";
@@ -139,6 +144,40 @@ export function TaskRow({
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [titleError, setTitleError] = useState<string | null>(null);
+  // Track the newest task revision this row has seen/won, independent of a
+  // parent re-render that may still echo the pre-save (optimistic) copy. Two
+  // quick inline edits otherwise reuse the previous rev and 412 themselves.
+  const latestTaskRef = useRef<Task>(task);
+  const knownRevRef = useRef<number | null>(
+    typeof task.rev === "number" ? task.rev : null,
+  );
+  if (latestTaskRef.current.id !== task.id) {
+    latestTaskRef.current = task;
+    knownRevRef.current = typeof task.rev === "number" ? task.rev : null;
+  } else {
+    const propRev = typeof task.rev === "number" ? task.rev : null;
+    if (
+      (propRev === null && knownRevRef.current === null) ||
+      (propRev !== null &&
+        (knownRevRef.current === null || propRev >= knownRevRef.current))
+    ) {
+      latestTaskRef.current = { ...latestTaskRef.current, ...task };
+      if (propRev !== null) knownRevRef.current = propRev;
+    }
+  }
+  const recordTaskUpdate = (base: Task, result: unknown): Task => {
+    const candidate =
+      result && typeof result === "object" ? (result as Partial<Task>) : null;
+    if (candidate && candidate.id === base.id) {
+      const merged = { ...base, ...candidate } as Task;
+      latestTaskRef.current = merged;
+      if (typeof merged.rev === "number") {
+        knownRevRef.current = Math.max(knownRevRef.current ?? 0, merged.rev);
+      }
+      return merged;
+    }
+    return base;
+  };
   const noteInputRef = useRef<HTMLTextAreaElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const titleButtonRef = useRef<HTMLButtonElement>(null);
@@ -233,22 +272,27 @@ export function TaskRow({
   };
 
   const saveTitle = async () => {
+    const baseTask = latestTaskRef.current;
     const next = titleDraft.trim();
     if (!next) {
       setTitleError("A reminder needs a title.");
       return;
     }
-    if (next === task.title) {
+    if (next === baseTask.title) {
       setTitleEditing(false);
       return;
     }
     setTitleError(null);
     try {
-      await updateTask.mutateAsync({
-        task,
+      const result = await updateTask.mutateAsync({
+        task: baseTask,
         patch: { title: next },
         label: "Renamed.",
       });
+      latestTaskRef.current = {
+        ...recordTaskUpdate(baseTask, result),
+        title: next,
+      };
       setTitleEditing(false);
     } catch (err) {
       setTitleError(err instanceof Error ? err.message : "Could not rename it.");
@@ -297,18 +341,23 @@ export function TaskRow({
   };
 
   const saveNote = async () => {
+    const baseTask = latestTaskRef.current;
     const next = noteDraft.trim() ? noteDraft : null;
-    if (next === (task.notes ?? null)) {
+    if (next === (baseTask.notes ?? null)) {
       setNoteEditing(false);
       return;
     }
     setNoteError(null);
     try {
-      await updateTask.mutateAsync({
-        task,
+      const result = await updateTask.mutateAsync({
+        task: baseTask,
         patch: { notes: next },
         label: next ? "Note saved." : "Note cleared.",
       });
+      latestTaskRef.current = {
+        ...recordTaskUpdate(baseTask, result),
+        notes: next,
+      };
       setNoteEditing(false);
     } catch (err) {
       setNoteError(err instanceof Error ? err.message : "Could not save the note.");
@@ -451,16 +500,22 @@ export function TaskRow({
     // one-off. `scheduleForTask` (as in TaskDetail) derives the preset/custom
     // recurrence; `scheduleFields` then re-anchors DTSTART to the chosen date
     // while clearing the timed fields.
-    const existing = scheduleForTask(task, timezone);
+    const baseTask = latestTaskRef.current;
+    const existing = scheduleForTask(baseTask, timezone);
+    const patch = scheduleFields({
+      dateLocal: date,
+      allDay: true,
+      timezone,
+      rrule: existing.recurrence,
+      customRrule: existing.customRrule,
+    });
+    // Rescheduling re-anchors DTSTART; carry stored/inline COUNT/UNTIL bounds
+    // into the dedicated columns too instead of silently unbounded-ing a
+    // bounded series.
+    Object.assign(patch, recurrenceBoundsPatch(existing));
     updateTask.mutate({
-      task,
-      patch: scheduleFields({
-        dateLocal: date,
-        allDay: true,
-        timezone,
-        rrule: existing.recurrence,
-        customRrule: existing.customRrule,
-      }),
+      task: baseTask,
+      patch,
       label: "Scheduled.",
     });
   };
@@ -556,7 +611,7 @@ export function TaskRow({
 
   const moveToList = (listId: string | null) => {
     updateTask.mutate({
-      task,
+      task: latestTaskRef.current,
       patch: { listId },
       label: "Moved.",
     });
@@ -564,7 +619,7 @@ export function TaskRow({
 
   const sendToToday = () => {
     sendToScratchpad.mutate({
-      task,
+      task: latestTaskRef.current,
       date: today,
       existing: todayNote?.content ?? "",
     });

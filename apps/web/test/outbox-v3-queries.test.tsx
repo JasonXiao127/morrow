@@ -340,7 +340,11 @@ describe("outbox v3 mutation hooks (offline)", () => {
     expect(enqueueCall(2)).toMatchObject({
       kind: "tag.delete",
       entityId: "tag-1",
-      payload: { rev: 3, before: tag },
+      payload: {
+        rev: 3,
+        before: tag,
+        beforeTaskTags: [{ taskId: "task-1", tagId: "tag-1" }],
+      },
     });
     expect(mocks.tagRemove).not.toHaveBeenCalled();
   });
@@ -477,7 +481,10 @@ describe("outbox v3 mutation hooks (offline)", () => {
     expect(enqueueCall(2)).toMatchObject({
       kind: "list.clear-checked",
       entityId: "list-1",
-      payload: { rev: 2 },
+      payload: {
+        rev: 2,
+        beforeTasks: [expect.objectContaining({ id: "task-1", status: "done" })],
+      },
     });
     // Optimistic clear removes the done task from bootstrap.
     expect(

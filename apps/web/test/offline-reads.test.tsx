@@ -12,6 +12,7 @@ import {
 } from "@tanstack/react-query";
 import {
   cleanup,
+  fireEvent,
   render,
   renderHook,
   screen,
@@ -319,6 +320,54 @@ describe("trash offline reads", () => {
     expect(mocks.trashList).toHaveBeenCalled();
     expect(screen.queryByText("This view couldn’t load")).toBeNull();
     expect(screen.queryByText("The bin is empty.")).toBeNull();
+  });
+});
+
+describe("RecentlyDeleted purge dialog", () => {
+  it("clears the typed confirmation and step-up password between targets", async () => {
+    const client = makeClient();
+    mocks.trashList.mockResolvedValue({
+      tasks: [
+        {
+          ...makeTask({ id: "deleted-1", title: "Alpha" }),
+          deletedAt: "2026-07-15T00:00:00.000Z",
+        },
+        {
+          ...makeTask({ id: "deleted-2", title: "Beta" }),
+          deletedAt: "2026-07-14T00:00:00.000Z",
+        },
+      ],
+      lists: [],
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <RecentlyDeletedPage />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByText("Alpha")).toBeTruthy());
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Purge" })[0]!);
+    const firstConfirm = screen.getByLabelText(
+      "Type “Alpha” to confirm",
+    ) as HTMLInputElement;
+    fireEvent.change(firstConfirm, { target: { value: "Alpha" } });
+    fireEvent.change(screen.getByLabelText("Password (step-up)"), {
+      target: { value: "secret-password" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Purge" })[1]!);
+    expect(
+      (
+        screen.getByLabelText(
+          "Type “Beta” to confirm",
+        ) as HTMLInputElement
+      ).value,
+    ).toBe("");
+    expect(
+      (screen.getByLabelText("Password (step-up)") as HTMLInputElement).value,
+    ).toBe("");
   });
 });
 

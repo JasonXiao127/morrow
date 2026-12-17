@@ -368,7 +368,19 @@ export function ListPage() {
         />
       </div>
 
-      {list.mode === "checklist" ? (
+      {view.isPending ? (
+        <div className="mt-5">
+          <TaskListSkeleton rows={4} />
+        </div>
+      ) : view.isError && view.tasks.length === 0 ? (
+        <div className="mt-5">
+          <TaskListError
+            error={view.error}
+            onRetry={view.refetch}
+            isRetrying={view.isFetching}
+          />
+        </div>
+      ) : list.mode === "checklist" ? (
         <div className="mt-5">
           {open.length === 0 && completed.length === 0 ? (
             <p className="rounded-md border border-dashed border-hairline-strong px-3 py-6 text-center text-12 text-muted">
@@ -427,14 +439,6 @@ export function ListPage() {
             </details>
           ) : null}
         </div>
-      ) : view.isPending ? (
-        <TaskListSkeleton rows={4} />
-      ) : view.isError && view.tasks.length === 0 ? (
-        <TaskListError
-          error={view.error}
-          onRetry={view.refetch}
-          isRetrying={view.isFetching}
-        />
       ) : open.length === 0 && completed.length === 0 ? (
         <div className="mt-8">
           <EmptyState

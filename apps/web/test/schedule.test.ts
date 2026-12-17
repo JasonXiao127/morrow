@@ -8,14 +8,16 @@ import {
   inMinutes,
   localDateKey,
   localDateTimeToIso,
+  recurrenceBoundsPatch,
   recurrenceLabelForValue,
   recurrenceNeedsStart,
   recurrenceValue,
   reminderFormChanged,
   rruleEndFields,
   rruleForValue,
-  savedEndFields,
   rruleUntilDate,
+  rruleUntilUtc,
+  savedEndFields,
   scheduleFields,
   scheduleForTask,
   snoozeLabel,
@@ -66,6 +68,63 @@ describe("recurrence values and labels", () => {
     });
     expect(stripRruleBounds(until)).toBe("RRULE:FREQ=DAILY");
     expect(rruleUntilDate("20261231T000000Z")).toBe("2026-12-31");
+    expect(rruleUntilDate("2026-12-31")).toBe("2026-12-31");
+    expect(rruleUntilDate("2026-12-31T23:59:59Z")).toBe("2026-12-31");
+    expect(rruleUntilDate("20261340")).toBe("");
+  });
+
+  it("preserves exact inline UNTIL instants instead of truncating to a day", () => {
+    expect(rruleUntilUtc("20261231T235959Z")).toBe(
+      "2026-12-31T23:59:59.000Z",
+    );
+    expect(rruleUntilUtc("2026-12-31T23:59:59Z")).toBe(
+      "2026-12-31T23:59:59.000Z",
+    );
+    // Floating wall UNTIL is resolved in the task/account zone.
+    expect(rruleUntilUtc("20261231T235959", NY)).toBe(
+      "2027-01-01T04:59:59.000Z",
+    );
+    expect(rruleUntilUtc("20261231", NY)).toBeNull();
+    expect(rruleUntilUtc("20261340T000000Z")).toBeNull();
+    expect(rruleUntilUtc(null)).toBeNull();
+  });
+
+  it("builds recurrence bound columns from the editor schedule", () => {
+    expect(
+      recurrenceBoundsPatch({
+        recurrence: "custom",
+        repeatEndMode: "count",
+        repeatCount: "4",
+        repeatUntilDate: "",
+      }),
+    ).toEqual({
+      recurrenceCount: 4,
+      recurrenceUntilDate: null,
+      recurrenceUntilUtc: null,
+    });
+    expect(
+      recurrenceBoundsPatch({
+        recurrence: "daily",
+        repeatEndMode: "date",
+        repeatUntilDate: "2026-12-31",
+        repeatCount: "10",
+      }),
+    ).toEqual({
+      recurrenceCount: null,
+      recurrenceUntilDate: "2026-12-31",
+      recurrenceUntilUtc: null,
+    });
+    expect(
+      recurrenceBoundsPatch({
+        recurrence: "none",
+        repeatEndMode: "count",
+        repeatCount: "4",
+      }),
+    ).toEqual({
+      recurrenceCount: null,
+      recurrenceUntilDate: null,
+      recurrenceUntilUtc: null,
+    });
   });
 
   it("turns inline COUNT/UNTIL into Ends fields before the bounds are stripped", () => {
@@ -514,6 +573,47 @@ describe("capture and task schedule hydration", () => {
     expect(recurring.allDay).toBe(true);
     expect(recurring.dateLocal).toBe("2026-07-17");
     expect(recurring.dateTimeLocal).toBe("");
+  });
+
+  it("hydrates Ends from dedicated UTC/inline bounds and COUNT rules", () => {
+    const utcBound = scheduleForTask(
+      makeTask({
+        id: "utc-bound",
+        allDay: true,
+        dueDate: "2026-12-01",
+        rrule: "RRULE:FREQ=MONTHLY",
+        recurrenceUntilUtc: "2026-12-31T23:59:59.000Z",
+      }),
+      "UTC",
+    );
+    expect(utcBound.repeatEndMode).toBe("date");
+    expect(utcBound.repeatUntilDate).toBe("2026-12-31");
+
+    const inlineCount = scheduleForTask(
+      makeTask({
+        id: "inline-count",
+        allDay: true,
+        dueDate: "2026-12-01",
+        rrule: "RRULE:FREQ=WEEKLY;COUNT=3",
+      }),
+    );
+    expect(inlineCount.recurrence).toBe("weekly");
+    expect(inlineCount.customRrule).toBe("");
+    expect(inlineCount.repeatEndMode).toBe("count");
+    expect(inlineCount.repeatCount).toBe("3");
+
+    const inlineUntil = scheduleForTask(
+      makeTask({
+        id: "inline-until",
+        allDay: true,
+        dueDate: "2026-12-01",
+        rrule: "RRULE:FREQ=DAILY;UNTIL=20261231T235959Z",
+      }),
+    );
+    expect(inlineUntil.recurrence).toBe("daily");
+    expect(inlineUntil.customRrule).toBe("");
+    expect(inlineUntil.repeatEndMode).toBe("date");
+    expect(inlineUntil.repeatUntilDate).toBe("2026-12-31");
   });
 });
 

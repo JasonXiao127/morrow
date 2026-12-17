@@ -11,6 +11,7 @@ import {
   removeTaskFromCaches,
   restoreTaskCaches,
   rollbackQueuedOp,
+  snapshotTagMemberships,
   snapshotTaskCaches,
   taskMatchesListKey,
   upsertTaskInCaches,
@@ -200,6 +201,59 @@ describe("task cache mutations", () => {
     upsertTaskInCaches(client, upcoming);
     expect(pages(client, todayList)[0]?.tasks).toHaveLength(1);
     expect(pages(client, inboxList)[0]?.tasks).toHaveLength(1);
+  });
+
+  it("moves a task between loaded list/view caches when membership changes", () => {
+    const today = dateKey(new Date());
+    const inboxKey = queryKeys.taskList({ view: "inbox" });
+    const listKey = queryKeys.taskList({ listId: "list-1" });
+    const todayKey = queryKeys.taskList({ view: "today" });
+    const task = makeTask({
+      id: "move-me",
+      title: "Move me",
+      listId: null,
+      allDay: false,
+      dueAt: null,
+      dueDate: null,
+    });
+    client.setQueryData(inboxKey, {
+      pages: [makePage([task])],
+      pageParams: [null],
+    });
+    client.setQueryData(listKey, {
+      pages: [makePage([])],
+      pageParams: [null],
+    });
+    client.setQueryData(todayKey, {
+      pages: [makePage([])],
+      pageParams: [null],
+    });
+    client.setQueryData(queryKeys.bootstrap, {
+      lists: [{ id: "list-1", name: "Work", mode: "tasks" }],
+      tasks: [task],
+      user: { id: "u1", timezone: "UTC" },
+      cursor: 1,
+    } as BootstrapData);
+
+    upsertTaskInCaches(client, {
+      ...task,
+      listId: "list-1",
+      allDay: true,
+      dueDate: today,
+    });
+
+    expect(pages(client, inboxKey)[0]?.tasks).toEqual([]);
+    expect(pages(client, listKey)[0]?.tasks.map((entry) => entry.id)).toEqual([
+      "move-me",
+    ]);
+    expect(pages(client, todayKey)[0]?.tasks.map((entry) => entry.id)).toEqual([
+      "move-me",
+    ]);
+    expect(cachedBootstrap(client)?.tasks[0]).toMatchObject({
+      id: "move-me",
+      listId: "list-1",
+      dueDate: today,
+    });
   });
 
   it("removes a task and its detail query entry", () => {
@@ -462,6 +516,132 @@ describe("outbox-v3 queued-op cache apply and rollback", () => {
         ?.content,
     ).toBe("fresh daily");
     expect(bootstrapOf(client).user?.timezone).toBe("Europe/Paris");
+  });
+
+  it("rolls back queued complete and snooze snapshots", () => {
+    const client = new QueryClient();
+    const task = makeTask({
+      id: "task-1",
+      title: "Rollback",
+      status: "open",
+      completedAt: null,
+      snoozedUntil: "2026-07-15T08:00:00.000Z",
+    });
+    client.setQueryData(queryKeys.bootstrap, bootstrap([task]));
+
+    applyQueuedOp(client, {
+      kind: "complete",
+      entityId: "task-1",
+      payload: { before: { status: "open", completedAt: null } },
+    });
+    expect(getCachedTask(client, "task-1")?.status).toBe("done");
+    rollbackQueuedOp(client, {
+      kind: "complete",
+      entityId: "task-1",
+      payload: { before: { status: "open", completedAt: null } },
+    });
+    expect(getCachedTask(client, "task-1")).toMatchObject({
+      status: "open",
+      completedAt: null,
+    });
+    expect(getCachedTask(client, "task-1")?.pendingSync).toBeUndefined();
+
+    applyQueuedOp(client, {
+      kind: "snooze",
+      entityId: "task-1",
+      payload: { until: "2026-07-16T09:00:00.000Z" },
+    });
+    expect(getCachedTask(client, "task-1")?.snoozedUntil).toBe(
+      "2026-07-16T09:00:00.000Z",
+    );
+    rollbackQueuedOp(client, {
+      kind: "snooze",
+      entityId: "task-1",
+      payload: { before: { snoozedUntil: "2026-07-15T08:00:00.000Z" } },
+    });
+    expect(getCachedTask(client, "task-1")?.snoozedUntil).toBe(
+      "2026-07-15T08:00:00.000Z",
+    );
+  });
+
+  it("restores cleared checked tasks and deleted tag memberships on discard", () => {
+    const client = new QueryClient();
+    seedClient(client);
+    const doneTask = makeTask({
+      id: "done-1",
+      title: "Checked item",
+      listId: "list-1",
+      status: "done",
+      completedAt: "2026-07-15T10:00:00.000Z",
+    });
+    const listKey = queryKeys.taskList({
+      listId: "list-1",
+      includeDone: true,
+    });
+    client.setQueryData(queryKeys.bootstrap, {
+      ...bootstrapOf(client),
+      tasks: [doneTask],
+    });
+    client.setQueryData(listKey, {
+      pages: [makePage([doneTask])],
+      pageParams: [null],
+    });
+
+    applyQueuedOp(client, {
+      kind: "list.clear-checked",
+      entityId: "list-1",
+      payload: { rev: 1 },
+    });
+    expect(bootstrapOf(client).tasks).toEqual([]);
+    expect(pages(client, listKey)[0]?.tasks).toEqual([]);
+    rollbackQueuedOp(client, {
+      kind: "list.clear-checked",
+      entityId: "list-1",
+      payload: { beforeTasks: [doneTask] },
+    });
+    expect(bootstrapOf(client).tasks.map((entry) => entry.id)).toContain(
+      "done-1",
+    );
+    expect(pages(client, listKey)[0]?.tasks.map((entry) => entry.id)).toContain(
+      "done-1",
+    );
+
+    const memberships = snapshotTagMemberships(client, "tag-work");
+    expect(memberships).toEqual([{ taskId: "task-1", tagId: "tag-work" }]);
+    applyQueuedOp(client, {
+      kind: "tag.delete",
+      entityId: "tag-work",
+      payload: { rev: 1, before: tagWork, beforeTaskTags: memberships },
+    });
+    expect(
+      client
+        .getQueryData<Array<{ id: string }>>(["task-tags", "task-1"])!
+        .map((tag) => tag.id),
+    ).toEqual([]);
+    expect(bootstrapOf(client).taskTags).toEqual([]);
+    expect(
+      bootstrapOf(client).tags?.some((tag) => tag.id === "tag-work"),
+    ).toBe(false);
+    rollbackQueuedOp(client, {
+      kind: "tag.delete",
+      entityId: "tag-work",
+      payload: {
+        rev: 1,
+        before: tagWork,
+        beforeTaskTags: memberships,
+      },
+    });
+    expect(
+      client
+        .getQueryData<Array<{ id: string }>>(["task-tags", "task-1"])!
+        .map((tag) => tag.id),
+    ).toEqual(["tag-work"]);
+    expect(
+      bootstrapOf(client).tags?.some((tag) => tag.id === "tag-work"),
+    ).toBe(true);
+    expect(bootstrapOf(client).taskTags).toEqual([
+      { taskId: "task-1", tagId: "tag-work" },
+    ]);
   });
 
   it("rolls back each kind from its before snapshot on discard", () => {

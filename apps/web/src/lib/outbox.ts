@@ -252,6 +252,17 @@ function numericOrd(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function nextSequencedOrd(records: Array<{ ord?: number }>): number {
+  const maxOrd = records.reduce(
+    (max, row) => Math.max(max, numericOrd(row.ord) ?? 0),
+    0,
+  );
+  const legacyCount = records.filter(
+    (row) => numericOrd(row.ord) === undefined,
+  ).length;
+  return Math.max(maxOrd, legacyCount) + 1;
+}
+
 export async function enqueueOutbox(input: EnqueueInput): Promise<OutboxRecord> {
   // Settings writes are allowlist-gated at the queue door: a step-up or
   // secret-bearing key must never be parked offline (the mutation surfaces
@@ -264,52 +275,100 @@ export async function enqueueOutbox(input: EnqueueInput): Promise<OutboxRecord> 
       );
     }
   }
-  if (input.kind === "daily-note.put") {
-    // Coalesce by date: the latest content replaces the queued op in place
-    // (same opId/ord), keeping the earliest `beforeContent` so discard and
-    // pending-undo rollback return to the pre-offline text, not an
-    // intermediate autosave. No stacking, latest wins.
-    const date = input.entityId;
-    const content = input.payload["content"];
-    if (typeof date !== "string" || date === "" || typeof content !== "string") {
-      throw new TypeError("Daily note content is required.");
-    }
-    const existing = (await listOutbox()).find(
-      (candidate) =>
-        candidate.kind === "daily-note.put" && candidate.entityId === date,
-    );
-    // While a replay is in flight its snapshot may already hold the queued
-    // op; rewriting it in place would be deleted by that pass unreplayed.
-    // Stack instead — the dirty-flag follow-up pass applies the newer text.
-    if (existing && !inFlightReplay) {
-      const payload: Record<string, unknown> = { ...input.payload };
-      const earliestBefore = existing.payload["beforeContent"];
-      if (typeof earliestBefore === "string") {
-        payload["beforeContent"] = earliestBefore;
-      }
-      const updated: OutboxRecord = {
-        ...existing,
-        payload,
-        attempts: 0,
-        conflict: false,
-        lastError: undefined,
-      };
-      const db = await getDb();
-      await db.put("outbox", updated);
-      if (inFlightReplay) replayAgain = true;
-      notifyOutboxChanged();
-      void registerOutboxBackgroundSync();
-      return updated;
-    }
-  }
-  const record: OutboxRecord = {
+  const makeRecord = (): OutboxRecord => ({
     opId: uuidv7(),
     kind: input.kind,
     entityId: input.entityId,
     payload: input.payload,
     createdAt: new Date().toISOString(),
     attempts: 0,
+  });
+  const finishEnqueue = (record: OutboxRecord): OutboxRecord => {
+    if (inFlightReplay) replayAgain = true;
+    notifyOutboxChanged();
+    // Wake the page via one-shot Background Sync when connectivity returns;
+    // fire-and-forget, unsupported/denied registration is a silent no-op.
+    void registerOutboxBackgroundSync();
+    return record;
   };
+  if (input.kind === "daily-note.put") {
+    // Coalesce by date: the latest content replaces the queued op in place
+    // (same opId/ord), keeping the earliest `beforeContent` so discard and
+    // pending-undo rollback return to the pre-offline text, not an
+    // intermediate autosave. No stacking, latest wins. The read+write runs
+    // under the shared outbox Web Lock and inside one IndexedDB readwrite
+    // transaction so concurrent tabs cannot both observe "no queued note"
+    // (or race a replay snapshot) and lose an edit.
+    const date = input.entityId;
+    const content = input.payload["content"];
+    if (typeof date !== "string" || date === "" || typeof content !== "string") {
+      throw new TypeError("Daily note content is required.");
+    }
+    return withOutboxLock(async () => {
+      const db = await getDb();
+      const coalesceExisting = (
+        existing: OutboxRecord,
+      ): OutboxRecord => {
+        const payload: Record<string, unknown> = { ...input.payload };
+        const earliestBefore = existing.payload["beforeContent"];
+        if (typeof earliestBefore === "string") {
+          payload["beforeContent"] = earliestBefore;
+        }
+        return {
+          ...existing,
+          payload,
+          attempts: 0,
+          conflict: false,
+          lastError: undefined,
+        };
+      };
+      if (typeof db.transaction === "function") {
+        const tx = db.transaction("outbox", "readwrite");
+        const all = (await tx.store.getAll()) as OutboxRecord[];
+        const existing = all.find(
+          (candidate) =>
+            candidate.kind === "daily-note.put" &&
+            candidate.entityId === date,
+        );
+        // While a replay is in flight its snapshot may already hold the
+        // queued op; rewriting it in place would be deleted by that pass
+        // unreplayed. Stack instead — the dirty-flag follow-up pass applies
+        // the newer text.
+        if (existing && !inFlightReplay) {
+          const updated = coalesceExisting(existing);
+          await tx.store.put(updated);
+          await tx.done;
+          return finishEnqueue(updated);
+        }
+        const record = makeRecord();
+        record.ord = nextSequencedOrd(all);
+        await tx.store.add(record);
+        await tx.done;
+        return finishEnqueue(record);
+      }
+      // Fallback for IDB-shaped harnesses without transactions.
+      let all: OutboxRecord[] = [];
+      try {
+        all = await db.getAllFromIndex("outbox", "by-created");
+      } catch {
+        all = [];
+      }
+      const existing = all.find(
+        (candidate) =>
+          candidate.kind === "daily-note.put" && candidate.entityId === date,
+      );
+      if (existing && !inFlightReplay) {
+        const updated = coalesceExisting(existing);
+        await db.put("outbox", updated);
+        return finishEnqueue(updated);
+      }
+      const record = makeRecord();
+      record.ord = nextSequencedOrd(all);
+      await db.add("outbox", record);
+      return finishEnqueue(record);
+    });
+  }
+  const record = makeRecord();
   const db = await getDb();
   if (typeof db.transaction === "function") {
     // Assign `ord` inside the write transaction as max-existing + 1, read
@@ -326,12 +385,7 @@ export async function enqueueOutbox(input: EnqueueInput): Promise<OutboxRecord> 
       // Legacy window: rows exist but none carry an ord yet (pre-v2
       // fixtures). Sequence past all of them by count.
       const all = await tx.store.getAll();
-      const maxOrd = all.reduce(
-        (max, row) => Math.max(max, numericOrd(row.ord) ?? 0),
-        0,
-      );
-      const legacyCount = all.filter((row) => numericOrd(row.ord) === undefined).length;
-      record.ord = Math.max(maxOrd, legacyCount) + 1;
+      record.ord = nextSequencedOrd(all);
     }
     await tx.store.add(record);
     await tx.done;
@@ -344,16 +398,10 @@ export async function enqueueOutbox(input: EnqueueInput): Promise<OutboxRecord> 
     } catch {
       existing = [];
     }
-    record.ord =
-      existing.reduce((max, row) => Math.max(max, numericOrd(row.ord) ?? 0), 0) + 1;
+    record.ord = nextSequencedOrd(existing);
     await db.add("outbox", record);
   }
-  if (inFlightReplay) replayAgain = true;
-  notifyOutboxChanged();
-  // Wake the page via one-shot Background Sync when connectivity returns;
-  // fire-and-forget, unsupported/denied registration is a silent no-op.
-  void registerOutboxBackgroundSync();
-  return record;
+  return finishEnqueue(record);
 }
 
 /**

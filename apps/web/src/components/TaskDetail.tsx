@@ -39,10 +39,12 @@ import {
 } from "@/lib/queries";
 import {
   customReminderOffset,
+  extractRruleBounds,
   recurrenceValue,
   reminderFormChanged,
   reminderSelectValue,
   rruleForValue,
+  rruleUntilUtc,
   savedEndFields,
   scheduleFields,
   scheduleForTask,
@@ -232,6 +234,7 @@ export function TaskDetail({
   const suppressNextNullDraftForRef = useRef<string | null>(null);
   const lastTaskIdRef = useRef(task.id);
 
+  const initialSchedule = scheduleForTask(task, accountTimezone);
   const [editing, setEditing] = useState(Boolean(restoredDraft));
   // Snapshot the revision at edit start. If SSE/another tab changes the task
   // while this form is open, saving must 412 and show the resolver instead of
@@ -254,30 +257,22 @@ export function TaskDetail({
         : toDateTimeLocalInZone(task.dueAt, accountTimezone)),
   );
   const [recurrenceValueState, setRecurrenceValueState] = useState(
-    restoredDraft?.recurrenceValue ?? recurrenceValue(task.rrule),
+    restoredDraft?.recurrenceValue ?? initialSchedule.recurrence,
   );
   const [customRrule, setCustomRrule] = useState(
-    restoredDraft?.customRrule ??
-      (recurrenceValue(task.rrule) === "custom" ? task.rrule ?? "" : ""),
+    restoredDraft?.customRrule ?? initialSchedule.customRrule,
   );
   const [priority, setPriority] = useState(
     restoredDraft?.priority ?? String(task.priority ?? 0),
   );
   const [repeatEndMode, setRepeatEndMode] = useState<"none" | "date" | "count">(
-    restoredDraft?.repeatEndMode ??
-      (task.recurrenceCount != null
-        ? "count"
-        : task.recurrenceUntilDate
-          ? "date"
-          : "none"),
+    restoredDraft?.repeatEndMode ?? initialSchedule.repeatEndMode ?? "none",
   );
   const [repeatUntilDate, setRepeatUntilDate] = useState(
-    restoredDraft?.repeatUntilDate ??
-      (task.recurrenceUntilDate ?? "").slice(0, 10),
+    restoredDraft?.repeatUntilDate ?? initialSchedule.repeatUntilDate ?? "",
   );
   const [repeatCount, setRepeatCount] = useState(
-    restoredDraft?.repeatCount ??
-      (task.recurrenceCount != null ? String(task.recurrenceCount) : "10"),
+    restoredDraft?.repeatCount ?? initialSchedule.repeatCount ?? "10",
   );
   const [remindOffset, setRemindOffset] = useState<string>(
     () => restoredDraft?.remindOffset ?? reminderSelectValue(task),
@@ -593,6 +588,10 @@ export function TaskDetail({
     ).slice(0, 5);
     const basePriority = baseTask.priority ?? 0;
     const baseRepeatEnd = base.repeatEndMode ?? "none";
+    const baseInlineUntil = extractRruleBounds(baseTask.rrule).until;
+    const baseUntilUtc =
+      baseTask.recurrenceUntilUtc ??
+      (!base.allDay ? rruleUntilUtc(baseInlineUntil, accountTimezone) : null);
     // Inline COUNT/UNTIL typed into a custom RRULE are authoritative. Move
     // them into the Ends columns before saving; otherwise stripRruleBounds()
     // discards them and a bounded series silently becomes unbounded.
@@ -681,8 +680,20 @@ export function TaskDetail({
         patch.recurrenceUntilUtc = null;
         patch.recurrenceCount = null;
       } else if (effectiveEndMode === "date") {
-        patch.recurrenceUntilDate = effectiveUntilDate;
-        patch.recurrenceUntilUtc = null;
+        if (
+          !repeatEndChanged &&
+          baseUntilUtc &&
+          effectiveUntilDate === (base.repeatUntilDate ?? "")
+        ) {
+          // Ends were untouched: keep an exact UTC UNTIL (stored column or
+          // inline token) instead of truncating it to a local date when a
+          // schedule/rule edit rewrites the row.
+          patch.recurrenceUntilDate = null;
+          patch.recurrenceUntilUtc = baseUntilUtc;
+        } else {
+          patch.recurrenceUntilDate = effectiveUntilDate;
+          patch.recurrenceUntilUtc = null;
+        }
         patch.recurrenceCount = null;
       } else if (effectiveEndMode === "count") {
         patch.recurrenceUntilDate = null;
