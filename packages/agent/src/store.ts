@@ -970,8 +970,16 @@ export class TaskStore {
     return rows.map(toTaskView);
   }
 
-  searchTasks(query: string, limit = 50): TaskView[] {
-    return this.listTasks({ query, status: "all", limit });
+  searchTasks(
+    query: string,
+    limit = 50,
+    options: { includeCompleted?: boolean } = {},
+  ): TaskView[] {
+    return this.listTasks({
+      query,
+      status: options.includeCompleted ? "all" : "open",
+      limit,
+    });
   }
 
   tasksForDay(date: string, timezone = this.timezone()): TaskView[] {
@@ -1150,6 +1158,11 @@ export class TaskStore {
     if (targetListId && !this.getList(targetListId)) {
       throw new AgentError("unknown_list", "The target list does not exist.", 400);
     }
+    if (patch.listId !== undefined) {
+      // Canonicalize even when the task is already in the Inbox: leaving the
+      // raw Inbox list id in the patch would write it on a no-op "move".
+      patch.listId = targetListId ?? null;
+    }
     const listChanged =
       targetListId !== undefined &&
       (targetListId ?? null) !== (row["list_id"] ?? null);
@@ -1169,7 +1182,6 @@ export class TaskStore {
           409,
         );
       }
-      patch.listId = targetListId ?? null;
     }
     const mergedSchedule: ScheduleState = {
       recurrenceCount:
@@ -1395,16 +1407,19 @@ export class TaskStore {
           finalSeq = Number(current["occurrence_seq"] ?? 0);
           if (
             patch.remindAt === undefined &&
-            hasReminderIntent({
+            (hasReminderIntent({
               remindAt: current["remind_at"] as string | null,
               remindOffsetMinutes: current["remind_offset_minutes"] as
                 | number
                 | null,
               reminderTimeLocal: current["reminder_time_local"] as string | null,
-            })
+            }) ||
+              patch.reminderTimeLocal !== undefined ||
+              patch.remindOffsetMinutes !== undefined)
           ) {
             // Re-resolve the reminder against the stored occurrence, not the
-            // first one.
+            // first one. A reminder-only edit opts a previously unarmed
+            // series into a reminder without rewinding it to DTSTART.
             const mergedReminderTime =
               patch.reminderTimeLocal !== undefined
                 ? patch.reminderTimeLocal
@@ -1422,6 +1437,11 @@ export class TaskStore {
                     ? (patch.timezone ?? this.timezone())
                     : ((current["timezone"] as string | null) ?? this.timezone());
                 const resolved = resolveWallTime(`${date}T${time}`, tz);
+                if (patch.reminderTimeLocal !== undefined) {
+                  // Mirror REST: an all-day series stores its occurrence
+                  // boundary at the reminder wall clock.
+                  finalNextAt = resolved.instantIso;
+                }
                 finalRemind = applyReminderOffset(resolved.instantIso, mergedOffset);
               } else if (finalNextAt) {
                 finalRemind = applyReminderOffset(finalNextAt, mergedOffset);
@@ -1467,14 +1487,102 @@ export class TaskStore {
         "SELECT * FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
       )
       .all(id) as Array<Record<string, unknown>>;
-    for (const completion of completions) {
-      this.softDeleteCompletion(String(completion["id"]), id);
+    if (row && !row["rrule"]) {
+      // One-shot parity with REST reopen: completing cleared remind_at and
+      // session state; reopening a done item must not leave it disarmed.
+      // Prefer the completion's own before snapshot (when the completing row
+      // is the live completion), otherwise re-derive from the due fields.
+      let restored: Record<string, unknown> | null = null;
+      const completedAt = row["completed_at"];
+      if (typeof completedAt === "string") {
+        const activity = this.db
+          .prepare(
+            `SELECT before_json, after_json FROM activity
+              WHERE entity_type = 'task' AND entity_id = ? AND user_id = ?
+                AND action = 'task.complete'
+              ORDER BY seq DESC LIMIT 1`,
+          )
+          .get(id, this.getUser().id) as
+          | { before_json: string | null; after_json: string | null }
+          | undefined;
+        if (activity?.before_json && activity.after_json) {
+          try {
+            const before = JSON.parse(activity.before_json) as unknown;
+            const afterRow = JSON.parse(activity.after_json) as unknown;
+            const beforeRec =
+              before && typeof before === "object" && !Array.isArray(before)
+                ? ((before as Record<string, unknown>)["task"] &&
+                  typeof (before as Record<string, unknown>)["task"] === "object"
+                    ? ((before as Record<string, unknown>)["task"] as Record<string, unknown>)
+                    : (before as Record<string, unknown>))
+                : null;
+            const afterRec =
+              afterRow && typeof afterRow === "object" && !Array.isArray(afterRow)
+                ? ((afterRow as Record<string, unknown>)["task"] &&
+                  typeof (afterRow as Record<string, unknown>)["task"] === "object"
+                    ? ((afterRow as Record<string, unknown>)["task"] as Record<string, unknown>)
+                    : (afterRow as Record<string, unknown>))
+                : null;
+            if (beforeRec && afterRec && afterRec["completed_at"] === completedAt) {
+              restored = {};
+              for (const key of [
+                "remind_at",
+                "next_occurrence_at",
+                "next_occurrence_local",
+                "occurrence_seq",
+                "series_ended_at",
+                "missed_count",
+                "snoozed_until",
+              ]) {
+                if (Object.prototype.hasOwnProperty.call(beforeRec, key)) {
+                  restored[key] = beforeRec[key] ?? null;
+                }
+              }
+            }
+          } catch {
+            restored = null;
+          }
+        }
+      }
+      if (!restored || !Object.prototype.hasOwnProperty.call(restored, "remind_at")) {
+        const derived = deriveReminder({
+          dueAt: (row["due_at"] as string | null) ?? null,
+          dueDate: (row["due_date"] as string | null) ?? null,
+          allDay: row["all_day"] === 1 || row["all_day"] === true,
+          timezone: (row["timezone"] as string | null) ?? null,
+          fallbackTimezone: this.timezone(),
+          reminderTimeLocal: (row["reminder_time_local"] as string | null) ?? null,
+          remindOffsetMinutes:
+            (row["remind_offset_minutes"] as number | null) ?? null,
+          explicitRemindAt: undefined,
+          rrule: null,
+          dtstartLocal: null,
+        });
+        restored = {
+          ...(restored ?? {}),
+          remind_at:
+            row["reminder_disabled"] === 1 ? null : derived.remindAt,
+          snoozed_until:
+            restored?.snoozed_until ??
+            (row["snoozed_until"] as string | null) ??
+            null,
+        };
+      }
+      for (const completion of completions) {
+        this.softDeleteCompletion(String(completion["id"]), id);
+      }
+      this.updateTask(id, { status: "open", completedAt: null }, expectedRev);
+      updateTaskRow(this.db, id, restored, { bumpRev: false });
+    } else {
+      for (const completion of completions) {
+        this.softDeleteCompletion(String(completion["id"]), id);
+      }
+      this.updateTask(
+        id,
+        { status: "open", completedAt: null },
+        expectedRev,
+      );
     }
-    this.updateTask(
-      id,
-      { status: "open", completedAt: null },
-      expectedRev,
-    );
     const after = this.getTaskRow(id);
     if (!after) {
       throw new AgentError("write_failed", "Task was not persisted.", 500);
@@ -2219,22 +2327,25 @@ export class TaskStore {
 
   pendingProposalOperations(conversationId: string | null): number {
     const userId = this.getUser().id;
+    const now = nowIso();
     if (!conversationId) {
       const row = this.db
         .prepare(
           `SELECT operations_json FROM proposals
-            WHERE user_id = ? AND status = 'pending' AND deleted_at IS NULL`,
+            WHERE user_id = ? AND status = 'pending' AND deleted_at IS NULL
+              AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)`,
         )
-        .all(userId) as Array<{ operations_json: string }>;
+        .all(userId, now) as Array<{ operations_json: string }>;
       return row.reduce((sum, item) => sum + jsonLength(item.operations_json), 0);
     }
     const rows = this.db
       .prepare(
         `SELECT operations_json FROM proposals
           WHERE user_id = ? AND conversation_id = ?
-            AND status = 'pending' AND deleted_at IS NULL`,
+            AND status = 'pending' AND deleted_at IS NULL
+            AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)`,
       )
-      .all(userId, conversationId) as Array<{ operations_json: string }>;
+      .all(userId, conversationId, now) as Array<{ operations_json: string }>;
     return rows.reduce((sum, item) => sum + jsonLength(item.operations_json), 0);
   }
 

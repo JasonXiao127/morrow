@@ -89,8 +89,15 @@ function normalizeTime(value: string): string {
   return `${match[1]}:${match[2]}:${String(seconds).padStart(2, "0")}`;
 }
 
-export function repeatToRrule(repeat: string | null | undefined): string | null {
+export function repeatToRrule(repeat: unknown): string | null {
   if (repeat === undefined || repeat === null) return null;
+  if (typeof repeat !== "string") {
+    throw new AgentError(
+      "invalid_repeat",
+      "repeat must be none|daily|weekly|monthly or an RRULE.",
+      400,
+    );
+  }
   const value = repeat.trim().toLowerCase();
   if (!value || value === "none" || value === "off" || value === "never") {
     return null;
@@ -125,6 +132,7 @@ interface ScheduleBits {
   timezone?: string;
   remindAt?: string | null;
   reminderTimeLocal?: string | null;
+  remindOffsetMinutes?: number | null;
   rrule?: string | null;
   dtstartLocal?: string | null;
 }
@@ -147,9 +155,24 @@ export function scheduleFields(
 ): ScheduleBits {
   const bits: ScheduleBits = {};
   const rawDate = input.dueDate;
+  if (rawDate !== undefined && rawDate !== null && typeof rawDate !== "string") {
+    throw new AgentError("invalid_date", "dueDate must be YYYY-MM-DD.", 400);
+  }
+  if (
+    input.remindTime !== undefined &&
+    input.remindTime !== null &&
+    typeof input.remindTime !== "string"
+  ) {
+    throw new AgentError("invalid_time", "remindTime must be HH:mm.", 400);
+  }
+  const remindCleared = input.remindTime === null;
   const remindTime =
     typeof input.remindTime === "string" ? input.remindTime.trim() : null;
-  if (remindTime !== null) {
+  if (remindCleared) {
+    // Explicit null means "no reminder", not "leave the old clock in place".
+    bits.reminderTimeLocal = null;
+    bits.remindAt = null;
+  } else if (remindTime !== null) {
     bits.reminderTimeLocal = normalizeTime(remindTime);
   }
 
@@ -281,15 +304,6 @@ function resolveListId(
   return list.isInbox ? null : list.id;
 }
 
-function titleOf(op: Record<string, unknown>, store: TaskStore, id: string | null): string | undefined {
-  const explicit = optionalText(op["title"]);
-  if (explicit) return explicit;
-  if (id) {
-    const task = store.getTask(id);
-    if (task) return task.title;
-  }
-  return undefined;
-}
 
 const NOTE_MAX_CHARS = 100_000;
 
@@ -475,7 +489,7 @@ export function normalizeItemOperations(
         kind: "create_task",
         operationId,
         input: input as never,
-        title,
+        title: title.slice(0, 1000),
       });
       continue;
     }
@@ -500,7 +514,6 @@ export function normalizeItemOperations(
         date,
         content,
         mode,
-        title: optionalText(op["title"]) ?? undefined,
       });
       continue;
     }
@@ -571,7 +584,7 @@ export function normalizeItemOperations(
         listId,
         content,
         mode,
-        title: optionalText(op["title"]) ?? listTitle,
+        title: listTitle,
       });
       continue;
     }
@@ -594,7 +607,10 @@ export function normalizeItemOperations(
         404,
       );
     }
-    const title = titleOf(op, store, itemId);
+    // Titles shown in previews/activity are server-resolved from the stored
+    // task, never a model-supplied display label that could disguise an edit
+    // to a different item.
+    const title = existing.title;
 
     if (kind === "update_item") {
       const patch: Record<string, unknown> = {};
@@ -617,15 +633,69 @@ export function normalizeItemOperations(
         : existing.dueAt
           ? wallDateInZone(existing.dueAt, timezone)
           : fallbackDate;
-      const schedule = scheduleFields(
-        {
-          dueDate: op["dueDate"] as string | null | undefined,
-          remindTime: op["remindTime"] as string | null | undefined,
-          repeat: op["repeat"] as string | null | undefined,
-        },
-        timezone,
-        updateFallback,
-      );
+      const hasDueDate = op["dueDate"] !== undefined;
+      const hasRemindTime = op["remindTime"] !== undefined;
+      const hasRepeat = op["repeat"] !== undefined;
+      let schedule: ScheduleBits;
+      if (hasRemindTime && !hasDueDate && !hasRepeat && existing.rrule) {
+        // Reminder-only edit on a recurring task must not silently rewrite
+        // its schedule fields (which used to re-anchor/rewind the series).
+        if (op["remindTime"] === null) {
+          schedule = { reminderTimeLocal: null, remindAt: null };
+        } else {
+          if (typeof op["remindTime"] !== "string") {
+            throw new AgentError("invalid_time", "remindTime must be HH:mm.", 400);
+          }
+          const normalized = normalizeTime(op["remindTime"].trim());
+          schedule = { reminderTimeLocal: normalized };
+          if (!existing.allDay && existing.nextOccurrenceAt) {
+            const tz = existing.timezone ?? timezone;
+            let date = existing.nextOccurrenceLocal?.slice(0, 10) ?? "";
+            if (!date) {
+              try {
+                date = wallDateInZone(existing.nextOccurrenceAt, tz);
+              } catch {
+                date = updateFallback;
+              }
+            }
+            try {
+              const desired = resolveWallTime(`${date}T${normalized}`, tz).instantIso;
+              const diffMinutes = Math.round(
+                (Date.parse(desired) - Date.parse(existing.nextOccurrenceAt)) / 60000,
+              );
+              schedule.remindOffsetMinutes = Math.max(-43200, Math.min(43200, diffMinutes));
+            } catch {
+              // Keep the local clock; the store will re-resolve what it can.
+            }
+          }
+        }
+      } else {
+        schedule = scheduleFields(
+          {
+            dueDate: op["dueDate"] as string | null | undefined,
+            remindTime: op["remindTime"] as string | null | undefined,
+            repeat: op["repeat"] as string | null | undefined,
+          },
+          timezone,
+          updateFallback,
+        );
+        if (
+          existing.rrule &&
+          !schedule.dtstartLocal &&
+          schedule.allDay === true &&
+          typeof schedule.dueDate === "string"
+        ) {
+          patch["dtstartLocal"] = schedule.dueDate;
+        } else if (
+          existing.rrule &&
+          !schedule.dtstartLocal &&
+          schedule.allDay === false &&
+          typeof schedule.dueAt === "string"
+        ) {
+          const tz = schedule.timezone ?? existing.timezone ?? timezone;
+          patch["dtstartLocal"] = `${wallDateInZone(schedule.dueAt, tz)}T${wallTimeInZone(schedule.dueAt, tz)}`;
+        }
+      }
       Object.assign(patch, schedule);
       if (Object.keys(patch).length === 0) {
         throw new AgentError(

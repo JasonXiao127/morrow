@@ -526,15 +526,18 @@ async function callToolInner(
     if (name === "morrow_search_items") {
       ctx.quotas.checkToolCall(sessionKey);
       const input = searchSchema.parse(args);
+      // Apply the open/completed predicate in SQL before the page limit so a
+      // page full of done matches cannot hide open results. Open recurring
+      // tasks may carry completed_at from their last occurrence; they are
+      // still open and must remain searchable.
       const tasks = ctx.store.searchTasks(
         input.query,
         Math.min(300, input.limit ?? 50),
+        { includeCompleted: input.includeCompleted === true },
       );
       const filtered = input.includeCompleted
         ? tasks
-        : tasks.filter(
-            (task) => task.status === "open" && !task.completedAt,
-          );
+        : tasks.filter((task) => task.status === "open");
       const lists = new Map(
         ctx.store.listLists().map((list) => [list.id, list.name]),
       );

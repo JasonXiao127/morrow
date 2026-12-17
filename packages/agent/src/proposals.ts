@@ -620,7 +620,6 @@ function applyProposalOnce(
             }
           : overridden;
       const opId = operation.operationId;
-      const title = "title" in operation ? operation.title : undefined;
 
       if (operation.kind === "create_list") {
         const name = operation.name.trim().slice(0, 200);
@@ -824,7 +823,7 @@ function applyProposalOnce(
             entityId: taskId,
             before: activitySnapshot(beforeRow, null),
             after: activitySnapshot(afterRow, result.completion),
-            summary: `Completed ${title ? `“${title}”` : "task"} via approved proposal`,
+            summary: `Completed ${beforeRow ? `“${String(beforeRow["title"])}”` : "task"} via approved proposal`,
           });
           activityIds.push(seq);
           applied += 1;
@@ -854,7 +853,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null, restoredCompletions),
           after: activitySnapshot(afterRow, null),
-          summary: `Updated ${title ? `“${title}”` : "task"} via approved proposal`,
+          summary: `Updated ${beforeRow ? `“${String(beforeRow["title"])}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -877,7 +876,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null),
           after: activitySnapshot(afterRow, null),
-          summary: `Deleted ${title ? `“${title}”` : "task"} via approved proposal`,
+          summary: `Deleted ${beforeRow ? `“${String(beforeRow["title"])}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -905,7 +904,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null),
           after: activitySnapshot(afterRow, result.completion),
-          summary: `Completed ${title ? `“${title}”` : "task"} via approved proposal`,
+          summary: `Completed ${beforeRow ? `“${String(beforeRow["title"])}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -944,7 +943,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null),
           after: activitySnapshot(afterRow, null),
-          summary: `Updated note on “${title ?? existingTask.title}” via approved proposal`,
+          summary: `Updated note on “${existingTask.title}” via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -967,7 +966,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null, reopened.completions),
           after: activitySnapshot(afterRow, null),
-          summary: `Reopened “${title ?? String(afterRow?.["title"] ?? "task")}” via approved proposal`,
+          summary: `Reopened “${beforeRow ? String(beforeRow["title"]) : "task"}” via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -990,7 +989,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null),
           after: activitySnapshot(afterRow, null),
-          summary: `Snoozed ${title ? `“${title}”` : "task"} via approved proposal`,
+          summary: `Snoozed ${beforeRow ? `“${String(beforeRow["title"])}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -1017,7 +1016,7 @@ function applyProposalOnce(
           entityId: taskId,
           before: activitySnapshot(beforeRow, null),
           after: activitySnapshot(afterRow, result.completion),
-          summary: `Skipped ${title ? `“${title}”` : "task"} via approved proposal`,
+          summary: `Skipped ${beforeRow ? `“${String(beforeRow["title"])}”` : "task"} via approved proposal`,
         });
         activityIds.push(seq);
         applied += 1;
@@ -1617,6 +1616,24 @@ export function undoActivityBatch(
       .reverse();
     if (rows.length === 0) {
       throw new AgentError("undo_unavailable", "Nothing to undo for this batch.", 404);
+    }
+    // An applied proposal's batch must go through undoProposal: that path
+    // enforces per-entity conflict checks and transitions the proposal out of
+    // `applied`. Letting the generic endpoint replay its activity rows
+    // bypassed both (and could be repeated).
+    const proposalOwner = store.db
+      .prepare(
+        `SELECT id FROM proposals
+          WHERE user_id = ? AND deleted_at IS NULL
+            AND applied_activity_id IN (
+              SELECT seq FROM activity WHERE batch_id = ? AND user_id = ?
+            )
+          LIMIT 1`,
+      )
+      .get(user.id, batchId, user.id) as { id: string } | undefined;
+    if (proposalOwner) {
+      const delegated = undoProposal(store, proposalOwner.id, actorId);
+      return { undone: delegated.undone, batchId: delegated.batchId };
     }
     const undoBatchId = newId();
     let undone = 0;

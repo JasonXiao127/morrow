@@ -16,6 +16,7 @@ import {
   dismissProposal,
   getProposalWithPreview,
   listProposalsWithPreview,
+  quotas,
   TaskStore,
   undoActivityBatch,
   undoProposal,
@@ -240,6 +241,13 @@ export async function registerProposalRoutes(
       return reply.send(result);
     }
     try {
+      // Plan-my-day is a proposal entry point too: enforce the same
+      // cumulative pending-operation cap as MCP/Hermes before persisting.
+      quotas.checkProposalOps(
+        `user:${auth.user.id}`,
+        plan.operations.length,
+        store.pendingProposalOperations(null),
+      );
       const proposal = createProposal(store, {
         conversationId: null,
         summary: plan.summary,

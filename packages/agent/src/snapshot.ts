@@ -134,7 +134,11 @@ export function projectWorkspaceItem(
     dueDate: dueDateFor(task, timezone),
     remindTime: remindTimeFor(task, timezone),
     repeat: repeatSummary(task),
-    completed: task.status === "done" || Boolean(task.completedAt),
+    // A recurring series stays status=open after each completed occurrence
+    // and carries the last completed_at timestamp; only status=done is a
+    // completed item. Treating completed_at as truth misclassified live
+    // recurring work as done in snapshots, search, and the Hermes prompt.
+    completed: task.status === "done",
     rev: task.rev,
     priority: task.priority,
     completedAt: task.completedAt,
@@ -187,7 +191,7 @@ export class SnapshotService {
     const items: WorkspaceItemProjection[] = [];
     for (const task of [...tasks, ...completedTasks]) {
       if (task.status === "cancelled") continue;
-      const completed = task.status === "done" || Boolean(task.completedAt);
+      const completed = task.status === "done";
       if (
         completed &&
         (completedCutoff === null ||

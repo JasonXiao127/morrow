@@ -122,4 +122,68 @@ describe("plan-my-day empty idempotency", () => {
       (fresh.json() as { proposal: { id?: string } | null }).proposal?.id,
     ).toBeTruthy();
   });
+
+describe("plan-my-day pending-proposal quota", () => {
+  it("does not count expired proposals and rejects a new proposal over the live pending cap", async () => {
+    const db = getDb();
+    const insertProposal = db.prepare(
+      `INSERT INTO proposals
+         (id, user_id, conversation_id, summary, operations_json, base_rev,
+          payload_hash, expires_at, status, rev, created_at, updated_at)
+       VALUES (?, ?, NULL, 'quota seed', ?, 1, 'hash', ?, 'pending', 1, ?, ?)`,
+    );
+    const userId = (
+      db.prepare("SELECT id FROM users LIMIT 1").get() as { id: string }
+    ).id;
+    const now = new Date().toISOString();
+    const ops = JSON.stringify(
+      Array.from({ length: 20 }, (_, i) => ({ operationId: `q${i}` })),
+    );
+    // Expired pending rows must not block the plan.
+    const expiredIds: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const id = newId();
+      expiredIds.push(id);
+      insertProposal.run(
+        id,
+        userId,
+        ops,
+        "2020-01-01T00:00:00.000Z",
+        now,
+        now,
+      );
+    }
+    const task = await api("POST", "/api/tasks", {
+      payload: { id: newId(), title: "Unscheduled quota task" },
+    });
+    expect(task.statusCode).toBe(201);
+    const before = proposalCount();
+    const allowed = await api("POST", "/api/assistant/plan-my-day", {
+      payload: { timezone: "UTC" },
+    });
+    expect(allowed.statusCode, allowed.body).toBe(200);
+    expect((allowed.json() as { proposal: unknown }).proposal).not.toBeNull();
+    expect(proposalCount()).toBe(before + 1);
+
+    // Live pending rows fill the cap; another proposal must be rejected.
+    db.prepare("DELETE FROM proposals WHERE summary = 'quota seed'").run();
+    for (let i = 0; i < 20; i += 1) {
+      insertProposal.run(
+        newId(),
+        userId,
+        ops,
+        new Date(Date.now() + 86_400_000).toISOString(),
+        now,
+        now,
+      );
+    }
+    const countBeforeDenied = proposalCount();
+    const denied = await api("POST", "/api/assistant/plan-my-day", {
+      payload: { timezone: "UTC" },
+    });
+    expect(denied.statusCode, denied.body).toBe(429);
+    expect((denied.json() as { code?: string }).code).toBe("quota_proposal");
+    expect(proposalCount()).toBe(countBeforeDenied);
+  });
+});
 });
