@@ -70,6 +70,13 @@ interface SseClient {
   lastSeq: number;
   userId: string | null;
   /**
+   * Session that authenticated this stream. When present, the session row is
+   * revalidated on heartbeat and before every publish so logout, password
+   * change, session revocation, expiry, and out-of-band CLI resets close the
+   * stream instead of leaking future activity frames.
+   */
+  sessionId: string | null;
+  /**
    * True while the connect-time replay batch is being written. The client is
    * registered in `clients` before replay (so publishes racing the replay are
    * captured, not lost), but while this flag is set `publishActivity` buffers
@@ -275,6 +282,69 @@ export function activityVisibleTo(
 
 const clients = new Set<SseClient>();
 
+/**
+ * True while the stream's authenticating session still exists, is unrevoked,
+ * unexpired (idle + absolute), and belongs to a live user. Mirrors the checks
+ * in authenticateRequest so SSE cannot outlive the cookie it was opened with.
+ */
+function isSseSessionValid(sessionId: string): boolean {
+  try {
+    const now = nowIso();
+    const row = getDb()
+      .prepare(
+        `SELECT 1 AS ok FROM sessions s
+           JOIN users u ON u.id = s.user_id
+          WHERE s.id = ? AND s.revoked_at IS NULL AND s.deleted_at IS NULL
+            AND s.expires_at > ? AND s.absolute_expires_at > ?
+            AND u.deleted_at IS NULL`,
+      )
+      .get(sessionId, now, now) as { ok: number } | undefined;
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Close every live stream bound to one session. Called by logout, login
+ * rotation, password change (for every revoked/rotated session), and explicit
+ * session revocation. Out-of-band revocations (CLI password reset) and expiry
+ * are caught by the DB revalidation on heartbeat/publish.
+ */
+export function closeSseClientsForSession(sessionId: string): number {
+  let closedCount = 0;
+  for (const client of [...clients]) {
+    if (client.sessionId !== sessionId) continue;
+    closedCount += 1;
+    try {
+      client.close();
+    } catch {
+      clients.delete(client);
+    }
+  }
+  return closedCount;
+}
+
+/**
+ * Revalidate every bound stream against the sessions table and close any
+ * whose session is gone/expired. The per-stream heartbeat performs the same
+ * check for its own client; exported for tests and maintenance hooks.
+ */
+export function revalidateSseClients(): number {
+  let closedCount = 0;
+  for (const client of [...clients]) {
+    if (!client.sessionId) continue;
+    if (isSseSessionValid(client.sessionId)) continue;
+    closedCount += 1;
+    try {
+      client.close();
+    } catch {
+      clients.delete(client);
+    }
+  }
+  return closedCount;
+}
+
 function parseJson(value: string | null | undefined): unknown {
   if (!value) return null;
   try {
@@ -322,7 +392,13 @@ export function activityEnvelope(row: ActivityEventRow): SseEnvelope {
  */
 export function publishActivity(rows: ActivityEventRow[]): void {
   if (rows.length === 0) return;
-  for (const client of clients) {
+  for (const client of [...clients]) {
+    // Never deliver a new frame to a stream whose session was revoked or
+    // expired out-of-band (e.g. CLI password reset) before the heartbeat runs.
+    if (client.sessionId && !isSseSessionValid(client.sessionId)) {
+      client.close();
+      continue;
+    }
     for (const row of rows) {
       if (row.seq <= client.lastSeq) continue;
       if (client.userId && !activityVisibleTo(row, client.userId)) continue;
@@ -663,7 +739,7 @@ function maxActivitySeq(): number {
 export async function sseHandler(
   req: FastifyRequest,
   reply: FastifyReply,
-  options: { userId?: string } = {},
+  options: { userId?: string; sessionId?: string } = {},
 ): Promise<void> {
   const slotUser = options.userId ?? "anonymous";
   const acquired = tryAcquireSseSlot(slotUser);
@@ -726,6 +802,7 @@ export async function sseHandler(
   const client: SseClient = {
     lastSeq: 0,
     userId: options.userId ?? null,
+    sessionId: options.sessionId ?? null,
     replaying: false,
     pending: [],
     send: (row) => {
@@ -843,6 +920,10 @@ export async function sseHandler(
 
   heartbeat = setInterval(() => {
     if (closed) return;
+    if (client.sessionId && !isSseSessionValid(client.sessionId)) {
+      close();
+      return;
+    }
     try {
       writeRaw(res, `: heartbeat ${nowIso()}\n\n`);
     } catch {

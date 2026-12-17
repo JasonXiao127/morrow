@@ -128,6 +128,7 @@ import {
 } from "./userPrefs.js";
 import {
   activityHasPrivateSidecar,
+  closeSseClientsForSession,
   sseHandler,
 } from "./sse.js";
 import { readWorkspaceEpoch } from "./workspaceEpoch.js";
@@ -784,6 +785,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           const old = getSessionByToken(presenting);
           if (old && old.user_id === verified.id) {
             revokeSession(old.id);
+            closeSseClientsForSession(old.id);
           }
         } catch {
           // ignore cleanup errors; login still proceeds
@@ -803,7 +805,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const raw = readSessionToken(req);
     if (raw) {
       const s = getSessionByToken(raw);
-      if (s) revokeSession(s.id);
+      if (s) {
+        revokeSession(s.id);
+        closeSseClientsForSession(s.id);
+      }
     }
     clearSessionCookie(reply);
     return reply.send({ ok: true });
@@ -899,6 +904,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const passwordHash = await hashPassword(newPassword);
       const now = nowIso();
       const db = getDb();
+      // Every existing session (including the one being rotated) loses its
+      // live SSE streams; the rotated replacement is a brand-new session id.
+      const staleSessionIds = listSessions(auth.user.id).map((s) => s.id);
       let revoked = 0;
       const tx = db.transaction(() => {
         db.prepare(
@@ -919,6 +927,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         revokeAllMcpTokens(db, auth.user.id);
       });
       tx();
+      for (const sessionId of staleSessionIds) {
+        closeSseClientsForSession(sessionId);
+      }
       // The presenting cookie is a password-change credential too: rotate it
       // after the transaction so the old token is dead immediately and the
       // browser continues on the fresh one without a re-login.
@@ -1011,6 +1022,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return forbidden(req, reply, "step_up_required", "Confirm your password first.");
     }
     revokeSession(id);
+    closeSseClientsForSession(id);
     if (id === auth.session.id) clearSessionCookie(reply);
     return reply.send({ ok: true });
   });
@@ -1283,7 +1295,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!auth) {
       return unauthorized(req, reply);
     }
-    await sseHandler(req, reply, { userId: auth.user.id });
+    await sseHandler(req, reply, {
+      userId: auth.user.id,
+      sessionId: auth.session.id,
+    });
   });
 
   // M3-BACKUP-BEGIN (M3 backup/trust: export/import/restore, activity/undo,
