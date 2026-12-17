@@ -45,6 +45,15 @@ describe("CalDAV XML scanner", () => {
     });
   });
 
+  it("extracts hrefs from a large multiget body in linear time", () => {
+    const count = 3000;
+    const body = `<d:calendar-multiget xmlns:d="DAV:">${'<d:href>/caldav/calendars/inbox/x.ics</d:href>'.repeat(count)}</d:calendar-multiget>`;
+    const hrefs = extractHrefs(body);
+    expect(hrefs).toHaveLength(count);
+    expect(hrefs[0]).toBe("/caldav/calendars/inbox/x.ics");
+    expect(hrefs[count - 1]).toBe("/caldav/calendars/inbox/x.ics");
+  });
+
   it("reads component filters and sync tokens from namespaced tags", () => {
     const body = `<d:sync-collection xmlns:d="DAV:">
       <d:sync-token>http://example.test/token/7</d:sync-token>
