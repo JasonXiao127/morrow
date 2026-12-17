@@ -42,6 +42,7 @@ import {
 } from "./format";
 import {
   collectDoneTasksForList,
+  collectListTasks,
   getCachedTask,
   mapTaskInCaches,
   optimisticTaskPatch,
@@ -53,6 +54,7 @@ import {
   restoreTaskCaches,
   setDailyNoteInCaches,
   snapshotTaskCaches,
+  unlinkListFromCaches,
   upsertTaskInCaches,
   withoutPendingOpId,
 } from "./task-cache";
@@ -1499,11 +1501,17 @@ export function useDeleteList() {
     mutationFn: async (
       list: TaskList,
     ): Promise<{ queued: boolean; pendingOpId?: string }> => {
+      // Capture members before removing the list: the server unlinks its
+      // tasks to Inbox on delete, so both the local optimistic state and a
+      // queued rollback need the pre-delete task rows.
+      const beforeTasks = collectListTasks(queryClient, list.id);
+      removeListFromCaches(queryClient, list.id);
+      unlinkListFromCaches(queryClient, list.id);
       const queue = async () => {
         const record = await enqueueOutbox({
           kind: "list.delete",
           entityId: list.id,
-          payload: { rev: list.rev, before: list },
+          payload: { rev: list.rev, before: list, beforeTasks },
         });
         return { queued: true, pendingOpId: record?.opId };
       };
@@ -1516,9 +1524,8 @@ export function useDeleteList() {
         throw error;
       }
     },
-    onMutate: async (list) => {
+    onMutate: async () => {
       const snapshot = snapshotTaskCaches(queryClient);
-      removeListFromCaches(queryClient, list.id);
       return { snapshot };
     },
     onSuccess: async (result, list) => {

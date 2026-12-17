@@ -11,7 +11,7 @@ import {
 } from "@/api";
 import { getDb, type OutboxRecord } from "./idb";
 import { taskOccurrenceKey } from "./format";
-import { queryClient } from "./query";
+import { invalidateTaskQueries, queryClient } from "./query";
 import {
   consumeClearLocalTaskStateFailure,
   resetClearLocalTaskStateFailure,
@@ -1116,6 +1116,7 @@ export function replayOutbox(): Promise<ReplayResult> {
   let cleanDrain = false;
   // Stopped-by of the most recent pass, for the backoff decision at settle.
   let lastStoppedBy: ReplayStop | undefined;
+  let settledResult: ReplayResult | null = null;
 
   const run = async (): Promise<ReplayResult> => {
     setReplaying(true);
@@ -1143,7 +1144,8 @@ export function replayOutbox(): Promise<ReplayResult> {
         // empty pass that raced an enqueue).
         if (result.stoppedBy && result.stoppedBy !== "empty") break;
       }
-      return combined as ReplayResult;
+      settledResult = combined as ReplayResult;
+      return settledResult;
     } finally {
       setReplaying(false);
     }
@@ -1159,6 +1161,16 @@ export function replayOutbox(): Promise<ReplayResult> {
       scheduleOutboxBackoffRetry();
     } else {
       stopOutboxBackoffRetry();
+    }
+    // Any replay trigger — App online/visibility, an in-page backoff retry,
+    // or the SW background-sync kick — reaches the same cache refresh point.
+    if (
+      settledResult &&
+      (settledResult.replayed > 0 ||
+        settledResult.stoppedBy === "conflict" ||
+        settledResult.stoppedBy === "error")
+    ) {
+      void invalidateTaskQueries(queryClient).catch(() => undefined);
     }
     // Settle-window re-kick: an enqueue (or coalesced replay call) that
     // completes after the loop's final `!replayAgain` check but before

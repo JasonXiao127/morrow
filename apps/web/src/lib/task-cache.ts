@@ -628,6 +628,65 @@ export function removeListFromCaches(client: QueryClient, listId: string): void 
   }));
 }
 
+/** Snapshot tasks assigned to a list before an optimistic delete unlinks them. */
+export function collectListTasks(client: QueryClient, listId: string): Task[] {
+  const found = new Map<string, Task>();
+  for (const query of taskCacheQueries(client)) {
+    const key = query.queryKey;
+    if (key[1] === "detail") {
+      const task = query.state.data as Task | undefined;
+      if (task?.listId === listId) found.set(task.id, task);
+      continue;
+    }
+    if (key[1] !== "list") continue;
+    const data = query.state.data;
+    if (!isTaskPages(data)) continue;
+    for (const page of data.pages) {
+      for (const task of page.tasks) {
+        if (task.listId === listId) found.set(task.id, task);
+      }
+    }
+  }
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  for (const task of bootstrap?.tasks ?? []) {
+    if (task.listId === listId) found.set(task.id, task);
+  }
+  return [...found.values()];
+}
+
+/**
+ * Mirror the server's delete-list unlink: tasks in the removed list move to
+ * Inbox (listId null) instead of staying orphaned behind a dead list id.
+ */
+export function unlinkListFromCaches(client: QueryClient, listId: string): void {
+  const ids = new Set<string>();
+  for (const query of taskCacheQueries(client)) {
+    const key = query.queryKey;
+    if (key[1] === "detail") {
+      const task = query.state.data as Task | undefined;
+      if (task?.listId === listId) ids.add(task.id);
+      continue;
+    }
+    if (key[1] !== "list") continue;
+    const data = query.state.data;
+    if (!isTaskPages(data)) continue;
+    for (const page of data.pages) {
+      for (const task of page.tasks) {
+        if (task.listId === listId) ids.add(task.id);
+      }
+    }
+  }
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  for (const task of bootstrap?.tasks ?? []) {
+    if (task.listId === listId) ids.add(task.id);
+  }
+  for (const id of ids) {
+    mapTaskInCaches(client, id, (task) =>
+      task.listId === listId ? { ...task, listId: null } : task,
+    );
+  }
+}
+
 export function getCachedList(client: QueryClient, listId: string): TaskList | undefined {
   const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
   return bootstrap?.lists.find((candidate) => candidate.id === listId);
@@ -713,8 +772,16 @@ export function collectDoneTasksForList(
 
 /** Drop done tasks of one list from every task cache (clear-checked). */
 export function removeDoneTasksForList(client: QueryClient, listId: string): void {
+  const removedDetailIds = new Set<string>();
   for (const query of taskCacheQueries(client)) {
     const key = query.queryKey;
+    if (key[1] === "detail") {
+      const task = query.state.data as Task | undefined;
+      if (task && task.listId === listId && !isOpenTask(task)) {
+        removedDetailIds.add(task.id);
+      }
+      continue;
+    }
     if (key[1] !== "list") continue;
     const data = query.state.data;
     if (!isTaskPages(data)) continue;
@@ -734,6 +801,11 @@ export function removeDoneTasksForList(client: QueryClient, listId: string): voi
       (task) => !(task.listId === listId && !isOpenTask(task)),
     ),
   }));
+  // A cached detail query would otherwise be merged back into the persisted
+  // offline bootstrap, resurrecting the cleared checked task on reload.
+  for (const id of removedDetailIds) {
+    client.removeQueries({ queryKey: queryKeys.task(id), exact: true });
+  }
 }
 
 /** Strip the transient pendingOpId a queued mutation result carries. */
@@ -953,6 +1025,7 @@ export function applyQueuedOp(client: QueryClient, record: QueuedOpLike): void {
     }
     case "list.delete":
       removeListFromCaches(client, record.entityId);
+      unlinkListFromCaches(client, record.entityId);
       return;
     case "list.clear-checked":
       removeDoneTasksForList(client, record.entityId);
@@ -1113,11 +1186,25 @@ export function rollbackQueuedOp(client: QueryClient, record: QueuedOpLike): voi
       }
       return;
     }
-    case "list.delete":
+    case "list.delete": {
       if (before && typeof before["id"] === "string") {
         patchListInCaches(client, unpending(before) as unknown as TaskList);
       }
+      const beforeTasks = payload["beforeTasks"];
+      if (Array.isArray(beforeTasks)) {
+        for (const entry of beforeTasks) {
+          const task = asRecord(entry);
+          if (!task || typeof task["id"] !== "string") continue;
+          const listId =
+            typeof task["listId"] === "string" ? task["listId"] : null;
+          mapTaskInCaches(client, task["id"], (current) => ({
+            ...current,
+            listId,
+          }));
+        }
+      }
       return;
+    }
     case "list.clear-checked": {
       const beforeTasks = payload["beforeTasks"];
       if (Array.isArray(beforeTasks)) {

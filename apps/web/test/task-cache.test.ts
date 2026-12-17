@@ -8,6 +8,7 @@ import {
   applyQueuedOp,
   getCachedTask,
   mapTaskInCaches,
+  removeDoneTasksForList,
   removeTaskFromCaches,
   restoreTaskCaches,
   rollbackQueuedOp,
@@ -254,6 +255,62 @@ describe("task cache mutations", () => {
       listId: "list-1",
       dueDate: today,
     });
+  });
+
+  it("removes cleared checked tasks from cached detail queries too", () => {
+    const doneTask = makeTask({
+      id: "done-detail",
+      title: "Checked",
+      listId: "list-1",
+      status: "done",
+      completedAt: "2026-12-01T10:00:00.000Z",
+    });
+    client.setQueryData(todayList, {
+      pages: [makePage([doneTask])],
+      pageParams: [null],
+    });
+    client.setQueryData(queryKeys.task("done-detail"), doneTask);
+    client.setQueryData(queryKeys.bootstrap, {
+      ...bootstrap([doneTask]),
+      lists: [{ id: "list-1", name: "Checklist" }],
+    });
+
+    removeDoneTasksForList(client, "list-1");
+
+    expect(cachedBootstrap(client)?.tasks).toEqual([]);
+    expect(client.getQueryData(queryKeys.task("done-detail"))).toBeUndefined();
+    expect(
+      client
+        .getQueryCache()
+        .find({ queryKey: queryKeys.task("done-detail"), exact: true }),
+    ).toBeUndefined();
+  });
+
+  it("rolls back a queued list delete by restoring its tasks to the list", () => {
+    const task = makeTask({ id: "list-task", listId: "list-1" });
+    const list = { id: "list-1", name: "Work", rev: 1 };
+    client.setQueryData(queryKeys.task("list-task"), task);
+    client.setQueryData(queryKeys.bootstrap, {
+      ...bootstrap([task]),
+      lists: [list],
+    });
+    applyQueuedOp(client, {
+      kind: "list.delete",
+      entityId: "list-1",
+      payload: { rev: 1, before: list, beforeTasks: [task] },
+    });
+    expect(cachedBootstrap(client)?.tasks[0]?.listId).toBeNull();
+    expect(cachedBootstrap(client)?.lists).toEqual([]);
+
+    rollbackQueuedOp(client, {
+      kind: "list.delete",
+      entityId: "list-1",
+      payload: { rev: 1, before: list, beforeTasks: [task] },
+    });
+    expect(cachedBootstrap(client)?.tasks[0]?.listId).toBe("list-1");
+    expect(cachedBootstrap(client)?.lists.map((entry) => entry.id)).toEqual([
+      "list-1",
+    ]);
   });
 
   it("removes a task and its detail query entry", () => {

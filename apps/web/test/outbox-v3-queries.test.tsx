@@ -554,6 +554,69 @@ describe("outbox v3 mutation hooks (offline)", () => {
     expect(mocks.listCreate).not.toHaveBeenCalled();
   });
 
+  it("unlinks list tasks to Inbox when a list delete is queued offline", async () => {
+    const client = new QueryClient();
+    seedBootstrap(client);
+    const openTask = makeTask({
+      id: "task-open",
+      title: "Unfiled after delete",
+      listId: "list-1",
+      status: "open",
+    });
+    client.setQueryData(queryKeys.bootstrap, {
+      user: { id: "u1", timezone: "UTC" },
+      settings: {},
+      lists: [{ ...listOne }],
+      tasks: [openTask, makeTask({ id: "task-1", listId: "list-1", status: "done" })],
+      dailyNotes: [],
+      tags: [],
+      taskTags: [],
+      cursor: 1,
+    });
+    client.setQueryData(queryKeys.taskList({ listId: "list-1" }), {
+      pages: [{ tasks: [openTask], nextCursor: null, hasMore: false, source: "server" }],
+      pageParams: [null],
+    });
+    const inboxKey = queryKeys.taskList({ view: "inbox" });
+    client.setQueryData(inboxKey, {
+      pages: [{ tasks: [], nextCursor: null, hasMore: false, source: "server" }],
+      pageParams: [null],
+    });
+    const { result } = renderHook(() => useDeleteList(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync(listOne);
+    });
+
+    const call = enqueueCall();
+    expect(call).toMatchObject({
+      kind: "list.delete",
+      entityId: "list-1",
+    });
+    expect(call.payload["beforeTasks"]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "task-open", listId: "list-1" }),
+        expect.objectContaining({ id: "task-1", listId: "list-1" }),
+      ]),
+    );
+    const bootstrap = client.getQueryData<{
+      lists: Array<{ id: string }>;
+      tasks: Array<{ id: string; listId: string | null }>;
+    }>(queryKeys.bootstrap);
+    expect(bootstrap?.lists).toEqual([]);
+    expect(
+      bootstrap?.tasks.find((task) => task.id === "task-open")?.listId,
+    ).toBeNull();
+    const inbox = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(inboxKey);
+    expect(inbox?.pages[0]?.tasks.map((task) => task.id)).toEqual([
+      "task-open",
+    ]);
+  });
+
   it("queues the list header-note autosave as list.update (quietly)", async () => {
     const client = new QueryClient();
     seedBootstrap(client);

@@ -997,6 +997,41 @@ describe("offline outbox", () => {
       }
     });
 
+    it("invalidates task queries when an in-page backoff replay succeeds", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      try {
+        await enqueueOutbox({
+          kind: "complete",
+          entityId: "task-1",
+          payload: { rev: 1 },
+        });
+        apiMocks.apiFetch.mockResolvedValue({});
+        apiMocks.apiFetch.mockRejectedValueOnce(
+          new TypeError("Failed to fetch"),
+        );
+
+        const first = await replayOutbox();
+        expect(first).toMatchObject({ stoppedBy: "offline", remaining: 1 });
+        invalidate.mockClear();
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        await flushMicrotasks();
+        expect(db.records.size).toBe(0);
+        expect(
+          invalidate.mock.calls.some(
+            (call) =>
+              JSON.stringify(
+                (call[0] as { queryKey?: unknown })?.queryKey,
+              ) === JSON.stringify(["tasks"]),
+          ),
+        ).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("retries an error stop after backoff", async () => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(0);

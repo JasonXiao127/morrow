@@ -17,6 +17,7 @@ import {
   type AttachedBootstrapPersistence,
 } from "@/lib/query-persistence";
 import { writeWorkspaceStamp } from "@/lib/workspace-state";
+import { removeDoneTasksForList } from "@/lib/task-cache";
 
 describe("query cache restore guard", () => {
   it("does not leave the router waiting after a restore signal", async () => {
@@ -135,6 +136,32 @@ describe("persisted bootstrap on cache change", () => {
     const ids = persistedBootstrap(h.writes[0]!).tasks.map((task) => task.id);
     expect(ids).toContain("a");
     expect(ids).toContain("external");
+  });
+
+  it("does not resurrect cleared checked tasks from a cached detail query", async () => {
+    const h = harness();
+    const done = makeTask("done-1", {
+      title: "Checked",
+      listId: "list-1",
+      status: "done",
+      completedAt: "2026-12-01T10:00:00.000Z",
+    });
+    h.client.setQueryData(
+      ["bootstrap"],
+      makeBootstrap({ tasks: [done] }),
+    );
+    h.client.setQueryData(["tasks", "detail", "done-1"], done);
+    await advance(400);
+
+    removeDoneTasksForList(h.client, "list-1");
+    await advance(400);
+
+    expect(
+      h.client.getQueryData(["tasks", "detail", "done-1"]),
+    ).toBeUndefined();
+    const last = h.writes.at(-1);
+    expect(last).toBeTruthy();
+    expect(persistedBootstrap(last!).tasks).toEqual([]);
   });
 
   it("persists the result of an invalidation refetch of the tasks query", async () => {
