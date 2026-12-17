@@ -103,6 +103,248 @@ function readJournal(migrationsFolder: string): JournalEntry[] {
     .sort((left, right) => left.when - right.when);
 }
 
+function tableColumns(sqlite: BetterDb, table: string): Set<string> {
+  const exists = sqlite
+    .prepare(
+      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    .get(table) as { present?: number } | undefined;
+  if (!exists?.present) return new Set();
+  const columns = sqlite.prepare(`PRAGMA table_info("${table}")`).all() as Array<{
+    name?: string;
+  }>;
+  return new Set(
+    columns
+      .map((column) => column.name)
+      .filter((name): name is string => typeof name === "string"),
+  );
+}
+
+function appliedMigrationWatermark(sqlite: BetterDb): number | null {
+  const exists = sqlite
+    .prepare(
+      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'",
+    )
+    .get() as { present?: number } | undefined;
+  if (!exists?.present) return null;
+  try {
+    const rows = sqlite
+      .prepare(
+        "SELECT created_at FROM __drizzle_migrations ORDER BY created_at ASC",
+      )
+      .all() as Array<{ created_at: number }>;
+    const last = rows[rows.length - 1];
+    return last ? Number(last.created_at) : null;
+  } catch {
+    return null;
+  }
+}
+
+function uniqueIdentity(base: string, used: ReadonlySet<string>): string {
+  if (!used.has(base)) return base;
+  let suffix = 2;
+  for (;;) {
+    const candidate = `${base}-${suffix}`;
+    if (!used.has(candidate)) return candidate;
+    suffix += 1;
+  }
+}
+
+interface LegacyIdentityRow {
+  id: string;
+  user_id: string;
+  list_id: string | null;
+  ical_uid: string | null;
+  caldav_href: string | null;
+  created_at: string;
+}
+
+/**
+ * Pre-flight repair for databases still waiting on migration 0010.
+ *
+ * The applied 0010 SQL appends `~<id>` to duplicate per-collection identities;
+ * on a legacy database the old per-user unique index is still present when it
+ * runs, so a crafted/existing `uid~id` value can make that UPDATE abort the
+ * whole migration transaction. Rename colliding duplicates to a fresh value
+ * before the migration runs; 0010 then sees no duplicates and is a no-op.
+ */
+function repairDuplicateCollectionIdentities(sqlite: BetterDb): void {
+  const rows = sqlite
+    .prepare(
+      `SELECT id, user_id, list_id, ical_uid, caldav_href, created_at
+         FROM tasks
+        WHERE deleted_at IS NULL
+          AND (ical_uid IS NOT NULL OR caldav_href IS NOT NULL)
+        ORDER BY created_at ASC, id ASC`,
+    )
+    .all() as LegacyIdentityRow[];
+  if (rows.length === 0) return;
+
+  for (const field of ["ical_uid", "caldav_href"] as const) {
+    const used = new Set<string>();
+    for (const row of rows) {
+      const value = row[field];
+      if (typeof value === "string") used.add(value);
+    }
+    const groups = new Map<string, LegacyIdentityRow[]>();
+    for (const row of rows) {
+      const value = row[field];
+      if (typeof value !== "string") continue;
+      const scope = row.list_id ?? row.user_id;
+      const key = `${scope.length}:${scope}${value}`;
+      const group = groups.get(key) ?? [];
+      group.push(row);
+      groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (const row of group.slice(1)) {
+        const value = row[field] as string;
+        const replacement = uniqueIdentity(`${value}~${row.id}`, used);
+        used.add(replacement);
+        sqlite
+          .prepare(`UPDATE tasks SET "${field}" = ? WHERE id = ?`)
+          .run(replacement, row.id);
+      }
+    }
+  }
+}
+
+/**
+ * Pre-flight repair for databases still waiting on migration 0020.
+ *
+ * 0020 reparents tasks from duplicate active Inboxes into the keeper Inbox
+ * with `UPDATE OR IGNORE`, then unlinks the leftovers to `list_id = NULL`.
+ * Tasks that collide with a keeper identity are ignored by the first update
+ * and then unlinked, where they can collide with a virtual-Inbox task (or
+ * another duplicate Inbox's task) and abort the migration. Rename live moving
+ * tasks that would collide so 0020 can reparent every one of them cleanly.
+ */
+function repairDuplicateInboxTaskCollisions(sqlite: BetterDb): void {
+  const inboxes = sqlite
+    .prepare(
+      `SELECT id, user_id, created_at
+         FROM lists
+        WHERE is_inbox = 1 AND deleted_at IS NULL
+        ORDER BY created_at ASC, id ASC`,
+    )
+    .all() as Array<{ id: string; user_id: string; created_at: string }>;
+  const keeperByUser = new Map<string, string>();
+  const keeperForDuplicate = new Map<string, string>();
+  for (const inbox of inboxes) {
+    const keeper = keeperByUser.get(inbox.user_id);
+    if (!keeper) {
+      keeperByUser.set(inbox.user_id, inbox.id);
+    } else {
+      keeperForDuplicate.set(inbox.id, keeper);
+    }
+  }
+  if (keeperForDuplicate.size === 0) return;
+  const keeperIds = new Set(keeperByUser.values());
+
+  const rows = sqlite
+    .prepare(
+      `SELECT id, user_id, list_id, ical_uid, caldav_href, created_at
+         FROM tasks
+        WHERE deleted_at IS NULL
+        ORDER BY created_at ASC, id ASC`,
+    )
+    .all() as LegacyIdentityRow[];
+  const globalUsed: Record<"ical_uid" | "caldav_href", Set<string>> = {
+    ical_uid: new Set(),
+    caldav_href: new Set(),
+  };
+  for (const row of rows) {
+    for (const field of ["ical_uid", "caldav_href"] as const) {
+      const value = row[field];
+      if (typeof value === "string") globalUsed[field].add(value);
+    }
+  }
+  const keeperUsed = new Map<
+    string,
+    Record<"ical_uid" | "caldav_href", Set<string>>
+  >();
+  for (const row of rows) {
+    if (typeof row.list_id !== "string" || !keeperIds.has(row.list_id)) continue;
+    let used = keeperUsed.get(row.list_id);
+    if (!used) {
+      used = { ical_uid: new Set(), caldav_href: new Set() };
+      keeperUsed.set(row.list_id, used);
+    }
+    for (const field of ["ical_uid", "caldav_href"] as const) {
+      const value = row[field];
+      if (typeof value === "string") used[field].add(value);
+    }
+  }
+  for (const row of rows) {
+    if (typeof row.list_id !== "string") continue;
+    const keeperId = keeperForDuplicate.get(row.list_id);
+    if (!keeperId) continue;
+    let used = keeperUsed.get(keeperId);
+    if (!used) {
+      used = { ical_uid: new Set(), caldav_href: new Set() };
+      keeperUsed.set(keeperId, used);
+    }
+    for (const field of ["ical_uid", "caldav_href"] as const) {
+      const value = row[field];
+      if (typeof value !== "string") continue;
+      if (!used[field].has(value)) {
+        used[field].add(value);
+        continue;
+      }
+      const replacement = uniqueIdentity(
+        `${value}~${row.id}`,
+        globalUsed[field],
+      );
+      globalUsed[field].add(replacement);
+      used[field].add(replacement);
+      row[field] = replacement;
+      sqlite
+        .prepare(`UPDATE tasks SET "${field}" = ? WHERE id = ?`)
+        .run(replacement, row.id);
+    }
+  }
+}
+
+/**
+ * Forward-only compatibility repair for legacy databases about to run the
+ * applied 0010/0020 migrations. Applied migration files are never edited;
+ * their data-repair steps are made collision-safe by resolving the specific
+ * legacy collisions first when the DB has not applied the migration yet.
+ */
+function repairLegacyMigrationCollisions(
+  sqlite: BetterDb,
+  migrationsFolder: string,
+): void {
+  const entries = readJournal(migrationsFolder);
+  const applied = appliedMigrationWatermark(sqlite);
+  const pending = (prefix: string): boolean => {
+    const entry = entries.find((candidate) => candidate.tag.startsWith(prefix));
+    if (!entry) return false;
+    return applied === null || Number(entry.when) > applied;
+  };
+  const taskColumns = tableColumns(sqlite, "tasks");
+  const needs0010 =
+    pending("0010_") &&
+    ["id", "user_id", "list_id", "ical_uid", "caldav_href", "created_at", "deleted_at"].every(
+      (column) => taskColumns.has(column),
+    );
+  const listColumns = tableColumns(sqlite, "lists");
+  const needs0020 =
+    pending("0020_") &&
+    ["id", "user_id", "is_inbox", "deleted_at"].every((column) =>
+      listColumns.has(column),
+    ) &&
+    ["id", "list_id", "ical_uid", "caldav_href", "created_at", "deleted_at"].every(
+      (column) => taskColumns.has(column),
+    );
+  if (!needs0010 && !needs0020) return;
+  sqlite.transaction(() => {
+    if (needs0010) repairDuplicateCollectionIdentities(sqlite);
+    if (needs0020) repairDuplicateInboxTaskCollisions(sqlite);
+  })();
+}
+
 function readAppliedMigrations(
   sqlite: BetterDb,
 ): Array<{ created_at: number }> {
@@ -381,6 +623,7 @@ export function migrateDatabase(
 ): void {
   applyPragmas(sqlite);
   assertDatabaseNotNewer(sqlite, migrationsFolder);
+  repairLegacyMigrationCollisions(sqlite, migrationsFolder);
   migrate(drizzle(sqlite, { schema }), { migrationsFolder });
   assertMigrationIntegrity(sqlite, migrationsFolder);
   verifyForeignKeys(sqlite);
@@ -427,6 +670,7 @@ export function openDatabase(
           keep: options.keepMigrationBackups,
         });
       }
+      repairLegacyMigrationCollisions(sqlite, migrationsFolder);
       migrate(db, { migrationsFolder });
       // With the watermark at the bundled head, the recorded history must
       // contain exactly the bundled migrations. A deleted middle row (or
