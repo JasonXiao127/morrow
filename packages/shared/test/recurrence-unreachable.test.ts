@@ -8,7 +8,8 @@ import {
 // Regression tests for the unreachable-filter generation hang: stepped
 // periods whose BY* filters never pass used to walk the rrule iterator
 // toward year 9999 (effectively forever for HOURLY parity mismatches).
-// Each hang case carries an explicit 1s timeout.
+// The speed/hang guards for these shapes live in scripts/bench-recurrence.mjs;
+// these correctness tests rely on Vitest's default timeout as a hang guard.
 describe("unreachable recurrence filters terminate promptly", () => {
   it("HOURLY INTERVAL=2 BYHOUR=1,3 COUNT=5 returns only DTSTART", () => {
     const occurrences = generateOccurrences(
@@ -22,7 +23,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
     );
     expect(occurrences.map((o) => o.local)).toEqual(["2026-01-01T00:00:00"]);
     expect(occurrences.map((o) => o.index)).toEqual([0]);
-  }, 1000);
+  });
 
   it("HOURLY unreachable with scheduler-shaped after/upTo/limit returns promptly", () => {
     const input: RecurrenceInput = {
@@ -44,7 +45,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
       limit: 500,
     });
     expect(pastSeries).toEqual([]);
-  }, 1000);
+  });
 
   it("DAILY BYMONTH=2 BYMONTHDAY=31 COUNT=5 returns only DTSTART", () => {
     const occurrences = generateOccurrences(
@@ -58,7 +59,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
     );
     expect(occurrences.map((o) => o.local)).toEqual(["2026-01-01T00:00:00"]);
     expect(occurrences.map((o) => o.index)).toEqual([0]);
-  }, 1000);
+  });
 
   it("MONTHLY BYMONTH=2 BYMONTHDAY=31 returns only DTSTART", () => {
     const occurrences = generateOccurrences(
@@ -71,7 +72,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
       { limit: 5 },
     );
     expect(occurrences.map((o) => o.local)).toEqual(["2026-01-31T09:00:00"]);
-  }, 1000);
+  });
 
   it("reachable sparse HOURLY INTERVAL=2 BYHOUR=0,2 COUNT=3 still matches", () => {
     const occurrences = generateOccurrences(
@@ -139,7 +140,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
       "2023-03-01T09:00:00",
       "2024-02-29T09:00:00",
     ]);
-  }, 1000);
+  });
 
   it("HOURLY BYYEARDAY=366 with BYMONTH=2 returns only DTSTART promptly", () => {
     // Leap-aware BYYEARDAY x BYMONTH proof: day 366 is Dec 31 in leap
@@ -156,7 +157,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
     );
     expect(occurrences.map((o) => o.local)).toEqual(["2026-01-01T09:00:00"]);
     expect(occurrences.map((o) => o.index)).toEqual([0]);
-  }, 1000);
+  });
 
   it("HOURLY sparse alignment with no match before year 9999 returns only DTSTART promptly", () => {
     // INTERVAL=999 steps past year 9999 before any Feb-29-Sunday 09:00
@@ -172,7 +173,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
       { limit: 2 },
     );
     expect(occurrences.map((o) => o.local)).toEqual(["2026-01-06T09:00:00"]);
-  }, 1000);
+  });
 
   it("HOURLY BYSETPOS selecting nothing from the period returns only DTSTART promptly", () => {
     const occurrences = generateOccurrences(
@@ -185,7 +186,7 @@ describe("unreachable recurrence filters terminate promptly", () => {
     );
     expect(occurrences.map((o) => o.local)).toEqual(["2026-01-01T08:00:00"]);
     expect(occurrences.map((o) => o.index)).toEqual([0]);
-  }, 1000);
+  });
 });
 
 // Regression tests for the stepped-period cap falsely ending sparse but

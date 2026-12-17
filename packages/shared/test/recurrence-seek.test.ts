@@ -1001,72 +1001,42 @@ describe("seek-excluded shapes stay exact via chunked continuation", () => {
   });
 });
 
-describe("old-series seek performance", () => {
-  function bestOf3(fn: () => void): number {
-    fn(); // warmup
-    let best = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < 3; i += 1) {
-      const started = performance.now();
-      fn();
-      best = Math.min(best, performance.now() - started);
-    }
-    return best;
-  }
-
-  it("daily from 2000 seeks in <200ms (pre-fix ~1400ms)", () => {
+describe("old-series seek correctness", () => {
+  it("daily from 2000 seeks to the expected occurrence", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=DAILY",
       dtstartLocal: "2000-01-01T09:00:00",
       timezone: "UTC",
     };
-    const elapsed = bestOf3(() => {
-      expect(nextOccurrenceAfter(input, NOW)?.local).toBe("2026-06-02T09:00:00");
-    });
-    expect(elapsed).toBeLessThan(200);
+    expect(nextOccurrenceAfter(input, NOW)?.local).toBe("2026-06-02T09:00:00");
   }, 5000);
 
-  it("hourly from 2015 seeks in <500ms and is correct (pre-fix null @~2800ms)", () => {
+  it("hourly from 2015 seeks to the expected occurrence", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=HOURLY",
       dtstartLocal: "2015-01-01T09:00:00",
       timezone: "UTC",
     };
-    const elapsed = bestOf3(() => {
-      expect(nextOccurrenceAfter(input, NOW)?.local).toBe("2026-06-01T13:00:00");
-    });
-    expect(elapsed).toBeLessThan(500);
+    expect(nextOccurrenceAfter(input, NOW)?.local).toBe("2026-06-01T13:00:00");
   }, 5000);
 
-  it("weekly from 2000 seeks in <200ms (pre-fix ~240ms)", () => {
+  it("weekly from 2000 seeks to the expected occurrence", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=WEEKLY",
       dtstartLocal: "2000-01-03T09:00:00",
       timezone: "UTC",
     };
-    const elapsed = bestOf3(() => {
-      expect(nextOccurrenceAfter(input, NOW)?.local).toBe("2026-06-08T09:00:00");
-    });
-    expect(elapsed).toBeLessThan(200);
+    expect(nextOccurrenceAfter(input, NOW)?.local).toBe("2026-06-08T09:00:00");
   }, 5000);
 });
 
-// Phase-3 performance cliffs: expected tuples were captured from the
-// pre-fix implementation for every case that completed there (small
-// `after` values); year-9999 cases assert the arithmetically exact
-// tuple plus a generous timing bound.
-describe("phase-3 recurrence performance cliffs", () => {
-  function bestOf3(fn: () => void): number {
-    fn(); // warmup
-    let best = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < 3; i += 1) {
-      const started = performance.now();
-      fn();
-      best = Math.min(best, performance.now() - started);
-    }
-    return best;
-  }
-
-  it("A: HOURLY BYMONTH=2 seek to 9999 skips excluded months (pre-fix ~5.2s)", () => {
+// Phase-3 cliff shapes: expected tuples were captured from the pre-fix
+// implementation for every case that completed there (small `after`
+// values); year-9999 cases assert the arithmetically exact tuple. The
+// relative performance budgets for these cases live in
+// scripts/bench-recurrence.mjs.
+describe("phase-3 recurrence cliff correctness", () => {
+  it("A: HOURLY BYMONTH=2 seek to 9999 skips excluded months", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=HOURLY;BYMONTH=2",
       dtstartLocal: "2026-01-01T09:00:00",
@@ -1079,15 +1049,12 @@ describe("phase-3 recurrence performance cliffs", () => {
       [2713, "2030-02-01T00:00:00", "2030-02-01T00:00:00", "2030-02-01T00:00:00.000Z", "2030-02-01T00:00:00.000Z", false],
       [2714, "2030-02-01T01:00:00", "2030-02-01T01:00:00", "2030-02-01T01:00:00.000Z", "2030-02-01T01:00:00.000Z", false],
     ]);
-    const elapsed = bestOf3(() => {
-      expect(tuple(nextOccurrenceAfter(input, "9999-01-01T00:00:00.000Z")!)).toEqual(
-        [5404249, "9999-02-01T00:00:00", "9999-02-01T00:00:00", "9999-02-01T00:00:00.000Z", "9999-02-01T00:00:00.000Z", false],
-      );
-    });
-    expect(elapsed).toBeLessThan(500);
+    expect(tuple(nextOccurrenceAfter(input, "9999-01-01T00:00:00.000Z")!)).toEqual(
+      [5404249, "9999-02-01T00:00:00", "9999-02-01T00:00:00", "9999-02-01T00:00:00.000Z", "9999-02-01T00:00:00.000Z", false],
+    );
   }, 10000);
 
-  it("A: DAILY BYMONTH=2 seek to 9999; BYMONTHDAY=31 stays bounded", () => {
+  it("A: DAILY BYMONTH=2 seek to 9999; BYMONTHDAY=31 stays exact", () => {
     const feb: RecurrenceInput = {
       rrule: "FREQ=DAILY;BYMONTH=2",
       dtstartLocal: "2026-01-01T09:00:00",
@@ -1101,12 +1068,9 @@ describe("phase-3 recurrence performance cliffs", () => {
       dtstartLocal: "2026-01-01T09:00:00",
       timezone: "UTC",
     };
-    const elapsed = bestOf3(() => {
-      expect(tuple(nextOccurrenceAfter(day31, "9999-01-01T00:00:00.000Z")!)).toEqual(
-        [55812, "9999-01-31T09:00:00", "9999-01-31T09:00:00", "9999-01-31T09:00:00.000Z", "9999-01-31T09:00:00.000Z", false],
-      );
-    });
-    expect(elapsed).toBeLessThan(2000);
+    expect(tuple(nextOccurrenceAfter(day31, "9999-01-01T00:00:00.000Z")!)).toEqual(
+      [55812, "9999-01-31T09:00:00", "9999-01-31T09:00:00", "9999-01-31T09:00:00.000Z", "9999-01-31T09:00:00.000Z", false],
+    );
   }, 10000);
 
   it("B: duplicate BYSETPOS emits once per position, consumes index/COUNT", () => {
@@ -1137,15 +1101,12 @@ describe("phase-3 recurrence performance cliffs", () => {
       [1, "2026-01-01T09:30:00", "2026-01-01T09:30:00", "2026-01-01T09:30:00.000Z", "2026-01-01T09:30:00.000Z", false],
       [3, "2026-01-01T10:30:00", "2026-01-01T10:30:00", "2026-01-01T10:30:00.000Z", "2026-01-01T10:30:00.000Z", false],
     ]);
-    const elapsed = bestOf3(() => {
-      expect(tuple(nextOccurrenceAfter(dailyDup, "9999-01-01T00:00:00.000Z")!)).toEqual(
-        [5824156, "9999-01-01T09:00:00", "9999-01-01T09:00:00", "9999-01-01T09:00:00.000Z", "9999-01-01T09:00:00.000Z", false],
-      );
-    });
-    expect(elapsed).toBeLessThan(500);
+    expect(tuple(nextOccurrenceAfter(dailyDup, "9999-01-01T00:00:00.000Z")!)).toEqual(
+      [5824156, "9999-01-01T09:00:00", "9999-01-01T09:00:00", "9999-01-01T09:00:00.000Z", "9999-01-01T09:00:00.000Z", false],
+    );
   }, 10000);
 
-  it("C: YEARLY BYDAY=MO restarts at year floors; seek to 9999 <2s", () => {
+  it("C: YEARLY BYDAY=MO restarts at year floors; seek to 9999 stays exact", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=YEARLY;BYDAY=MO",
       dtstartLocal: "2026-01-01T09:00:00",
@@ -1155,12 +1116,9 @@ describe("phase-3 recurrence performance cliffs", () => {
       [2610, "2076-01-06T09:00:00", "2076-01-06T09:00:00", "2076-01-06T09:00:00.000Z", "2076-01-06T09:00:00.000Z", false],
       [2611, "2076-01-13T09:00:00", "2076-01-13T09:00:00", "2076-01-13T09:00:00.000Z", "2076-01-13T09:00:00.000Z", false],
     ]);
-    const elapsed = bestOf3(() => {
-      expect(tuple(nextOccurrenceAfter(input, "9999-01-01T00:00:00.000Z")!)).toEqual(
-        [416012, "9999-01-04T09:00:00", "9999-01-04T09:00:00", "9999-01-04T09:00:00.000Z", "9999-01-04T09:00:00.000Z", false],
-      );
-    });
-    expect(elapsed).toBeLessThan(2000);
+    expect(tuple(nextOccurrenceAfter(input, "9999-01-01T00:00:00.000Z")!)).toEqual(
+      [416012, "9999-01-04T09:00:00", "9999-01-04T09:00:00", "9999-01-04T09:00:00.000Z", "9999-01-04T09:00:00.000Z", false],
+    );
     // Tiny scan cap forces a restart inside the first year; BYSETPOS
     // selection must stay the full-year selection (pre-fix tuples).
     const hazard: RecurrenceInput = {
@@ -1177,22 +1135,19 @@ describe("phase-3 recurrence performance cliffs", () => {
     expect(generateOccurrences(hazard, { limit: 3, maxScan: 5 }).map(tuple)).toEqual(expectedHazard);
   }, 10000);
 
-  it("D: DAILY BYWEEKNO stops at the requested window (pre-fix ~12.6s)", () => {
+  it("D: DAILY BYWEEKNO stops at the requested window", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=DAILY;BYWEEKNO=20;BYDAY=MO",
       dtstartLocal: "2024-01-01T09:00:00",
       timezone: "UTC",
     };
-    const elapsed = bestOf3(() => {
-      expect(
-        generateOccurrences(input, { after: "2026-01-01T00:00:00.000Z", limit: 3 }).map(tuple),
-      ).toEqual([
-        [3, "2026-05-11T09:00:00", "2026-05-11T09:00:00", "2026-05-11T09:00:00.000Z", "2026-05-11T09:00:00.000Z", false],
-        [4, "2027-05-17T09:00:00", "2027-05-17T09:00:00", "2027-05-17T09:00:00.000Z", "2027-05-17T09:00:00.000Z", false],
-        [5, "2028-05-15T09:00:00", "2028-05-15T09:00:00", "2028-05-15T09:00:00.000Z", "2028-05-15T09:00:00.000Z", false],
-      ]);
-    });
-    expect(elapsed).toBeLessThan(500);
+    expect(
+      generateOccurrences(input, { after: "2026-01-01T00:00:00.000Z", limit: 3 }).map(tuple),
+    ).toEqual([
+      [3, "2026-05-11T09:00:00", "2026-05-11T09:00:00", "2026-05-11T09:00:00.000Z", "2026-05-11T09:00:00.000Z", false],
+      [4, "2027-05-17T09:00:00", "2027-05-17T09:00:00", "2027-05-17T09:00:00.000Z", "2027-05-17T09:00:00.000Z", false],
+      [5, "2028-05-15T09:00:00", "2028-05-15T09:00:00", "2028-05-15T09:00:00.000Z", "2028-05-15T09:00:00.000Z", false],
+    ]);
   }, 10000);
 
   it("E: UTC-UNTIL shapes seek/count in floating space (R14b oracle tuples)", () => {
@@ -1217,25 +1172,22 @@ describe("phase-3 recurrence performance cliffs", () => {
       dtstartLocal: "2011-12-27T09:00:00",
       timezone: "Pacific/Apia",
     };
-    const elapsed = bestOf3(() => {
-      expect(generateOccurrences(nyDaily, { after: "2026-06-01T12:00:00.000Z", limit: 5 }).map(tuple)).toEqual([
-        [4169, "2026-06-01T09:00:00", "2026-06-01T09:00:00", "2026-06-01T13:00:00.000Z", "2026-06-01T13:00:00.000Z", false],
-        [4170, "2026-06-02T09:00:00", "2026-06-02T09:00:00", "2026-06-02T13:00:00.000Z", "2026-06-02T13:00:00.000Z", false],
-        [4171, "2026-06-03T09:00:00", "2026-06-03T09:00:00", "2026-06-03T13:00:00.000Z", "2026-06-03T13:00:00.000Z", false],
-      ]);
-      expect(generateOccurrences(hourlyUtc, { after: "2026-06-01T08:00:00.000Z", limit: 5 }).map(tuple)).toEqual([
-        [21176, "2026-06-01T08:30:00", "2026-06-01T08:30:00", "2026-06-01T08:30:00.000Z", "2026-06-01T08:30:00.000Z", false],
-        [21177, "2026-06-01T09:30:00", "2026-06-01T09:30:00", "2026-06-01T09:30:00.000Z", "2026-06-01T09:30:00.000Z", false],
-        [21178, "2026-06-01T10:30:00", "2026-06-01T10:30:00", "2026-06-01T10:30:00.000Z", "2026-06-01T10:30:00.000Z", false],
-      ]);
-      expect(generateOccurrences(beforeAfter, { after: "2026-06-01T12:00:00.000Z", limit: 5 })).toEqual([]);
-      expect(generateOccurrences(apia, { after: "2011-12-28T00:00:00.000Z", limit: 6 }).map(tuple)).toEqual([
-        [1, "2011-12-28T09:00:00", "2011-12-28T09:00:00", "2011-12-28T19:00:00.000Z", "2011-12-28T19:00:00.000Z", false],
-        [2, "2011-12-29T09:00:00", "2011-12-29T09:00:00", "2011-12-29T19:00:00.000Z", "2011-12-29T19:00:00.000Z", false],
-        [3, "2011-12-30T09:00:00", "2011-12-31T09:00:00", "2011-12-30T19:00:00.000Z", "2011-12-30T19:00:00.000Z", false],
-      ]);
-    });
-    expect(elapsed).toBeLessThan(500);
+    expect(generateOccurrences(nyDaily, { after: "2026-06-01T12:00:00.000Z", limit: 5 }).map(tuple)).toEqual([
+      [4169, "2026-06-01T09:00:00", "2026-06-01T09:00:00", "2026-06-01T13:00:00.000Z", "2026-06-01T13:00:00.000Z", false],
+      [4170, "2026-06-02T09:00:00", "2026-06-02T09:00:00", "2026-06-02T13:00:00.000Z", "2026-06-02T13:00:00.000Z", false],
+      [4171, "2026-06-03T09:00:00", "2026-06-03T09:00:00", "2026-06-03T13:00:00.000Z", "2026-06-03T13:00:00.000Z", false],
+    ]);
+    expect(generateOccurrences(hourlyUtc, { after: "2026-06-01T08:00:00.000Z", limit: 5 }).map(tuple)).toEqual([
+      [21176, "2026-06-01T08:30:00", "2026-06-01T08:30:00", "2026-06-01T08:30:00.000Z", "2026-06-01T08:30:00.000Z", false],
+      [21177, "2026-06-01T09:30:00", "2026-06-01T09:30:00", "2026-06-01T09:30:00.000Z", "2026-06-01T09:30:00.000Z", false],
+      [21178, "2026-06-01T10:30:00", "2026-06-01T10:30:00", "2026-06-01T10:30:00.000Z", "2026-06-01T10:30:00.000Z", false],
+    ]);
+    expect(generateOccurrences(beforeAfter, { after: "2026-06-01T12:00:00.000Z", limit: 5 })).toEqual([]);
+    expect(generateOccurrences(apia, { after: "2011-12-28T00:00:00.000Z", limit: 6 }).map(tuple)).toEqual([
+      [1, "2011-12-28T09:00:00", "2011-12-28T09:00:00", "2011-12-28T19:00:00.000Z", "2011-12-28T19:00:00.000Z", false],
+      [2, "2011-12-29T09:00:00", "2011-12-29T09:00:00", "2011-12-29T19:00:00.000Z", "2011-12-29T19:00:00.000Z", false],
+      [3, "2011-12-30T09:00:00", "2011-12-31T09:00:00", "2011-12-30T19:00:00.000Z", "2011-12-30T19:00:00.000Z", false],
+    ]);
   }, 10000);
 });
 
@@ -1382,7 +1334,7 @@ describe("unsorted time expansions stay in rrule generation order", () => {
     ]);
   });
 
-  it("control: HOURLY BYMINUTE=45,15 is mask-sorted by rrule and stays correct and fast (exempt)", () => {
+  it("control: HOURLY BYMINUTE=45,15 is mask-sorted by rrule and stays correct (exempt)", () => {
     const input: RecurrenceInput = {
       rrule: "FREQ=HOURLY;BYMINUTE=45,15",
       dtstartLocal: "2026-01-01T09:00:00",
@@ -1400,10 +1352,11 @@ describe("unsorted time expansions stay in rrule generation order", () => {
       [53, "2026-01-02T11:15:00", "2026-01-02T11:15:00", "2026-01-02T11:15:00.000Z", "2026-01-02T11:15:00.000Z", false],
     ]);
 
-    // Far-after seek stays fast on the exempt path: an 11-year-old
-    // hourly series must seek, not re-enumerate ~200k candidates.
-    // DTSTART (09:00) is not a BYMINUTE candidate, so it is the
-    // inserted index 0; each later hour contributes :15 then :45.
+    // Far-after seek on the exempt path: an 11-year-old hourly series
+    // must seek, not re-enumerate ~200k candidates (speed guard in
+    // scripts/bench-recurrence.mjs). DTSTART (09:00) is not a BYMINUTE
+    // candidate, so it is the inserted index 0; each later hour
+    // contributes :15 then :45.
     const old: RecurrenceInput = {
       rrule: "FREQ=HOURLY;BYMINUTE=45,15",
       dtstartLocal: "2015-01-01T09:00:00",
@@ -1411,11 +1364,8 @@ describe("unsorted time expansions stay in rrule generation order", () => {
     };
     const hourIndex =
       (Date.UTC(2026, 5, 1, 12) - Date.UTC(2015, 0, 1, 9)) / 3_600_000;
-    const started = performance.now();
     const next = nextOccurrenceAfter(old, NOW);
-    const elapsed = performance.now() - started;
     expect(next?.local).toBe("2026-06-01T12:15:00");
     expect(next?.index).toBe(1 + 2 * hourIndex);
-    expect(elapsed).toBeLessThan(500);
   }, 5000);
 });

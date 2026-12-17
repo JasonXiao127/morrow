@@ -580,8 +580,7 @@ describe("generation options and validation", () => {
     ).toThrow(/WKST/);
   });
 
-  it("keeps a huge COUNT cheap when only the first occurrence is needed", () => {
-    const started = performance.now();
+  it("returns the first occurrence for a huge COUNT when only limit=1 is needed", () => {
     const occurrences = generateOccurrences(
       {
         rrule: "FREQ=DAILY;COUNT=100001",
@@ -592,9 +591,8 @@ describe("generation options and validation", () => {
     );
     expect(occurrences).toHaveLength(1);
     expect(occurrences[0]?.local).toBe("2026-01-01T09:00:00");
-    // Before bounding the scan by the requested limit this took ~10s; the
-    // ceiling only guards against reintroducing an unbounded COUNT walk.
-    expect(performance.now() - started).toBeLessThan(5_000);
+    // The speed guard against an unbounded COUNT walk lives in
+    // scripts/bench-recurrence.mjs.
   });
 
   it("resolving the fold directly confirms first-occurrence semantics", () => {
@@ -618,11 +616,8 @@ describe("COUNT-satisfied undershoot retry exclusion", () => {
   };
 
   it("limit above COUNT returns the exact COUNT occurrences without the maxScan recollect", () => {
-    // Warm up on the limit=COUNT path, which never retried.
     const atCount = generateOccurrences(sparseWeekly, { limit: 11 });
-    const started = performance.now();
     const occurrences = generateOccurrences(sparseWeekly, { limit: 61 });
-    const elapsed = performance.now() - started;
     expect(occurrences.map((o) => o.local)).toEqual([
       "2026-04-08T01:30:00",
       "2026-06-15T12:30:00",
@@ -643,8 +638,8 @@ describe("COUNT-satisfied undershoot retry exclusion", () => {
     const tuple = (list: typeof occurrences) =>
       list.map((o) => [o.index, o.local, o.wall, o.instantIso, o.occurrenceKey]);
     expect(tuple(occurrences)).toEqual(tuple(atCount));
-    // Pre-fix the limit=61 call recollected 20000 matched dates (~800ms).
-    expect(elapsed).toBeLessThan(400);
+    // The speed guard against the maxScan recollect lives in
+    // scripts/bench-recurrence.mjs.
   }, 5_000);
 
   it("still retries when COUNT is not reached at baseLimit (after undershoot)", () => {
