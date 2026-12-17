@@ -164,7 +164,7 @@ export function maxChangeSeq(db: SyncDb, userId: string): number {
 
 export function syncTokenFor(
   db: SyncDb,
-  userId: string,
+  _userId: string,
   collection: string = LEGACY_COLLECTION,
 ): string {
   const epoch = readEpochSetting(db);
@@ -207,7 +207,7 @@ export function parseSyncToken(value: string): CalDavSyncToken | null {
  */
 export function isUsableSyncToken(
   db: SyncDb,
-  userId: string,
+  _userId: string,
   token: CalDavSyncToken,
   collection: string = LEGACY_COLLECTION,
 ): boolean {
