@@ -371,8 +371,11 @@ service as REST: one `activity` row (`actor: caldav`), one post-commit SSE
 event, and the same delivery-cancellation policy. A reschedule/delete cancels
 all queued reminders; a move only skips recipients who lost access. A repeated
 `STATUS:COMPLETED` PUT is idempotent on the occurrence/completed timestamp and
-advances a recurring series once. A terminal `RECURRENCE-ID` override also
-cancels queued deliveries for that exact occurrence and writes a
-`task.recurrence_exception` activity row, so the cancellation is visible to
-activity/SSE readers. A `TZID`-less update preserves the stored task timezone
-rather than replacing it with the viewer's zone.
+advances a recurring series once per completed occurrence (a newer `COMPLETED`
+timestamp on the master resource advances the stored next occurrence). A
+terminal `RECURRENCE-ID` override also cancels queued deliveries for that
+exact occurrence and writes a `task.recurrence_exception` activity row, so the
+cancellation is visible to activity/SSE readers; removing an EXDATE or
+reopening/deleting a terminal override revives those skipped cancellation
+rows for the reopened occurrence. A `TZID`-less update preserves the stored
+task timezone rather than replacing it with the viewer's zone.

@@ -56,8 +56,11 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   occurrence, incrementing `missed_count`, and retiring/ending a series.
   The legacy fallback arms are bounded lookbacks — `due_at` 7 days back,
   all-day `due_date` 3 days back to a +2-day horizon (the UTC+14 edge) —
-  and an already-discharged fallback (every eligible subscription already
-  carries its delivery row for the occurrence) is skipped per tick.
+  are suppressed while a future armed `remind_at`/`next_occurrence_at`
+  exists or after an armed timed reminder already fired for the same
+  `due_at`, and skip an already-discharged fallback (every eligible
+  subscription already carries its delivery row for the occurrence) per tick.
+  Shared all-day tasks still distribute one recipient per local reminder time.
 
 ## Proposals and deterministic planning
 
