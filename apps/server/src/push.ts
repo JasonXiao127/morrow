@@ -432,20 +432,24 @@ function safeSameOriginPath(value: unknown): string {
     const base = "https://morrow.invalid";
     const resolved = new URL(value, base);
     if (resolved.origin !== base) return "/today";
+    // Validate the normalized pathname and return the normalized target, so
+    // dot segments (including encoded %2e%2e) cannot smuggle a raw string like
+    // "/x/../api/events" past the API/events denylist.
+    const pathname = resolved.pathname;
+    if (
+      pathname === "/api" ||
+      pathname.startsWith("/api/") ||
+      pathname === "/events" ||
+      pathname.startsWith("/events/")
+    ) {
+      return "/today";
+    }
+    const normalized = `${resolved.pathname}${resolved.search}${resolved.hash}`;
+    if (!normalized.startsWith("/")) return "/today";
+    return normalized.slice(0, 512);
   } catch {
     return "/today";
   }
-  if (
-    value === "/api" ||
-    value.startsWith("/api/") ||
-    value === "/api/events" ||
-    value.startsWith("/api/events?") ||
-    value === "/events" ||
-    value.startsWith("/events?")
-  ) {
-    return "/today";
-  }
-  return value.slice(0, 512);
 }
 
 function cleanText(value: unknown, fallback: string, max: number): string {
