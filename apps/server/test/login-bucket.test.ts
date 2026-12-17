@@ -16,6 +16,7 @@ const SETUP_TOKEN = "login-bucket-setup-token";
 
 let app: FastifyInstance;
 let dir = "";
+let ownerCookie = "";
 
 async function login(password: string) {
   return app.inject({
@@ -45,6 +46,9 @@ beforeAll(async () => {
     payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
   });
   expect(setup.statusCode).toBe(201);
+  const rawCookie = setup.headers["set-cookie"];
+  const first = Array.isArray(rawCookie) ? rawCookie[0] : rawCookie;
+  ownerCookie = String(first).split(";")[0]!;
 });
 
 afterAll(async () => {
@@ -113,4 +117,39 @@ describe("failed-only account bucket", () => {
     const after = await login(PASSWORD);
     expect(after.statusCode).toBe(200);
   }, 30_000);
+
+describe("step-up shares the per-account failure budget", () => {
+  it("throttles wrong step-up passwords across rotating client IPs", async () => {
+    // Make sure the account bucket starts empty after the login tests.
+    const resetLogin = await login(PASSWORD);
+    expect(resetLogin.statusCode).toBe(200);
+    for (let i = 0; i < 10; i += 1) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/auth/password",
+        remoteAddress: `198.51.100.${i + 31}`,
+        headers: { cookie: ownerCookie },
+        payload: { password: "not-the-password" },
+      });
+      expect(res.statusCode, `bad step-up ${i + 1}`).toBe(401);
+    }
+    const eleventh = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      remoteAddress: "203.0.113.99",
+      headers: { cookie: ownerCookie },
+      payload: { password: "not-the-password" },
+    });
+    expect(eleventh.statusCode).toBe(429);
+    expect(eleventh.json()).toMatchObject({ code: "rate_limited" });
+    const good = await app.inject({
+      method: "POST",
+      url: "/api/auth/password",
+      remoteAddress: "203.0.113.100",
+      headers: { cookie: ownerCookie },
+      payload: { password: PASSWORD },
+    });
+    expect(good.statusCode).toBe(200);
+  }, 30_000);
+});
 });

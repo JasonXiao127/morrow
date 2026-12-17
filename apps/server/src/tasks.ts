@@ -1144,7 +1144,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
-    if (existing.deleted_at !== null) return gone(req, reply, "Task");
 
     if (req.body === null || typeof req.body !== "object" || Array.isArray(req.body)) {
       return badRequest(req, reply, "Invalid task patch.");
@@ -1170,13 +1169,8 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     if (!hasRecognizedField) {
       return badRequest(req, reply, "Empty task patch.", "invalid_task");
     }
-    const targetListId =
-      patch.listId !== undefined ? canonicalListId(patch.listId) : undefined;
-    if (targetListId !== undefined && targetListId !== null && !liveList(auth.user.id, targetListId)) {
-      return badRequest(req, reply, "List not found.", "unknown_list");
-    }
-
-    // Idempotent retry first (hash-gated): same key + same payload replays.
+    // Idempotent retry first (hash-gated): same key + same payload replays
+    // even if the task/list state has changed since the original write.
     const opId = key ? `task:patch:${auth.user.id}:${id}:${key}` : null;
     const payloadHash = key ? payloadHashFor(patch) : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
@@ -1184,6 +1178,12 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     });
     if (replay) return replay;
 
+    if (existing.deleted_at !== null) return gone(req, reply, "Task");
+    const targetListId =
+      patch.listId !== undefined ? canonicalListId(patch.listId) : undefined;
+    if (targetListId !== undefined && targetListId !== null && !liveList(auth.user.id, targetListId)) {
+      return badRequest(req, reply, "List not found.", "unknown_list");
+    }
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const merged = mergedFromPatch(existing, patch);
@@ -1602,7 +1602,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
-    if (existing.deleted_at !== null) return gone(req, reply, "Task");
 
     const body = req.body ?? {};
     if (body !== null && typeof body !== "object") {
@@ -1646,6 +1645,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       rev: existing.rev,
     });
     if (replay) return replay;
+    if (existing.deleted_at !== null) return gone(req, reply, "Task");
 
     const userTz = auth.user.timezone ?? "UTC";
     const occurrenceKey =
@@ -1783,6 +1783,23 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
+
+    const body =
+      req.body !== null && typeof req.body === "object"
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const until = body?.["until"];
+    if (typeof until !== "string" || !isUtcIso(until)) {
+      return badRequest(req, reply, "snooze requires until (UTC ISO).", "invalid_task");
+    }
+
+    const opId = key ? `task:snooze:${auth.user.id}:${id}:${key}` : null;
+    const payloadHash = key ? payloadHashFor({ until }) : null;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      rev: existing.rev,
+    });
+    if (replay) return replay;
+
     if (existing.deleted_at !== null) return gone(req, reply, "Task");
     // Snoozing a finished task would cancel its pending work and bump rev for a
     // reminder that can never fire.
@@ -1794,26 +1811,9 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         "Only open tasks can be snoozed.",
       );
     }
-
-    const body =
-      req.body !== null && typeof req.body === "object"
-        ? (req.body as Record<string, unknown>)
-        : null;
-    const until = body?.["until"];
-    if (typeof until !== "string" || !isUtcIso(until)) {
-      return badRequest(req, reply, "snooze requires until (UTC ISO).", "invalid_task");
-    }
     if (Date.parse(until) <= Date.now()) {
       return badRequest(req, reply, "snooze until must be in the future.", "invalid_until");
     }
-
-    const opId = key ? `task:snooze:${auth.user.id}:${id}:${key}` : null;
-    const payloadHash = key ? payloadHashFor({ until }) : null;
-    const replay = replayOrConflict(req, reply, opId, payloadHash, {
-      rev: existing.rev,
-    });
-    if (replay) return replay;
-
     if (!checkIfMatch(req, reply, conflictCurrent(existing))) return reply;
 
     const now = nowIso();
@@ -1866,7 +1866,6 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     const id = (req.params as { id?: string }).id ?? "";
     const existing = getTask(auth.user.id, id);
     if (!existing) return notFound(req, reply);
-    if (existing.deleted_at !== null) return gone(req, reply, "Task");
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     if (typeof body !== "object") {
@@ -1886,6 +1885,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       rev: existing.rev,
     });
     if (replay) return replay;
+    if (existing.deleted_at !== null) return gone(req, reply, "Task");
 
     const userTz = auth.user.timezone ?? "UTC";
     const occurrenceKey =

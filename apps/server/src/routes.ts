@@ -225,6 +225,35 @@ function sleep(ms: number): Promise<void> {
     : Promise.resolve();
 }
 
+/**
+ * Step-up and password-change checks use the same per-account failure budget
+ * and Argon admission slot as login so a stolen cookie cannot become an
+ * unthrottled distributed password-guessing oracle.
+ */
+async function verifyWithAccountBudget(
+  account: string,
+  verify: () => Promise<boolean>,
+): Promise<{ ok: boolean; rateLimited: boolean }> {
+  const ok = await withLoginAccountSlot(account, async () => {
+    await sleep(loginBackoffMs(account, Date.now()));
+    return verify();
+  });
+  if (ok) {
+    resetLoginFailures(account);
+    return { ok: true, rateLimited: false };
+  }
+  const failures = recordLoginFailure(account, Date.now());
+  return { ok: false, rateLimited: failures > LOGIN_MAX_PER_ACCOUNT };
+}
+
+function rateLimitedPassword(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("retry-after", "600");
+  return sendProblem(req, reply, 429, "Too Many Requests", {
+    detail: "Too many failed password attempts. Try again later.",
+    code: "rate_limited",
+  });
+}
+
 function publicUser(u: {
   id: string;
   username: string;
@@ -458,11 +487,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const cfg = loadConfig();
     if (cfg.readyzToken) {
       const got = req.headers["x-readyz-token"];
-      const want = cfg.readyzToken;
+      const gotBuf = typeof got === "string" ? Buffer.from(got, "utf8") : null;
+      const wantBuf = Buffer.from(cfg.readyzToken, "utf8");
       const ok =
-        typeof got === "string" &&
-        got.length === want.length &&
-        crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+        gotBuf !== null &&
+        gotBuf.length === wantBuf.length &&
+        crypto.timingSafeEqual(gotBuf, wantBuf);
       if (!ok) {
         return unauthorized(req, reply, "forbidden", "Readiness probe forbidden.");
       }
@@ -812,12 +842,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!parsed.success) {
       return unauthorized(req, reply, "step_up_failed", "Step-up failed.");
     }
-    const ok = await verifyStepUp(
-      auth.user,
-      auth.session.id,
-      parsed.data.password,
+    const account = auth.user.username || auth.user.id;
+    const budget = await verifyWithAccountBudget(account, () =>
+      verifyStepUp(auth.user, auth.session.id, parsed.data.password),
     );
-    if (!ok) {
+    if (!budget.ok) {
+      if (budget.rateLimited) return rateLimitedPassword(req, reply);
       return unauthorized(req, reply, "step_up_failed", "Step-up failed.");
     }
     const fresh = getSessionByToken(readSessionToken(req) ?? "");
@@ -853,11 +883,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           code: "invalid_request",
         });
       }
-      const ok = await verifyPassword(
-        auth.user.password_hash,
-        currentPassword,
+      const account = auth.user.username || auth.user.id;
+      const budget = await verifyWithAccountBudget(account, () =>
+        verifyPassword(auth.user.password_hash, currentPassword),
       );
-      if (!ok) {
+      if (!budget.ok) {
+        if (budget.rateLimited) return rateLimitedPassword(req, reply);
         return unauthorized(
           req,
           reply,

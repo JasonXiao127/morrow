@@ -575,4 +575,80 @@ describe("FIX4 push subscribe 503 parity", () => {
       resetPushConfigCache();
     }
   });
+
+describe("audit snooze replay and push endpoint reclaim", () => {
+  it("replays a successful snooze idempotency key after its until passes", async () => {
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Snooze replay" },
+    });
+    expect(created.statusCode).toBe(201);
+    const until = isoIn(250);
+    const headers = {
+      "idempotency-key": "r12-snooze-replay-expiry-1",
+      "if-match": '"rev-1"',
+    };
+    const first = await api("POST", `/api/tasks/${id}/snooze`, {
+      payload: { until },
+      headers,
+    });
+    expect(first.statusCode).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const retry = await api("POST", `/api/tasks/${id}/snooze`, {
+      payload: { until },
+      headers,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.headers["idempotent-replayed"]).toBe("true");
+    expect((retry.json() as { id?: string }).id).toBe(id);
+  });
+
+  it("allows a member to claim an endpoint after the owner unsubscribes", async () => {
+    process.env["VAPID_PUBLIC_KEY"] = "test-public-key-r12reclaim";
+    process.env["VAPID_PRIVATE_KEY"] = "test-private-key-r12reclaim";
+    resetPushConfigCache();
+    const payload = {
+      subscription: {
+        endpoint: "https://fcm.googleapis.com/fcm/send/r12-reclaim-endpoint",
+        keys: { p256dh: "p256dh-reclaim", auth: "auth-reclaim" },
+      },
+    };
+    try {
+      const ownerSub = await api("POST", "/api/push/subscriptions", {
+        payload,
+      });
+      expect(ownerSub.statusCode).toBe(200);
+      const unsub = await api("DELETE", "/api/push/subscriptions", {
+        payload: {
+          endpoint: payload.subscription.endpoint,
+        },
+      });
+      expect(unsub.statusCode).toBe(200);
+      const memberSub = await api("POST", "/api/push/subscriptions", {
+        cookie: memberCookie,
+        payload,
+      });
+      expect(memberSub.statusCode).toBe(200);
+      const row = getDb()
+        .prepare(
+          `SELECT user_id, enabled, deleted_at FROM push_subscriptions
+            WHERE endpoint = ?`,
+        )
+        .get(payload.subscription.endpoint) as {
+        user_id: string;
+        enabled: number;
+        deleted_at: string | null;
+      };
+      expect(row).toMatchObject({ enabled: 1, deleted_at: null });
+      const member = getDb()
+        .prepare("SELECT id FROM users WHERE username = 'member'")
+        .get() as { id: string };
+      expect(row.user_id).toBe(member.id);
+    } finally {
+      delete process.env["VAPID_PUBLIC_KEY"];
+      delete process.env["VAPID_PRIVATE_KEY"];
+      resetPushConfigCache();
+    }
+  });
+});
 });

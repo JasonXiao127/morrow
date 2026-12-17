@@ -323,4 +323,20 @@ describe("COOP", () => {
     // remain the actual browser protections, and TLS (RUNBOOK) is required
     // for service workers/push anyway.
   });
+
+describe("readyz token byte-length safety", () => {
+  it("returns 401 instead of 500 for non-ASCII header with equal JS length", async () => {
+    const app = await freshApp({ READYZ_TOKEN: "aaaa" });
+    try {
+      const res = await app.inject({
+        method: "GET",
+        url: "/readyz",
+        headers: { "x-readyz-token": "aaéa" },
+      });
+      expect(res.statusCode).toBe(401);
+    } finally {
+      delete process.env["READYZ_TOKEN"];
+    }
+  });
+});
 });

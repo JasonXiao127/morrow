@@ -1502,4 +1502,103 @@ describe("undo side effects and revival guards", () => {
       db.prepare("SELECT id FROM deliveries WHERE id = ?").get(deliveryBase.id),
     ).toBeUndefined();
   });
+
+describe("list undo keeps tasks visible", () => {
+  function insertList(id: string, deletedAt: string | null = null): Record<string, unknown> {
+    const row = {
+      id,
+      user_id: USER_ID,
+      name: "Undo list",
+      color: null,
+      icon: null,
+      sort_key: "V00000000000000",
+      is_inbox: 0,
+      created_at: NOW,
+      updated_at: NOW,
+      deleted_at: deletedAt,
+      rev: 1,
+      created_by: "user",
+      updated_by: "user",
+    };
+    db.prepare(
+      `INSERT INTO lists
+         (id, user_id, name, color, icon, sort_key, is_inbox, created_at,
+          updated_at, deleted_at, rev, created_by, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.id,
+      row.user_id,
+      row.name,
+      row.color,
+      row.icon,
+      row.sort_key,
+      row.is_inbox,
+      row.created_at,
+      row.updated_at,
+      row.deleted_at,
+      row.rev,
+      row.created_by,
+      row.updated_by,
+    );
+    return row;
+  }
+
+  it("unlinks tasks when undoing list.create", () => {
+    const listId = newId();
+    const list = insertList(listId);
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "list.create",
+      entityType: "list",
+      entityId: listId,
+      before: null,
+      after: list,
+    });
+    const task = createViaService({ list_id: listId });
+    expect(task.list_id).toBe(listId);
+    undoActivity(db, seq, { actorId: USER_ID });
+    expect(
+      db.prepare("SELECT deleted_at FROM lists WHERE id = ?").get(listId),
+    ).toMatchObject({ deleted_at: expect.any(String) });
+    expect(
+      db.prepare("SELECT list_id, deleted_at FROM tasks WHERE id = ?").get(task.id),
+    ).toEqual({ list_id: null, deleted_at: null });
+  });
+
+  it("unlinks reattached tasks when undoing list.restore", () => {
+    const listId = newId();
+    insertList(listId);
+    db.prepare("UPDATE lists SET deleted_at = ?, rev = 2 WHERE id = ?").run(
+      NOW,
+      listId,
+    );
+    const trashed = db
+      .prepare("SELECT * FROM lists WHERE id = ?")
+      .get(listId) as Record<string, unknown>;
+    const task = createViaService({ list_id: listId });
+    db.prepare("UPDATE lists SET deleted_at = NULL, rev = 3 WHERE id = ?").run(
+      listId,
+    );
+    const restored = db
+      .prepare("SELECT * FROM lists WHERE id = ?")
+      .get(listId) as Record<string, unknown>;
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "list.restore",
+      entityType: "list",
+      entityId: listId,
+      before: trashed,
+      after: restored,
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    expect(
+      db.prepare("SELECT deleted_at FROM lists WHERE id = ?").get(listId),
+    ).toMatchObject({ deleted_at: NOW });
+    expect(
+      db.prepare("SELECT list_id, deleted_at FROM tasks WHERE id = ?").get(task.id),
+    ).toEqual({ list_id: null, deleted_at: null });
+  });
+});
 });

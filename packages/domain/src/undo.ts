@@ -27,10 +27,12 @@ import {
   readTaskRow,
   restoreTaskRowSnapshot,
   softDeleteTaskRow,
+  unlinkTasksFromList,
 } from "./taskWrites.js";
 import { canAccessList, canAccessTask } from "./access.js";
 import {
   cancelPendingDeliveriesForOccurrence,
+  cancelPendingDeliveriesForTaskIds,
   resetExceptionSkippedDeliveriesForOccurrence,
 } from "./deliveries.js";
 
@@ -2210,6 +2212,22 @@ export function undoActivity(
           updatedAt: now,
         });
       } else {
+        // Soft-deleting a list must move its tasks back to their creators'
+        // Inboxes and cancel notifications for them; otherwise they point at
+        // a deleted list and disappear from every view.
+        const taskIds = (
+          db
+            .prepare("SELECT id FROM tasks WHERE list_id = ?")
+            .all(entityId) as Array<{ id: string }>
+        ).map((row) => row.id);
+        unlinkTasksFromList(db as BetterDb, entityId, now);
+        if (taskIds.length > 0) {
+          cancelPendingDeliveriesForTaskIds(
+            db as BetterDb,
+            taskIds,
+            new Date(now),
+          );
+        }
         db.prepare(
           `UPDATE "lists" SET deleted_at = ?, rev = rev + 1, updated_at = ? WHERE id = ?`,
         ).run(now, now, entityId);
@@ -2368,13 +2386,30 @@ export function undoActivity(
             entityId,
           );
         }
+        const restoredDeletedAt = (beforeRow["deleted_at"] ?? null) as
+          | string
+          | null;
+        if (restoredDeletedAt !== null) {
+          // Undoing a list restore puts the list back in trash: detach tasks
+          // that were reattached by that restore so none point at a deleted
+          // list (same destination and delivery cancel as list.delete).
+          const taskIds = (
+            db
+              .prepare("SELECT id FROM tasks WHERE list_id = ?")
+              .all(entityId) as Array<{ id: string }>
+          ).map((row) => row.id);
+          unlinkTasksFromList(db as BetterDb, entityId, now);
+          if (taskIds.length > 0) {
+            cancelPendingDeliveriesForTaskIds(
+              db as BetterDb,
+              taskIds,
+              new Date(now),
+            );
+          }
+        }
         db.prepare(
           `UPDATE "lists" SET deleted_at = ?, rev = rev + 1, updated_at = ? WHERE id = ?`,
-        ).run(
-          (beforeRow["deleted_at"] ?? null) as string | null,
-          now,
-          entityId,
-        );
+        ).run(restoredDeletedAt, now, entityId);
         reverted = readEntityRow(db, table, entityId) ?? {};
       }
       auditAfter = reverted;

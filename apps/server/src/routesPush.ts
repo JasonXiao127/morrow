@@ -159,15 +159,37 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
       const endpointHash = sha256Hex(endpoint);
       const existing = db
         .prepare(
-          `SELECT id, user_id FROM push_subscriptions WHERE endpoint_hash = ?`,
+          `SELECT id, user_id, enabled, deleted_at FROM push_subscriptions
+            WHERE endpoint_hash = ?`,
         )
-        .get(endpointHash) as { id: string; user_id: string } | undefined;
+        .get(endpointHash) as
+        | {
+            id: string;
+            user_id: string;
+            enabled: number;
+            deleted_at: string | null;
+          }
+        | undefined;
+      const reclaimingOtherAccount =
+        existing !== undefined && existing.user_id !== auth.user.id;
 
-      if (!existing) {
+      if (!existing || reclaimingOtherAccount) {
+        if (
+          existing !== undefined &&
+          existing.enabled === 1 &&
+          existing.deleted_at === null
+        ) {
+          return conflict(
+            req,
+            reply,
+            "subscription_owned",
+            "This push subscription belongs to another account.",
+          );
+        }
         const count = db
           .prepare(
             `SELECT COUNT(*) AS n FROM push_subscriptions
-             WHERE user_id = ? AND deleted_at IS NULL`,
+             WHERE user_id = ? AND deleted_at IS NULL AND enabled = 1`,
           )
           .get(auth.user.id) as { n: number };
         if ((count?.n ?? 0) >= MAX_SUBSCRIPTIONS) {
@@ -178,13 +200,6 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
             `At most ${MAX_SUBSCRIPTIONS} devices can receive push. Remove one first.`,
           );
         }
-      } else if (existing.user_id !== auth.user.id) {
-        return conflict(
-          req,
-          reply,
-          "subscription_owned",
-          "This push subscription belongs to another account.",
-        );
       }
 
       const now = nowIso();
@@ -200,12 +215,18 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
         ? sha256Hex(config.publicKey).slice(0, 16)
         : null;
 
+      if (existing && reclaimingOtherAccount) {
+        // The previous account unsubscribed/disabled this browser endpoint;
+        // cancel any leftovers before transferring it to the new owner.
+        cancelPendingDeliveries(db, existing.id, now);
+      }
       db.prepare(
         `INSERT INTO push_subscriptions
            (id, user_id, endpoint, endpoint_hash, p256dh, auth, device_label,
             platform, vapid_key_id, enabled, fail_count, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
          ON CONFLICT(endpoint_hash) DO UPDATE SET
+           user_id = excluded.user_id,
            endpoint = excluded.endpoint,
            p256dh = excluded.p256dh,
            auth = excluded.auth,
