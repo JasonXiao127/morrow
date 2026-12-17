@@ -474,6 +474,13 @@ export interface BackupPayload {
    * no activity rows. Same presence contract as `activityTotalAtExport`.
    */
   activityOldestSeq?: number | null;
+  /**
+   * Account id of the source workspace owner (users table is excluded from
+   * backups). New DB exports always carry this signed marker so restore can
+   * promote/remap the true owner instead of guessing from Inbox row order;
+   * optional so pre-marker v1/v2 documents still verify and import.
+   */
+  primaryOwnerId?: string;
   data: BackupData;
 }
 
@@ -497,6 +504,8 @@ export interface CreateBackupOptions {
    * Derived from the retained rows when omitted.
    */
   activityOldestSeq?: number | null;
+  /** Source workspace owner account id (omitted by direct non-DB callers). */
+  primaryOwnerId?: string | null;
   /** Stored outside BACKUP_DIR by the deployment. */
   hmacKey?: string | Uint8Array;
 }
@@ -581,6 +590,9 @@ function orderedPayload(payload: BackupPayload): BackupPayload {
       : {}),
     ...(payload.activityOldestSeq !== undefined
       ? { activityOldestSeq: payload.activityOldestSeq }
+      : {}),
+    ...(payload.primaryOwnerId !== undefined
+      ? { primaryOwnerId: payload.primaryOwnerId }
       : {}),
     data: payload.data,
   };

@@ -83,7 +83,18 @@ export function readBackupDataFromDb(db: BackupDb): BackupData {
       table === "activity"
         ? db
             .prepare(
-              `SELECT ${selected} FROM ${physical} ORDER BY seq DESC LIMIT ?`,
+              `SELECT ${selected} FROM ${physical}
+                WHERE seq IN (
+                  SELECT seq FROM activity ORDER BY seq DESC LIMIT ?
+                )
+                   OR (
+                     action = 'list.delete'
+                     AND entity_type = 'list'
+                     AND entity_id IN (
+                       SELECT id FROM lists WHERE deleted_at IS NOT NULL
+                     )
+                   )
+                ORDER BY seq ASC`,
             )
             .all(BACKUP_ACTIVITY_LIMIT)
         : db
@@ -92,9 +103,6 @@ export function readBackupDataFromDb(db: BackupDb): BackupData {
             )
             .all()
     ) as Array<Record<string, unknown>>;
-    // The activity cap reads newest-first; restore the canonical ascending
-    // order so backup bytes stay deterministic.
-    if (table === "activity") rows.reverse();
     return rows.map((row) => {
       const out: BackupRow = {};
       for (const column of columns) {
@@ -165,7 +173,19 @@ export function readBackupActivityMetadata(
       : Number(totalRow?.n ?? 0);
   const oldestRow = db
     .prepare(
-      `SELECT MIN(seq) AS s FROM (SELECT seq FROM activity ORDER BY seq DESC LIMIT ?)`,
+      `SELECT MIN(seq) AS s FROM (
+         SELECT seq FROM activity
+          WHERE seq IN (
+            SELECT seq FROM activity ORDER BY seq DESC LIMIT ?
+          )
+             OR (
+               action = 'list.delete'
+               AND entity_type = 'list'
+               AND entity_id IN (
+                 SELECT id FROM lists WHERE deleted_at IS NOT NULL
+               )
+             )
+       )`,
     )
     .get(BACKUP_ACTIVITY_LIMIT) as { s?: unknown } | undefined;
   const oldest =
@@ -179,6 +199,23 @@ export function readBackupActivityMetadata(
 }
 
 /**
+ * Source workspace owner account id, read inside the same export snapshot so
+ * the signed marker cannot disagree with the exported rows.
+ */
+export function readBackupPrimaryOwnerId(db: BackupDb): string | null {
+  try {
+    const row = db
+      .prepare(
+        "SELECT id FROM users WHERE role = 'owner' AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1",
+      )
+      .get() as { id?: unknown } | undefined;
+    return typeof row?.id === "string" && row.id.length > 0 ? row.id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Export snapshot + truncation metadata in ONE read transaction (WAL pins a
  * single snapshot), so a concurrent writer cannot make the counted total
  * disagree with the exported rows.
@@ -187,10 +224,12 @@ export function readBackupSnapshotWithActivityMetadata(db: BackupDb): {
   data: BackupData;
   activityTotalAtExport: number;
   activityOldestSeq: number | null;
+  primaryOwnerId: string | null;
 } {
   const run = db.transaction(() => ({
     data: readBackupDataFromDb(db),
     ...readBackupActivityMetadata(db),
+    primaryOwnerId: readBackupPrimaryOwnerId(db),
   }));
   return run();
 }

@@ -146,6 +146,20 @@ export function createBackupDocument(
       "activityOldestSeq must be null or a non-negative safe integer",
     );
   }
+  const primaryOwnerId =
+    typeof options.primaryOwnerId === "string" &&
+    options.primaryOwnerId.length > 0
+      ? options.primaryOwnerId
+      : options.primaryOwnerId === null || options.primaryOwnerId === undefined
+        ? undefined
+        : (() => {
+            throw new RangeError(
+              "primaryOwnerId must be a non-empty string or null",
+            );
+          })();
+  if (primaryOwnerId !== undefined && primaryOwnerId.length > 128) {
+    throw new RangeError("primaryOwnerId must be at most 128 characters");
+  }
   const payload: BackupPayload = {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
@@ -154,6 +168,7 @@ export function createBackupDocument(
     schemaVersion: options.schemaVersion ?? BACKUP_SCHEMA_VERSION,
     activityTotalAtExport,
     activityOldestSeq,
+    ...(primaryOwnerId !== undefined ? { primaryOwnerId } : {}),
     data: cleanup,
   };
 
@@ -354,7 +369,7 @@ export async function buildBackupBytes(
   // One read transaction pins a consistent WAL snapshot; a concurrent write
   // can no longer make the exported tables disagree with each other (or the
   // counted activity total disagree with the retained rows).
-  const { data, activityTotalAtExport, activityOldestSeq } =
+  const { data, activityTotalAtExport, activityOldestSeq, primaryOwnerId } =
     readBackupSnapshotWithActivityMetadata(sqlite);
   const hmacKey = opts.hmacKey ?? resolveHmacKey() ?? undefined;
   const ageRecipient = resolveAgeRecipient(opts.ageRecipient);
@@ -364,6 +379,7 @@ export async function buildBackupBytes(
     schemaVersion: opts.schemaVersion,
     activityTotalAtExport,
     activityOldestSeq,
+    primaryOwnerId: opts.primaryOwnerId ?? primaryOwnerId,
     hmacKey,
   });
   let bytes = plaintext;
@@ -646,6 +662,7 @@ export {
   readBackupDataFromDb,
   readBackupDataSnapshot,
   readBackupActivityMetadata,
+  readBackupPrimaryOwnerId,
   readBackupSnapshotWithActivityMetadata,
 } from "./backupDb.js";
 export type { BackupDbStatement, BackupDb } from "./backupDb.js";

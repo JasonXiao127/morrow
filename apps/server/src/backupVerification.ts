@@ -121,6 +121,7 @@ export function verifyParsedBackup(
     "schemaVersion",
     "activityTotalAtExport",
     "activityOldestSeq",
+    "primaryOwnerId",
     "sha256",
     "hmac",
     "data",
@@ -219,6 +220,18 @@ export function verifyParsedBackup(
           }
         }
       }
+    }
+  }
+  if ("primaryOwnerId" in parsed) {
+    const primaryOwnerId = parsed["primaryOwnerId"];
+    if (
+      typeof primaryOwnerId !== "string" ||
+      primaryOwnerId.length === 0 ||
+      primaryOwnerId.length > 128
+    ) {
+      errors.push(
+        "primaryOwnerId must be a non-empty string of at most 128 characters",
+      );
     }
   }
   if (typeof parsed["sha256"] !== "string" || !/^[0-9a-f]{64}$/.test(parsed["sha256"])) {

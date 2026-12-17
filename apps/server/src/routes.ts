@@ -1636,6 +1636,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         const incoming = remapBackupPrimaryOwner(
           getDb() as unknown as BackupDb,
           document.data,
+          {
+            primaryOwnerId:
+              typeof document.primaryOwnerId === "string"
+                ? document.primaryOwnerId
+                : null,
+          },
         );
         const diff = computeRestoreDiff(live, incoming);
         // Temp-apply the verified (owner-remapped) document to a scratch

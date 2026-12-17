@@ -162,6 +162,55 @@ const BACKUP_USER_REFERENCE_COLUMNS = [
   "actor_id",
 ] as const;
 
+/**
+ * Keys that carry account ids inside activity before/after snapshots: row
+ * snapshots use snake_case (`user_id`), membership snapshots use `userId`.
+ */
+const ACTIVITY_SNAPSHOT_USER_KEYS = new Set([
+  "user_id",
+  "userId",
+  "created_by",
+  "updated_by",
+  "actor_id",
+]);
+
+function collectSnapshotUserIds(
+  value: unknown,
+  out: Set<string>,
+  keys: ReadonlySet<string> = ACTIVITY_SNAPSHOT_USER_KEYS,
+): void {
+  if (Array.isArray(value)) {
+    for (const entry of value) collectSnapshotUserIds(entry, out, keys);
+    return;
+  }
+  if (typeof value !== "object" || value === null) return;
+  for (const [key, entry] of Object.entries(value)) {
+    if (
+      keys.has(key) &&
+      typeof entry === "string" &&
+      entry.length > 0 &&
+      entry.length <= 64
+    ) {
+      out.add(entry);
+    }
+    collectSnapshotUserIds(entry, out, keys);
+  }
+}
+
+function activitySnapshotUserIds(row: BackupRow): Set<string> {
+  const ids = new Set<string>();
+  for (const column of ["before_json", "after_json"] as const) {
+    const raw = row[column];
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    try {
+      collectSnapshotUserIds(JSON.parse(raw), ids);
+    } catch {
+      // Malformed snapshot text is handled by the consumer; never guess ids.
+    }
+  }
+  return ids;
+}
+
 function backupReferencedUserIds(data: BackupData): Set<string> {
   const ids = new Set<string>();
   for (const rows of [
@@ -185,6 +234,159 @@ function backupReferencedUserIds(data: BackupData): Set<string> {
   return ids;
 }
 
+function isInboxBackupRow(row: BackupRow): boolean {
+  return row["is_inbox"] === 1 || row["is_inbox"] === true;
+}
+
+/**
+ * Infer the source workspace owner from exported rows for legacy backups that
+ * predate the signed `primaryOwnerId` payload field.
+ *
+ * Every account has an `is_inbox = 1` list, and backups serialize lists by id
+ * (UUIDv7/imported ids are not guaranteed to reflect account creation order).
+ * Prefer the Inbox owner with the earliest owned row evidence (lists, tasks,
+ * notes, conversations) instead of whichever Inbox sorts first in the array.
+ * Ties fall back to the earliest Inbox list and then owner id for determinism.
+ */
+function inferBackupPrimaryOwnerId(data: BackupData): string | null {
+  const activeInboxRows = data.lists.filter(
+    (row) => row["deleted_at"] == null && isInboxBackupRow(row),
+  );
+  const inboxRows = activeInboxRows.length
+    ? activeInboxRows
+    : data.lists.filter(isInboxBackupRow);
+  const candidates = new Set<string>();
+  for (const row of inboxRows) {
+    if (typeof row["user_id"] === "string" && row["user_id"] !== "") {
+      candidates.add(row["user_id"]);
+    }
+  }
+  const evidenceRows = [
+    ...data.lists,
+    ...data.tasks,
+    ...(data.dailyNotes ?? []),
+    ...(data.conversations ?? []),
+  ];
+  const earliestByUser = new Map<string, string>();
+  for (const row of evidenceRows) {
+    const userId = row["user_id"];
+    const createdAt = row["created_at"];
+    if (
+      typeof userId !== "string" ||
+      userId === "" ||
+      typeof createdAt !== "string" ||
+      createdAt === ""
+    ) {
+      continue;
+    }
+    const current = earliestByUser.get(userId);
+    if (current === undefined || createdAt < current) {
+      earliestByUser.set(userId, createdAt);
+    }
+  }
+  const inboxCreatedByUser = new Map<string, { createdAt: string; id: string }>();
+  for (const row of inboxRows) {
+    const userId = row["user_id"];
+    if (typeof userId !== "string" || userId === "") continue;
+    const createdAt =
+      typeof row["created_at"] === "string" ? row["created_at"] : "";
+    const id = typeof row["id"] === "string" ? row["id"] : "";
+    const current = inboxCreatedByUser.get(userId);
+    if (
+      !current ||
+      createdAt < current.createdAt ||
+      (createdAt === current.createdAt && id < current.id)
+    ) {
+      inboxCreatedByUser.set(userId, { createdAt, id });
+    }
+  }
+  const compareText = (left: string, right: string): number =>
+    left < right ? -1 : left > right ? 1 : 0;
+  const ranked = [...candidates].sort((left, right) => {
+    const leftEvidence = earliestByUser.get(left);
+    const rightEvidence = earliestByUser.get(right);
+    if (leftEvidence !== rightEvidence) {
+      if (leftEvidence === undefined) return 1;
+      if (rightEvidence === undefined) return -1;
+      return compareText(leftEvidence, rightEvidence);
+    }
+    const leftInbox = inboxCreatedByUser.get(left);
+    const rightInbox = inboxCreatedByUser.get(right);
+    const leftCreated = leftInbox?.createdAt ?? "";
+    const rightCreated = rightInbox?.createdAt ?? "";
+    if (leftCreated !== rightCreated) {
+      return compareText(leftCreated, rightCreated);
+    }
+    const leftId = leftInbox?.id ?? left;
+    const rightId = rightInbox?.id ?? right;
+    if (leftId !== rightId) return compareText(leftId, rightId);
+    return compareText(left, right);
+  });
+  if (ranked.length > 0) return ranked[0] ?? null;
+  return (
+    earliestOwner(data.lists) ??
+    earliestOwner(data.dailyNotes ?? []) ??
+    earliestOwner(data.conversations ?? []) ??
+    earliestOwner(data.tasks)
+  );
+}
+
+function earliestOwner(rows: readonly BackupRow[]): string | null {
+  let best: BackupRow | null = null;
+  for (const row of rows) {
+    if (typeof row["user_id"] !== "string" || row["user_id"] === "") continue;
+    if (
+      best === null ||
+      String(row["created_at"] ?? "") < String(best["created_at"] ?? "")
+    ) {
+      best = row;
+    }
+  }
+  return best ? (best["user_id"] as string) : null;
+}
+
+/**
+ * Remap account ids embedded in activity before/after snapshots (list/task
+ * row snapshots and list.share/unshare membership snapshots). Only values
+ * under known user-reference keys are rewritten; bytes stay untouched when no
+ * id matches so ordinary backups remain unchanged.
+ */
+function remapActivitySnapshotJson(
+  raw: unknown,
+  sourceOwnerId: string,
+  targetUserId: string,
+): unknown {
+  if (typeof raw !== "string" || raw.length === 0) return raw;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  let changed = false;
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const entry of value) visit(entry);
+      return;
+    }
+    if (typeof value !== "object" || value === null) return;
+    const record = value as Record<string, unknown>;
+    for (const [key, entry] of Object.entries(record)) {
+      if (
+        ACTIVITY_SNAPSHOT_USER_KEYS.has(key) &&
+        entry === sourceOwnerId
+      ) {
+        record[key] = targetUserId;
+        changed = true;
+      } else {
+        visit(entry);
+      }
+    }
+  };
+  visit(parsed);
+  return changed ? JSON.stringify(parsed) : raw;
+}
+
 /**
  * Remap the backup's primary owner onto the live workspace owner.
  *
@@ -199,6 +401,7 @@ function backupReferencedUserIds(data: BackupData): Set<string> {
 export function remapBackupPrimaryOwner(
   db: BackupDb,
   data: BackupData,
+  options: { primaryOwnerId?: string | null } = {},
 ): BackupData {
   const liveOwner = db
     .prepare(
@@ -210,43 +413,38 @@ export function remapBackupPrimaryOwner(
   const referenced = backupReferencedUserIds(data);
   if (referenced.size === 0 || referenced.has(liveOwner.id)) return data;
 
-  const ownerOf = (row: BackupRow): string | null =>
-    typeof row["user_id"] === "string" ? row["user_id"] : null;
-  const earliest = (
-    rows: readonly BackupRow[],
-  ): string | null => {
-    let best: BackupRow | null = null;
-    for (const row of rows) {
-      if (!ownerOf(row)) continue;
-      if (
-        !best ||
-        String(row["created_at"] ?? "") < String(best["created_at"] ?? "")
-      ) {
-        best = row;
-      }
-    }
-    return best ? ownerOf(best) : null;
-  };
-  const sourceOwnerId =
-    ownerOf(
-      data.lists.find(
-        (row) => row["is_inbox"] === 1 || row["is_inbox"] === true,
-      ) ?? {},
-    ) ??
-    earliest(data.lists) ??
-    earliest(data.dailyNotes ?? []) ??
-    earliest(data.conversations ?? []) ??
-    // Tasks-only backups (no lists/daily notes/conversations to identify
-    // the source owner from) still carry user_id on every task row: fall
-    // back to the earliest task's owner so they remap onto the live owner
-    // instead of stubbing her out.
-    earliest(data.tasks);
+  const explicitOwnerId =
+    typeof options.primaryOwnerId === "string" &&
+    options.primaryOwnerId.length > 0
+      ? options.primaryOwnerId
+      : null;
+  // Signed metadata is authoritative: when the export named an owner with no
+  // exported rows, do not guess a member as the source owner and overwrite
+  // her data.
+  const sourceOwnerId = explicitOwnerId
+    ? referenced.has(explicitOwnerId)
+      ? explicitOwnerId
+      : null
+    : inferBackupPrimaryOwnerId(data);
   if (!sourceOwnerId || !referenced.has(sourceOwnerId)) return data;
 
   const remapRow = (row: BackupRow): BackupRow => {
     const next = { ...row };
     for (const column of BACKUP_USER_REFERENCE_COLUMNS) {
       if (next[column] === sourceOwnerId) next[column] = liveOwner.id;
+    }
+    return next;
+  };
+  const remapActivityRow = (row: BackupRow): BackupRow => {
+    const next = remapRow(row);
+    for (const column of ["before_json", "after_json"] as const) {
+      if (typeof next[column] === "string") {
+        next[column] = remapActivitySnapshotJson(
+          next[column],
+          sourceOwnerId,
+          liveOwner.id,
+        ) as BackupRow[string];
+      }
     }
     return next;
   };
@@ -262,7 +460,7 @@ export function remapBackupPrimaryOwner(
       remapRow,
     ),
     conversations: (data.conversations ?? []).map(remapRow),
-    activity: data.activity.map(remapRow),
+    activity: data.activity.map(remapActivityRow),
   };
 }
 
@@ -279,7 +477,11 @@ export function remapBackupPrimaryOwner(
  * the promoted workspace owner) so the restore response can tell the operator
  * which member accounts need a password reset.
  */
-function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
+function ensureBackupUsers(
+  db: BackupDb,
+  data: BackupData,
+  options: { primaryOwnerId?: string | null } = {},
+): string[] {
   const ids = new Set<string>();
   const addUserIdRows = (rows: readonly BackupRow[] | undefined): void => {
     for (const row of rows ?? []) {
@@ -301,25 +503,38 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
   // after that account no longer owns any list/task rows. System/pre-0025
   // rows carry null and need no stub.
   addUserIdRows(data.activity);
+  // Snapshots can be the only remaining reference to a list-sharing member
+  // (for example after unshare removed the list_members row). Stub those
+  // account ids too so undoing list.share/list.unshare on the restored DB can
+  // satisfy the membership foreign key.
+  const snapshotKeys = new Set(["user_id", "userId"]);
+  for (const row of data.activity) {
+    for (const column of ["before_json", "after_json"] as const) {
+      const raw = row[column];
+      if (typeof raw !== "string" || raw.length === 0) continue;
+      try {
+        collectSnapshotUserIds(JSON.parse(raw), ids, snapshotKeys);
+      } catch {
+        // Malformed snapshot text is validated/rejected by the undo path.
+      }
+    }
+  }
   if (ids.size === 0) return [];
   const settingsTz = data.settings["timezone"];
   const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
   const now = new Date().toISOString();
-  // On a fresh-database restore there is no live owner to remap to. Use the
-  // backup's Inbox owner (or its earliest list owner) so the original owner
-  // is promoted, not whichever UUID happens to sort first.
-  const inboxOwner = data.lists.find(
-    (row) => row["is_inbox"] === 1 || row["is_inbox"] === true,
-  )?.["user_id"];
-  const earliestList = [...data.lists].sort((a, b) =>
-    String(a["created_at"] ?? "").localeCompare(String(b["created_at"] ?? "")),
-  )[0]?.["user_id"];
+  // On a fresh-database restore there is no live owner to remap to. Prefer
+  // the export's signed primaryOwnerId; legacy backups fall back to the
+  // inferred Inbox owner rather than whichever UUID happens to sort first.
+  const explicitOwnerId =
+    typeof options.primaryOwnerId === "string" &&
+    options.primaryOwnerId.length > 0
+      ? options.primaryOwnerId
+      : null;
   const preferredOwnerId =
-    typeof inboxOwner === "string"
-      ? inboxOwner
-      : typeof earliestList === "string"
-        ? earliestList
-        : null;
+    explicitOwnerId && ids.has(explicitOwnerId)
+      ? explicitOwnerId
+      : inferBackupPrimaryOwnerId(data);
   const preferred =
     preferredOwnerId && ids.has(preferredOwnerId) ? preferredOwnerId : null;
   const orderedIds = [...ids].sort((a, b) => {
@@ -434,6 +649,121 @@ function ensureBackupUsers(db: BackupDb, data: BackupData): string[] {
  * duplicates. A member row that would collide on the keeper's composite key
  * is dropped; a task keeps its id and is reparented, so ids/hrefs survive.
  */
+function uniqueInboxIdentity(
+  base: string,
+  used: ReadonlySet<string>,
+): string {
+  if (!used.has(base)) return base;
+  let suffix = 2;
+  for (;;) {
+    const candidate = `${base}-${suffix}`;
+    if (!used.has(candidate)) return candidate;
+    suffix += 1;
+  }
+}
+
+/**
+ * Resolve live CalDAV identity collisions introduced by reparenting duplicate
+ * Inboxes' tasks into one keeper collection. Collisions that already existed
+ * inside the same original list are left alone (a malformed backup must still
+ * be rejected by the unique index); only identities meeting across original
+ * collections are renamed deterministically (`value~taskId`).
+ */
+function reparentInboxTasksWithIdentityRepair(
+  tasks: BackupRow[],
+  remap: ReadonlyMap<string, string>,
+): BackupRow[] {
+  const nextTasks = tasks.map((row) => {
+    const listId = typeof row["list_id"] === "string" ? row["list_id"] : null;
+    const keeper = listId ? remap.get(listId) : undefined;
+    return keeper ? { ...row, list_id: keeper } : row;
+  });
+  const keeperIds = new Set(remap.values());
+  const fields = ["ical_uid", "caldav_href"] as const;
+  const globalUsed: Record<(typeof fields)[number], Set<string>> = {
+    ical_uid: new Set(),
+    caldav_href: new Set(),
+  };
+  for (const row of nextTasks) {
+    if (row["deleted_at"] != null) continue;
+    for (const field of fields) {
+      const value = row[field];
+      if (typeof value === "string" && value !== "") globalUsed[field].add(value);
+    }
+  }
+  // For each keeper, map identity value -> original list id that contributed
+  // it. Only tasks moved from a different original list may be renamed.
+  const keeperIdentityOrigin = new Map<
+    string,
+    Record<(typeof fields)[number], Map<string, string>>
+  >();
+  const usedFor = (keeperId: string) => {
+    let used = keeperIdentityOrigin.get(keeperId);
+    if (!used) {
+      used = { ical_uid: new Map(), caldav_href: new Map() };
+      keeperIdentityOrigin.set(keeperId, used);
+    }
+    return used;
+  };
+  const moving: Array<{ row: BackupRow; originalListId: string; keeperId: string }> =
+    [];
+  for (let index = 0; index < tasks.length; index += 1) {
+    const original = tasks[index];
+    const row = nextTasks[index];
+    if (!original || !row) continue;
+    if (row["deleted_at"] != null) continue;
+    const originalListId =
+      typeof original["list_id"] === "string" ? original["list_id"] : null;
+    if (!originalListId) continue;
+    const keeperId = remap.get(originalListId);
+    if (keeperId) {
+      moving.push({ row, originalListId, keeperId });
+      continue;
+    }
+    if (!keeperIds.has(originalListId)) continue;
+    const used = usedFor(originalListId);
+    for (const field of fields) {
+      const value = row[field];
+      if (typeof value === "string" && value !== "") {
+        if (!used[field].has(value)) {
+          used[field].set(value, originalListId);
+        }
+      }
+    }
+  }
+  moving.sort((left, right) => {
+    const created = String(left.row["created_at"] ?? "").localeCompare(
+      String(right.row["created_at"] ?? ""),
+    );
+    return created !== 0
+      ? created
+      : String(left.row["id"] ?? "").localeCompare(
+          String(right.row["id"] ?? ""),
+        );
+  });
+  for (const { row, originalListId, keeperId } of moving) {
+    const used = usedFor(keeperId);
+    for (const field of fields) {
+      const value = row[field];
+      if (typeof value !== "string" || value === "") continue;
+      const existingOrigin = used[field].get(value);
+      if (existingOrigin === undefined) {
+        used[field].set(value, originalListId);
+        continue;
+      }
+      if (existingOrigin === originalListId) continue;
+      const replacement = uniqueInboxIdentity(
+        `${value}~${String(row["id"] ?? "")}`,
+        globalUsed[field],
+      );
+      globalUsed[field].add(replacement);
+      used[field].set(replacement, originalListId);
+      row[field] = replacement;
+    }
+  }
+  return nextTasks;
+}
+
 export function dedupeInboxLists(
   data: BackupData,
   deletedAt = new Date().toISOString(),
@@ -468,11 +798,7 @@ export function dedupeInboxLists(
   }
   if (remap.size === 0) return data;
 
-  const tasks = data.tasks.map((row) => {
-    const listId = typeof row["list_id"] === "string" ? row["list_id"] : null;
-    const keeper = listId ? remap.get(listId) : undefined;
-    return keeper ? { ...row, list_id: keeper } : row;
-  });
+  const tasks = reparentInboxTasksWithIdentityRepair(data.tasks, remap);
   let listMembers = data.listMembers;
   if (listMembers) {
     const seen = new Set<string>();
@@ -577,6 +903,10 @@ export function applyBackupDocument(
   db: BackupDb,
   document: BackupDocument,
 ): { stubbedUsers: string[] } {
+  const primaryOwnerId =
+    typeof document.primaryOwnerId === "string"
+      ? document.primaryOwnerId
+      : null;
   const data = dedupeInboxLists(
     remapBackupPrimaryOwner(
       db,
@@ -587,6 +917,7 @@ export function applyBackupDocument(
         includeConversations: true,
         settingsMode: "strict",
       }),
+      { primaryOwnerId },
     ),
     document.exportedAt,
   );
@@ -594,7 +925,7 @@ export function applyBackupDocument(
   const tx = db.transaction(() => {
     // Users are excluded from the payload; stub the referenced ones first so
     // the inserts below satisfy `users.id` foreign keys (fresh restores).
-    stubbedUsers = ensureBackupUsers(db, data);
+    stubbedUsers = ensureBackupUsers(db, data, { primaryOwnerId });
     // Deliveries are operational, not backed up: drop history for the tasks
     // being replaced (leases/sending are cleared again in restore.ts).
     try {
