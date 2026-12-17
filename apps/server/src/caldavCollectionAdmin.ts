@@ -7,6 +7,7 @@ import { getDb } from "@morrow/db";
 import { journalListMemberRemoval } from "@morrow/domain";
 import { initialSortKey, newId, nowIso } from "@morrow/shared";
 import { cancelPendingDeliveriesForTaskIds } from "./deliveries.js";
+import { publishAfterCommit } from "./httpSupport.js";
 import { findInboxIdentityConflicts } from "./lists.js";
 import { taskMutationService } from "./taskWrites.js";
 import {
@@ -80,6 +81,12 @@ export function handleMkcalendar(
     );
   });
   tx();
+  publishAfterCommit({
+    type: "list.create",
+    entityKind: "list",
+    entityId: listId,
+    rev: 1,
+  });
   return reply.code(201).send();
 }
 
@@ -97,6 +104,11 @@ export function handleProppatch(
   if (!before || before["deleted_at"] != null) return reply.code(404).send();
 
   const body = String(req.body ?? "");
+  // Match MKCALENDAR and REPORT: a present-but-malformed XML body is a 400,
+  // not a best-effort property update from a partially scanned document.
+  if (body.trim() !== "" && !isWellFormedXml(body)) {
+    return reply.code(400).send();
+  }
   const name = xmlTextProperty(body, "displayname");
   const colorPresent = /<(?:[A-Za-z0-9_-]+:)?calendar-color\b/i.test(body);
   if (name === null && !colorPresent) {
@@ -130,6 +142,12 @@ export function handleProppatch(
     after,
     `updated list "${nextName}" via CalDAV`,
   );
+  publishAfterCommit({
+    type: "list.update",
+    entityKind: "list",
+    entityId: listId,
+    rev: Number(after?.["rev"] ?? Number(before["rev"] ?? 0) + 1),
+  });
 
   const propXml = [
     name !== null ? "<d:displayname/>" : "",
@@ -213,5 +231,11 @@ export function handleCollectionDelete(
     );
   });
   tx();
+  publishAfterCommit({
+    type: "list.delete",
+    entityKind: "list",
+    entityId: listId,
+    rev: Number(listRowById(listId)?.["rev"] ?? Number(before["rev"] ?? 0) + 1),
+  });
   return reply.code(204).send();
 }

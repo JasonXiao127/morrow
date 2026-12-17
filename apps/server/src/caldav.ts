@@ -44,6 +44,8 @@ import {
   icalUidFor,
   parseCalDavIcs,
   parseEntityTagHeader,
+  recurrenceBaseAllDay,
+  recurrenceBaseTimezone,
   vtodoFeed,
   type ParsedVtodo,
 } from "./caldavVtodo.js";
@@ -208,6 +210,15 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
   app.route({
     method: ["GET", "PROPFIND", "HEAD"],
     url: "/.well-known/caldav",
+    handler: async (_req, reply) =>
+      reply.code(301).header("location", "/caldav/").send(),
+  });
+  // A client configured with the bare calendar context path (no trailing
+  // slash) must be redirected to the canonical /caldav/ root rather than
+  // hitting the framework 404 for a path the wildcard route cannot match.
+  app.route({
+    method: ["GET", "PROPFIND", "HEAD"],
+    url: "/caldav",
     handler: async (_req, reply) =>
       reply.code(301).header("location", "/caldav/").send(),
   });
@@ -462,8 +473,11 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
       const user = requestUser(req);
       if (!user) return challenge(req, reply);
       const params = req.params as { "*"?: string };
-      const path = `/${params["*"] ?? ""}`;
-      const normalized = path.replace(/\/+/g, "/");
+      // Fastify has already percent-decoded the wildcard parameter exactly
+      // once. Do not decode it again in normalizeHref, and do not collapse
+      // repeated slashes: an encoded `%2F%2F` must remain an empty segment
+      // and be rejected rather than aliasing a different nested href.
+      const normalized = `/${params["*"] ?? ""}`;
       const depth = String(req.headers.depth ?? "0");
       const collectionContentType =
         "<d:getcontenttype>text/calendar; component=VTODO</d:getcontenttype>";
@@ -497,7 +511,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
           );
       }
 
-      const davPath = parseDavPath(normalized);
+      const davPath = parseDavPath(normalized, { alreadyDecoded: true });
       if (davPath === null) return reply.code(404).send();
 
       if (
@@ -717,8 +731,17 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
               "The recurring series for this RECURRENCE-ID does not exist.",
             );
           }
+          const baseAllDay = recurrenceBaseAllDay(base);
+          if (parsed.recurrenceId.date && !baseAllDay) {
+            return caldavError(
+              reply,
+              400,
+              "valid-calendar-data",
+              "RECURRENCE-ID;VALUE=DATE requires an all-day series.",
+            );
+          }
           const recurrenceId = canonicalRecurrenceId(parsed.recurrenceId, {
-            allDay: base.all_day === 1 || base.all_day === true,
+            allDay: baseAllDay,
             timezone: base.timezone,
           });
           if (!recurrenceId) {
@@ -957,8 +980,8 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
                 db,
                 base.id,
                 canonicalStoredRecurrenceKey(exception.recurrence_id, {
-                  allDay: base.all_day === 1 || base.all_day === true,
-                  timezone: base.timezone,
+                  allDay: recurrenceBaseAllDay(base),
+                  timezone: recurrenceBaseTimezone(base),
                 }),
                 new Date(now),
               );

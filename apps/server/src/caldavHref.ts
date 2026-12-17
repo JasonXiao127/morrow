@@ -19,6 +19,7 @@ export function encodeHrefPath(href: string): string {
  */
 export function parseDavPath(
   normalized: string,
+  options: { alreadyDecoded?: boolean } = {},
 ): { collectionKey: string; href: string | null } | "home" | null {
   if (normalized === "/calendars" || normalized === "/calendars/") {
     return "home";
@@ -32,20 +33,30 @@ export function parseDavPath(
   if (slash < 0) return { collectionKey, href: null };
   const raw = rest.slice(slash + 1);
   if (raw === "") return { collectionKey, href: null };
-  const href = normalizeHref(raw);
+  const href = normalizeHref(raw, options);
   return href ? { collectionKey, href } : null;
 }
 
 /**
  * Accept client-chosen relative resource paths (not just UUIDs). Reject
- * traversal, control characters, empty segments, and over-long paths.
+ * traversal, control characters, empty segments, whitespace-padded segments,
+ * and over-long paths.
+ *
+ * `alreadyDecoded` is for paths that came through Fastify's wildcard router
+ * (which decodes the URL path once). Raw hrefs from XML / MOVE Destination /
+ * multiget bodies are still percent-encoded and are decoded exactly once here.
  */
-export function normalizeHref(raw: string): string | null {
+export function normalizeHref(
+  raw: string,
+  options: { alreadyDecoded?: boolean } = {},
+): string | null {
   let value = raw;
-  try {
-    value = decodeURIComponent(value);
-  } catch {
-    return null;
+  if (!options.alreadyDecoded) {
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      return null;
+    }
   }
   value = value.replace(/^\/+/, "").replace(/\/+$/, "");
   if (!value || value.length > 512) return null;
@@ -55,6 +66,7 @@ export function normalizeHref(raw: string): string | null {
       segment === "" ||
       segment === "." ||
       segment === ".." ||
+      segment.trim() !== segment ||
       segment.length > 128 ||
       segment.includes("\\") ||
       /[\u0000-\u001f\u007f]/.test(segment)

@@ -28,6 +28,8 @@ import {
   calendarObjectForTask,
   caldavHrefFor,
   parseDateValue,
+  recurrenceBaseAllDay,
+  recurrenceBaseTimezone,
   type CalDavTag,
 } from "./caldavVtodo.js";
 import {
@@ -63,6 +65,9 @@ import {
 // ---------------------------------------------------------------------------
 // REPORT
 // ---------------------------------------------------------------------------
+
+const MAX_MULTIGET_HREFS = 1000;
+const MAX_MULTIGET_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 function syncResourceBlock(
   collection: CalDavCollection,
@@ -462,21 +467,18 @@ function recurrenceIdTimeRangeInterval(
   task: CalTask,
   baseInterval: { startMs: number; endMs: number } | null,
 ): { startMs: number; endMs: number } | null {
-  const allDay =
-    task.all_day === 1 ||
-    task.all_day === true ||
-    (task.due_date !== null && task.due_at === null);
+  // The RECURRENCE-ID slot belongs to the base series, not the override's
+  // patched date type/timezone.
+  const allDay = recurrenceBaseAllDay(task);
+  const timezone = recurrenceBaseTimezone(task);
   const rawCanonical = task.recurrence_id;
   if (!rawCanonical) return null;
   // Legacy all-day exceptions may store a UTC instant instead of a DATE key;
-  // treat it as its date for slot matching.
-  const canonical =
-    allDay && /^\d{4}-\d{2}-\d{2}T/.test(rawCanonical)
-      ? canonicalStoredRecurrenceKey(rawCanonical, {
-          allDay: true,
-          timezone: task.timezone,
-        })
-      : rawCanonical;
+  // canonicalize against the base series so the slot matches.
+  const canonical = canonicalStoredRecurrenceKey(rawCanonical, {
+    allDay,
+    timezone,
+  });
   let startMs: number | null = null;
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(canonical);
   const compactDate = /^(\d{4})(\d{2})(\d{2})$/.exec(canonical);
@@ -489,7 +491,7 @@ function recurrenceIdTimeRangeInterval(
   } else if (compactDateTime) {
     const [, y, mo, d, h, mi, s, z] = compactDateTime;
     startMs = recurrenceWallTimeMs(
-      task,
+      timezone,
       `${y}-${mo}-${d}T${h}:${mi}:${s}`,
       Boolean(z),
     );
@@ -499,7 +501,7 @@ function recurrenceIdTimeRangeInterval(
   } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(canonical)) {
     const wall =
       canonical.length === 16 ? `${canonical}:00` : canonical;
-    startMs = recurrenceWallTimeMs(task, wall, false);
+    startMs = recurrenceWallTimeMs(timezone, wall, false);
   }
   if (startMs === null || Number.isNaN(startMs)) return null;
   const nominalDurationMs = baseInterval
@@ -512,7 +514,7 @@ function recurrenceIdTimeRangeInterval(
 
 /** Resolve a RECURRENCE-ID wall datetime (or a `Z`-suffixed compact one). */
 function recurrenceWallTimeMs(
-  task: CalTask,
+  timezone: string | null | undefined,
   wall: string,
   utc: boolean,
 ): number | null {
@@ -521,7 +523,7 @@ function recurrenceWallTimeMs(
     return Number.isNaN(ms) ? null : ms;
   }
   const tz =
-    task.timezone && isValidTimeZone(task.timezone) ? task.timezone : "UTC";
+    timezone && isValidTimeZone(timezone) ? timezone : "UTC";
   try {
     const ms = Date.parse(resolveWallTime(wall, tz).instantIso);
     return Number.isNaN(ms) ? null : ms;
@@ -635,9 +637,25 @@ export function handleReport(
   }
 
   if (kind.multiget) {
+    const requestedHrefs = extractHrefs(body);
+    if (requestedHrefs.length > MAX_MULTIGET_HREFS) {
+      return caldavError(
+        reply,
+        413,
+        "valid-calendar-query",
+        `calendar-multiget supports at most ${MAX_MULTIGET_HREFS} hrefs.`,
+      );
+    }
     const tags = tagsForUserTasks(user.id);
     const blocks: string[] = [];
-    for (const rawHref of extractHrefs(body)) {
+    let responseBytes = 0;
+    const pushBlock = (block: string): boolean => {
+      responseBytes += Buffer.byteLength(block, "utf8");
+      if (responseBytes > MAX_MULTIGET_RESPONSE_BYTES) return false;
+      blocks.push(block);
+      return true;
+    };
+    for (const rawHref of requestedHrefs) {
       const path = hrefPath(rawHref);
       const requestedHref = path || rawHref;
       const href = path.startsWith(collection.path)
@@ -646,17 +664,33 @@ export function handleReport(
       const resource = href ? resourceForCollectionHref(collection, href) : null;
       const task = resource?.task ?? null;
       if (!task) {
-        blocks.push(notFoundBlock(requestedHref));
+        if (!pushBlock(notFoundBlock(requestedHref))) {
+          return caldavError(
+            reply,
+            413,
+            "valid-calendar-query",
+            "calendar-multiget response exceeds the size limit.",
+          );
+        }
         continue;
       }
       const taskTags = tags.get(task.id) ?? [];
-      blocks.push(
-        calendarDataBlock(
-          resourceHref(collection, task),
-          etagFor(task, taskTags),
-          calendarObjectForTask(task, taskTags),
-        ),
-      );
+      if (
+        !pushBlock(
+          calendarDataBlock(
+            resourceHref(collection, task),
+            etagFor(task, taskTags),
+            calendarObjectForTask(task, taskTags),
+          ),
+        )
+      ) {
+        return caldavError(
+          reply,
+          413,
+          "valid-calendar-query",
+          "calendar-multiget response exceeds the size limit.",
+        );
+      }
     }
     return reply
       .code(207)
@@ -713,11 +747,8 @@ export function handleReport(
       const keys = overridesByTask.get(task.id) ?? new Set<string>();
       keys.add(
         canonicalStoredRecurrenceKey(task.recurrence_id, {
-          allDay:
-            task.all_day === 1 ||
-            task.all_day === true ||
-            (task.due_date !== null && task.due_at === null),
-          timezone: task.timezone,
+          allDay: recurrenceBaseAllDay(task),
+          timezone: recurrenceBaseTimezone(task),
         }),
       );
       overridesByTask.set(task.id, keys);

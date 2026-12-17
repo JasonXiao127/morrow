@@ -182,15 +182,23 @@ export function xmlEmptyProperty(body: string, name: string): boolean {
 export function extractHrefs(body: string): string[] {
   const { source, tags } = scanXmlTags(body);
   const hrefs: string[] = [];
+  // One pass over the already-ordered tag list: keep a cursor into the
+  // closing href tags instead of rescanning from the start for every open
+  // tag (a 20k-href multiget body was quadratic).
+  const closings = tags.filter(
+    (candidate) => candidate.closing && candidate.local === "href",
+  );
+  let closingIndex = 0;
   for (const tag of tags) {
     if (tag.closing || tag.local !== "href") continue;
     if (tag.selfClosing) continue;
-    const close = tags.find(
-      (candidate) =>
-        candidate.closing &&
-        candidate.local === "href" &&
-        candidate.start > tag.end,
-    );
+    while (
+      closingIndex < closings.length &&
+      (closings[closingIndex] as XmlTag).start <= tag.end
+    ) {
+      closingIndex += 1;
+    }
+    const close = closings[closingIndex];
     hrefs.push(textBetween(source, tag, close));
   }
   return hrefs;
