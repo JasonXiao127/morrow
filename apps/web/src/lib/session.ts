@@ -8,6 +8,7 @@ import {
 } from "./query-persistence";
 import { resetLaunchOutboxState } from "./outbox";
 import { resetPushLaunchState, unsubscribeFromPush } from "./push";
+import { registerServiceWorker } from "./pwa";
 import { purgeLocalData } from "./storage";
 import { clearUndo } from "./undo";
 
@@ -100,4 +101,8 @@ export async function prepareFreshSession(): Promise<void> {
   await withTimeout(cleanup, 2_000);
   queryClient.clear();
   setQueryPersistenceEnabled(true);
+  // purgeLocalData unregistered the worker on logout/expiry; without this a
+  // same-tab SPA sign-in leaves the app without a service worker (offline
+  // shell + push repair) until a full reload.
+  registerServiceWorker();
 }

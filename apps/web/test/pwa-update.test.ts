@@ -206,6 +206,26 @@ describe("applyServiceWorkerUpdate activation drain", () => {
   });
 });
 
+describe("service worker re-registration", () => {
+  it("registers again after a prior unregister without stacking listeners", async () => {
+    vi.stubEnv("PROD", true);
+    const { serviceWorker, swListeners } = setupGlobals({ waiting: null });
+    const pwa = await loadPwa();
+
+    pwa.registerServiceWorker();
+    await vi.waitFor(() =>
+      expect(serviceWorker.register).toHaveBeenCalledTimes(1),
+    );
+    serviceWorker.register.mockClear();
+
+    pwa.registerServiceWorker();
+    await vi.waitFor(() =>
+      expect(serviceWorker.register).toHaveBeenCalledTimes(1),
+    );
+    expect(swListeners.get("controllerchange")).toHaveLength(1);
+  });
+});
+
 describe("controllerchange reload after apply", () => {
   it("reloads the page when the controller changes post-apply", async () => {
     vi.stubEnv("PROD", true);

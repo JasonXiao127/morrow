@@ -248,8 +248,8 @@ export async function resyncPushSubscription(): Promise<boolean> {
   // deliberately still go through subscribeToPush so the 503 surfaces.
   if ((await checkPushServerConfig()) === false) return false;
   try {
-    await subscribeToPush();
-    return true;
+    const subscription = await subscribeToPush();
+    return subscription !== null;
   } catch {
     return false;
   }

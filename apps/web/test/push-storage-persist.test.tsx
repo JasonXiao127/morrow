@@ -33,7 +33,7 @@ vi.mock("@/lib/storage", async (importOriginal) => {
   };
 });
 
-import { subscribeToPush } from "@/lib/push";
+import { resyncPushSubscription, subscribeToPush } from "@/lib/push";
 
 function makeSubscription() {
   return {
@@ -99,6 +99,23 @@ describe("subscribeToPush storage persistence retry", () => {
     expect(subscription).not.toBeNull();
     expect(mocks.subscribe).toHaveBeenCalledTimes(1);
     expect(mocks.requestPersistentStorage).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports false from resync when no service worker is registered", async () => {
+    mocks.vapidPublicKey.mockResolvedValue({ publicKey: "BAd-key" });
+    Object.defineProperty(window.navigator, "serviceWorker", {
+      configurable: true,
+      writable: true,
+      value: {
+        getRegistration: vi.fn(async () => undefined),
+        ready: new Promise(() => {}),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    await expect(resyncPushSubscription()).resolves.toBe(false);
+    expect(mocks.subscribe).not.toHaveBeenCalled();
   });
 
   it("does not retry persistence when the server subscribe fails", async () => {

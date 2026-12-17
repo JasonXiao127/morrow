@@ -217,30 +217,52 @@ export async function waitingServiceWorker(): Promise<ServiceWorker | null> {
   }
 }
 
+let swBaseListenersInstalled = false;
+let activeSwRegistration: ServiceWorkerRegistration | null = null;
+let lastVisibilityUpdateCheck = 0;
+let loadListenerPending = false;
+const observedSwRegistrations = new WeakSet<object>();
+
 export function registerServiceWorker(): void {
   // Install stream tracking before the app mounts its EventSource (main.tsx
   // calls this pre-render); a no-op outside browsers/without EventSource.
   trackEventSources();
   if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
 
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (reloadWhenActivated) window.location.reload();
-  });
+  // Logout/expiry unregisters the worker and clears its precache; signing
+  // back in through the SPA calls this again to re-register without reload.
+  // Global listeners are installed once so repeated calls never stack.
+  if (!swBaseListenersInstalled) {
+    swBaseListenersInstalled = true;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloadWhenActivated) window.location.reload();
+    });
 
-  // If a WindowClient cannot navigate itself, the SW asks the page to route.
-  navigator.serviceWorker.addEventListener("message", (event) => {
-    const data = event.data as { type?: string; url?: string } | null;
-    if (data?.type !== "MORROW_NAVIGATE") return;
-    const candidate = safeInAppPath(data.url);
-    if (!candidate) return;
-    try {
-      const resolved = new URL(candidate, window.location.origin);
-      if (resolved.origin !== window.location.origin) return;
-      window.location.assign(`${resolved.pathname}${resolved.search}${resolved.hash}`);
-    } catch {
-      // Malformed navigation targets are ignored, never assigned.
-    }
-  });
+    // If a WindowClient cannot navigate itself, the SW asks the page to route.
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const data = event.data as { type?: string; url?: string } | null;
+      if (data?.type !== "MORROW_NAVIGATE") return;
+      const candidate = safeInAppPath(data.url);
+      if (!candidate) return;
+      try {
+        const resolved = new URL(candidate, window.location.origin);
+        if (resolved.origin !== window.location.origin) return;
+        window.location.assign(`${resolved.pathname}${resolved.search}${resolved.hash}`);
+      } catch {
+        // Malformed navigation targets are ignored, never assigned.
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastVisibilityUpdateCheck < 60_000) return;
+      lastVisibilityUpdateCheck = now;
+      activeSwRegistration?.update().catch(() => {
+        // Offline is expected; a later visibility change retries.
+      });
+    });
+  }
 
   const register = async () => {
     try {
@@ -248,32 +270,25 @@ export function registerServiceWorker(): void {
         scope: "/",
         updateViaCache: "none",
       });
+      activeSwRegistration = registration;
 
       if (registration.waiting) dispatchUpdate(registration);
 
-      registration.addEventListener("updatefound", () => {
-        const installing = registration.installing;
-        if (!installing) return;
-        installing.addEventListener("statechange", () => {
-          if (
-            installing.state === "installed" &&
-            navigator.serviceWorker.controller
-          ) {
-            dispatchUpdate(registration);
-          }
+      if (!observedSwRegistrations.has(registration)) {
+        observedSwRegistrations.add(registration);
+        registration.addEventListener("updatefound", () => {
+          const installing = registration.installing;
+          if (!installing) return;
+          installing.addEventListener("statechange", () => {
+            if (
+              installing.state === "installed" &&
+              navigator.serviceWorker.controller
+            ) {
+              dispatchUpdate(registration);
+            }
+          });
         });
-      });
-
-      let lastCheck = 0;
-      document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState !== "visible") return;
-        const now = Date.now();
-        if (now - lastCheck < 60_000) return;
-        lastCheck = now;
-        registration.update().catch(() => {
-          // Offline is expected; a later visibility change retries.
-        });
-      });
+      }
     } catch (error) {
       console.warn("[morrow] service worker registration failed", error);
     }
@@ -281,7 +296,15 @@ export function registerServiceWorker(): void {
 
   if (document.readyState === "complete") {
     void register();
-  } else {
-    window.addEventListener("load", () => void register(), { once: true });
+  } else if (!loadListenerPending) {
+    loadListenerPending = true;
+    window.addEventListener(
+      "load",
+      () => {
+        loadListenerPending = false;
+        void register();
+      },
+      { once: true },
+    );
   }
 }
