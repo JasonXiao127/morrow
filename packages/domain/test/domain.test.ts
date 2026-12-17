@@ -9,6 +9,7 @@ import {
   canAccessList,
   deliveryRecipientLostAccess,
   recordActivity,
+  resetExceptionSkippedDeliveriesForOccurrence,
   undoActivity,
   type TaskRow,
 } from "../src/index.js";
@@ -764,6 +765,51 @@ describe("CalDAV recurrence-exception undo", () => {
     expect(exceptionRow(newExceptionId)["deleted_at"]).not.toBeNull();
   });
 
+  it("revives the moved-to occurrence when undoing a terminal override move", () => {
+    const row = createViaService({
+      rrule: "FREQ=DAILY",
+      dtstart_local: "2026-11-02T09:00:00",
+    });
+    const oldOccurrence = "2026-11-03T09:00:00.000Z";
+    const newOccurrence = "2026-11-04T09:00:00.000Z";
+    const before = insertExceptionRow(row.id, {
+      recurrence_id: oldOccurrence,
+      status: "done",
+      completed_at: "2026-11-03T09:05:00.000Z",
+    });
+    db.prepare(
+      `UPDATE task_recurrence_exceptions
+          SET recurrence_id = ?, status = 'done', rev = 2, updated_at = ?
+        WHERE id = ?`,
+    ).run(newOccurrence, NOW, before["id"]);
+    const after = exceptionRow(String(before["id"]));
+    const deliveryId = newId();
+    db.prepare(
+      `INSERT INTO deliveries
+         (id, task_id, occurrence_key, kind, channel, subscription_id,
+          status, attempts, last_error, rev, created_at, updated_at)
+       VALUES (?, ?, ?, 'reminder', 'webpush', '', 'skipped', 0,
+               'occurrence completed', 1, ?, ?)`,
+    ).run(deliveryId, row.id, newOccurrence, NOW, NOW);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception.upsert",
+      entityType: "task",
+      entityId: row.id,
+      before,
+      after,
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    expect(exceptionRow(String(before["id"]))["recurrence_id"]).toBe(
+      oldOccurrence,
+    );
+    const delivery = db
+      .prepare("SELECT status, last_error FROM deliveries WHERE id = ?")
+      .get(deliveryId) as { status: string; last_error: string | null };
+    expect(delivery).toEqual({ status: "pending", last_error: null });
+  });
+
   it("writes no txWork sidecar when txWork touches neither tags nor exceptions", () => {
     const row = createViaService();
     service().persistTask({
@@ -1039,5 +1085,310 @@ describe("legacy completion undo", () => {
       .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
       .get(`tc_legacy_${row.id}`) as { deleted_at: string | null };
     expect(completion.deleted_at).toBeNull();
+  });
+});
+
+describe("undo side effects and revival guards", () => {
+  function insertPendingDelivery(
+    taskId: string,
+    overrides: Record<string, unknown> = {},
+  ): string {
+    const id = newId();
+    const row: Record<string, unknown> = {
+      id,
+      task_id: taskId,
+      occurrence_key: "2026-11-02T11:00:00.000Z",
+      kind: "reminder",
+      channel: "webpush",
+      subscription_id: "sub-unused",
+      status: "pending",
+      attempts: 2,
+      next_attempt_at: "2026-11-02T11:05:00.000Z",
+      last_status: null,
+      last_error: null,
+      claim_token: null,
+      lease_until: null,
+      sent_at: null,
+      rev: 3,
+      created_at: NOW,
+      updated_at: NOW,
+      deleted_at: null,
+      ...overrides,
+    };
+    db.prepare(
+      `INSERT INTO deliveries
+         (id, task_id, occurrence_key, kind, channel, subscription_id, status,
+          attempts, next_attempt_at, last_status, last_error, claim_token,
+          lease_until, sent_at, rev, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row["id"],
+      row["task_id"],
+      row["occurrence_key"],
+      row["kind"],
+      row["channel"],
+      row["subscription_id"],
+      row["status"],
+      row["attempts"],
+      row["next_attempt_at"],
+      row["last_status"],
+      row["last_error"],
+      row["claim_token"],
+      row["lease_until"],
+      row["sent_at"],
+      row["rev"],
+      row["created_at"],
+      row["updated_at"],
+      row["deleted_at"],
+    );
+    return id;
+  }
+
+  it("restores pending deliveries when undoing delete and schedule updates", () => {
+    const deleted = createViaService({
+      remind_at: "2026-11-02T11:00:00.000Z",
+    });
+    const deleteDelivery = insertPendingDelivery(deleted.id);
+    const liveDeleted = liveRow(deleted.id) as unknown as TaskRow;
+    service().persistTask({
+      mode: "delete",
+      before: liveDeleted,
+      after: {
+        ...liveDeleted,
+        deleted_at: NOW,
+        updated_at: NOW,
+        rev: liveDeleted.rev + 1,
+      },
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.delete",
+      eventType: "task.delete",
+      summary: "deleted",
+      deliveryPolicy: "all",
+    });
+    expect(
+      (
+        db
+          .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE id = ?")
+          .get(deleteDelivery) as { n: number }
+      ).n,
+    ).toBe(0);
+    undoActivity(db, latestSeq(deleted.id, "task.delete"), {
+      actorId: USER_ID,
+    });
+    expect(liveRow(deleted.id)["deleted_at"]).toBeNull();
+    expect(
+      db
+        .prepare(
+          `SELECT status, attempts, next_attempt_at FROM deliveries WHERE id = ?`,
+        )
+        .get(deleteDelivery),
+    ).toEqual({
+      status: "pending",
+      attempts: 2,
+      next_attempt_at: "2026-11-02T11:05:00.000Z",
+    });
+
+    const rescheduled = createViaService({
+      due_at: "2026-11-02T09:00:00.000Z",
+      remind_at: "2026-11-02T08:00:00.000Z",
+    });
+    const updateDelivery = insertPendingDelivery(rescheduled.id, {
+      occurrence_key: "2026-11-02T08:00:00.000Z",
+    });
+    const liveRescheduled = liveRow(rescheduled.id) as unknown as TaskRow;
+    service().persistTask({
+      mode: "update",
+      before: liveRescheduled,
+      after: {
+        ...liveRescheduled,
+        remind_at: "2026-11-03T08:00:00.000Z",
+        rev: liveRescheduled.rev + 1,
+        updated_at: NOW,
+      },
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.update",
+      eventType: "task.update",
+      summary: "rescheduled",
+      deliveryPolicy: "all",
+    });
+    expect(
+      (
+        db
+          .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE id = ?")
+          .get(updateDelivery) as { n: number }
+      ).n,
+    ).toBe(0);
+    undoActivity(db, latestSeq(rescheduled.id, "task.update"), {
+      actorId: USER_ID,
+    });
+    expect(
+      db
+        .prepare("SELECT status FROM deliveries WHERE id = ?")
+        .get(updateDelivery),
+    ).toEqual({ status: "pending" });
+    expect(liveRow(rescheduled.id)["remind_at"]).toBe(
+      "2026-11-02T08:00:00.000Z",
+    );
+  });
+
+  it("undoes a proposal reopen snapshot carrying a nested completion row", () => {
+    const row = createViaService();
+    const completionId = `tc_${row.id}`;
+    db.prepare(
+      `INSERT INTO task_completions
+         (id, task_id, occurrence_key, status, completed_at, source, rev,
+          created_at, deleted_at)
+       VALUES (?, ?, '2026-11-02', 'completed', ?, 'user', 2, ?, ?)`,
+    ).run(completionId, row.id, NOW, NOW, NOW);
+    const completionSnapshot = {
+      id: completionId,
+      task_id: row.id,
+      occurrence_key: "2026-11-02",
+      status: "completed",
+      completed_at: NOW,
+      source: "user",
+      rev: 1,
+      created_at: NOW,
+      deleted_at: null,
+    };
+    db.prepare(
+      `UPDATE tasks SET status = 'open', completed_at = NULL, rev = 2
+        WHERE id = ?`,
+    ).run(row.id);
+    const current = liveRow(row.id);
+    const before = {
+      ...current,
+      status: "done",
+      completed_at: NOW,
+      rev: 1,
+      completion: completionSnapshot,
+    };
+    const after = { ...current, rev: 2 };
+    const seq = recordActivity(db, {
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.reopen",
+      entityType: "task",
+      entityId: row.id,
+      before,
+      after,
+    });
+    const undone = undoActivity(db, seq, { actorId: USER_ID });
+    expect(undone.seq).toBeGreaterThan(seq);
+    const restored = liveRow(row.id);
+    expect(restored["status"]).toBe("done");
+    expect(restored["completed_at"]).toBe(NOW);
+    const completion = db
+      .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
+      .get(completionId) as { deleted_at: string | null };
+    expect(completion.deleted_at).toBeNull();
+  });
+
+  it("revives a completion retired by a REST-style reopen update undo", () => {
+    const row = createViaService({
+      status: "done",
+      completed_at: NOW,
+    });
+    const completionId = `tc_${row.id}`;
+    db.prepare(
+      `INSERT INTO task_completions
+         (id, task_id, occurrence_key, status, completed_at, source, rev,
+          created_at, deleted_at)
+       VALUES (?, ?, ?, 'completed', ?, 'user', 1, ?, NULL)`,
+    ).run(completionId, row.id, "2026-11-02", NOW, NOW);
+    const live = liveRow(row.id) as unknown as TaskRow;
+    service().persistTask({
+      mode: "update",
+      before: live,
+      after: {
+        ...live,
+        status: "open",
+        completed_at: null,
+        rev: live.rev + 1,
+        updated_at: NOW,
+      },
+      actor: "user",
+      actorId: USER_ID,
+      action: "task.update",
+      eventType: "task.update",
+      summary: "reopened",
+      txWork: () => {
+        db.prepare(
+          `UPDATE task_completions
+              SET deleted_at = ?, rev = rev + 1
+            WHERE id = ? AND task_id = ? AND deleted_at IS NULL`,
+        ).run(NOW, completionId, row.id);
+      },
+    });
+    expect(
+      (
+        db
+          .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
+          .get(completionId) as { deleted_at: string | null }
+      ).deleted_at,
+    ).not.toBeNull();
+    undoActivity(db, latestSeq(row.id, "task.update"), {
+      actorId: USER_ID,
+    });
+    expect(liveRow(row.id)["status"]).toBe("done");
+    expect(
+      (
+        db
+          .prepare("SELECT deleted_at FROM task_completions WHERE id = ?")
+          .get(completionId) as { deleted_at: string | null }
+      ).deleted_at,
+    ).toBeNull();
+  });
+
+  it("does not revive an exception-skipped reminder for an occurrence behind the series boundary", () => {
+    const row = createViaService({
+      rrule: "FREQ=DAILY;COUNT=5",
+      dtstart_local: "2026-11-02T09:00:00",
+      next_occurrence_at: "2026-11-03T09:00:00.000Z",
+      next_occurrence_local: "2026-11-03T09:00:00",
+    });
+    const staleId = insertPendingDelivery(row.id, {
+      occurrence_key: "2026-11-02T09:00:00.000Z",
+      status: "skipped",
+      attempts: 0,
+      next_attempt_at: null,
+      last_error: "occurrence cancelled",
+    });
+    const currentId = insertPendingDelivery(row.id, {
+      occurrence_key: "2026-11-03T09:00:00.000Z",
+      status: "skipped",
+      attempts: 0,
+      next_attempt_at: null,
+      last_error: "occurrence cancelled",
+    });
+    const later = new Date("2026-11-05T10:00:00.000Z");
+    expect(
+      resetExceptionSkippedDeliveriesForOccurrence(
+        db,
+        row.id,
+        "2026-11-02T09:00:00.000Z",
+        later,
+      ),
+    ).toBe(0);
+    expect(
+      db
+        .prepare("SELECT status FROM deliveries WHERE id = ?")
+        .get(staleId),
+    ).toEqual({ status: "skipped" });
+    expect(
+      resetExceptionSkippedDeliveriesForOccurrence(
+        db,
+        row.id,
+        "2026-11-03T09:00:00.000Z",
+        later,
+      ),
+    ).toBe(1);
+    expect(
+      db
+        .prepare("SELECT status FROM deliveries WHERE id = ?")
+        .get(currentId),
+    ).toEqual({ status: "pending" });
   });
 });

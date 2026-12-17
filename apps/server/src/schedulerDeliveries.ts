@@ -10,10 +10,12 @@ import { deliveryRecipientLostAccess } from "./deliveries.js";
 import {
   type DeliveryInsertResult,
   type ProcessContext,
+  type QuietHoursSetting,
   type SubscriptionRow,
   type TaskRow,
 } from "./schedulerCore.js";
 import { nextAttemptFor } from "./schedulerQuietHours.js";
+import { dueFallbackInstant, oneOffOccurrenceKey } from "./schedulerRecurrence.js";
 
 // ---------------------------------------------------------------------------
 // Delivery enqueue
@@ -261,6 +263,185 @@ function fallbackOccurrenceKey(task: TaskRow): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Occurrence keys that are still live for this one-off task at `nowIso`.
+ * Armed fields are authoritative while present: only a due armed instant (or
+ * a due snooze) qualifies. Once the armed field was consumed, the latest
+ * reminder.enqueued activity for the unchanged due date identifies the
+ * occurrence whose delivery ledger row must be revived after a re-share; a
+ * due-date fallback key stays eligible for legacy armless rows.
+ */
+function activeOneOffOccurrenceKeys(
+  db: BetterDb,
+  task: TaskRow,
+  nowIso: string,
+): Set<string> {
+  const keys = new Set<string>();
+  if (task.snoozed_until && task.snoozed_until <= nowIso) {
+    keys.add(`snooze:${task.snoozed_until}`);
+  }
+  const hasArmedFields =
+    task.next_occurrence_at !== null || task.remind_at !== null;
+  if (task.next_occurrence_at && task.next_occurrence_at <= nowIso) {
+    keys.add(oneOffOccurrenceKey(task, task.next_occurrence_at));
+  }
+  if (task.remind_at && task.remind_at <= nowIso) {
+    keys.add(oneOffOccurrenceKey(task, task.remind_at));
+  }
+  if (hasArmedFields) return keys;
+  try {
+    const fallbackInstant = dueFallbackInstant(task);
+    const fallbackKey = fallbackOccurrenceKey(task);
+    if (
+      fallbackKey &&
+      fallbackInstant !== null &&
+      fallbackInstant <= nowIso
+    ) {
+      keys.add(fallbackKey);
+    }
+  } catch {
+    // A malformed timezone/date must not revive an unrelated ledger row.
+  }
+  try {
+    const remembered = db
+      .prepare(
+        `SELECT json_extract(after_json, '$.occurrenceKey') AS occurrenceKey,
+                json_extract(after_json, '$.dueAt') AS dueAt,
+                json_extract(after_json, '$.dueDate') AS dueDate
+           FROM activity
+          WHERE entity_type = 'task' AND entity_id = ?
+            AND action = 'reminder.enqueued'
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(task.id) as
+      | {
+          occurrenceKey?: unknown;
+          dueAt?: unknown;
+          dueDate?: unknown;
+        }
+      | undefined;
+    if (
+      remembered &&
+      typeof remembered.occurrenceKey === "string" &&
+      remembered.occurrenceKey.length > 0
+    ) {
+      const sameDue =
+        task.all_day === 1
+          ? task.due_date !== null &&
+            remembered.dueDate === task.due_date
+          : task.due_at !== null && remembered.dueAt === task.due_at;
+      if (sameDue) keys.add(remembered.occurrenceKey);
+    }
+  } catch {
+    // Activity is best-effort history; a missing table cannot authorize a
+    // stale revival.
+  }
+  return keys;
+}
+
+interface LostAccessCandidateRow {
+  id: string;
+  occurrence_key: string;
+  subscription_id: string;
+}
+
+function lostAccessCandidateRows(
+  db: BetterDb,
+  task: TaskRow,
+  subscriptions: SubscriptionRow[],
+  nowIso: string,
+): Array<{ row: LostAccessCandidateRow; timezone: string }> {
+  if (subscriptions.length === 0) return [];
+  let rows: LostAccessCandidateRow[];
+  try {
+    rows = db
+      .prepare(
+        `SELECT id, occurrence_key, subscription_id FROM deliveries
+          WHERE task_id = ? AND status = 'skipped'
+            AND last_error = ? AND channel = 'webpush'
+            AND subscription_id <> ''
+          ORDER BY id ASC`,
+      )
+      .all(task.id, LOST_ACCESS_DELIVERY_ERROR) as LostAccessCandidateRow[];
+  } catch {
+    return [];
+  }
+  if (rows.length === 0) return [];
+  const activeKeys = activeOneOffOccurrenceKeys(db, task, nowIso);
+  if (activeKeys.size === 0) return [];
+  const byId = new Map(subscriptions.map((sub) => [sub.id, sub]));
+  const result: Array<{ row: LostAccessCandidateRow; timezone: string }> = [];
+  for (const row of rows) {
+    const subscription = byId.get(row.subscription_id);
+    if (!subscription) continue;
+    if (!activeKeys.has(row.occurrence_key)) continue;
+    if (
+      deliveryRecipientLostAccess(db, {
+        channel: "webpush",
+        subscription_id: row.subscription_id,
+        task_id: task.id,
+      })
+    ) {
+      continue;
+    }
+    result.push({ row, timezone: subscription.timezone });
+  }
+  return result;
+}
+
+/**
+ * True when a task has a lost-access-skipped delivery whose recipient can see
+ * the task again and whose occurrence is still the live one. `createDeliveries`
+ * already revives fallback rows it re-enqueues; consumed armed and snooze
+ * one-offs never re-enter that path, so `isDischargedFallback` must not retire
+ * them before `processOneOffTask` can revive the ledger row.
+ */
+export function hasRevivableLostAccessDelivery(
+  db: BetterDb,
+  task: TaskRow,
+  nowIso: string,
+  subscriptions: SubscriptionRow[],
+): boolean {
+  return lostAccessCandidateRows(db, task, subscriptions, nowIso).length > 0;
+}
+
+/**
+ * Reset eligible lost-access-skipped rows for still-live one-off occurrence
+ * keys back to pending, honoring each recipient's quiet hours. Returns the
+ * revived delivery ids.
+ */
+export function reviveLostAccessDeliveries(
+  db: BetterDb,
+  task: TaskRow,
+  now: Date,
+  nowIso: string,
+  quiet: QuietHoursSetting | null,
+  subscriptions: SubscriptionRow[],
+): string[] {
+  const candidates = lostAccessCandidateRows(db, task, subscriptions, nowIso);
+  if (candidates.length === 0) return [];
+  const revived: string[] = [];
+  const reset = db.prepare(
+    `UPDATE deliveries
+        SET status = 'pending', attempts = 0, next_attempt_at = ?,
+            last_status = NULL, last_error = NULL, claim_token = NULL,
+            lease_until = NULL, sent_at = NULL, deleted_at = NULL,
+            updated_at = ?, rev = rev + 1
+      WHERE id = ? AND status = 'skipped' AND last_error = ?`,
+  );
+  for (const { row, timezone } of candidates) {
+    const nextAttemptAt = nextAttemptFor(task, now, nowIso, quiet, timezone);
+    const info = reset.run(
+      nextAttemptAt,
+      nowIso,
+      row.id,
+      LOST_ACCESS_DELIVERY_ERROR,
+    );
+    if (Number(info.changes) > 0) revived.push(row.id);
+  }
+  return revived;
 }
 
 /**

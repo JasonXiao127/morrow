@@ -20,6 +20,7 @@ import {
 } from "./schedulerDue.js";
 import {
   enabledSubscriptionsFor,
+  hasRevivableLostAccessDelivery,
   isDischargedFallback,
 } from "./schedulerDeliveries.js";
 import { isInvalidRecurrenceError } from "./schedulerRecurrence.js";
@@ -113,7 +114,13 @@ export function enqueueDueWork(
       if (
         !task.rrule &&
         !(task.snoozed_until && task.snoozed_until <= nowIso) &&
-        isDischargedFallback(db, task, nowIso, subscriptions)
+        isDischargedFallback(db, task, nowIso, subscriptions) &&
+        !hasRevivableLostAccessDelivery(
+          db,
+          task,
+          nowIso,
+          subscriptions,
+        )
       ) {
         continue;
       }

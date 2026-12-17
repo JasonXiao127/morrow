@@ -25,6 +25,7 @@ import {
   deliveryExistsForOccurrence,
   hasArmedReminderHistory,
   isDischargedFallback,
+  reviveLostAccessDeliveries,
 } from "./schedulerDeliveries.js";
 import {
   processRecurringRemindAt,
@@ -42,6 +43,19 @@ function processOneOffTask(
     digests: 0,
     activities: [],
   };
+  // A recipient who lost list access while the armed reminder (or snooze) was
+  // queued had their delivery row skipped. Once re-shared, revive that exact
+  // occurrence row even though the armed field was already consumed (the
+  // fallback history check below would otherwise hide it forever).
+  const revived = reviveLostAccessDeliveries(
+    db,
+    task,
+    ctx.now,
+    ctx.nowIso,
+    ctx.quiet,
+    ctx.subscriptions,
+  );
+  result.deliveries += revived.length;
   // Discharged fallback (see isDischargedFallback): the due_at / due_date
   // fields are never consumed, so a delivered fallback task is re-selected
   // every tick inside its lookback window. Skip before the Temporal

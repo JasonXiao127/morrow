@@ -100,6 +100,10 @@ export interface TxWorkSidecar {
   addedExceptions: Record<string, unknown>[];
   /** Full exception rows soft-deleted by txWork (undo revives them by id). */
   removedExceptions: Record<string, unknown>[];
+  /** Full completion rows retired by txWork (undo revives them by id). */
+  removedCompletions?: Record<string, unknown>[];
+  /** Full pending delivery rows removed by this write (undo re-inserts them). */
+  removedDeliveries?: Record<string, unknown>[];
 }
 
 function readTaskTagIds(db: BetterDb, taskId: string): string[] {
@@ -122,11 +126,41 @@ function readLiveExceptionRows(
     .all(taskId) as Record<string, unknown>[];
 }
 
+function readLiveCompletionRows(
+  db: BetterDb,
+  taskId: string,
+): Record<string, unknown>[] {
+  return db
+    .prepare(
+      `SELECT * FROM task_completions
+        WHERE task_id = ? AND deleted_at IS NULL
+        ORDER BY id ASC`,
+    )
+    .all(taskId) as Record<string, unknown>[];
+}
+
+function readPendingDeliveryRows(
+  db: BetterDb,
+  taskId: string,
+): Record<string, unknown>[] {
+  return db
+    .prepare(
+      `SELECT * FROM deliveries
+        WHERE task_id = ? AND status IN ('pending', 'retry')
+        ORDER BY id ASC`,
+    )
+    .all(taskId) as Record<string, unknown>[];
+}
+
 function txWorkDiff(
   preTags: readonly string[],
   preExceptions: readonly Record<string, unknown>[],
   postTags: readonly string[],
   postExceptions: readonly Record<string, unknown>[],
+  preCompletions: readonly Record<string, unknown>[],
+  postCompletions: readonly Record<string, unknown>[],
+  prePendingDeliveries: readonly Record<string, unknown>[],
+  postPendingDeliveries: readonly Record<string, unknown>[],
 ): TxWorkSidecar | null {
   const preTagSet = new Set(preTags);
   const postTagSet = new Set(postTags);
@@ -140,11 +174,25 @@ function txWorkDiff(
   const removedExceptions = preExceptions.filter(
     (row) => !postIds.has(String(row["id"])),
   );
+  const postCompletionIds = new Set(
+    postCompletions.map((row) => String(row["id"])),
+  );
+  const removedCompletions = preCompletions.filter(
+    (row) => !postCompletionIds.has(String(row["id"])),
+  );
+  const postDeliveryIds = new Set(
+    postPendingDeliveries.map((row) => String(row["id"])),
+  );
+  const removedDeliveries = prePendingDeliveries.filter(
+    (row) => !postDeliveryIds.has(String(row["id"])),
+  );
   if (
     addedTagIds.length === 0 &&
     removedTagIds.length === 0 &&
     addedExceptions.length === 0 &&
-    removedExceptions.length === 0
+    removedExceptions.length === 0 &&
+    removedCompletions.length === 0 &&
+    removedDeliveries.length === 0
   ) {
     return null;
   }
@@ -158,6 +206,12 @@ function txWorkDiff(
     ),
     addedExceptions: addedExceptions.map((row) => ({ ...row })),
     removedExceptions: removedExceptions.map((row) => ({ ...row })),
+    ...(removedCompletions.length > 0
+      ? { removedCompletions: removedCompletions.map((row) => ({ ...row })) }
+      : {}),
+    ...(removedDeliveries.length > 0
+      ? { removedDeliveries: removedDeliveries.map((row) => ({ ...row })) }
+      : {}),
   };
 }
 
@@ -436,18 +490,28 @@ export function reattachTasksToList(
   listId: string,
   taskIds: readonly string[],
   at: string,
+  ownerId?: string,
 ): number {
   const ids = [...new Set(taskIds.filter((id) => id !== ""))];
   if (ids.length === 0) return 0;
   const placeholders = ids.map(() => "?").join(", ");
+  const ownerClause =
+    ownerId === undefined
+      ? ""
+      : ` AND (user_id = ? OR EXISTS (
+            SELECT 1 FROM list_members lm
+             WHERE lm.list_id = ? AND lm.user_id = tasks.user_id
+          ))`;
+  const params: Array<string> = [listId, at, ...ids];
+  if (ownerId !== undefined) params.push(ownerId, listId);
   return Number(
     db
       .prepare(
         `UPDATE tasks
             SET list_id = ?, rev = rev + 1, updated_at = ?
-          WHERE id IN (${placeholders}) AND list_id IS NULL AND deleted_at IS NULL`,
+          WHERE id IN (${placeholders}) AND list_id IS NULL AND deleted_at IS NULL${ownerClause}`,
       )
-      .run(listId, at, ...ids).changes,
+      .run(...params).changes,
   );
 }
 
@@ -717,7 +781,9 @@ export class TaskMutationService {
       // PUT categories/EXDATEs) so the activity row can carry an undoable
       // sidecar diff. Reads happen inside this transaction, before any row
       // write, so a txWork failure rolls the diff (and the task) back together.
-      const captureTxWork = input.txWork !== undefined;
+      const captureTxWork =
+        input.txWork !== undefined || input.deliveryPolicy === "all";
+      const captureDeliveryDiff = input.deliveryPolicy === "all";
       const preTagIds = captureTxWork ? readTaskTagIds(db, taskId) : [];
       const preExceptions = captureTxWork
         ? readLiveExceptionRows(db, taskId)
@@ -788,6 +854,16 @@ export class TaskMutationService {
           now,
         });
       }
+      // Snapshot the live completion rows and pending deliveries after any
+      // completion this write records but before delivery deletion / txWork
+      // can retire them. Undo uses these diffs to revive retired completions
+      // and queued reminders instead of losing them permanently.
+      const preCompletions = captureTxWork
+        ? readLiveCompletionRows(db, taskId)
+        : [];
+      const prePendingDeliveries = captureDeliveryDiff
+        ? readPendingDeliveryRows(db, taskId)
+        : [];
       // Generated view columns are computed by SQLite; return the stored row
       // so every API response and idempotency replay has the same shape.
       // Never fabricate `after` from the caller's row: a missing stored row
@@ -822,6 +898,10 @@ export class TaskMutationService {
           preExceptions,
           readTaskTagIds(db, taskId),
           readLiveExceptionRows(db, taskId),
+          preCompletions,
+          readLiveCompletionRows(db, taskId),
+          prePendingDeliveries,
+          captureDeliveryDiff ? readPendingDeliveryRows(db, taskId) : [],
         );
         if (diff) {
           activityAfter = {

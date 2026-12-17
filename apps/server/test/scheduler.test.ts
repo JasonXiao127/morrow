@@ -11,6 +11,7 @@ import {
   acquireSchedulerLease,
   claimDeliveries,
   enqueueDueWork,
+  isQuietHoursAt,
   markSent,
   readQuietHours,
   renewDeliveryClaims,
@@ -716,6 +717,107 @@ describe("scheduler enqueue", () => {
       rows.find((row) => row.subscription_id === SUB_ID),
     ).toMatchObject({ status: "pending" });
     expect(getTask(database, taskId)["occurrence_seq"]).toBe(1);
+  });
+
+  it("revives a shared recipient's armed reminder after a re-share once remind_at was consumed", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-000000000004";
+    const memberSubId = "01900000-0000-7000-8000-0000000000bc";
+    const sharedListId = "01900000-0000-7000-8000-0000000000cd";
+    const taskId = "01900000-0000-7000-8000-0000000000de";
+    const now = new Date("2026-11-02T20:00:00.000Z");
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
+         VALUES (?, 'member4', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
+      )
+      .run(memberId, now.toISOString(), now.toISOString());
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared armed list', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(sharedListId, USER_ID, now.toISOString(), now.toISOString());
+    const share = database.sqlite.prepare(
+      `INSERT INTO list_members (list_id, user_id, role, created_at)
+       VALUES (?, ?, 'member', ?)`,
+    );
+    share.run(sharedListId, memberId, now.toISOString());
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-armed-endpoint",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, all_day, timezone,
+            due_at, remind_at, rrule, recurrence_mode, clamp_policy,
+            missed_count, occurrence_seq, created_at, updated_at)
+         VALUES (?, ?, ?, 'Timed armed', 'open', 1, 0, 'UTC', ?, ?, NULL,
+                 'schedule', 'skip', 0, 0, ?, ?)`,
+      )
+      .run(
+        taskId,
+        USER_ID,
+        sharedListId,
+        "2026-11-02T09:00:00.000Z",
+        "2026-11-02T20:00:00.000Z",
+        now.toISOString(),
+        now.toISOString(),
+      );
+
+    expect(enqueueDueWork(database.sqlite, { now }).deliveriesInserted).toBe(2);
+    expect(getTask(database, taskId)["remind_at"]).toBeNull();
+    database.sqlite
+      .prepare("DELETE FROM list_members WHERE list_id = ? AND user_id = ?")
+      .run(sharedListId, memberId);
+    expect(
+      cancelPendingDeliveriesForTaskIds(
+        database.sqlite,
+        [taskId],
+        new Date("2026-11-02T20:00:05.000Z"),
+      ),
+    ).toBe(1);
+    const skipped = database.sqlite
+      .prepare(
+        `SELECT status, last_error FROM deliveries
+          WHERE task_id = ? AND subscription_id = ?`,
+      )
+      .get(taskId, memberSubId) as {
+      status: string;
+      last_error: string | null;
+    };
+    expect(skipped).toEqual({
+      status: "skipped",
+      last_error: "recipient no longer has task access",
+    });
+
+    share.run(sharedListId, memberId, now.toISOString());
+    const revived = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T20:00:15.000Z"),
+    });
+    expect(revived.tasksProcessed).toBe(1);
+    expect(revived.deliveriesInserted).toBe(1);
+    const memberRow = database.sqlite
+      .prepare(
+        `SELECT status, attempts, last_error, next_attempt_at FROM deliveries
+          WHERE task_id = ? AND subscription_id = ?`,
+      )
+      .get(taskId, memberSubId) as {
+      status: string;
+      attempts: number;
+      last_error: string | null;
+      next_attempt_at: string | null;
+    };
+    expect(memberRow).toEqual({
+      status: "pending",
+      attempts: 0,
+      last_error: null,
+      next_attempt_at: "2026-11-02T20:00:15.000Z",
+    });
   });
 
   it("keeps the '' no-device row skipped when a subscription appears later", () => {
@@ -2013,6 +2115,53 @@ describe("scheduler enqueue", () => {
         foldQuiet,
       ).toISOString(),
     ).toBe("2026-11-02T06:30:00.000Z");
+  });
+
+  it("treats spring-forward shifted quiet boundaries consistently with quietHoursEnd", () => {
+    const quiet = { enabled: true, start: "22:00:00", end: "02:30:00" };
+    // 03:15 EDT is inside the gap-shifted 22:00–03:30 window.
+    expect(
+      isQuietHoursAt(
+        new Date("2026-03-08T07:15:00.000Z"),
+        "America/New_York",
+        quiet,
+      ),
+    ).toBe(true);
+    expect(
+      quietHoursEnd(
+        new Date("2026-03-08T07:15:00.000Z"),
+        "America/New_York",
+        quiet,
+      ).toISOString(),
+    ).toBe("2026-03-08T07:30:00.000Z");
+    expect(
+      isQuietHoursAt(
+        new Date("2026-03-08T07:30:00.000Z"),
+        "America/New_York",
+        quiet,
+      ),
+    ).toBe(false);
+
+    // A start wall time inside the gap shifts to 03:30 as well.
+    const shiftedStart = {
+      enabled: true,
+      start: "02:30:00",
+      end: "06:00:00",
+    };
+    expect(
+      isQuietHoursAt(
+        new Date("2026-03-08T07:15:00.000Z"),
+        "America/New_York",
+        shiftedStart,
+      ),
+    ).toBe(false);
+    expect(
+      isQuietHoursAt(
+        new Date("2026-03-08T07:45:00.000Z"),
+        "America/New_York",
+        shiftedStart,
+      ),
+    ).toBe(true);
   });
 
   it("keeps a spring-forward 02:30 boundary while recording both misses", () => {

@@ -63,6 +63,25 @@ export function readQuietHours(
   return null;
 }
 
+/**
+ * Effective wall-clock boundary on the local date for quiet-window
+ * comparison. A boundary inside a spring-forward gap resolves through
+ * Temporal compatible (02:30 -> 03:30), matching `quietHoursEnd`; valid
+ * boundaries are returned unchanged.
+ */
+function quietBoundaryClock(
+  date: string,
+  clock: string,
+  timezone: string,
+): string {
+  try {
+    const resolved = resolveWallTime(`${date}T${clock}`, timezone);
+    return resolved.wall.slice(11);
+  } catch {
+    return clock;
+  }
+}
+
 /** True when the local wall clock is inside the quiet window. */
 export function isQuietHoursAt(
   now: Date,
@@ -71,17 +90,22 @@ export function isQuietHoursAt(
 ): boolean {
   if (!quiet?.enabled || quiet.start === quiet.end) return false;
   const tz = isValidTimeZone(timezone) ? timezone : "UTC";
-  let wallTime: string;
+  let wall: string;
   try {
-    wallTime = wallDateTimeInZone(now, tz).slice(11);
+    wall = wallDateTimeInZone(now, tz);
   } catch {
     return false;
   }
+  const date = wall.slice(0, 10);
+  const wallTime = wall.slice(11);
+  const start = quietBoundaryClock(date, quiet.start, tz);
+  const end = quietBoundaryClock(date, quiet.end, tz);
+  if (start === end) return false;
   // Compare normalized HH:mm:ss strings; both sides include seconds.
-  if (quiet.start < quiet.end) {
-    return wallTime >= quiet.start && wallTime < quiet.end;
+  if (start < end) {
+    return wallTime >= start && wallTime < end;
   }
-  return wallTime >= quiet.start || wallTime < quiet.end;
+  return wallTime >= start || wallTime < end;
 }
 
 /**

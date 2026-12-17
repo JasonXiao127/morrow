@@ -16,7 +16,7 @@
  * concrete recipient whose access can be re-evaluated.
  */
 import type { BetterDb } from "@morrow/db";
-import { toUtcIso } from "@morrow/shared";
+import { toUtcIso, wallDateInZone } from "@morrow/shared";
 
 /**
  * The `last_error` marker for deliveries skipped because the recipient lost
@@ -188,6 +188,49 @@ export function resetExceptionSkippedDeliveriesForOccurrence(
   now: Date = new Date(),
 ): number {
   try {
+    // Reopening a past occurrence after the series advanced must not revive
+    // and immediately send a stale reminder. The task's current boundary is
+    // the source of truth: occurrences before it are already historical
+    // (existing tests/rows may still have future exception keys after it).
+    const task = db
+      .prepare(
+        `SELECT rrule, next_occurrence_at, next_occurrence_local, timezone,
+                series_ended_at, deleted_at
+           FROM tasks WHERE id = ?`,
+      )
+      .get(taskId) as
+      | {
+          rrule: string | null;
+          next_occurrence_at: string | null;
+          next_occurrence_local: string | null;
+          timezone: string | null;
+          series_ended_at: string | null;
+          deleted_at: string | null;
+        }
+      | undefined;
+    if (!task || task.deleted_at !== null) return 0;
+    if (task.rrule) {
+      const tz = task.timezone ?? "UTC";
+      const isWallKey = /^\d{4}-\d{2}-\d{2}$/.test(occurrenceKey);
+      const hasBoundary =
+        task.next_occurrence_at !== null ||
+        task.next_occurrence_local !== null;
+      if (hasBoundary) {
+        if (isWallKey) {
+          const boundaryDate = task.next_occurrence_local
+            ? task.next_occurrence_local.slice(0, 10)
+            : wallDateInZone(task.next_occurrence_at as string, tz);
+          if (occurrenceKey < boundaryDate) return 0;
+        } else if (task.next_occurrence_at) {
+          if (occurrenceKey < task.next_occurrence_at) return 0;
+        } else if (task.next_occurrence_local) {
+          const keyDate = wallDateInZone(occurrenceKey, tz);
+          if (keyDate < task.next_occurrence_local.slice(0, 10)) return 0;
+        }
+      } else if (task.series_ended_at !== null) {
+        return 0;
+      }
+    }
     const nowIso = toUtcIso(now);
     const info = db
       .prepare(
