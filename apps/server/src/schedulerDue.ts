@@ -613,6 +613,7 @@ export function selectLostAccessRevivalTasks(
            JOIN users u ON u.id = t.user_id
           WHERE t.deleted_at IS NULL
             AND t.status = 'open'
+            AND t.rrule IS NULL
             AND EXISTS (
               SELECT 1 FROM deliveries d
                JOIN push_subscriptions s

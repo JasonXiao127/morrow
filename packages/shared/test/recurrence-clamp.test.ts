@@ -281,17 +281,23 @@ describe("last-day clamp exact-date and multi-value fills", () => {
     const hours = Array.from({ length: 24 }, (_, index) => index).join(",");
     const minutes = Array.from({ length: 60 }, (_, index) => index).join(",");
     const seconds = Array.from({ length: 60 }, (_, index) => index).join(",");
-    const occurrences = listOccurrences(
-      {
-        rrule: `FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=31;BYHOUR=${hours};BYMINUTE=${minutes};BYSECOND=${seconds}`,
-        dtstartLocal: "2026-02-28T09:00:00",
-        timezone: "UTC",
-        clampPolicy: "last-day",
-      },
-      5,
-    );
+    const input: RecurrenceInput = {
+      rrule: `FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=31;BYHOUR=${hours};BYMINUTE=${minutes};BYSECOND=${seconds}`,
+      dtstartLocal: "2026-02-28T09:00:00",
+      timezone: "UTC",
+      clampPolicy: "last-day",
+    };
+    const occurrences = listOccurrences(input, 5);
     expect(occurrences).toHaveLength(5);
     expect(new Set(occurrences.map((o) => o.local)).size).toBe(5);
+    const after = generateOccurrences(input, {
+      after: "2027-03-01T00:00:00.000Z",
+      limit: 2,
+    });
+    expect(after.map((o) => [o.index, o.local])).toEqual([
+      [172800, "2028-02-29T00:00:00"],
+      [172801, "2028-02-29T00:00:01"],
+    ]);
   });
 
   it("fills multi-value BYMONTH, BYMONTHDAY, and BYHOUR rules", () => {

@@ -10,7 +10,11 @@ import {
   floatingStopMsForUpTo,
   isSet,
 } from "./recurrenceCalendar.js";
-import { applyLastDayClamp } from "./recurrenceClamp.js";
+import {
+  applyLastDayClamp,
+  type ClampStreamItem,
+  type LastDayClampOptions,
+} from "./recurrenceClamp.js";
 import {
   collectBaseDates,
   isProvablyAtOrBeforeAfter,
@@ -24,7 +28,12 @@ import {
   periodFloorFloatingMs,
   restartExpansionOptions,
 } from "./recurrenceSeek.js";
-import { resolveWallTime, toInstant, wallDateTimeInZone } from "./time.js";
+import {
+  addWallDays,
+  resolveWallTime,
+  toInstant,
+  wallDateTimeInZone,
+} from "./time.js";
 import type { Occurrence, ParsedRecurrence } from "./recurrenceTypes.js";
 const { Frequency } = rrule;
 
@@ -165,6 +174,54 @@ function clampFillHorizonMs(
   return Date.UTC(boundedKey, 11, 31, 23, 59, 59);
 }
 
+function padDatePart(value: number, width: number): string {
+  return String(value).padStart(width, "0");
+}
+
+/**
+ * Resolve a local calendar date whose UTC offset is constant for the whole
+ * day (no DST/dateline transition), returning the offset in milliseconds, or
+ * null on transition/skip days. Cached per query so a huge synthetic time
+ * expansion can filter/count its candidates without resolving each one
+ * through Temporal.
+ */
+function createFixedOffsetDayResolver(
+  timezone: string,
+): (year: number, month: number, day: number) => number | null {
+  const cache = new Map<string, number | null>();
+  return (year, month, day) => {
+    const date = `${padDatePart(year, 4)}-${padDatePart(month, 2)}-${padDatePart(day, 2)}`;
+    if (cache.has(date)) return cache.get(date) ?? null;
+    let offsetMs: number | null = null;
+    try {
+      const start = resolveWallTime(`${date}T00:00:00`, timezone);
+      if (start.wall.slice(0, 10) === date) {
+        const nextDate = addWallDays(date, 1);
+        const end = resolveWallTime(`${nextDate}T00:00:00`, timezone);
+        if (end.wall.slice(0, 10) === nextDate) {
+          const startOffset = Number(start.zoned.offsetNanoseconds);
+          const endOffset = Number(end.zoned.offsetNanoseconds);
+          const transition = start.zoned.getTimeZoneTransition("next");
+          const transitionMs = transition
+            ? Number(transition.epochMilliseconds)
+            : null;
+          const endMs = Number(end.instant.epochMilliseconds);
+          if (
+            startOffset === endOffset &&
+            (transitionMs === null || transitionMs >= endMs)
+          ) {
+            offsetMs = startOffset / 1_000_000;
+          }
+        }
+      }
+    } catch {
+      offsetMs = null;
+    }
+    cache.set(date, offsetMs);
+    return offsetMs;
+  };
+}
+
 export function collectOccurrences(
   parsed: ParsedRecurrence,
   maxScan: number,
@@ -247,15 +304,72 @@ export function collectOccurrences(
     parsed.until?.kind === "utc"
       ? toInstant(parsed.until.value).epochMilliseconds
       : null;
+  const fixedOffsetForDay = parsed.allDay
+    ? null
+    : createFixedOffsetDayResolver(parsed.timezone);
+  // Whole-day clamp expansions can collapse to one valid-index count when
+  // every candidate on the day provably resolves at or before `after` and
+  // is not past UNTIL. This keeps pre-window `after` queries from walking
+  // years of huge time expansions to reach the first output.
+  const clampOptions: LastDayClampOptions = {
+    canBulkSkipDay: (
+      year,
+      month,
+      lastDay,
+      maxHour,
+      maxMinute,
+      maxSecond,
+    ) => {
+      if (afterMs === null || fixedOffsetForDay === null) return false;
+      const offsetMs = fixedOffsetForDay(year, month, lastDay);
+      if (offsetMs === null) return false;
+      const dayMaxWallMs = Date.UTC(
+        year,
+        month - 1,
+        lastDay,
+        maxHour,
+        maxMinute,
+        maxSecond,
+      );
+      const maxInstantMs = dayMaxWallMs - offsetMs;
+      if (maxInstantMs > afterMs) return false;
+      if (parsed.until !== null) {
+        if (parsed.until.kind === "local") {
+          return (
+            localUntilFloatingMs !== null &&
+            dayMaxWallMs <= localUntilFloatingMs
+          );
+        }
+        return utcUntilMs !== null && maxInstantMs <= utcUntilMs;
+      }
+      return true;
+    },
+  };
+  let fastOffsetDayKey: number | null = null;
+  let fastOffsetMsForDay: number | null = null;
 
   // Process one segment's candidates through the exact per-candidate
   // semantics below. Returns true when processing is terminal (COUNT
   // consumed, local UNTIL passed, UTC floating bound passed, or the
   // requested output count filled) and no later segment may produce
   // more occurrences for this query.
-  const processDates = (dates: Iterable<Date>): boolean => {
+  const processDates = (dates: Iterable<ClampStreamItem>): boolean => {
     if (parsed.count !== null && validCount >= parsed.count) return true;
-    for (const date of dates) {
+    for (const item of dates) {
+    if (!(item instanceof Date)) {
+      // The clamp generator only emits this for a complete synthetic day
+      // whose candidates are all pre-after and not past UNTIL; each consumes
+      // one valid index exactly like the per-candidate fast path.
+      validCount += item.bulkSkipped;
+      prevCandidateDate = item.last;
+      prevCandidateStale = true;
+      if (parsed.count !== null && validCount >= parsed.count) {
+        validCount = parsed.count;
+        return true;
+      }
+      continue;
+    }
+    const date = item;
     // Fast pre-window counting: a candidate provably resolving at or
     // before `after` (floating time at least the doubled slack behind
     // wall(after) — see modelStopAwarePreWindowCandidate) and
@@ -290,6 +404,35 @@ export function collectOccurrences(
                   ).getTime()),
                 );
         if (untilOk) {
+          prevCandidateDate = date;
+          prevCandidateStale = true;
+          validCount += 1;
+          if (parsed.count !== null && validCount >= parsed.count) return true;
+          continue;
+        }
+      }
+    }
+    // Same pre-window count for candidates inside the conservative slack
+    // band when the task timezone has a constant offset on that local day.
+    if (afterMs !== null && fixedOffsetForDay !== null) {
+      const year = date.getUTCFullYear();
+      const month = date.getUTCMonth() + 1;
+      const day = date.getUTCDate();
+      const dayKey = year * 10000 + month * 100 + day;
+      if (fastOffsetDayKey !== dayKey) {
+        fastOffsetDayKey = dayKey;
+        fastOffsetMsForDay = fixedOffsetForDay(year, month, day);
+      }
+      if (fastOffsetMsForDay !== null) {
+        const candidateMs = date.getTime() - fastOffsetMsForDay;
+        const untilOk =
+          parsed.until === null
+            ? true
+            : parsed.until.kind === "local"
+              ? localUntilFloatingMs !== null &&
+                date.getTime() <= localUntilFloatingMs
+              : utcUntilMs !== null && candidateMs <= utcUntilMs;
+        if (untilOk && candidateMs <= afterMs) {
           prevCandidateDate = date;
           prevCandidateStale = true;
           validCount += 1;
@@ -433,7 +576,7 @@ export function collectOccurrences(
       prevCandidateDate = null;
       prevCandidateStale = false;
       const terminal = processDates(
-        applyLastDayClamp(base.dates, parsed, fillHorizonMs),
+        applyLastDayClamp(base.dates, parsed, fillHorizonMs, clampOptions),
       );
       if (
         terminal ||
@@ -489,7 +632,7 @@ export function collectOccurrences(
       hitBaseLimit = base.hitLimit;
       exhausted = base.exhausted;
       const terminal = processDates(
-        applyLastDayClamp(base.dates, parsed, fillHorizonMs),
+        applyLastDayClamp(base.dates, parsed, fillHorizonMs, clampOptions),
       );
       if (terminal || base.exhausted || !base.hitLimit) break;
       if (parsed.count !== null && validCount >= parsed.count) break;

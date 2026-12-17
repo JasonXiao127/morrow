@@ -34,6 +34,7 @@ import {
 import { UrlGuardError } from "../src/urlGuard.js";
 import { cancelPendingDeliveriesForTaskIds } from "../src/deliveries.js";
 import { exceptionForOccurrence } from "../src/schedulerRecurrence.js";
+import { selectLostAccessRevivalTasks } from "../src/schedulerDue.js";
 
 const USER_ID = "01900000-0000-7000-8000-000000000001";
 const SUB_ID = "01900000-0000-7000-8000-0000000000aa";
@@ -1067,6 +1068,62 @@ describe("scheduler enqueue", () => {
       { task_id: taskA, status: "skipped" },
       { task_id: taskB, status: "pending" },
     ]);
+  });
+
+  it("never selects recurring tasks as one-off lost-access revival candidates", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-00000000000a";
+    const memberSubId = "01900000-0000-7000-8000-0000000000c3";
+    const sharedListId = "01900000-0000-7000-8000-0000000000d4";
+    const recurringTask = "01900000-0000-7000-8000-0000000000e6";
+    const now = new Date("2026-11-02T09:00:00.000Z");
+    const nowIso = now.toISOString();
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, role, timezone, created_at, updated_at)
+         VALUES (?, 'member10', 'not-a-real-hash', 'member', 'UTC', ?, ?)`,
+      )
+      .run(memberId, nowIso, nowIso);
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared recurring', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(sharedListId, USER_ID, nowIso, nowIso);
+    database.sqlite
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(sharedListId, memberId, nowIso);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-recurring-stale",
+    });
+    insertTask(database, {
+      id: recurringTask,
+      listId: sharedListId,
+      title: "Recurring stale lost access",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-01T09:00:00",
+      nextOccurrenceAt: nowIso,
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, subscription_id,
+            status, attempts, next_attempt_at, last_status, last_error,
+            created_at, updated_at, rev)
+         VALUES (?, ?, ?, 'reminder', 'webpush', ?, 'skipped', 0, NULL, NULL,
+                 'recipient no longer has task access', ?, ?, 1)`,
+      )
+      .run(newId(), recurringTask, nowIso, memberSubId, nowIso, nowIso);
+    expect(
+      selectLostAccessRevivalTasks(database.sqlite, nowIso, 10),
+    ).toEqual([]);
   });
 
   it("runs lost-access revival even when discharged fallbacks fill the due window", () => {

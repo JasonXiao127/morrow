@@ -8,6 +8,26 @@ import { floatingFromWall, isSet } from "./recurrenceCalendar.js";
 import type { ParsedRecurrence } from "./recurrenceTypes.js";
 const { Frequency } = rrule;
 
+export type ClampStreamItem =
+  | Date
+  | { bulkSkipped: number; last: Date };
+
+export interface LastDayClampOptions {
+  /**
+   * Return true when every generated time on this clamped day is provably
+   * before the query's pre-window bounds (after/UNTIL), so the day can be
+   * collapsed to one bulk-count marker instead of yielding every expansion.
+   */
+  canBulkSkipDay?: (
+    year: number,
+    month: number,
+    lastDay: number,
+    maxHour: number,
+    maxMinute: number,
+    maxSecond: number,
+  ) => boolean;
+}
+
 // rrule itself stops at the end of year 9999, so synthetic clamp fills must
 // not walk past the representable domain either.
 const MAX_CLAMP_YEAR = 9999;
@@ -50,7 +70,8 @@ export function* applyLastDayClamp(
   dates: Date[],
   parsed: ParsedRecurrence,
   fillHorizonMs: number | null = null,
-): Generator<Date, void, void> {
+  clampOptions: LastDayClampOptions = {},
+): Generator<ClampStreamItem, void, void> {
   if (parsed.clampPolicy !== "last-day" || dates.length === 0) {
     yield* dates;
     return;
@@ -159,6 +180,15 @@ export function* applyLastDayClamp(
 
   const sorted = [...dates].sort((a, b) => a.getTime() - b.getTime());
   const existingKeys = new Set(sorted.map(dateTimeKey));
+  const baseDateKeys = new Set(
+    sorted.map(
+      (date) =>
+        `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}-${date.getUTCDate()}`,
+    ),
+  );
+  const maxHour = hours[hours.length - 1]!;
+  const maxMinute = minutes[minutes.length - 1]!;
+  const maxSecond = seconds[seconds.length - 1]!;
   const last = sorted[sorted.length - 1];
   if (!last) {
     yield* dates;
@@ -170,13 +200,40 @@ export function* applyLastDayClamp(
       ? new Date(fillHorizonMs)
       : null;
 
-  function* syntheticCandidates(): Generator<Date, void, void> {
+  function* syntheticCandidates(): Generator<ClampStreamItem, void, void> {
     function* emitClamped(
       year: number,
       month: number,
-    ): Generator<Date, void, void> {
+    ): Generator<ClampStreamItem, void, void> {
       const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
       if (!targetDays.some((day) => day > lastDay)) return;
+      const dayKey = `${year}-${month}-${lastDay}`;
+      if (
+        !baseDateKeys.has(dayKey) &&
+        clampOptions.canBulkSkipDay?.(
+          year,
+          month,
+          lastDay,
+          maxHour,
+          maxMinute,
+          maxSecond,
+        )
+      ) {
+        yield {
+          bulkSkipped: hours!.length * minutes!.length * seconds!.length,
+          last: new Date(
+            Date.UTC(
+              year,
+              month - 1,
+              lastDay,
+              maxHour,
+              maxMinute,
+              maxSecond,
+            ),
+          ),
+        };
+        return;
+      }
       for (const hour of hours!) {
         for (const minute of minutes!) {
           for (const second of seconds!) {
@@ -243,32 +300,40 @@ export function* applyLastDayClamp(
 
   // Merge the sorted base dates with lazily generated synthetic dates,
   // deduping equal instants exactly as the eager sorted-union did.
+  const itemMs = (item: ClampStreamItem): number =>
+    item instanceof Date ? item.getTime() : item.last.getTime();
   const syntheticOnce = [firstSynth.value];
   let baseIndex = 0;
   let lastYieldedMs: number | null = null;
   for (;;) {
     const baseDate =
       baseIndex < sorted.length ? sorted[baseIndex] : undefined;
-    const synthDate =
+    const synthItem =
       syntheticOnce.length > 0 ? syntheticOnce[0] : undefined;
-    let next: Date;
+    let next: ClampStreamItem;
     if (
       baseDate !== undefined &&
-      (synthDate === undefined || baseDate.getTime() <= synthDate.getTime())
+      (synthItem === undefined ||
+        baseDate.getTime() <= itemMs(synthItem))
     ) {
       baseIndex += 1;
       next = baseDate;
-    } else if (synthDate !== undefined) {
+    } else if (synthItem !== undefined) {
       syntheticOnce.pop();
-      next = synthDate;
+      next = synthItem;
     } else {
       break;
     }
-    const nextMs = next.getTime();
-    if (lastYieldedMs !== null && nextMs === lastYieldedMs) continue;
-    lastYieldedMs = nextMs;
-    yield next;
-    // Only pull another synthetic date after the consumer asks for the next
+    if (next instanceof Date) {
+      const nextMs = next.getTime();
+      if (lastYieldedMs !== null && nextMs === lastYieldedMs) continue;
+      lastYieldedMs = nextMs;
+      yield next;
+    } else {
+      lastYieldedMs = next.last.getTime();
+      yield next;
+    }
+    // Only pull another synthetic item after the consumer asks for the next
     // candidate, so an early stop never materializes further expansions.
     if (syntheticOnce.length === 0) {
       const pulled = synthetic.next();
