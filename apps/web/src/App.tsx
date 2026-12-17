@@ -55,7 +55,10 @@ import {
 import { announce } from "@/lib/announce";
 import { updateAppBadge } from "@/lib/badge";
 import { subscribeConflict, type ConflictReport } from "@/lib/conflict";
-import { connectActivityStream } from "@/lib/events";
+import {
+  connectActivityStream,
+  isRelevantActivityEvent,
+} from "@/lib/events";
 import { isCompletedOccurrenceToday, isDoneTask, isOpenTask, sortTasks } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useHermesSettings } from "@/lib/hermes";
@@ -656,20 +659,7 @@ export function App() {
           });
           return;
         }
-        const relevant =
-          kind === "task" ||
-          kind === "list" ||
-          kind === "subtask" ||
-          kind === "attachment" ||
-          kind === "delivery" ||
-          kind === "tag" ||
-          event.type.startsWith("task.") ||
-          event.type.startsWith("list.") ||
-          event.type.startsWith("subtask.") ||
-          event.type.startsWith("attachment.") ||
-          event.type.startsWith("delivery.") ||
-          event.type.startsWith("tag.");
-        if (!relevant) return;
+        if (!isRelevantActivityEvent(event)) return;
         if (activityTimer.current !== null) return;
         activityTimer.current = window.setTimeout(() => {
           activityTimer.current = null;

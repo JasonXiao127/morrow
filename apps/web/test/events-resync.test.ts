@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   connectActivityStream,
+  isRelevantActivityEvent,
   parseResyncFrame,
   RESYNC_EVENT,
   onActivityResync,
@@ -62,6 +63,29 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("isRelevantActivityEvent", () => {
+  it("treats user timezone events as task-cache relevant", () => {
+    expect(
+      isRelevantActivityEvent({
+        type: "user.timezone",
+        entity: { kind: "user", id: "u1", rev: 0 },
+      }),
+    ).toBe(true);
+    expect(
+      isRelevantActivityEvent({
+        type: "task.timezone.rebase",
+        entity: { kind: "task", id: "t1", rev: 2 },
+      }),
+    ).toBe(true);
+    expect(
+      isRelevantActivityEvent({
+        type: "session.revoked",
+        entity: { kind: "session", id: "s1", rev: 0 },
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("parseResyncFrame", () => {

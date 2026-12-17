@@ -41,6 +41,11 @@ export async function reconcileWorkspaceState(
       // Leave the old stamp in place so the next launch retries the purge.
       return false;
     }
+    // Pre-reset undo entries reference the previous workspace's activity
+    // seqs / entity ids; never offer them against the restored database.
+    // Dynamic import avoids a static outbox -> workspace-sync -> undo cycle.
+    const { clearUndo } = await import("./undo");
+    clearUndo({ removeStorage: true });
   }
   writeWorkspaceStamp(current, storage);
   return decision.reset;

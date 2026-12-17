@@ -115,6 +115,29 @@ function parseEnvelope(raw: string): ActivityEnvelope | null {
   }
 }
 
+/** Activity envelopes whose changes invalidate the task/product caches. */
+export function isRelevantActivityEvent(
+  event: Pick<ActivityEnvelope, "type" | "entity">,
+): boolean {
+  const kind = event.entity.kind;
+  return (
+    kind === "task" ||
+    kind === "list" ||
+    kind === "subtask" ||
+    kind === "attachment" ||
+    kind === "delivery" ||
+    kind === "tag" ||
+    kind === "user" ||
+    event.type.startsWith("task.") ||
+    event.type.startsWith("list.") ||
+    event.type.startsWith("subtask.") ||
+    event.type.startsWith("attachment.") ||
+    event.type.startsWith("delivery.") ||
+    event.type.startsWith("tag.") ||
+    event.type.startsWith("user.")
+  );
+}
+
 export function parseResyncFrame(raw: string): ActivityResync | null {
   try {
     const value = JSON.parse(raw) as Partial<ActivityResync>;

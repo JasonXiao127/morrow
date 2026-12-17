@@ -132,9 +132,19 @@ export function pushUndo(entry: UndoRegistration): string {
   return id;
 }
 
-export function clearUndo(): void {
+export function clearUndo(options: { removeStorage?: boolean } = {}): void {
   stack = [];
-  persist();
+  if (options.removeStorage) {
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // Storage can be disabled; the in-memory stack is still cleared.
+      }
+    }
+  } else {
+    persist();
+  }
   emit();
 }
 

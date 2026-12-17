@@ -729,6 +729,37 @@ describe("outbox v3 mutation hooks (offline)", () => {
     expect(mocks.updateSettings).not.toHaveBeenCalled();
   });
 
+  it("invalidates task caches after an online account timezone update", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    mocks.updateTimezone.mockResolvedValueOnce({ user: { timezone: "Europe/Paris" } });
+    const client = new QueryClient();
+    seedBootstrap(client);
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const { result } = renderHook(() => useUpdateAccountTimezone(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync("Europe/Paris");
+    });
+
+    expect(mocks.updateTimezone).toHaveBeenCalledWith("Europe/Paris");
+    expect(
+      invalidate.mock.calls.some(
+        (call) =>
+          JSON.stringify((call[0] as { queryKey?: unknown })?.queryKey) ===
+          JSON.stringify(queryKeys.tasks),
+      ),
+    ).toBe(true);
+    expect(
+      invalidate.mock.calls.some(
+        (call) =>
+          JSON.stringify((call[0] as { queryKey?: unknown })?.queryKey) ===
+          JSON.stringify(queryKeys.bootstrap),
+      ),
+    ).toBe(true);
+  });
+
   it("queues the account timezone as settings.patch target me", async () => {
     const client = new QueryClient();
     seedBootstrap(client);

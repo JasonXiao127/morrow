@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api";
-import { MemoryStorage } from "./helpers.js";
+import { MemoryStorage, fakeWindow } from "./helpers.js";
+import { peekUndo, pushUndo } from "@/lib/undo";
 import {
   readWorkspaceStamp,
   writeWorkspaceStamp,
@@ -66,6 +67,26 @@ describe("workspace reconciliation", () => {
       userId: "user-1",
       epoch: 3,
     });
+  });
+
+  it("clears the persisted undo stack on workspace reset", async () => {
+    const win = fakeWindow();
+    vi.stubGlobal("window", win);
+    try {
+      pushUndo({ label: "pre-reset action", activityId: 7 });
+      expect(peekUndo()).toMatchObject({ label: "pre-reset action" });
+      writeWorkspaceStamp({ userId: "user-1", epoch: 2 }, storage);
+      vi.spyOn(api, "workspaceState").mockResolvedValue({
+        user: { id: "user-1" },
+        workspaceEpoch: 3,
+      });
+
+      await expect(reconcileWorkspaceState(storage)).resolves.toBe(true);
+      expect(peekUndo()).toBeUndefined();
+      expect(win.sessionStorage.getItem("morrow.undo.v1")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("clears queued state when the owner changes", async () => {

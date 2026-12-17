@@ -1948,7 +1948,9 @@ export function useUpdateAccountTimezone() {
         return;
       }
       toast.success("Account timezone saved.");
-      await queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
+      // PATCH /api/me rebases inherited-schedule tasks (bumping their revs),
+      // so task list/detail caches must refresh along with bootstrap.
+      await invalidateTaskQueries(queryClient);
     },
     onError: (error, _timezone, context) => {
       restoreTaskCaches(queryClient, context?.snapshot);
