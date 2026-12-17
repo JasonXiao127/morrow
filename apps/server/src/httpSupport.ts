@@ -138,6 +138,18 @@ export interface OperationCache {
   payload_hash: string | null;
 }
 
+export interface ReplayOptions {
+  rev?: number;
+  status?: number;
+  etag?: boolean;
+  /**
+   * Runs only after the payload hash matched and before the stored result is
+   * sent. Used by setup replay to issue a fresh session cookie without storing
+   * token material in the operation record.
+   */
+  beforeSend?: (body: unknown) => void;
+}
+
 export function lookupOperation(opId: string): OperationCache | null {
   try {
     const row = getDb()
@@ -156,7 +168,7 @@ export function lookupOperation(opId: string): OperationCache | null {
 export function replayResult(
   reply: FastifyReply,
   prior: OperationCache,
-  options: { rev?: number; status?: number; etag?: boolean } = {},
+  options: ReplayOptions = {},
 ): FastifyReply | null {
   try {
     const body = JSON.parse(prior.result_json) as { rev?: number };
@@ -166,11 +178,12 @@ export function replayResult(
         : typeof options.rev === "number"
           ? options.rev
           : 1;
+    if (options.beforeSend) options.beforeSend(body);
     let response = reply
       .code(options.status ?? 200)
       .header("idempotent-replayed", "true");
     if (options.etag !== false) response = response.header("ETag", etagForRev(rev));
-    return response.send(JSON.parse(prior.result_json));
+    return response.send(body);
   } catch {
     return null;
   }
@@ -189,7 +202,7 @@ export function replayOrConflict(
   reply: FastifyReply,
   opId: string | null,
   payloadHash: string | null,
-  options: { rev?: number; status?: number; etag?: boolean } = {},
+  options: ReplayOptions = {},
 ): FastifyReply | null {
   if (!opId) return null;
   const prior = lookupOperation(opId);

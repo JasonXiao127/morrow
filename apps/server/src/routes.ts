@@ -97,8 +97,10 @@ import {
   confirmStepUp,
   ensureInboxList,
   getSessionByToken,
+  getUserById,
   getUserByUsername,
   hashPassword,
+  sha256Hex,
   isOwner,
   isStepUpFresh,
   listSessions,
@@ -669,12 +671,37 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!checkedKey.ok) return reply;
     const opKey = checkedKey.key;
     const opId = opKey ? `setup:${opKey}` : null;
+    // Hash the credential material too (as a non-reversible digest): reusing
+    // the key with a different token/password must conflict instead of
+    // replaying success for credentials that were never accepted.
     const payloadHash = opKey
-      ? payloadHashFor({ tz: parsed.data.timezone ?? null })
+      ? payloadHashFor({
+          tz: parsed.data.timezone ?? null,
+          credentials: sha256Hex(
+            JSON.stringify([
+              parsed.data.token ?? null,
+              parsed.data.password,
+            ]),
+          ),
+        })
       : null;
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
       status: 201,
       etag: false,
+      beforeSend: (body) => {
+        const userId = (body as { user?: { id?: unknown } } | null)?.user?.id;
+        if (typeof userId !== "string" || userId === "") return;
+        const user = getUserById(userId);
+        if (!user) return;
+        // The operation stores no session token (secrets never land in
+        // operations). The replay request re-presented the exact hashed
+        // token/password payload, so issue a fresh session for that user.
+        const { token } = createSession(user.id, {
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+        });
+        setSessionCookie(reply, token);
+      },
     });
     if (replay) return replay;
     // Atomic first-user guard: 409 after setup regardless of token validity

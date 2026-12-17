@@ -472,6 +472,10 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     }
     const pinnedOrder = parsePinnedOrder(body["pinnedOrder"]);
     if (!pinnedOrder.ok) return badRequest(req, reply, pinnedOrder.detail);
+    const normalizedSortKey =
+      typeof body["sortKey"] === "string" && body["sortKey"] !== ""
+        ? body["sortKey"].slice(0, 64)
+        : null;
 
     // Idempotency-Key gate BEFORE the client-UUID replay (mirrors task
     // create): a present-but-invalid key is a 400, and reuse of a recorded
@@ -483,12 +487,14 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     const opId = key ? `list:create:${auth.user.id}:${key}` : null;
     const payloadHash = key
       ? payloadHashFor({
+          id: rawId ?? null,
           name,
           color,
           icon,
           mode,
           pinned,
           pinnedOrder: pinnedOrder.value,
+          sortKey: normalizedSortKey,
           headerNote: headerNote.value,
           headerNoteCollapsed: headerNoteCollapsed.value,
         })
@@ -539,10 +545,7 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       name,
       color,
       icon,
-      sort_key:
-        typeof body["sortKey"] === "string" && body["sortKey"] !== ""
-          ? body["sortKey"].slice(0, 64)
-          : initialSortKey(),
+      sort_key: normalizedSortKey ?? initialSortKey(),
       // The virtual Inbox is defined by `list_id IS NULL`; accepting a
       // client `isInbox` flag could create multiple inbox-mapped lists and
       // make the CalDAV inbox scope arbitrary.

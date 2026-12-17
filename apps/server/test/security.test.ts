@@ -127,6 +127,63 @@ describe("setup and login", () => {
     expect(again.json().code).toBe("setup_complete");
   });
 
+  it("replays setup with a session cookie and conflicts on changed credentials", async () => {
+    const { app } = await freshApp({ setupMode: "token" });
+    const headers = { "idempotency-key": "setup-replay-key-1" };
+    const payload = {
+      token: SETUP_TOKEN,
+      password: PASSWORD,
+      timezone: "UTC",
+    };
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    expect(first.headers["set-cookie"]).toBeTruthy();
+
+    const replay = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(replay.statusCode).toBe(201);
+    expect(replay.headers["idempotent-replayed"]).toBe("true");
+    expect(replay.headers["set-cookie"]).toBeTruthy();
+    const replayCookie = cookieFrom(
+      replay as unknown as { headers: Record<string, unknown> },
+    );
+    const me = await app.inject({
+      method: "GET",
+      url: "/api/me",
+      headers: { cookie: replayCookie },
+    });
+    expect(me.statusCode).toBe(200);
+
+    for (const changed of [
+      { ...payload, password: "different-setup-password-02" },
+      { ...payload, token: "different-setup-token-02" },
+      { ...payload, timezone: "Europe/Berlin" },
+    ]) {
+      const conflict = await app.inject({
+        method: "POST",
+        url: "/api/setup",
+        headers,
+        payload: changed,
+      });
+      expect(conflict.statusCode, JSON.stringify(changed)).toBe(409);
+      expect(conflict.json().code).toBe("idempotency_conflict");
+    }
+    const { getDb } = await import("@morrow/db");
+    const users = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM users")
+      .get() as { n: number };
+    expect(users.n).toBe(1);
+  });
+
   it("open first run creates the owner without a token", async () => {
     const { app } = await freshApp();
     const res = await app.inject({

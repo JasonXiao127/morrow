@@ -416,6 +416,42 @@ describe("Idempotency-Key replay and conflicts", () => {
     );
   });
 
+  it("lists: create payload hash covers id and sortKey", async () => {
+    const headers = { "idempotency-key": "list-hash-key-1" };
+    const first = await api("POST", "/api/lists", {
+      payload: { name: "ListHashPayload" },
+      headers,
+    });
+    expect(first.statusCode).toBe(201);
+    const firstId = (first.json() as { id: string }).id;
+
+    const replay = await api("POST", "/api/lists", {
+      payload: { name: "ListHashPayload" },
+      headers,
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.headers["idempotent-replayed"]).toBe("true");
+    expect((replay.json() as { id: string }).id).toBe(firstId);
+
+    const sortKeyConflict = await api("POST", "/api/lists", {
+      payload: { name: "ListHashPayload", sortKey: "Z999" },
+      headers,
+    });
+    expect(sortKeyConflict.statusCode).toBe(409);
+    expect((sortKeyConflict.json() as { code?: string }).code).toBe(
+      "idempotency_conflict",
+    );
+
+    const idConflict = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "ListHashPayload" },
+      headers,
+    });
+    expect(idConflict.statusCode).toBe(409);
+    expect((idConflict.json() as { code?: string }).code).toBe(
+      "idempotency_conflict",
+    );
+  });
+
   it("plan-my-day: same key replays the prior proposal, different payload 409s", async () => {
     await makeTask("Phase3 plan replay task");
     const headers = { "idempotency-key": "plan-key-1" };
