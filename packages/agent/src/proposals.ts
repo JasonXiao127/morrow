@@ -1360,6 +1360,14 @@ export function undoProposal(
     // Collect every changed title first so the reviewer sees the full set.
     if (!options.force) {
       const modified: Array<{ id: string; title: string }> = [];
+      const markModified = (id: string, title: string): void => {
+        const existing = modified.find((entry) => entry.id === id);
+        if (existing) {
+          existing.title = title;
+          return;
+        }
+        modified.push({ id, title });
+      };
       const createdTaskIds = new Set<string>();
       for (const row of rows) {
         if (String(row["action"] ?? "") !== "task.create") continue;
@@ -1368,13 +1376,29 @@ export function undoProposal(
           createdTaskIds.add(String(after.task["id"]));
         }
       }
+      // A list created by a proposal may also have its header note updated
+      // later in the same batch: the live revision must match the last list
+      // activity row, not the create snapshot alone.
+      const latestListAfter = new Map<string, Record<string, unknown>>();
+      for (const row of rows) {
+        if (String(row["entity_type"] ?? "") !== "list") continue;
+        const entityId = String(row["entity_id"] ?? "");
+        if (!entityId || latestListAfter.has(entityId)) continue;
+        const after = parseEnvelope(row["after_json"]);
+        if (after.list) latestListAfter.set(entityId, after.list);
+      }
       const seen = new Set<string>();
       for (const row of rows) {
         const action = String(row["action"] ?? "");
         const entityId = String(row["entity_id"] ?? "");
         const entityType = String(row["entity_type"] ?? "");
         if (!entityId || entityType === "proposal") continue;
-        const seenKey = `${entityType}:${entityId}`;
+        // list.create has its own extra-task conflict check; a later
+        // list.note row for the same list must not mark it as already seen.
+        const seenKey =
+          action === "list.create"
+            ? `list.create:${entityId}`
+            : `${entityType}:${entityId}`;
         if (seen.has(seenKey)) continue;
         seen.add(seenKey);
 
@@ -1384,7 +1408,7 @@ export function undoProposal(
           const parsed = JSON.parse(String(row["after_json"] ?? "null")) as
             | { list?: Record<string, unknown> }
             | null;
-          const afterList = parsed?.list ?? null;
+          const afterList = latestListAfter.get(entityId) ?? parsed?.list ?? null;
           const expectedRev = Number(afterList?.["rev"]);
           const extraTasks = (
             store.db
@@ -1398,10 +1422,10 @@ export function undoProposal(
             (Number.isFinite(expectedRev) &&
               Number(live["rev"]) !== expectedRev)
           ) {
-            modified.push({
-              id: entityId,
-              title: String(afterList?.["name"] ?? live["name"] ?? "list"),
-            });
+            markModified(
+              entityId,
+              String(afterList?.["name"] ?? live["name"] ?? "list"),
+            );
           }
           continue;
         }
@@ -1428,10 +1452,10 @@ export function undoProposal(
             Number.isFinite(expectedRev) &&
             Number(live["rev"]) !== expectedRev
           ) {
-            modified.push({
-              id: entityId,
-              title: String(live["name"] ?? after.list?.["name"] ?? "list"),
-            });
+            markModified(
+              entityId,
+              String(live["name"] ?? after.list?.["name"] ?? "list"),
+            );
           }
           continue;
         }

@@ -106,6 +106,7 @@ const UNDOABLE_USER_ACTIONS = new Set([
   "list.update",
   "list.delete",
   "list.restore",
+  "list.note",
   "list.share",
   "list.unshare",
 ]);
@@ -904,6 +905,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Agent proposal list activity wraps the row in `{ list: row }`; REST list
+ * snapshots are flat rows. Unwrap so revision conflict checks and list undo
+ * (including list.create / list.note) read the same fields.
+ */
+function unwrapListSnapshot(
+  row: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!row) return null;
+  const list = row["list"];
+  if (isRecord(list)) return list;
+  return row;
+}
+
+/**
  * Restore one row from a before snapshot (delete/undo path). The row is
  * updated in place when it still exists, otherwise re-inserted. Identity and
  * clocks are never taken blindly: `rev` is bumped and `updated_at` is now.
@@ -935,6 +950,7 @@ function restoreRowFromSnapshot(
       "updated_at",
       "created_at",
       "deleted_at",
+      "user_id",
     ]),
   );
   const current = readEntityRow(db, table, id);
@@ -956,18 +972,25 @@ function restoreRowFromSnapshot(
     typeof snapshot["created_at"] === "string"
       ? (snapshot["created_at"] as string)
       : now;
-  const insertCols = [...cols, "created_at", "rev", "updated_at", "deleted_at"];
-  db.prepare(
-    `INSERT INTO "lists" (id${insertCols.length > 0 ? ", " + insertCols.map((c) => `"${c}"`).join(", ") : ""})
-     VALUES (?${insertCols.length > 0 ? ", " + insertCols.map(() => "?").join(", ") : ""})`,
-  ).run(
-    id,
-    ...cols.map((c) => snapshot[c] ?? null),
+  // `user_id` is protected from ownership changes on a live row, but a
+  // re-inserted list needs the snapshot's owner (NOT NULL, no default).
+  const insertCols = [...cols];
+  const insertValues: unknown[] = cols.map((c) => snapshot[c] ?? null);
+  if (!insertCols.includes("user_id") && snapshot["user_id"] !== undefined) {
+    insertCols.push("user_id");
+    insertValues.push(snapshot["user_id"] ?? null);
+  }
+  insertCols.push("created_at", "rev", "updated_at", "deleted_at");
+  insertValues.push(
     createdAt,
     nextRev,
     now,
     (snapshot["deleted_at"] ?? null) as string | null,
   );
+  db.prepare(
+    `INSERT INTO "lists" (id${insertCols.length > 0 ? ", " + insertCols.map((c) => `"${c}"`).join(", ") : ""})
+     VALUES (?${insertCols.length > 0 ? ", " + insertCols.map(() => "?").join(", ") : ""})`,
+  ).run(id, ...insertValues);
   return readEntityRow(db, table, id) ?? {};
 }
 
@@ -1745,6 +1768,9 @@ export function undoActivity(
   if (table === "tasks") {
     beforeRow = unwrapTaskSnapshot(beforeRow);
     afterRow = unwrapTaskSnapshot(afterRow);
+  } else {
+    beforeRow = unwrapListSnapshot(beforeRow);
+    afterRow = unwrapListSnapshot(afterRow);
   }
   // The txWork sidecar (`after.__txWork`, written by persistTask) is not a
   // task/list column. Lift it out before any snapshot comparison or row
@@ -2060,6 +2086,16 @@ export function undoActivity(
             409,
             "already_restored",
             "That list membership is already present; nothing to restore.",
+          );
+        }
+        const memberUser = db
+          .prepare("SELECT 1 AS found FROM users WHERE id = ?")
+          .get(member.userId) as { found: number } | undefined;
+        if (!memberUser) {
+          throw new ActivityError(
+            409,
+            "undo_conflict",
+            "The membership's account no longer exists; refresh and retry.",
           );
         }
         db.prepare(
@@ -2391,6 +2427,7 @@ export function undoActivity(
             "rev",
             "updated_at",
             "created_at",
+            "user_id",
           ]),
         );
         if (setCols.length > 0) {
@@ -2413,10 +2450,14 @@ export function undoActivity(
               .prepare("SELECT id FROM tasks WHERE list_id = ?")
               .all(entityId) as Array<{ id: string }>
           ).map((row) => row.id);
+          const ownerForVisibility =
+            typeof current["user_id"] === "string"
+              ? current["user_id"]
+              : typeof beforeRow["user_id"] === "string"
+                ? beforeRow["user_id"]
+                : null;
           const viewerIds = new Set<string>(
-            typeof beforeRow["user_id"] === "string"
-              ? [beforeRow["user_id"]]
-              : [],
+            ownerForVisibility ? [ownerForVisibility] : [],
           );
           const memberRows = db
             .prepare("SELECT user_id FROM list_members WHERE list_id = ?")

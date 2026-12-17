@@ -15,6 +15,7 @@ import { closeDb, getDb } from "@morrow/db";
 import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
+import { runRetention } from "../src/retention.js";
 
 const OWNER_PASSWORD = "correct-horse-battery-staple-99";
 const MEMBER_PASSWORD = "member-password-member-password-01";
@@ -256,6 +257,52 @@ describe("trash restore access", () => {
     expect(
       (unlinked.json() as { list_id: string | null }).list_id,
     ).toBeNull();
+
+    const restored = await api("POST", `/api/trash/lists/${listId}/restore`, {
+      cookie: ownerCookie,
+    });
+    expect(restored.statusCode).toBe(200);
+    const reattached = await api("GET", `/api/tasks/${id}`, {
+      cookie: ownerCookie,
+    });
+    expect(
+      (reattached.json() as { list_id: string | null }).list_id,
+    ).toBe(listId);
+  });
+
+  it("keeps the list-delete task journal through activity retention until the list is restored", async () => {
+    const listId = await sharedListId(ownerCookie, "Restore after retention");
+    const id = newId();
+    const created = await api("POST", "/api/tasks", {
+      payload: { id, title: "Task kept through retention", listId },
+      cookie: ownerCookie,
+    });
+    expect(created.statusCode).toBe(201);
+    const deletedList = await api("DELETE", `/api/lists/${listId}`, {
+      headers: { "if-match": '"rev-1"' },
+      cookie: ownerCookie,
+    });
+    expect(deletedList.statusCode).toBe(200);
+
+    // Age the delete row past the retention window while the list sits in
+    // trash: the list-delete task journal must survive so restore can
+    // reattach the task.
+    getDb()
+      .prepare(
+        "UPDATE activity SET created_at = ? WHERE action = 'list.delete' AND entity_id = ?",
+      )
+      .run("2024-01-01T00:00:00.000Z", listId);
+    const retained = runRetention(getDb(), {
+      now: new Date(),
+      activityRetentionDays: 90,
+    });
+    expect(retained.activity).toBeGreaterThanOrEqual(0);
+    const journal = getDb()
+      .prepare(
+        "SELECT COUNT(*) AS n FROM activity WHERE action = 'list.delete' AND entity_id = ?",
+      )
+      .get(listId) as { n: number };
+    expect(journal.n).toBe(1);
 
     const restored = await api("POST", `/api/trash/lists/${listId}/restore`, {
       cookie: ownerCookie,

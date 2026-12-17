@@ -261,6 +261,10 @@ export function listActivity(
  * Delete activity older than a cutoff in bounded batches. Activity is the
  * undo/audit log; keeping it bounded prevents the DB and JSON backups from
  * growing forever. Runs in the scheduler's daily maintenance window.
+ *
+ * `list.delete` before/after snapshots are the durable membership journal
+ * used when restoring a list from trash; preserve those rows while the list
+ * is still trashed so a long stay in trash cannot lose its task memberships.
  */
 export function pruneActivity(
   db: ActivityDb,
@@ -271,10 +275,19 @@ export function pruneActivity(
   for (;;) {
     const info = db
       .prepare(
-        `DELETE FROM activity WHERE seq IN (
-           SELECT seq FROM activity WHERE created_at < ?
-           ORDER BY seq ASC LIMIT ?
-         )`,
+        `DELETE FROM activity
+          WHERE seq IN (
+            SELECT seq FROM activity
+             WHERE created_at < ?
+               AND NOT (
+                 action = 'list.delete'
+                 AND entity_type = 'list'
+                 AND entity_id IN (
+                   SELECT id FROM lists WHERE deleted_at IS NOT NULL
+                 )
+               )
+             ORDER BY seq ASC LIMIT ?
+          )`,
       )
       .run(options.before, batchSize);
     const changes = Number(info.changes);

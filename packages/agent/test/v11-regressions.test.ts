@@ -292,6 +292,100 @@ describe("v1.1 review regressions", () => {
     }
   });
 
+  it("undoes a list.create + list.note proposal without a false conflict", async () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const listId = newId();
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "New list with note and item",
+        operations: [
+          {
+            kind: "create_list",
+            operationId: "new-list",
+            listId,
+            name: "Weekend",
+          },
+          {
+            kind: "create_task",
+            operationId: "new-item",
+            input: { title: "In the list", listId },
+          },
+          {
+            kind: "update_list_note",
+            operationId: "note",
+            listId,
+            mode: "replace",
+            content: "Plan it",
+          },
+        ],
+      });
+      applyProposal(ctx.store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      expect(ctx.store.getList(listId)?.["header_note"]).toBe("Plan it");
+
+      const undone = undoProposal(ctx.store, proposal.id, USER_ID);
+      expect(undone.undone).toBe(3);
+      expect(ctx.store.getList(listId)).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+
+  it("refuses a non-forced undo of list.create + list.note when a task was added later", async () => {
+    const database = seed();
+    try {
+      const ctx = toolContext(database);
+      const listId = newId();
+      const proposal = createProposal(ctx.store, {
+        conversationId: null,
+        summary: "New list with note and item",
+        operations: [
+          {
+            kind: "create_list",
+            operationId: "new-list",
+            listId,
+            name: "Weekend",
+          },
+          {
+            kind: "create_task",
+            operationId: "new-item",
+            input: { title: "In the list", listId },
+          },
+          {
+            kind: "update_list_note",
+            operationId: "note",
+            listId,
+            mode: "replace",
+            content: "Plan it",
+          },
+        ],
+      });
+      applyProposal(ctx.store, proposal.id, {
+        actorId: USER_ID,
+        baseRev: proposal.baseRev ?? undefined,
+      });
+      const extra = ctx.store.createTask({
+        title: "Added later",
+        listId,
+      });
+      expect(() =>
+        undoProposal(ctx.store, proposal.id, USER_ID),
+      ).toThrowError(/changed after the proposal was applied/);
+
+      undoProposal(ctx.store, proposal.id, USER_ID, { force: true });
+      expect(ctx.store.getList(listId)).toBeNull();
+      const moved = taskRow(database, extra.id);
+      expect(moved["list_id"]).toBeNull();
+      expect(moved["deleted_at"]).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+
   it("auto-applies a simple batch and undoes it atomically", async () => {
     const database = seed();
     try {
