@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -174,6 +174,54 @@ describe("Sidebar list actions label", () => {
       .map((button) => button.getAttribute("aria-label"));
     expect(ariaLabels).toContain("Sidebar actions for Work");
     expect(ariaLabels).not.toContain("Actions for Work");
+  });
+
+  it("keeps the list action visible and 44px on touch, hiding only from md up", () => {
+    render(<Sidebar collapsed={false} onToggle={() => undefined} />);
+
+    const button = screen.getByRole("button", {
+      name: "Sidebar actions for Work",
+    });
+    // Use classList membership so token order in the className string is
+    // irrelevant. Real computed geometry/opacity is asserted in the mobile
+    // and tablet Playwright touch-measure specs.
+    // Default (mobile / touch) presentation: visible 44px target.
+    expect(button.classList.contains("touch-reveal-action")).toBe(true);
+    expect(button.classList.contains("opacity-100")).toBe(true);
+    expect(button.classList.contains("h-11")).toBe(true);
+    expect(button.classList.contains("w-11")).toBe(true);
+    expect(button.classList.contains("opacity-0")).toBe(false);
+    // Desktop keeps the 32px hover/focus/open reveal.
+    expect(button.classList.contains("md:opacity-0")).toBe(true);
+    expect(button.classList.contains("md:h-8")).toBe(true);
+    expect(button.classList.contains("md:w-8")).toBe(true);
+    expect(
+      button.classList.contains("md:group-hover/list:opacity-100"),
+    ).toBe(true);
+    expect(
+      button.classList.contains("md:group-focus-within/list:opacity-100"),
+    ).toBe(true);
+    expect(
+      button.classList.contains("md:data-[state=open]:opacity-100"),
+    ).toBe(true);
+  });
+
+  it("is a working dropdown trigger for the list actions menu", async () => {
+    render(<Sidebar collapsed={false} onToggle={() => undefined} />);
+
+    const button = screen.getByRole("button", {
+      name: "Sidebar actions for Work",
+    });
+    expect(button.getAttribute("type")).toBe("button");
+    expect(button.getAttribute("aria-haspopup")).toBe("menu");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.pointerDown(button);
+    const rename = await screen.findByRole("menuitem", { name: "Rename" });
+    expect(rename).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Pin list" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeTruthy();
+    expect(button.getAttribute("aria-expanded")).toBe("true");
   });
 });
 

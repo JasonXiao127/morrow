@@ -257,10 +257,12 @@ export function MiniCalendar({
               }`}
               aria-current={isToday ? "date" : undefined}
               className={cn(
-                "relative flex h-9 items-center justify-center rounded-md text-[11px] tabular-nums transition-colors hover:bg-selection",
-                !inMonth && "text-faint/70",
-                isToday && "bg-accent font-semibold text-accent-ink",
-                !isToday && inMonth && "text-ink-soft",
+                "touch-min-44 relative flex h-9 items-center justify-center rounded-md text-[11px] tabular-nums transition-colors hover:bg-selection",
+                isToday
+                  ? "bg-accent font-semibold text-accent-ink"
+                  : !inMonth
+                    ? "text-faint"
+                    : "text-ink-soft",
               )}
             >
               {date.getDate()}

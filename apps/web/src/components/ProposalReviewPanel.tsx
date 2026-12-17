@@ -68,7 +68,7 @@ function DiffCard({
         "rounded-md border px-2.5 py-2 transition-colors",
         checked
           ? "border-hairline-strong bg-surface"
-          : "border-hairline bg-transparent opacity-70",
+          : "border-hairline bg-transparent",
       )}
     >
       <div className="flex items-start gap-2">
@@ -97,7 +97,7 @@ function DiffCard({
             <label className="mt-1.5 flex items-center gap-1 text-[11px] text-muted">
               <span className="shrink-0">● List</span>
               <select
-                className="min-h-8 min-w-0 flex-1 rounded border border-hairline bg-canvas px-1 text-[11px] text-ink-soft"
+                className="touch-min-44 min-h-8 min-w-0 flex-1 rounded border border-hairline bg-canvas px-1 text-[11px] text-ink-soft"
                 value={listId === undefined ? "" : (listId ?? "__inbox__")}
                 disabled={!pending}
                 onChange={(event) => {

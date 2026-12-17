@@ -852,7 +852,7 @@ export function HermesPocketBar({
             placeholder="Ask Hermes…"
             aria-label="Ask Hermes"
             rows={1}
-            className="max-h-28 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-13 text-ink outline-none placeholder:text-faint"
+            className="touch-min-44 max-h-28 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-13 text-ink outline-none placeholder:text-faint"
           />
           <kbd className="kbd mb-1.5 hidden lg:inline-flex">⌘J</kbd>
           <button

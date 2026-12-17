@@ -71,7 +71,7 @@
   --ink: #f1eae0;
   --ink-soft: #d8cec0;
   --muted: #b8ac9c;
-  --faint: #8e8375;
+  --faint: #9c9182; /* 5.04:1 on --raised, 4.59:1 on --selection; do not darken (text use) */
   --hairline: #352f27;
   --hairline-strong: #4a4136;
   --accent: #e07a4e;
@@ -971,24 +971,47 @@ hr {
   }
 
   /* With a dialog open, bottom toasts hide behind the sheet, so move them
-     to the top. Older Safari without :has keeps bottom toasts (safe
-     degradation - the rule simply does not match). */
+     to the top. The router measures any open dialog's close chrome and
+     sets --morrow-dialog-toast-top when that chrome reaches the top toast
+     band, pushing the toaster below the sheet header. Older Safari without
+     :has keeps bottom toasts (safe degradation - the rule simply does not
+     match). */
   body:has([role="dialog"][data-state="open"]) [data-sonner-toaster] {
-    top: calc(env(safe-area-inset-top, 0px) + 12px) !important;
+    top: var(
+      --morrow-dialog-toast-top,
+      calc(env(safe-area-inset-top, 0px) + 12px)
+    ) !important;
     bottom: auto !important;
   }
 
+  /* Sonner is mounted with `expand`, so every queued toast paints at full
+     height. While a dialog is open on a phone, keep only the front toast
+     painted/hit-testable so an older/persistent stack cannot march down
+     over the overlay's header or close button. visibility:hidden keeps the
+     hidden toast's layout box measurable for Sonner so the stack lays out
+     correctly once the dialog closes. */
+  body:has([role="dialog"][data-state="open"])
+    [data-sonner-toast]:not([data-front="true"]) {
+    visibility: hidden;
+    pointer-events: none;
+  }
+
   /* The toaster above is physically at the top while Sonner still thinks
-     it is bottom-placed, so entry/lift ran the wrong way. Mirror
-     Sonner's own data-y-position="top" custom-property values
-     (--y/--lift/--lift-amount signs) so toasts enter and lift from the
-     top. Desktop is deliberately excluded: there the transient overlap
-     of a bottom toast with an open composer is accepted, and this fix
-     is mobile-only. */
+     it is bottom-placed: anchor toasts from the top edge (otherwise
+     bottom:0 against the zero-height toaster pulls them above it) and
+     mirror Sonner's top lift/entry values without overriding the
+     mounted/expanded transforms Sonner sets on each toast. Desktop is
+     deliberately excluded: there the transient overlap of a bottom toast
+     with an open composer is accepted, and this fix is mobile-only. */
   body:has([role="dialog"][data-state="open"]) [data-sonner-toast] {
-    --y: translateY(-100%);
+    top: 0;
+    bottom: auto;
     --lift: 1;
     --lift-amount: calc(1 * var(--gap));
+  }
+  body:has([role="dialog"][data-state="open"])
+    [data-sonner-toast]:not([data-mounted="true"]) {
+    --y: translateY(-100%);
   }
 }
 
@@ -1014,13 +1037,57 @@ hr {
    (h-9/min-h-9) that deliberately keep these controls compact for a
    mouse. Calendar day cells are excluded: their width is constrained by
    the 7-column grid cell, not by the control. */
-@media (pointer: coarse) {
+/* Coarse/touch devices (including tablets at md+ widths and hybrid touch
+   laptops): hover-only list/day action controls stay visible at 44px, and
+   every touch target floor below applies on the same media query, overriding
+   Tailwind's md: opacity/size utilities where hover:hover never fires. */
+@media (pointer: coarse), (hover: none), (any-pointer: coarse) {
+  .touch-reveal-action {
+    width: 44px;
+    height: 44px;
+    opacity: 1;
+  }
+
+  /* Opacity-only reveal for text/chip hover actions whose width must stay
+     content-sized (for example ListHeaderNote's "Extract tasks" chip). */
+  .touch-reveal-visible {
+    opacity: 1;
+  }
+
   .chip,
   .segmented-item,
   .today-date-btn,
   .notes-action-btn,
   .quick-add-submit-btn,
   .rail-tab-btn {
+    min-height: 44px;
+  }
+
+  /* ".icon-btn", ".btn", ".input" and ".select" carry a 44px base size,
+     normally reduced by layered Tailwind density utilities (h-8/w-8,
+     min-h-8/9/10). Restore the base hit target for every coarse pointer,
+     including controls added after the earlier named-class sweep. */
+  .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .btn {
+    min-height: 44px;
+  }
+
+  .input,
+  .select {
+    min-height: 44px;
+  }
+
+  /* Compact non-BEM controls opt in with this utility; menu items are
+     handled by role so dense dropdown presets still meet the touch floor. */
+  .touch-min-44 {
+    min-height: 44px;
+  }
+
+  [role="menuitem"] {
     min-height: 44px;
   }
 
@@ -1045,13 +1112,13 @@ hr {
 
   /* Sonner renders its own 20px close badge and 24px-tall action button;
      grow both boxes to 44px. The close badge keeps its corner-straddling
-     look but shifts less far off-corner so the larger box stays on-screen
-     inside the 12px mobile toaster inset. */
+     look while staying inside the 12px mobile toaster inset (-20% of 44px
+     rises 8.8px, leaving room for the 2px outline). */
   [data-sonner-toaster] [data-sonner-toast][data-styled="true"]
     [data-close-button] {
     min-width: 44px;
     min-height: 44px;
-    transform: translate(-15%, -35%);
+    transform: translate(-15%, -20%);
   }
   [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button],
   [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-cancel] {

@@ -370,7 +370,7 @@ export function ListPage() {
               <li key={task.id} className="flex min-h-11 items-center gap-2 px-2">
                 <button
                   type="button"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-hairline-strong text-transparent transition-colors hover:border-success hover:bg-success-soft hover:text-success"
+                  className="touch-icon-44 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-hairline-strong text-transparent transition-colors hover:border-success hover:bg-success-soft hover:text-success"
                   aria-label={`Check ${task.title}`}
                   onClick={() => complete(task)}
                 >
@@ -378,7 +378,7 @@ export function ListPage() {
                 </button>
                 <button
                   type="button"
-                  className="min-w-0 flex-1 truncate py-2 text-left text-13 text-ink-soft hover:text-ink"
+                  className="touch-min-44 min-w-0 flex-1 truncate py-2 text-left text-13 text-ink-soft hover:text-ink"
                   onClick={() => selectTask(task.id)}
                 >
                   {task.title}
@@ -389,7 +389,7 @@ export function ListPage() {
 
           {completed.length > 0 ? (
             <details className="mt-3 rounded-md border border-hairline bg-canvas">
-              <summary className="cursor-pointer px-3 py-2.5 text-12 font-semibold text-muted">
+              <summary className="touch-min-44 cursor-pointer px-3 py-2.5 text-12 font-semibold text-muted">
                 Checked ({completed.length})
               </summary>
               <ul className="divide-y divide-hairline border-t border-hairline">
@@ -495,7 +495,7 @@ export function ListPage() {
                     data-list-color={option}
                     aria-label={option}
                     aria-pressed={color === option}
-                    className="flex h-10 w-10 items-center justify-center rounded-md border border-transparent hover:bg-selection aria-pressed:border-hairline-strong aria-pressed:bg-selection"
+                    className="touch-icon-44 flex h-10 w-10 items-center justify-center rounded-md border border-transparent hover:bg-selection aria-pressed:border-hairline-strong aria-pressed:bg-selection"
                     onClick={() => setColor(option)}
                   >
                     <span className="list-dot h-4 w-4" aria-hidden="true" />

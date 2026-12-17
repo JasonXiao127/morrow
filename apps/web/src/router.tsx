@@ -33,6 +33,10 @@ import { waitForQueryCacheRestore } from "@/lib/query-persistence";
 import { applyServiceWorkerUpdate, onServiceWorkerUpdate } from "@/lib/pwa";
 import { endSession } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
+import {
+  DIALOG_TOAST_TOP_VAR,
+  syncMobileDialogToastOffset,
+} from "@/lib/mobileToastOffset";
 
 export interface RouterContext {
   queryClient: QueryClient;
@@ -62,6 +66,43 @@ function RootComponent() {
       }),
     [],
   );
+
+  // Keep mobile toasts clear of an open dialog/sheet header and close
+  // button. Dialogs are portaled and can resize/rearrange with keyboard or
+  // content changes, so re-measure on DOM mutations and viewport changes.
+  useEffect(() => {
+    let frame = 0;
+    const schedule = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        syncMobileDialogToastOffset();
+      });
+    };
+    syncMobileDialogToastOffset();
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-state"],
+    });
+    window.addEventListener("resize", schedule);
+    window.visualViewport?.addEventListener("resize", schedule);
+    window.visualViewport?.addEventListener("scroll", schedule);
+    document.addEventListener("animationend", schedule, true);
+    document.addEventListener("transitionend", schedule, true);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("scroll", schedule);
+      document.removeEventListener("animationend", schedule, true);
+      document.removeEventListener("transitionend", schedule, true);
+      document.documentElement.style.removeProperty(DIALOG_TOAST_TOP_VAR);
+    };
+  }, []);
 
   return (
     <Tooltip.Provider delayDuration={350}>

@@ -304,7 +304,7 @@ export function ListHeaderNote({
       <div className="flex items-center gap-2 px-3 py-2">
         <button
           type="button"
-          className="inline-flex min-h-8 items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-faint hover:text-ink-soft"
+          className="touch-min-44 inline-flex min-h-8 items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-faint hover:text-ink-soft"
           aria-expanded={!collapsed}
           onClick={() => {
             const next = !collapsed;
@@ -331,7 +331,7 @@ export function ListHeaderNote({
           {hasNote ? (
             <button
               type="button"
-              className="chip opacity-100 transition-opacity focus-visible:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
+              className="chip touch-reveal-visible opacity-100 transition-opacity focus-visible:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
               onClick={() => {
                 void (async () => {
                   clearSaveTimer();

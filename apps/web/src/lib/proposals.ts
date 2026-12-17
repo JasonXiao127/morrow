@@ -38,6 +38,10 @@ export function useProposals(status = "pending", enabled = true) {
     queryKey: proposalKeys.list(status),
     queryFn: () => proposalsApi.list({ status, limit: 50 }),
     staleTime: 10_000,
+    // A restored IndexedDB copy can look fresh within staleTime even when
+    // Hermes/plan-my-day created a proposal out of band; opening the inbox or
+    // Today must still check the server (offline failures are masked below).
+    refetchOnMount: "always",
     refetchInterval: 30_000,
     retry: false,
     // Proposals are owner-only by default; members must not fire a guaranteed
@@ -56,6 +60,7 @@ export function useProposal(id: string | null | undefined, enabled = true) {
     queryKey: proposalKeys.detail(id ?? ""),
     queryFn: () => proposalsApi.get(id as string),
     staleTime: 10_000,
+    refetchOnMount: "always",
     retry: false,
     enabled: Boolean(id) && enabled,
   });

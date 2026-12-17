@@ -127,7 +127,14 @@ function SidebarNavItem({
             </>
           ) : null}
           {typeof count === "number" && count > 0 ? (
-            <span className="ml-auto text-12 tabular-nums text-faint">{count}</span>
+            <span
+              className={cn(
+                "ml-auto text-12 tabular-nums",
+                active ? "text-muted" : "text-faint",
+              )}
+            >
+              {count}
+            </span>
           ) : null}
         </>
       )}
@@ -410,14 +417,18 @@ export function Sidebar({
                     <span className="truncate">{name}</span>
                     {list.pinned ? (
                       <Pin
-                        className="ml-auto h-3 w-3 shrink-0 text-faint"
+                        className={cn(
+                          "ml-auto h-3 w-3 shrink-0",
+                          active ? "text-muted" : "text-faint",
+                        )}
                         aria-label="Pinned"
                       />
                     ) : null}
                     {listCounts.get(list.id) ? (
                       <span
                         className={cn(
-                          "text-12 tabular-nums text-faint",
+                          "text-12 tabular-nums",
+                          active ? "text-muted" : "text-faint",
                           !list.pinned && "ml-auto",
                         )}
                       >
@@ -429,7 +440,7 @@ export function Sidebar({
                     <DropdownMenu.Trigger asChild>
                       <button
                         type="button"
-                        className="icon-btn h-8 w-8 shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 group-hover/list:opacity-100"
+                        className="icon-btn touch-reveal-action h-11 w-11 shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 md:h-8 md:w-8 md:opacity-0 md:group-focus-within/list:opacity-100 md:group-hover/list:opacity-100 md:data-[state=open]:opacity-100"
                         aria-label={`Sidebar actions for ${name}`}
                       >
                         <MoreHorizontal
@@ -533,7 +544,12 @@ export function Sidebar({
                         <>
                           <span className="truncate">{tag.name}</span>
                           {tag.openCount ? (
-                            <span className="ml-auto text-12 tabular-nums text-faint">
+                            <span
+                              className={cn(
+                                "ml-auto text-12 tabular-nums",
+                                active ? "text-muted" : "text-faint",
+                              )}
+                            >
                               {tag.openCount}
                             </span>
                           ) : null}

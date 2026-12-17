@@ -142,7 +142,7 @@ function CalendarTask({
       <button
         type="button"
         className={cn(
-          "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border max-sm:hidden",
+          "touch-icon-44 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border max-sm:hidden",
           done
             ? "border-accent bg-accent text-accent-ink"
             : "border-hairline-strong text-transparent hover:border-success hover:bg-success-soft hover:text-success",
@@ -176,7 +176,7 @@ function CalendarTask({
           event.stopPropagation();
         }}
         className={cn(
-          "min-w-0 truncate text-left transition-colors hover:bg-selection max-sm:hidden",
+          "touch-min-44 min-w-0 truncate text-left transition-colors hover:bg-selection max-sm:hidden",
           done && "line-through",
         )}
         title={task.title}

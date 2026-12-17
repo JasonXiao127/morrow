@@ -47,7 +47,7 @@ function UpcomingDayGroup({
           <>
             <button
               type="button"
-              className="icon-btn h-8 w-8 text-faint opacity-0 transition-opacity focus-visible:opacity-100 group-hover/day:opacity-100"
+              className="icon-btn touch-reveal-action h-11 w-11 text-faint opacity-100 transition-opacity focus-visible:opacity-100 md:h-8 md:w-8 md:opacity-0 md:group-focus-within/day:opacity-100 md:group-hover/day:opacity-100"
               aria-label={`Add a reminder for ${label}`}
               title="Add a reminder"
               onClick={() => setAdding(true)}

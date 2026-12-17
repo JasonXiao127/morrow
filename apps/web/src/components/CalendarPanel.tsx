@@ -81,7 +81,7 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
           <p className="label-caps">On this day</p>
           <button
             type="button"
-            className="text-12 text-accent underline underline-offset-2"
+            className="touch-min-44 text-12 text-accent underline underline-offset-2"
             onClick={() =>
               void navigate({
                 to: "/day/$date",
@@ -119,7 +119,7 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
               <li key={task.id} className="border-b border-hairline last:border-b-0">
                 <button
                   type="button"
-                  className="flex min-h-10 w-full items-center gap-2 py-2 text-left text-13 text-ink-soft hover:text-ink"
+                  className="touch-min-44 flex min-h-10 w-full items-center gap-2 py-2 text-left text-13 text-ink-soft hover:text-ink"
                   onClick={() => selectTask(task.id)}
                 >
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />

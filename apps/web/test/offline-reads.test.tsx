@@ -255,6 +255,27 @@ describe("proposals offline reads", () => {
     expect(result.current.error).toBeNull();
   });
 
+  it("refetches a just-fetched persisted proposal list on mount", async () => {
+    const client = makeClient();
+    client.setQueryData(
+      ["proposals", "pending"],
+      { proposals: [] },
+      { updatedAt: Date.now() },
+    );
+    mocks.proposalsList.mockResolvedValue({
+      proposals: [makeProposal("p1")],
+    });
+
+    const { result } = renderHook(() => useProposals("pending"), {
+      wrapper: wrapperFor(client),
+    });
+
+    await waitFor(() => expect(mocks.proposalsList).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(result.current.data?.proposals[0]?.id).toBe("p1"),
+    );
+  });
+
   it("still surfaces a first-load failure when nothing is cached", async () => {
     const client = makeClient();
     mocks.proposalsList.mockRejectedValue(new TypeError("Failed to fetch"));

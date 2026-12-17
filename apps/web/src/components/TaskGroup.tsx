@@ -49,7 +49,7 @@ export function TaskGroup({
         <span
           className={cn(
             "text-12 tabular-nums",
-            tone === "overdue" ? "text-danger/80" : "text-faint",
+            tone === "overdue" ? "text-danger" : "text-faint",
           )}
         >
           {count ?? tasks.length}

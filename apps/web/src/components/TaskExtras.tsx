@@ -344,7 +344,7 @@ export function SubtaskSection({ task }: { task: Task }) {
                   </span>
                   <button
                     type="button"
-                    className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                    className="icon-btn touch-reveal-action h-11 w-11 text-faint opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                     aria-label={`Rename ${subtask.title}`}
                     onClick={() => beginRename(subtask)}
                   >
@@ -352,7 +352,7 @@ export function SubtaskSection({ task }: { task: Task }) {
                   </button>
                   <button
                     type="button"
-                    className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                    className="icon-btn touch-reveal-action h-11 w-11 text-faint opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                     aria-label={`Delete ${subtask.title}`}
                     onClick={() => remove.mutate(subtask)}
                   >
@@ -474,7 +474,7 @@ export function AttachmentSection({ task }: { task: Task }) {
               ) : null}
               <button
                 type="button"
-                className="icon-btn h-11 w-11 text-faint opacity-60 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                className="icon-btn touch-reveal-action h-11 w-11 text-faint opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                 aria-label={`Delete ${attachment.filename}`}
                 onClick={() => remove.mutate(attachment)}
               >

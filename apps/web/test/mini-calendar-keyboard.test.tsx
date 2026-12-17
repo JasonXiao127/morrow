@@ -170,6 +170,28 @@ describe("MiniCalendar grid keyboard", () => {
     expect(stops[0]?.dataset.dateKey).toBe("2031-07-01");
   });
 
+  it("keeps today accent ink when today falls in an adjacent-month cell", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // 2026-04-30 appears in the leading row of the May 2026 grid.
+      vi.setSystemTime(new Date("2026-04-30T12:00:00Z"));
+      render(
+        <MiniCalendar
+          tasks={[]}
+          onSelectDate={vi.fn()}
+          anchorDateKey="2026-05-15"
+        />,
+      );
+      const today = dayButton("2026-04-30");
+      expect(today.classList.contains("bg-accent")).toBe(true);
+      expect(today.classList.contains("text-accent-ink")).toBe(true);
+      expect(today.classList.contains("text-faint")).toBe(false);
+      expect(today.classList.contains("touch-min-44")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps today as the stop when the routed month is the current month", () => {
     const today = todayKeyInZone("UTC");
     render(<MiniCalendar tasks={[]} onSelectDate={vi.fn()} anchorDateKey={today} />);
