@@ -43,6 +43,7 @@ import {
   recurrenceValue,
   reminderFormChanged,
   reminderSelectValue,
+  rruleEndFields,
   rruleForValue,
   rruleUntilUtc,
   savedEndFields,
@@ -603,10 +604,28 @@ export function TaskDetail({
     const effectiveEndMode = endFields.mode;
     const effectiveUntilDate = endFields.untilDate;
     const effectiveRepeatCount = endFields.count;
+    // A custom RRULE may carry an exact inline UTC/zoned UNTIL. Preserve the
+    // resolved instant (not just its calendar date) when the user types or
+    // edits it, so non-UTC accounts keep the requested end time and same-date
+    // time edits are not ignored.
+    const inlineEndFields =
+      recurrenceValueState === "custom" && customRrule.trim()
+        ? rruleEndFields(customRrule)
+        : { mode: "none" as const, untilDate: "", count: "10" };
+    const editedInlineUntil =
+      inlineEndFields.mode === "date" ? customRrule : null;
+    const effectiveUntilUtc = editedInlineUntil
+      ? rruleUntilUtc(
+          extractRruleBounds(editedInlineUntil).until,
+          accountTimezone,
+        )
+      : null;
     const repeatEndChanged =
       effectiveEndMode !== baseRepeatEnd ||
       (effectiveEndMode === "date" &&
-        effectiveUntilDate !== (base.repeatUntilDate ?? "")) ||
+        (effectiveUntilDate !== (base.repeatUntilDate ?? "") ||
+          (inlineEndFields.mode === "date" &&
+            (effectiveUntilUtc ?? null) !== (baseUntilUtc ?? null)))) ||
       (effectiveEndMode === "count" &&
         effectiveRepeatCount !== (base.repeatCount ?? "10"));
     if (effectiveEndMode === "date" && !effectiveUntilDate) {
@@ -680,7 +699,12 @@ export function TaskDetail({
         patch.recurrenceUntilUtc = null;
         patch.recurrenceCount = null;
       } else if (effectiveEndMode === "date") {
-        if (
+        if (inlineEndFields.mode === "date" && effectiveUntilUtc) {
+          // The inline UNTIL carries an exact time: persist the resolved UTC
+          // instant rather than truncating it to a local end-of-day date.
+          patch.recurrenceUntilDate = null;
+          patch.recurrenceUntilUtc = effectiveUntilUtc;
+        } else if (
           !repeatEndChanged &&
           baseUntilUtc &&
           effectiveUntilDate === (base.repeatUntilDate ?? "")

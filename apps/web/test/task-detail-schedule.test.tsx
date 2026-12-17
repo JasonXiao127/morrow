@@ -1572,6 +1572,55 @@ describe("TaskDetail recurrence end bounds", () => {
     expect(patch["recurrenceCount"]).toBeNull();
   });
 
+  it("persists a newly typed inline UTC UNTIL as an exact recurrenceUntilUtc", async () => {
+    const task = makeTask({
+      id: "task-typed-until",
+      title: "Standup",
+      allDay: false,
+      dueAt: "2026-12-01T09:00:00.000Z",
+      rrule: "RRULE:FREQ=DAILY",
+      dtstartLocal: "2026-12-01T09:00:00",
+    });
+    render(<TaskDetail task={task} lists={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit task" }));
+
+    fireEvent.change(screen.getByLabelText("Repeat"), {
+      target: { value: "custom" },
+    });
+    fireEvent.change(screen.getByLabelText("Custom recurrence rule"), {
+      target: { value: "RRULE:FREQ=DAILY;UNTIL=20261231T235959Z" },
+    });
+    const patch = await saveChanges();
+    expect(patch["rrule"]).toBe("RRULE:FREQ=DAILY");
+    expect(patch["recurrenceUntilUtc"]).toBe("2026-12-31T23:59:59.000Z");
+    expect(patch["recurrenceUntilDate"]).toBeNull();
+    expect(patch["recurrenceCount"]).toBeNull();
+  });
+
+  it("persists a changed same-date inline UNTIL time", async () => {
+    const task = makeTask({
+      id: "task-edited-until-time",
+      title: "Yoga",
+      allDay: false,
+      dueAt: "2026-12-01T09:00:00.000Z",
+      rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20261231T235959Z",
+      dtstartLocal: "2026-12-01T09:00:00",
+    });
+    render(<TaskDetail task={task} lists={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit task" }));
+
+    fireEvent.change(screen.getByLabelText("Custom recurrence rule"), {
+      target: {
+        value: "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20261231T120000Z",
+      },
+    });
+    const patch = await saveChanges();
+    expect(patch["rrule"]).toBe("RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR");
+    expect(patch["recurrenceUntilUtc"]).toBe("2026-12-31T12:00:00.000Z");
+    expect(patch["recurrenceUntilDate"]).toBeNull();
+    expect(patch["recurrenceCount"]).toBeNull();
+  });
+
   it("hydrates an inline COUNT and rewrites it into the column on schedule edits", async () => {
     const task = makeTask({
       id: "task-inline-count",
