@@ -4,6 +4,7 @@
  */
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
+import { journalListMemberRemoval } from "@morrow/domain";
 import { initialSortKey, newId, nowIso } from "@morrow/shared";
 import { cancelPendingDeliveriesForTaskIds } from "./deliveries.js";
 import { findInboxIdentityConflicts } from "./lists.js";
@@ -182,6 +183,19 @@ export function handleCollectionDelete(
     // Mirror REST list delete: member tasks survive as Inbox tasks.
     taskMutationService.unlinkList(listId, now);
     cancelPendingDeliveriesForTaskIds(db, memberTaskIds, new Date(now));
+    const viewerIds = new Set<string>([String(before["user_id"])]);
+    const memberRows = db
+      .prepare("SELECT user_id FROM list_members WHERE list_id = ?")
+      .all(listId) as Array<{ user_id: string }>;
+    for (const member of memberRows) viewerIds.add(member.user_id);
+    for (const viewerId of viewerIds) {
+      journalListMemberRemoval(db, {
+        listId,
+        userId: viewerId,
+        now,
+        skipCreatorOwned: true,
+      });
+    }
     db.prepare(
       `UPDATE lists
           SET deleted_at = ?, updated_by = 'caldav', rev = rev + 1,

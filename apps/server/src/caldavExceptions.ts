@@ -14,7 +14,8 @@ import { taskMutationService } from "./taskWrites.js";
 import {
   CalDavIcsError,
   MAX_ICAL_SEQUENCE,
-  parseDurationMinutes,
+  applyIcsDuration,
+  parseIcsDurationParts,
   priorityFromIcal,
   type ParsedDateValue,
   type ParsedVtodo,
@@ -78,6 +79,7 @@ function exceptionPatchFromParsed(
     (base.timezone && isValidTimeZone(base.timezone)
       ? base.timezone
       : "UTC");
+  const explicitTiming = parsed.due !== null || parsed.dtstart !== null;
   let allDay = base.all_day === 1 || base.all_day === true;
   let dueAt = base.due_at;
   let dueDate = base.due_date;
@@ -99,51 +101,50 @@ function exceptionPatchFromParsed(
     dueDate = null;
   }
   if (!parsed.due && parsed.duration && parsed.dtstart) {
-    const minutes = parseDurationMinutes(parsed.duration);
-    if (
-      minutes === null ||
-      minutes < 0 ||
-      Object.is(minutes, -0) ||
-      parsed.duration.trim().startsWith("-")
-    ) {
+    const parts = parseIcsDurationParts(parsed.duration);
+    if (!parts || parts.negative) {
       throw new CalDavIcsError(
         "invalid_duration",
         "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
       );
     }
-    try {
-      const addDuration = (baseMs: number): string => {
-        const result = new Date(baseMs + minutes * 60_000);
-        if (
-          !Number.isFinite(baseMs) ||
-          Number.isNaN(result.getTime()) ||
-          result.getUTCFullYear() > 9999
-        ) {
-          throw new RangeError("DURATION result out of calendar range");
-        }
-        return result.toISOString();
-      };
-      if (parsed.dtstart.instant) {
-        allDay = false;
-        dueAt = addDuration(Date.parse(parsed.dtstart.instant));
-        dueDate = null;
-      } else if (parsed.dtstart.date) {
-        allDay = true;
-        dueDate = addDuration(
-          Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`),
-        ).slice(0, 10);
-        dueAt = null;
-      }
-    } catch {
+    const durationZone =
+      parsed.dtstart.tzid && isValidTimeZone(parsed.dtstart.tzid)
+        ? parsed.dtstart.tzid
+        : "UTC";
+    const applied = applyIcsDuration(
+      { date: parsed.dtstart.date, instant: parsed.dtstart.instant },
+      parts,
+      durationZone,
+    );
+    if (!applied) {
       throw new CalDavIcsError(
         "invalid_duration",
         "DURATION cannot be applied to DTSTART.",
       );
     }
+    if (applied.date) {
+      allDay = true;
+      dueDate = applied.date;
+      dueAt = null;
+    } else if (applied.instant) {
+      allDay = false;
+      dueAt = applied.instant;
+      dueDate = null;
+    }
   }
-  patch["dueAt"] = dueAt;
-  patch["dueDate"] = dueDate;
-  patch["allDay"] = allDay ? 1 : 0;
+  // A RECURRENCE-ID override that carries only e.g. SUMMARY/STATUS should
+  // inherit the base task's timing. Persist timing keys only when the client
+  // actually supplied DTSTART/DUE/DURATION, so a later base reschedule flows
+  // through instead of freezing the old inherited slot. `override` marks this
+  // as an explicit client override (isExdateException must not mistake an
+  // empty-patch override for a bare EXDATE cancellation).
+  if (explicitTiming) {
+    patch["dueAt"] = dueAt;
+    patch["dueDate"] = dueDate;
+    patch["allDay"] = allDay ? 1 : 0;
+  }
+  patch["override"] = true;
   // A timezone override must not reinterpret an inherited base DTSTART wall
   // clock. Only store it when the override resource carries its own DTSTART;
   // otherwise the virtual exception inherits base fields in base timezone.
@@ -227,7 +228,10 @@ function uniqueExdateHref(
   baseHref: string,
   recurrenceId: string,
 ): string {
-  const stem = baseHref.replace(/\.ics$/i, "");
+  const segments = baseHref.split("/");
+  const filename = segments[segments.length - 1] ?? baseHref;
+  const prefixSegments = segments.slice(0, -1);
+  const stem = filename.replace(/\.ics$/i, "");
   const hash = crypto
     .createHash("sha1")
     .update(recurrenceId)
@@ -238,10 +242,21 @@ function uniqueExdateHref(
       WHERE task_id = ? AND caldav_href = ? AND deleted_at IS NULL`,
   );
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const candidate =
-      attempt === 0
-        ? `${stem}~ex-${hash}.ics`
-        : `${stem}~ex-${hash}-${attempt}.ics`;
+    const suffix =
+      attempt === 0 ? `~ex-${hash}.ics` : `~ex-${hash}-${attempt}.ics`;
+    // normalizeHref caps each path segment at 128 characters. Keep the
+    // generated exception href within that limit by trimming the base stem
+    // and preserving the directory prefix (total path stays <= 512 too).
+    const maxStemLength = Math.max(1, 128 - suffix.length);
+    const trimmedStem = stem.length > maxStemLength
+      ? stem.slice(0, maxStemLength)
+      : stem;
+    let candidate = [...prefixSegments, `${trimmedStem}${suffix}`].join("/");
+    if (candidate.length > 512) {
+      const excess = candidate.length - 512;
+      const shortened = trimmedStem.slice(0, Math.max(1, trimmedStem.length - excess));
+      candidate = [...prefixSegments, `${shortened}${suffix}`].join("/");
+    }
     if (candidate === baseHref) continue;
     if (sameTask.get(taskId, candidate)) continue;
     // The exception and base namespaces share one collection. Refuse names

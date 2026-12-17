@@ -19,7 +19,8 @@ import type { TaskRow } from "./tasks.js";
 import {
   CalDavIcsError,
   MAX_ICAL_SEQUENCE,
-  parseDurationMinutes,
+  applyIcsDuration,
+  parseIcsDurationParts,
   priorityFromIcal,
   type ParsedVtodo,
 } from "./caldavVtodo.js";
@@ -50,7 +51,7 @@ export interface CalDavTaskWriteResult {
  * completion key even after the series moved on and even when the optional
  * COMPLETED timestamp was omitted.
  */
-function completedOccurrenceKey(
+export function completedOccurrenceKey(
   parsed: ParsedVtodo,
   existing: CalTask,
   tz: string,
@@ -111,13 +112,19 @@ export function upsertTask(
       isValidTimeZone(value as string) &&
       !utcTimezone(value as string),
   );
+  const hasTimedValue = Boolean(parsed.dtstart?.instant || parsed.due?.instant);
+  const timedZoneValue = [parsed.dtstart, parsed.due].some(
+    (value) => Boolean(value?.instant),
+  );
   const tz =
     clientZone ??
     (existing?.timezone && isValidTimeZone(existing.timezone)
       ? existing.timezone
-      : isValidTimeZone(user.timezone)
-        ? user.timezone
-        : "UTC");
+      : hasTimedValue || timedZoneValue
+        ? "UTC"
+        : isValidTimeZone(user.timezone)
+          ? user.timezone
+          : "UTC");
   const now = nowIso();
   const id = existing?.id ?? idFromHref(href) ?? newId();
   const existingFull = existing
@@ -140,45 +147,33 @@ export function upsertTask(
     dueAt = parsed.dtstart.instant;
   }
   // RFC 5545 allows DTSTART + DURATION instead of DUE. Compute the deadline
-  // rather than storing the start instant as the due time.
+  // rather than storing the start instant as the due time. Weeks/days are
+  // nominal calendar units so a P1D task keeps its wall clock across DST.
   if (!parsed.due && parsed.duration && parsed.dtstart) {
-    const minutes = parseDurationMinutes(parsed.duration);
-    if (
-      minutes === null ||
-      minutes < 0 ||
-      Object.is(minutes, -0) ||
-      parsed.duration.trim().startsWith("-")
-    ) {
+    const parts = parseIcsDurationParts(parsed.duration);
+    if (!parts || parts.negative) {
       throw new CalDavIcsError(
         "invalid_duration",
         "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
       );
     }
-    try {
-      const addDuration = (baseMs: number): string => {
-        const result = new Date(baseMs + minutes * 60_000);
-        if (
-          !Number.isFinite(baseMs) ||
-          Number.isNaN(result.getTime()) ||
-          result.getUTCFullYear() > 9999
-        ) {
-          throw new RangeError("DURATION result out of calendar range");
-        }
-        return result.toISOString();
-      };
-      if (parsed.dtstart.instant) {
-        dueAt = addDuration(Date.parse(parsed.dtstart.instant));
-      } else if (parsed.dtstart.date) {
-        dueDate = addDuration(
-          Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`),
-        ).slice(0, 10);
-      }
-    } catch {
+    const durationZone =
+      parsed.dtstart.tzid && isValidTimeZone(parsed.dtstart.tzid)
+        ? parsed.dtstart.tzid
+        : "UTC";
+    const applied = applyIcsDuration(
+      { date: parsed.dtstart.date, instant: parsed.dtstart.instant },
+      parts,
+      durationZone,
+    );
+    if (!applied) {
       throw new CalDavIcsError(
         "invalid_duration",
         "DURATION cannot be applied to DTSTART.",
       );
     }
+    if (applied.instant) dueAt = applied.instant;
+    else if (applied.date) dueDate = applied.date;
   }
 
   const normalizedRule = normalizeCalDavRrule(parsed.rrule);
@@ -196,6 +191,14 @@ export function upsertTask(
   if (rrule && !dtstartLocal) {
     if (dueDate) dtstartLocal = `${dueDate}T09:00:00`;
     else if (dueAt) dtstartLocal = wallFor(dueAt, tz);
+  }
+  if (parsed.rrule && !rrule) {
+    // RRULE must carry a recurrence pattern; COUNT/UNTIL alone are limits,
+    // not a rule, and must not silently degrade into a one-off task.
+    throw new CalDavIcsError(
+      "invalid_recurrence",
+      "RRULE must include a valid recurrence rule (FREQ).",
+    );
   }
   if (rrule) {
     if (!dtstartLocal) {
@@ -376,7 +379,6 @@ export function upsertTask(
     existingUntilDate !== normalizedRule.untilDate ||
     existingCount !== normalizedRule.count;
   if (
-    status === "open" &&
     existingFull?.rrule &&
     rrule &&
     !seriesAnchorChanged

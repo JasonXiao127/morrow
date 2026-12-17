@@ -492,6 +492,59 @@ export function restoreTaskFromTrash(
 
 /** Permanently remove a trashed task row (attachment bytes are caller-owned). */
 export function purgeTaskRow(db: BetterDb, id: string): number {
+  const row = db
+    .prepare(
+      `SELECT t.id, t.user_id, t.list_id, t.caldav_href,
+              CASE WHEN t.list_id IS NULL THEN 1
+                   WHEN EXISTS (SELECT 1 FROM lists l
+                                 WHERE l.id = t.list_id AND l.is_inbox = 1
+                                   AND l.user_id = t.user_id) THEN 1
+                   ELSE 0 END AS inbox_task
+         FROM tasks t WHERE t.id = ?`,
+    )
+    .get(id) as
+    | {
+        id: string;
+        user_id: string;
+        caldav_href: string | null;
+        inbox_task: number;
+      }
+    | undefined;
+  if (row && row.inbox_task === 1) {
+    // The hard-delete trigger journals only the per-collection `inbox`
+    // resource; legacy `morrow` sync excludes that collection once the task
+    // row is gone. Journal explicit tombstones for the base and every live
+    // exception resource before the cascade removes them.
+    const now = nowIso();
+    const insert = db.prepare(
+      `INSERT INTO caldav_changes
+         (collection, user_id, task_id, href, change_type, changed_at,
+          exception_id)
+       VALUES ('morrow', ?, ?, ?, 'delete', ?, ?)`,
+    );
+    insert.run(
+      row.user_id,
+      row.id,
+      row.caldav_href?.trim() || `${row.id}.ics`,
+      now,
+      null,
+    );
+    const exceptions = db
+      .prepare(
+        `SELECT id, caldav_href FROM task_recurrence_exceptions
+          WHERE task_id = ? AND deleted_at IS NULL`,
+      )
+      .all(id) as Array<{ id: string; caldav_href: string }>;
+    for (const exception of exceptions) {
+      insert.run(
+        row.user_id,
+        row.id,
+        exception.caldav_href,
+        now,
+        exception.id,
+      );
+    }
+  }
   return Number(db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes);
 }
 

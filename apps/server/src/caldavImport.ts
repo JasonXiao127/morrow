@@ -7,6 +7,7 @@ import { isValidTimeZone, newId, resolveWallTime } from "@morrow/shared";
 import { canAccessList } from "./access.js";
 import {
   canonicalFingerprintRrule,
+  fingerprintInstant,
   fingerprintParts,
   importFingerprint,
   type ImportedIcsObject,
@@ -20,7 +21,10 @@ import {
 import { INBOX_COLLECTION } from "./caldavSync.js";
 import { caldavHrefFor, type ParsedVtodo } from "./caldavVtodo.js";
 import { CALDAV_TASK_COLUMNS, tagsForTask } from "./caldavStore.js";
-import { upsertTask } from "./caldavTaskWrites.js";
+import {
+  completedOccurrenceKey,
+  upsertTask,
+} from "./caldavTaskWrites.js";
 
 export interface ImportTarget {
   listId: string | null;
@@ -144,6 +148,7 @@ function importFingerprintForTask(
   task: CalTask,
   tagNames: string[],
   fallbackTimezone: string,
+  overrides: { status?: string; completed?: string | null } = {},
 ): string {
   const allDay =
     task.all_day === 1 ||
@@ -175,8 +180,11 @@ function importFingerprintForTask(
     dueInstant: allDay ? null : task.due_at,
     dtstartDate,
     dtstartInstant,
-    status: task.status,
-    completed: task.completed_at,
+    status: overrides.status ?? task.status,
+    completed:
+      overrides.completed !== undefined
+        ? overrides.completed
+        : task.completed_at,
     priority: task.priority,
     categories: tagNames,
     rrule: canonicalFingerprintRrule(
@@ -246,13 +254,64 @@ function importOneObject(
       };
     }
     if (object.sequence === existing.ical_sequence) {
-      const same =
-        importFingerprint(object) ===
-        importFingerprintForTask(
+      const tagNames = safeTagNames(user.id, existing.id);
+      const fallbackTimezone = isValidTimeZone(user.timezone)
+        ? user.timezone
+        : "UTC";
+      const targetFingerprint = importFingerprintForTask(
+        existing,
+        tagNames,
+        fallbackTimezone,
+      );
+      let same = importFingerprint(object) === targetFingerprint;
+      if (!same && existing.rrule && object.status === "COMPLETED" && uid) {
+        // A recurring series stays status=open after each completed
+        // occurrence (the completion is a task_completions row and the
+        // series anchor advances). Re-importing the same completed VTODO at
+        // equal SEQUENCE must be idempotent rather than a conflict.
+        const parsedForKey = importedAsParsedVtodo(object, uid);
+        const tz =
+          existing.timezone && isValidTimeZone(existing.timezone)
+            ? existing.timezone
+            : fallbackTimezone;
+        const key = completedOccurrenceKey(
+          parsedForKey,
           existing,
-          safeTagNames(user.id, existing.id),
-          isValidTimeZone(user.timezone) ? user.timezone : "UTC",
+          tz,
+          existing.due_at,
+          existing.due_date,
         );
+        if (key) {
+          const completion = getDb()
+            .prepare(
+              `SELECT completed_at FROM task_completions
+                WHERE task_id = ? AND occurrence_key = ?
+                  AND deleted_at IS NULL
+                  AND status IN ('completed','skipped')
+                ORDER BY rowid DESC LIMIT 1`,
+            )
+            .get(existing.id, key) as
+            | { completed_at: string | null }
+            | undefined;
+          if (
+            completion &&
+            (object.completed === null ||
+              fingerprintInstant(completion.completed_at) ===
+                fingerprintInstant(object.completed))
+          ) {
+            const completedFingerprint = importFingerprintForTask(
+              existing,
+              tagNames,
+              fallbackTimezone,
+              {
+                status: "done",
+                completed: object.completed ?? completion.completed_at,
+              },
+            );
+            same = importFingerprint(object) === completedFingerprint;
+          }
+        }
+      }
       if (same) {
         return {
           index: object.index,

@@ -14,6 +14,7 @@
  * zones are rejected instead of silently shifting the time.
  */
 import {
+  addWallDays,
   isValidTimeZone,
   resolveWallTime,
   wallDateTimeInZone,
@@ -118,6 +119,7 @@ export function escapeIcs(value: string): string {
   return value
     .replaceAll("\\", "\\\\")
     .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "\n")
     .replaceAll("\n", "\\n")
     .replaceAll(";", "\\;")
     .replaceAll(",", "\\,");
@@ -226,12 +228,17 @@ function timezoneWindowForTask(
   if (years.length === 0) {
     years.push(new Date().getUTCFullYear());
   }
-  const from = Math.min(...years) - 1;
+  let from = Math.min(...years) - 1;
   let to = Math.max(...years) + 1;
   // Recurring tasks may be evaluated into the future. Cover a bounded
   // five-year horizon; later dates still get the last known observance.
   if (task.rrule) to = Math.max(to, Math.max(...years) + 5);
-  return { fromYear: from, toYear: Math.min(to, from + 19) };
+  // An old series can span more than the 20-year VTIMEZONE cap. Keep the
+  // future/current edge (including the recurrence horizon) and slide the
+  // window forward instead of truncating `to`, which left clients using the
+  // last-known pre-window observance for future occurrences.
+  if (to - from > 19) from = to - 19;
+  return { fromYear: Math.max(1, from), toYear: Math.min(9999, to) };
 }
 
 export function vtimezoneForTask(task: CalDavTask): string | null {
@@ -643,7 +650,13 @@ export interface ParsedVtodo {
 }
 
 export function unfoldIcs(text: string): string[] {
-  const raw = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
+  // RFC 5545 files are UTF-8 and may carry a BOM from desktop clients; strip
+  // it so the first BEGIN:VCALENDAR line is still recognized.
+  const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const raw = withoutBom
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "\n")
+    .split("\n");
   const lines: string[] = [];
   for (const line of raw) {
     if ((line.startsWith(" ") || line.startsWith("\t")) && lines.length > 0) {
@@ -786,6 +799,14 @@ export function parseDateValue(
       `${property} is not a valid date-time.`,
     );
   }
+  if (z && tzid) {
+    // RFC 5545 §3.3.5: a TZID parameter must not be applied to a UTC value.
+    // Silently reinterpreting the wall clock in TZID shifted the instant.
+    throw new CalDavIcsError(
+      "invalid_calendar_data",
+      `${property} must not combine TZID with a UTC Z suffix.`,
+    );
+  }
   const normalizedTz = tzid?.trim().toUpperCase() ?? null;
   if (
     normalizedTz &&
@@ -840,7 +861,7 @@ export function parseDateValue(
  */
 export const MAX_DURATION_MINUTES = 525_600_000;
 
-interface ParsedDurationValue {
+export interface ParsedDurationValue {
   /** True when the value matches iCalendar duration syntax. */
   syntax: boolean;
   /** True when the raw duration carried a leading `-` (even if rounded to 0). */
@@ -849,7 +870,7 @@ interface ParsedDurationValue {
   minutes: number | null;
 }
 
-function parseDurationValue(value: string): ParsedDurationValue {
+export function parseDurationValue(value: string): ParsedDurationValue {
   const match =
     /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(
       value.trim(),
@@ -915,6 +936,127 @@ function parseDurationValue(value: string): ParsedDurationValue {
 
 export function parseDurationMinutes(value: string): number | null {
   return parseDurationValue(value).minutes;
+}
+
+export interface IcsDurationParts {
+  negative: boolean;
+  weeks: number;
+  days: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+}
+
+/**
+ * Parse a duration into nominal day/week and exact time components. Returns
+ * null for malformed syntax or values outside the storable calendar bound.
+ */
+export function parseIcsDurationParts(value: string): IcsDurationParts | null {
+  const match =
+    /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(
+      value.trim(),
+    );
+  if (!match) return null;
+  const [, sign, weeks, days, hours, minutes, seconds] = match;
+  if (
+    weeks === undefined &&
+    days === undefined &&
+    hours === undefined &&
+    minutes === undefined &&
+    seconds === undefined
+  ) {
+    return null;
+  }
+  const parsePart = (raw: string | undefined): number | null => {
+    if (raw === undefined) return 0;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const weeksValue = parsePart(weeks);
+  const daysValue = parsePart(days);
+  const hoursValue = parsePart(hours);
+  const minutesValue = parsePart(minutes);
+  const secondsValue = parsePart(seconds);
+  if (
+    weeksValue === null ||
+    daysValue === null ||
+    hoursValue === null ||
+    minutesValue === null ||
+    secondsValue === null
+  ) {
+    return null;
+  }
+  const totalMinutes =
+    (weeksValue * 7 + daysValue) * 24 * 60 +
+    hoursValue * 60 +
+    minutesValue +
+    secondsValue / 60;
+  if (
+    !Number.isFinite(totalMinutes) ||
+    totalMinutes > MAX_DURATION_MINUTES
+  ) {
+    return null;
+  }
+  return {
+    negative: sign === "-",
+    weeks: weeksValue,
+    days: daysValue,
+    hours: hoursValue,
+    minutes: minutesValue,
+    seconds: secondsValue,
+  };
+}
+
+/**
+ * Apply a parsed iCalendar duration to a DTSTART value. Weeks/days are
+ * nominal wall-calendar units (preserving local clock time across DST);
+ * hours/minutes/seconds are exact elapsed time.
+ */
+export function applyIcsDuration(
+  dtstart: { date: string | null; instant: string | null },
+  parts: IcsDurationParts,
+  timezone: string,
+): { date: string | null; instant: string | null } | null {
+  const exactMs =
+    (parts.hours * 3600 + parts.minutes * 60 + parts.seconds) * 1000;
+  const nominalDays = parts.weeks * 7 + parts.days;
+  if (dtstart.date) {
+    const extraDays = Math.floor(exactMs / 86_400_000);
+    const result = addWallDays(dtstart.date, nominalDays + extraDays);
+    return { date: result, instant: null };
+  }
+  if (!dtstart.instant) return null;
+  const baseMs = Date.parse(dtstart.instant);
+  if (!Number.isFinite(baseMs)) return null;
+  if (nominalDays === 0) {
+    const result = new Date(baseMs + exactMs);
+    if (
+      Number.isNaN(result.getTime()) ||
+      result.getUTCFullYear() > 9999
+    ) {
+      return null;
+    }
+    return { date: null, instant: result.toISOString() };
+  }
+  const tz = isValidTimeZone(timezone) ? timezone : "UTC";
+  const wall = wallDateTimeInZone(new Date(baseMs), tz);
+  const datePart = wall.slice(0, 10);
+  const timePart = wall.slice(11, 19);
+  const nextDate = addWallDays(datePart, nominalDays);
+  let nextInstant: string;
+  try {
+    nextInstant = resolveWallTime(`${nextDate}T${timePart}`, tz).instantIso;
+  } catch {
+    return null;
+  }
+  const result = new Date(Date.parse(nextInstant) + exactMs);
+  if (
+    !Number.isFinite(result.getTime()) ||
+    result.getUTCFullYear() > 9999
+  ) {
+    return null;
+  }
+  return { date: null, instant: result.toISOString() };
 }
 
 /**

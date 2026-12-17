@@ -15,6 +15,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { getDb } from "@morrow/db";
 import {
+  journalListMemberAddition,
+  journalListMemberRemoval,
+} from "@morrow/domain";
+import {
   UUID_V7_RE,
   etagForRev,
   initialSortKey,
@@ -817,6 +821,19 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       // Members lose access when the list is deleted; their queued reminders
       // must not be sent after the tasks fall back to the owner's Inbox.
       cancelPendingDeliveriesForTaskIds(getDb(), memberTaskIds, new Date(now));
+      const viewerIds = new Set<string>([existing.user_id]);
+      const memberRows = getDb()
+        .prepare("SELECT user_id FROM list_members WHERE list_id = ?")
+        .all(id) as Array<{ user_id: string }>;
+      for (const member of memberRows) viewerIds.add(member.user_id);
+      for (const viewerId of viewerIds) {
+        journalListMemberRemoval(getDb(), {
+          listId: id,
+          userId: viewerId,
+          now,
+          skipCreatorOwned: true,
+        });
+      }
       getDb()
         .prepare(
           `UPDATE lists
@@ -924,6 +941,15 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       return conflict(req, reply, "already_member", "That account already has access.");
     }
+    try {
+      journalListMemberAddition(getDb(), {
+        listId: id,
+        userId: user.id,
+        now,
+      });
+    } catch {
+      // Journal best-effort: a DB error must not fail the share itself.
+    }
     writeActivityTx({
       batchId: newId(),
       opId: null,
@@ -971,23 +997,11 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
       // in this list would silently vanish from the removed member's sync
       // delta instead of producing 404 tombstones for previously synced hrefs.
       try {
-        const now = nowIso();
-        getDb()
-          .prepare(
-            `INSERT INTO caldav_changes
-               (collection, user_id, task_id, href, change_type, changed_at,
-                exception_id)
-             SELECT 'morrow', ?, 'unshare:' || ? || ':' || c.task_id,
-                    c.href, 'delete', ?, c.exception_id
-               FROM caldav_changes c
-               JOIN (
-                 SELECT task_id, href, exception_id, MAX(seq) AS max_seq
-                   FROM caldav_changes
-                  WHERE collection = ?
-                  GROUP BY task_id, href, exception_id
-               ) latest ON latest.max_seq = c.seq`,
-          )
-          .run(userId, userId, now, id);
+        journalListMemberRemoval(getDb(), {
+          listId: id,
+          userId,
+          now: nowIso(),
+        });
       } catch {
         // Journal best-effort: a DB error must not fail the unshare itself.
       }

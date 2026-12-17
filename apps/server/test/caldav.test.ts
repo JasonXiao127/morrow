@@ -193,7 +193,7 @@ describe("CalDAV VTODO discovery", () => {
       headers: { depth: "0" },
     });
     expect(res.statusCode).toBe(207);
-    expect(res.headers["dav"]).toBe("1, calendar-access");
+    expect(res.headers["dav"]).toBe("1, calendar-access, sync-collection");
     expect(res.body).toContain('<cal:comp name="VTODO"/>');
     expect(res.body).not.toContain('<cal:comp name="VEVENT"/>');
     expect(res.body).toContain("<cal:calendar-query/>");
@@ -4477,7 +4477,7 @@ describe("CalDAV HEAD and unsupported methods (round 7)", () => {
     expect(headCollection.statusCode).toBe(405);
     expect(String(headCollection.headers["allow"])).toContain("PROPFIND");
     expect(headCollection.body).toBe("");
-    expect(headCollection.headers["dav"]).toBe("1, calendar-access");
+    expect(headCollection.headers["dav"]).toBe("1, calendar-access, sync-collection");
 
     for (const path of ["/", "/principal/", "/calendars/"]) {
       const headRoot = await dav("HEAD", path);
@@ -4508,7 +4508,7 @@ describe("CalDAV HEAD and unsupported methods (round 7)", () => {
       });
       expect(res.statusCode).toBe(501);
       expect(res.body).toBe("");
-      expect(res.headers["dav"]).toBe("1, calendar-access");
+      expect(res.headers["dav"]).toBe("1, calendar-access, sync-collection");
     }
     // PUT to a collection stays 405 (unchanged).
     const putCollection = await dav("PUT", "/calendars/inbox/", {

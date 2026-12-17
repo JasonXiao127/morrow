@@ -14,13 +14,16 @@
 import {
   CalDavIcsError,
   MAX_ICAL_SEQUENCE,
+  applyIcsDuration,
   parseCalDavIcs,
   parseDateValue,
-  parseDurationMinutes,
+  parseDurationValue,
+  parseIcsDurationParts,
   priorityFromIcal,
   splitEscaped,
   unfoldIcs,
   unescapeIcsText,
+  type IcsDurationParts,
   type ParsedAlarm,
   type ParsedDateValue,
 } from "./caldavVtodo.js";
@@ -30,6 +33,7 @@ export const MAX_ICS_BYTES = 1024 * 1024;
 export const MAX_ICS_COMPONENTS = 1000;
 export const MAX_UNFOLDED_LINE = 8192;
 export const MAX_DESCRIPTION_CHARS = 10_000;
+const MAX_VEVENT_TRIGGER_MINUTES = 43_200;
 
 export interface ImportedIcsObject {
   /** 1-based component position in the file. */
@@ -275,7 +279,7 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
   let categories: string[] | null = null;
   let sequence = 0;
   let rrule: string | null = null;
-  let durationMinutes: number | null = null;
+  let durationParts: IcsDurationParts | null = null;
   let inAlarm = false;
   const alarms: ParsedAlarm[] = [];
   let alarm: ParsedAlarm = {
@@ -317,7 +321,20 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
         if (dateTime) {
           alarm.triggerAt = parseDateValue(value, params, "TRIGGER").instant;
         } else {
-          alarm.triggerMinutes = parseDurationMinutes(value);
+          const duration = parseDurationValue(value);
+          if (duration.syntax) {
+            if (
+              duration.minutes === null ||
+              !Number.isFinite(duration.minutes) ||
+              Math.abs(duration.minutes) > MAX_VEVENT_TRIGGER_MINUTES
+            ) {
+              throw new CalDavIcsError(
+                "invalid_calendar_data",
+                `TRIGGER duration exceeds the maximum reminder offset of ${MAX_VEVENT_TRIGGER_MINUTES} minutes.`,
+              );
+            }
+            alarm.triggerMinutes = duration.minutes;
+          }
         }
       }
       continue;
@@ -332,7 +349,14 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
     } else if (name === "DTEND") {
       dtend = parseDateValue(value, params, "DTEND");
     } else if (name === "DURATION") {
-      durationMinutes = parseDurationMinutes(value);
+      const parts = parseIcsDurationParts(value);
+      if (!parts || parts.negative) {
+        throw new CalDavIcsError(
+          "invalid_duration",
+          "DURATION must be a non-negative iCalendar duration within the supported calendar bound.",
+        );
+      }
+      durationParts = parts;
     } else if (name === "STATUS") {
       status = value.trim().toUpperCase();
     } else if (name === "PRIORITY") {
@@ -369,8 +393,15 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
       "A VEVENT must include DTSTART to be imported.",
     );
   }
+  if (dtend && durationParts) {
+    throw new CalDavIcsError(
+      "invalid_calendar_data",
+      "DTEND and DURATION are mutually exclusive on a VEVENT.",
+    );
+  }
 
   const allDay = dtstart.date !== null;
+  const durationZone = dtstart.tzid ?? "UTC";
   let due: ParsedDateValue;
   if (allDay) {
     const startDate = (dtstart as ParsedDateValue).date as string;
@@ -379,6 +410,19 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
       // VEVENT DTEND is exclusive for DATE values.
       dueDate =
         dtend.date > startDate ? subtractDays(dtend.date, 1) : startDate;
+    } else if (durationParts) {
+      const applied = applyIcsDuration(
+        { date: startDate, instant: null },
+        durationParts,
+        durationZone,
+      );
+      if (!applied?.date) {
+        throw new CalDavIcsError(
+          "invalid_duration",
+          "DURATION cannot be applied to DTSTART.",
+        );
+      }
+      dueDate = applied.date;
     }
     due = {
       date: dueDate,
@@ -388,10 +432,19 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
     };
   } else {
     let endInstant = dtend?.instant ?? null;
-    if (!endInstant && durationMinutes !== null && dtstart.instant) {
-      endInstant = new Date(
-        Date.parse(dtstart.instant) + durationMinutes * 60_000,
-      ).toISOString();
+    if (!endInstant && durationParts && dtstart.instant) {
+      const applied = applyIcsDuration(
+        { date: null, instant: dtstart.instant },
+        durationParts,
+        durationZone,
+      );
+      if (!applied?.instant) {
+        throw new CalDavIcsError(
+          "invalid_duration",
+          "DURATION cannot be applied to DTSTART.",
+        );
+      }
+      endInstant = applied.instant;
     }
     due = {
       date: null,

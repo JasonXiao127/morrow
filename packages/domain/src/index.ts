@@ -12,3 +12,4 @@ export * from "./deliveries.js";
 export * from "./activity.js";
 export * from "./taskWrites.js";
 export * from "./undo.js";
+export * from "./caldavVisibility.js";

@@ -64,6 +64,7 @@ import {
 import {
   CALDAV_TASK_COLUMNS,
   exceptionResourceForId,
+  exceptionsAccessibleByUser,
   resourceForCollectionHref,
   resourcesForCollection,
   tagsForTask,
@@ -368,8 +369,12 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
     const user = requireUser(req, reply, query?.token);
     if (!user) return reply;
     const tags = tagsForUserTasks(user.id);
+    const resources = [
+      ...tasksOwnedByUser(user.id, true),
+      ...exceptionsAccessibleByUser(user.id, true),
+    ];
     const body = vtodoFeed(
-      tasksOwnedByUser(user.id, true).map((task) => ({
+      resources.map((task) => ({
         task,
         tags: tags.get(task.id) ?? [],
       })),
@@ -433,7 +438,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
     ],
     url: "/caldav/*",
     async handler(req, reply) {
-      reply.header("DAV", "1, calendar-access");
+      reply.header("DAV", "1, calendar-access, sync-collection");
       reply.header("MS-Author-Via", "DAV");
       if (req.method === "OPTIONS") {
         return reply
@@ -775,14 +780,36 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
             return preconditionFailed(reply, existingEtag);
           }
 
-          const task = upsertException(
-            collection,
-            parsed,
-            base,
-            effective,
-            href,
-            recurrenceId,
-          );
+          let task: CalTask;
+          try {
+            task = upsertException(
+              collection,
+              parsed,
+              base,
+              effective,
+              href,
+              recurrenceId,
+            );
+          } catch (err) {
+            if (err instanceof CalDavIcsError) {
+              return caldavError(
+                reply,
+                err.status,
+                err.precondition ?? "valid-calendar-data",
+                err.message,
+              );
+            }
+            if (isExceptionUniqueConstraint(err)) {
+              return davError(
+                reply,
+                409,
+                "no-uid-conflict",
+                "The recurrence exception identity is already live in this collection.",
+              );
+            }
+            if (isUniqueConstraint(err)) return reply.code(409).send();
+            throw err;
+          }
           return reply
             .code(effective ? 204 : 201)
             .header(

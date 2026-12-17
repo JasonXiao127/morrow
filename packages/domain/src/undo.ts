@@ -31,6 +31,10 @@ import {
 } from "./taskWrites.js";
 import { canAccessList, canAccessTask } from "./access.js";
 import {
+  journalListMemberAddition,
+  journalListMemberRemoval,
+} from "./caldavVisibility.js";
+import {
   cancelPendingDeliveriesForOccurrence,
   cancelPendingDeliveriesForTaskIds,
   resetExceptionSkippedDeliveriesForOccurrence,
@@ -2044,6 +2048,11 @@ export function undoActivity(
         db.prepare(
           "DELETE FROM list_members WHERE list_id = ? AND user_id = ?",
         ).run(entityId, member.userId);
+        journalListMemberRemoval(db as BetterDb, {
+          listId: entityId,
+          userId: member.userId,
+          now,
+        });
         auditAfter = { userId: member.userId, present: false };
       } else {
         if (existing) {
@@ -2057,6 +2066,11 @@ export function undoActivity(
           `INSERT INTO list_members (list_id, user_id, role, created_at)
            VALUES (?, ?, ?, ?)`,
         ).run(entityId, member.userId, member.role, now);
+        journalListMemberAddition(db as BetterDb, {
+          listId: entityId,
+          userId: member.userId,
+          now,
+        });
         auditAfter = {
           userId: member.userId,
           role: member.role,
@@ -2399,7 +2413,24 @@ export function undoActivity(
               .prepare("SELECT id FROM tasks WHERE list_id = ?")
               .all(entityId) as Array<{ id: string }>
           ).map((row) => row.id);
+          const viewerIds = new Set<string>(
+            typeof beforeRow["user_id"] === "string"
+              ? [beforeRow["user_id"]]
+              : [],
+          );
+          const memberRows = db
+            .prepare("SELECT user_id FROM list_members WHERE list_id = ?")
+            .all(entityId) as Array<{ user_id: string }>;
+          for (const member of memberRows) viewerIds.add(member.user_id);
           unlinkTasksFromList(db as BetterDb, entityId, now);
+          for (const viewerId of viewerIds) {
+            journalListMemberRemoval(db as BetterDb, {
+              listId: entityId,
+              userId: viewerId,
+              now,
+              skipCreatorOwned: true,
+            });
+          }
           if (taskIds.length > 0) {
             cancelPendingDeliveriesForTaskIds(
               db as BetterDb,

@@ -273,6 +273,25 @@ export function exceptionResourceForId(
   return { task: virtualExceptionTask(row, exception), exception };
 }
 
+/** Recurrence-exception virtual resources for every task the user can read. */
+export function exceptionsAccessibleByUser(
+  userId: string,
+  includeCancelled: boolean,
+): CalTask[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT ${CALDAV_TASK_COLUMNS}, ${EXCEPTION_SELECT}
+         FROM task_recurrence_exceptions e
+         JOIN tasks t ON t.id = e.task_id
+        WHERE (${TASK_ACCESS_SQL}) AND t.deleted_at IS NULL
+          AND e.deleted_at IS NULL
+          ${includeCancelled ? "" : "AND COALESCE(e.status, 'open') != 'cancelled'"}
+        ORDER BY t.updated_at DESC, e.updated_at DESC`,
+    )
+    .all(userId, userId, userId) as Array<Record<string, unknown>>;
+  return rows.map((row) => virtualExceptionTask(row, exceptionFromRow(row)));
+}
+
 export function resourcesForCollection(
   collection: CalDavCollection,
   includeCancelled: boolean,
