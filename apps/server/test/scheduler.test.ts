@@ -2867,6 +2867,285 @@ describe("scheduler due scan", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("does not advance the in-memory cursor when the first enqueue transaction rolls back", () => {
+    const database = setup();
+    insertSubscription(database);
+    const pinnedIds: string[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      pinnedIds.push(
+        insertPinnedSeries(
+          database,
+          `pin-${String(index).padStart(2, "0")}`,
+          `Pinned ${index}`,
+        ),
+      );
+    }
+    const victimId = insertTask(database, {
+      id: "victim-remind",
+      title: "Tier-2 victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+
+    // Due-task selection writes the cursor before per-task processing. Hide
+    // push_subscriptions so enabledSubscriptionsFor throws after that write
+    // and rolls back the whole first enqueue transaction.
+    database.sqlite.exec(
+      "ALTER TABLE push_subscriptions RENAME TO push_subscriptions_rollback_probe",
+    );
+    try {
+      expect(() =>
+        enqueueDueWork(database.sqlite, {
+          now: new Date("2026-11-02T12:00:00.000Z"),
+          taskLimit: 5,
+        }),
+      ).toThrow(/push_subscriptions/);
+    } finally {
+      database.sqlite.exec(
+        "ALTER TABLE push_subscriptions_rollback_probe RENAME TO push_subscriptions",
+      );
+    }
+    expect(
+      database.sqlite
+        .prepare(
+          "SELECT value FROM settings WHERE key = 'internal.schedulerDueCursor'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(count(database, "deliveries")).toBe(0);
+    expect(count(database, "activity")).toBe(0);
+
+    // The next tick is the first committed tick: it must start at the
+    // canonical head (pin-01..pin-05), not resume after pin-05 from the
+    // rolled-back tick's in-memory cursor.
+    const tick = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+      taskLimit: 5,
+    });
+    expect(tick.tasksProcessed).toBe(5);
+    for (const id of pinnedIds.slice(0, 5)) {
+      expect(deliveriesFor(database, id)).toBeGreaterThan(0);
+    }
+    for (const id of [...pinnedIds.slice(5), victimId]) {
+      expect(deliveriesFor(database, id)).toBe(0);
+    }
+  });
+
+  it("does not advance the in-memory cursor when an outer transaction around enqueue rolls back", () => {
+    const database = setup();
+    insertSubscription(database);
+    const pinnedIds: string[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      pinnedIds.push(
+        insertPinnedSeries(
+          database,
+          `pin-${String(index).padStart(2, "0")}`,
+          `Pinned ${index}`,
+        ),
+      );
+    }
+    const victimId = insertTask(database, {
+      id: "victim-remind",
+      title: "Tier-2 victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+
+    // Nested enqueue calls are deliberately not published to memory while the
+    // outer transaction is open (there is no outer-commit hook), so a rollback
+    // leaves the fallback untouched. The conservative limitation is that a
+    // nested failed settings write whose outer transaction commits also does
+    // not advance memory; see rememberCommittedDueCursor.
+    expect(() =>
+      database.sqlite
+        .transaction(() => {
+          enqueueDueWork(database.sqlite, {
+            now: new Date("2026-11-02T12:00:00.000Z"),
+            taskLimit: 5,
+          });
+          throw new Error("rollback outer tick");
+        })
+        .immediate(),
+    ).toThrow("rollback outer tick");
+    expect(
+      database.sqlite
+        .prepare(
+          "SELECT value FROM settings WHERE key = 'internal.schedulerDueCursor'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(count(database, "deliveries")).toBe(0);
+
+    const tick = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+      taskLimit: 5,
+    });
+    expect(tick.tasksProcessed).toBe(5);
+    for (const id of pinnedIds.slice(0, 5)) {
+      expect(deliveriesFor(database, id)).toBeGreaterThan(0);
+    }
+    for (const id of [...pinnedIds.slice(5), victimId]) {
+      expect(deliveriesFor(database, id)).toBe(0);
+    }
+  });
+
+  it("keeps the in-memory fallback cursor rotating after a committed tick whose settings write fails", () => {
+    const database = setup();
+    insertSubscription(database);
+    const pinnedIds: string[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      pinnedIds.push(
+        insertPinnedSeries(
+          database,
+          `pin-${String(index).padStart(2, "0")}`,
+          `Pinned ${index}`,
+        ),
+      );
+    }
+    const victimId = insertTask(database, {
+      id: "victim-remind",
+      title: "Tier-2 victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+    database.sqlite.exec(`
+      CREATE TRIGGER reject_due_cursor_insert
+      BEFORE INSERT ON settings
+      WHEN NEW.key = 'internal.schedulerDueCursor'
+      BEGIN SELECT RAISE(ABORT, 'cursor write unavailable'); END;
+      CREATE TRIGGER reject_due_cursor_update
+      BEFORE UPDATE OF value ON settings
+      WHEN NEW.key = 'internal.schedulerDueCursor'
+      BEGIN SELECT RAISE(ABORT, 'cursor write unavailable'); END;
+    `);
+
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+      taskLimit: 5,
+    });
+    expect(first.tasksProcessed).toBe(5);
+    expect(count(database, "deliveries")).toBeGreaterThan(0);
+    expect(
+      database.sqlite
+        .prepare(
+          "SELECT value FROM settings WHERE key = 'internal.schedulerDueCursor'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    // The settings row is unwritable, but the committed tick advanced the
+    // in-memory fallback, so the next tick rotates after pin-05 and reaches
+    // the victim instead of repeatedly selecting the pinned head.
+    const second = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+      taskLimit: 5,
+    });
+    expect(second.tasksProcessed).toBe(5);
+    expect(deliveriesFor(database, victimId)).toBeGreaterThan(0);
+    for (const id of pinnedIds.slice(5)) {
+      expect(deliveriesFor(database, id)).toBeGreaterThan(0);
+    }
+  });
+
+  it("lets a newer committed fallback cursor override a stale persisted row after settings writes fail", () => {
+    const database = setup();
+    insertSubscription(database);
+    const pinnedIds: string[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      pinnedIds.push(
+        insertPinnedSeries(
+          database,
+          `pin-${String(index).padStart(2, "0")}`,
+          `Pinned ${index}`,
+        ),
+      );
+    }
+    const victimId = insertTask(database, {
+      id: "victim-remind",
+      title: "Tier-2 victim",
+      remindAt: "2026-11-02T11:00:00.000Z",
+    });
+
+    const persistedRow = () =>
+      database.sqlite
+        .prepare(
+          "SELECT value, rev, updated_at FROM settings WHERE key = 'internal.schedulerDueCursor'",
+        )
+        .get() as
+        | { value: string; rev: number; updated_at: string }
+        | undefined;
+
+    // Tick 1 persists pin-05, the last row of the canonical head slice.
+    const first = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+      taskLimit: 5,
+    });
+    expect(first.tasksProcessed).toBe(5);
+    expect(JSON.parse(persistedRow()!.value)).toMatchObject({
+      tier: 1,
+      id: "pin-05",
+    });
+    const staleRow = persistedRow()!;
+
+    // Reject later settings updates while ticks themselves continue to commit.
+    database.sqlite.exec(`
+      CREATE TRIGGER reject_due_cursor_update
+      BEFORE UPDATE OF value ON settings
+      WHEN NEW.key = 'internal.schedulerDueCursor'
+      BEGIN SELECT RAISE(ABORT, 'cursor write unavailable'); END;
+    `);
+
+    // Tick 2 selects the slice after pin-05 (pin-06..pin-08, victim, then
+    // wraps to pin-01). Its settings UPDATE fails, so the persisted row stays
+    // parked on pin-05 while the committed in-memory fallback advances to
+    // pin-01.
+    const second = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:15.000Z"),
+      taskLimit: 5,
+    });
+    expect(second.tasksProcessed).toBe(5);
+    expect(deliveriesFor(database, victimId)).toBeGreaterThan(0);
+    expect(persistedRow()).toEqual(staleRow);
+
+    // Add a fresh due row that only the next slice (after pin-01) selects.
+    // If the stale pin-05 row shadowed the newer fallback, tick 3 would
+    // repeat tick 2's slice and never reach this probe.
+    const probeId = insertPinnedSeries(database, "pin-03a", "Pinned probe");
+    const third = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:30.000Z"),
+      taskLimit: 5,
+    });
+    expect(third.tasksProcessed).toBe(5);
+    expect(deliveriesFor(database, probeId)).toBeGreaterThan(0);
+
+    // A later persisted cursor change (e.g. from another writer) supersedes
+    // the stale fallback snapshot: point the row at pin-07 and add a probe
+    // that only the persisted slice's wrap pass reaches.
+    database.sqlite.exec("DROP TRIGGER reject_due_cursor_update");
+    database.sqlite
+      .prepare(
+        `UPDATE settings
+            SET value = ?, rev = rev + 1, updated_at = ?
+          WHERE key = 'internal.schedulerDueCursor'`,
+      )
+      .run(
+        JSON.stringify({
+          tier: 1,
+          instant: "2026-11-02T09:00:00.000Z",
+          id: "pin-07",
+        }),
+        "2026-11-02T12:00:31.000Z",
+      );
+    const wrappedProbeId = insertPinnedSeries(
+      database,
+      "pin-01a",
+      "Pinned wrap probe",
+    );
+    const fourth = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:45.000Z"),
+      taskLimit: 5,
+    });
+    expect(fourth.tasksProcessed).toBe(5);
+    expect(deliveriesFor(database, wrappedProbeId)).toBeGreaterThan(0);
+  });
 });
 
 describe("scheduler nightly backup logging", () => {

@@ -1,0 +1,432 @@
+import type { BetterDb } from "@morrow/db";
+import {
+  hasReminderIntent,
+  newId,
+  nextOccurrenceAfter,
+  rearmAfterAdvance,
+} from "@morrow/shared";
+import { updateTaskRow } from "@morrow/domain";
+import {
+  activity,
+  safeTimezone,
+  type ProcessContext,
+  type TaskProcessResult,
+  type TaskRow,
+} from "./schedulerCore.js";
+import {
+  type DueOccurrence,
+  collectDueOccurrences,
+  exceptionForOccurrence,
+  isInvalidRecurrenceError,
+  oneOffOccurrenceKey,
+  recordExceptionResolution,
+  recurrenceInputFor,
+  storedOccurrenceKey,
+} from "./schedulerRecurrence.js";
+import { createDeliveries } from "./schedulerDeliveries.js";
+
+/**
+ * Retire an unresolvable recurring series exactly once: log one
+ * `scheduler.error`, deliver the stored boundary once (so the user still
+ * gets that occurrence), then clear `next_occurrence_*` and stamp
+ * `series_ended_at` so later ticks stop selecting the poisoned series.
+ */
+function retireUnresolvableRecurringTask(
+  db: BetterDb,
+  task: TaskRow,
+  ctx: ProcessContext,
+  errorDetail: string,
+): TaskProcessResult {
+  const result: TaskProcessResult = {
+    deliveries: 0,
+    missed: 0,
+    digests: 0,
+    activities: [],
+  };
+  result.activities.push(
+    activity(
+      ctx.batchId,
+      ctx.owner,
+      "scheduler.error",
+      task,
+      ctx.nowIso,
+      { error: errorDetail, nextOccurrenceAt: task.next_occurrence_at },
+      `Recurrence could not be resolved for "${task.title}"`,
+    ),
+  );
+  const occurrenceKey = storedOccurrenceKey(task);
+  const created = createDeliveries(db, task, occurrenceKey, "reminder", ctx);
+  result.deliveries += created.inserted;
+  if (created.inserted > 0) {
+    result.activities.push(
+      activity(
+        ctx.batchId,
+        ctx.owner,
+        "reminder.enqueued",
+        task,
+        ctx.nowIso,
+        {
+          occurrenceKey,
+          deliveryIds: created.ids,
+          skippedNoDevices: created.skippedNoDevices,
+        },
+        created.skippedNoDevices
+          ? `Reminder due, no devices: "${task.title}"`
+          : `Reminder queued: "${task.title}"`,
+      ),
+    );
+  }
+  updateTaskRow(
+    db,
+    task.id,
+    {
+      next_occurrence_at: null,
+      next_occurrence_local: null,
+      series_ended_at: ctx.nowIso,
+    },
+    { updatedAt: ctx.nowIso, requireLive: true },
+  );
+  return result;
+}
+
+export function processRecurringTask(
+  db: BetterDb,
+  task: TaskRow,
+  ctx: ProcessContext,
+): TaskProcessResult {
+  const input = recurrenceInputFor(task);
+  const result: TaskProcessResult = {
+    deliveries: 0,
+    missed: 0,
+    digests: 0,
+    activities: [],
+  };
+  if (!input) {
+    // A task with `next_occurrence_at` but no usable rule cannot be advanced
+    // by the recurrence engine. Deliver the stored boundary once, then clear
+    // it so the next tick does not loop forever.
+    return retireUnresolvableRecurringTask(db, task, ctx, "invalid recurrence");
+  }
+
+  const storedAt = task.next_occurrence_at;
+  if (!storedAt) return result;
+
+  let rawDue: DueOccurrence[];
+  try {
+    rawDue = collectDueOccurrences(
+      input,
+      storedAt,
+      ctx.nowIso,
+      ctx.catchupLimit,
+    );
+  } catch (error) {
+    // Only the shared recurrence parser's invalid-definition signal
+    // (RangeError from generateOccurrences/parseInput) retires the series.
+    // Anything else (e.g. a transient DB error raised while resolving
+    // occurrences) propagates to enqueueDueWork, which retries next tick.
+    if (!isInvalidRecurrenceError(error)) throw error;
+    return retireUnresolvableRecurringTask(
+      db,
+      task,
+      ctx,
+      error instanceof Error ? error.message.slice(0, 300) : "invalid recurrence",
+    );
+  }
+  if (rawDue.length === 0) {
+    // The stored boundary is not a valid occurrence (e.g. a timezone change
+    // left an old instant behind). Deliver that boundary once rather than
+    // losing the reminder; it is not a normal scheduled routine.
+    rawDue = [
+      {
+        occurrenceKey: storedOccurrenceKey(task),
+        instantIso: storedAt,
+        local: task.next_occurrence_local ?? storedAt,
+      },
+    ];
+  }
+
+  // A completed or cancelled per-occurrence exception suppresses the base
+  // reminder for that occurrence. The exception's own completion row keeps
+  // the series history honest; open overridden occurrences still use the base
+  // reminder timing in this MVP.
+  // Only a leading run of resolved occurrences may be consumed below: an
+  // unresolved earlier occurrence keeps its own boundary.
+  let resolvedPrefix = 0;
+  let stillPrefix = true;
+  const due = rawDue.filter((occurrence) => {
+    const exception = exceptionForOccurrence(
+      db,
+      task.id,
+      occurrence.occurrenceKey,
+    );
+    if (!exception || exception.status === "open") {
+      stillPrefix = false;
+      return true;
+    }
+    if (exception.status === "done" || exception.status === "cancelled") {
+      recordExceptionResolution(
+        db,
+        task,
+        occurrence.occurrenceKey,
+        exception.status === "done" ? "completed" : "cancelled",
+        exception.completedAt ?? ctx.nowIso,
+        ctx.nowIso,
+      );
+      if (stillPrefix) resolvedPrefix += 1;
+      return false;
+    }
+    stillPrefix = false;
+    return true;
+  });
+
+  const completionMode = task.recurrence_mode === "completion";
+  if (completionMode) {
+    if (due.length === 0) return result;
+    const current = due[0]!;
+    const created = createDeliveries(
+      db,
+      task,
+      current.occurrenceKey,
+      "reminder",
+      ctx,
+    );
+    result.deliveries += created.inserted;
+    if (created.inserted > 0) {
+      result.activities.push(
+        activity(
+          ctx.batchId,
+          ctx.owner,
+          "reminder.enqueued",
+          task,
+          ctx.nowIso,
+          {
+            occurrenceKey: current.occurrenceKey,
+            deliveryIds: created.ids,
+            recurrenceMode: "completion",
+            skippedNoDevices: created.skippedNoDevices,
+          },
+          created.skippedNoDevices
+            ? `Reminder due, no devices: "${task.title}"`
+            : `Reminder queued: "${task.title}"`,
+          // Pure enqueue: completion mode never touches the task row.
+          { rev: task.rev },
+        ),
+      );
+    }
+    return result;
+  }
+
+  if (due.length > 0) {
+    // With schedule-mode routines kept on their boundary until completion,
+    // lateness alone cannot distinguish downtime from an open routine (and
+    // would enqueue a second `digest` push for an occurrence that already got
+    // a `reminder`). Only a real multi-occurrence catch-up is a digest.
+    const digest = due.length >= 2;
+    const insertion = digest ? due[due.length - 1]! : due[0]!;
+
+    if (digest) {
+      const insertMissed = db.prepare(
+        `INSERT OR IGNORE INTO task_completions
+           (id, task_id, occurrence_key, status, completed_at, source, rev, created_at)
+         VALUES (?, ?, ?, 'missed', ?, 'scheduler', 1, ?)`,
+      );
+      for (const occurrence of due) {
+        const info = insertMissed.run(
+          newId(),
+          task.id,
+          occurrence.occurrenceKey,
+          occurrence.instantIso,
+          ctx.nowIso,
+        );
+        if (info.changes > 0) {
+          result.missed += 1;
+          result.activities.push(
+            activity(
+              ctx.batchId,
+              ctx.owner,
+              "task.missed",
+              task,
+              ctx.nowIso,
+              {
+                occurrenceKey: occurrence.occurrenceKey,
+                status: "missed",
+                missedAt: occurrence.instantIso,
+              },
+              `Missed: "${task.title}" (${occurrence.occurrenceKey})`,
+            ),
+          );
+        }
+      }
+    }
+
+    const created = createDeliveries(
+      db,
+      task,
+      insertion.occurrenceKey,
+      digest ? "digest" : "reminder",
+      ctx,
+    );
+    result.deliveries += created.inserted;
+    if (digest) result.digests += created.inserted;
+    if (created.inserted > 0) {
+      // A lone reminder is pure enqueue (no task update below). The digest
+      // and exception-prefix paths bump rev exactly once via the
+      // missed_count / occurrence-advance updates below.
+      const willBump = resolvedPrefix > 0 || result.missed > 0;
+      result.activities.push(
+        activity(
+          ctx.batchId,
+          ctx.owner,
+          digest ? "reminder.digest" : "reminder.enqueued",
+          task,
+          ctx.nowIso,
+          {
+            occurrenceKey: insertion.occurrenceKey,
+            deliveryIds: created.ids,
+            kind: digest ? "digest" : "reminder",
+            missedOccurrences: digest ? due.length : 0,
+            skippedNoDevices: created.skippedNoDevices,
+          },
+          created.skippedNoDevices
+            ? `Reminder due, no devices: "${task.title}"`
+            : digest
+              ? `Digest queued: "${task.title}" (${due.length} missed)`
+              : `Reminder queued: "${task.title}"`,
+          { rev: task.rev + (willBump ? 1 : 0) },
+        ),
+      );
+    }
+  }
+
+  // An uncompleted schedule-mode routine keeps its occurrence boundary and
+  // sequence. Only a leading run of exception-resolved occurrences may be
+  // consumed, so a CalDAV complete/cancel does not pin the series forever.
+  if (resolvedPrefix > 0) {
+    const lastResolved = rawDue[resolvedPrefix - 1]!;
+    const next = nextOccurrenceAfter(input, lastResolved.instantIso);
+    const rearm = rearmAfterAdvance({
+      next,
+      timezone: safeTimezone(task),
+      reminderTimeLocal: task.reminder_time_local,
+      remindOffsetMinutes: task.remind_offset_minutes,
+      hadReminderIntent: hasReminderIntent({
+        remindAt: task.remind_at,
+        remindOffsetMinutes: task.remind_offset_minutes,
+        reminderTimeLocal: task.reminder_time_local,
+      }),
+    });
+    updateTaskRow(
+      db,
+      task.id,
+      {
+        next_occurrence_at: rearm.nextOccurrenceAt,
+        next_occurrence_local: rearm.nextOccurrenceLocal,
+        remind_at: rearm.remindAt,
+        occurrence_seq: rearm.occurrenceSeq ?? task.occurrence_seq,
+        missed_count: task.missed_count + result.missed,
+        series_ended_at:
+          rearm.nextOccurrenceAt === null
+            ? ctx.nowIso
+            : task.series_ended_at,
+      },
+      { updatedAt: ctx.nowIso, requireLive: true },
+    );
+  } else if (result.missed > 0) {
+    // Keep the boundary pinned, but the digest payload derives its
+    // "N reminders while you were away" title from missed_count.
+    updateTaskRow(
+      db,
+      task.id,
+      { missed_count: task.missed_count + result.missed },
+      { updatedAt: ctx.nowIso, requireLive: true },
+    );
+  }
+
+  return result;
+}
+/**
+ * A recurring task's `remind_at` is an alert for the upcoming occurrence
+ * (for example due time minus an offset). Deliver it under the SAME
+ * occurrence key as the scheduled occurrence so the unique key prevents a
+ * second push when `next_occurrence_at` catches up. It never advances the
+ * recurrence on its own.
+ */
+export function processRecurringRemindAt(
+  db: BetterDb,
+  task: TaskRow,
+  ctx: ProcessContext,
+): TaskProcessResult {
+  const result: TaskProcessResult = {
+    deliveries: 0,
+    missed: 0,
+    digests: 0,
+    activities: [],
+  };
+  if (!task.remind_at || task.remind_at > ctx.nowIso) return result;
+
+  const occurrenceKey = task.next_occurrence_at
+    ? storedOccurrenceKey(task)
+    : oneOffOccurrenceKey(task, task.remind_at);
+  // A pre-due reminder fires before `next_occurrence_at` reaches the
+  // scheduler's recurring path. Honour the same EXDATE/overridden
+  // RECURRENCE-ID suppression here, or a cancelled/completed occurrence still
+  // gets a push at the offset time.
+  const exception = exceptionForOccurrence(db, task.id, occurrenceKey);
+  if (exception && (exception.status === "done" || exception.status === "cancelled")) {
+    recordExceptionResolution(
+      db,
+      task,
+      occurrenceKey,
+      exception.status === "done" ? "completed" : "cancelled",
+      exception.completedAt ?? ctx.nowIso,
+      ctx.nowIso,
+    );
+    return result;
+  }
+  const created = createDeliveries(
+    db,
+    task,
+    occurrenceKey,
+    "reminder",
+    ctx,
+  );
+  result.deliveries += created.inserted;
+  if (created.inserted > 0) {
+    result.activities.push(
+      activity(
+        ctx.batchId,
+        ctx.owner,
+        "reminder.enqueued",
+        task,
+        ctx.nowIso,
+        {
+          occurrenceKey,
+          deliveryIds: created.ids,
+          source: "remind_at",
+          skippedNoDevices: created.skippedNoDevices,
+        },
+        created.skippedNoDevices
+          ? `Reminder due, no devices: "${task.title}"`
+          : `Reminder queued: "${task.title}"`,
+        // Pure enqueue: clearing the fired remind_at below is consumption,
+        // not a revision.
+        { rev: task.rev },
+      ),
+    );
+  }
+
+  // Keep the intent armed for a recurring series: the advance re-arms remind_at
+  // for the next occurrence, and clearing it here would silently drop the
+  // offset after the first fire. The delivery unique key already prevents a
+  // second push for this occurrence.
+  if (!task.rrule || !task.next_occurrence_at) {
+    updateTaskRow(
+      db,
+      task.id,
+      { remind_at: null },
+      { updatedAt: ctx.nowIso, requireLive: true, bumpRev: false },
+    );
+  }
+
+  return result;
+}
