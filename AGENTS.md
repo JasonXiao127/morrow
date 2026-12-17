@@ -89,8 +89,8 @@ side effect of code changes. Hermes/MCP operator details are documented in
   chaos fuzzer. `pnpm test` includes the local Web Push receiver
   real-transport test. Build first: workspace packages resolve each other
   through `dist/*` declarations on a clean runner. Keep every gate green.
-- The current suite is 2,615 tests (2,614 passing, 1 conditionally skipped):
-  server 1,194 (1,193 pass + 1 opt-in Radicale full-run guard skipped by
+- The current suite is 2,616 tests (2,615 passing, 1 conditionally skipped):
+  server 1,195 (1,194 pass + 1 opt-in Radicale full-run guard skipped by
   default), web 837, shared 381, db 86, agent 88, domain 29. Counts may grow;
   do not weaken or delete tests to pass.
 - Releases use `./scripts/release-gate.sh` on a clean committed tree with Node
