@@ -280,3 +280,115 @@ describe("digest week boundary", () => {
     }
   });
 });
+
+describe("digest delivery failure retry", () => {
+  it("does not advance period markers when every push fails, then sends once on success", async () => {
+    const database = openDatabase({ path: ":memory:" });
+    try {
+      addUser(database, OWNER_ID, "owner", "owner");
+      addTask(database, "task-digest-failure", OWNER_ID, "Retry brief task");
+      addSetting(database, "digest", {
+        morning: { enabled: true, time: "00:00" },
+        weekly: { enabled: true, day: 0, time: "00:00" },
+      });
+      database.sqlite
+        .prepare(
+          `INSERT INTO push_subscriptions
+             (id, user_id, endpoint, endpoint_hash, p256dh, auth, enabled,
+              fail_count, created_at, updated_at)
+           VALUES ('digest-failure-sub', ?, ?, 'hash-digest-failure',
+                   'p256dh-test', 'auth-test', 1, 0, ?, ?)`,
+        )
+        .run(
+          OWNER_ID,
+          "https://fcm.googleapis.com/fcm/send/digest-failure",
+          NOW,
+          NOW,
+        );
+
+      const config = {
+        enabled: true,
+        publicKey: "BPublicKeyForTestsOnly",
+        privateKey: "PrivateKeyForTestsOnly",
+        subject: "mailto:test@example.com",
+      };
+      let sends = 0;
+      const failed = await maybeSendDigests(database.sqlite, new Date(NOW), {
+        now: new Date(NOW),
+        config,
+        transport: {
+          async send() {
+            sends += 1;
+            return { statusCode: 500 };
+          },
+        },
+      });
+      expect(failed).toEqual({
+        morning: false,
+        weekly: false,
+        channels: { webpush: 0 },
+      });
+      expect(sends).toBe(2);
+      const markersAfterFailure = database.sqlite
+        .prepare(
+          `SELECT key FROM settings
+            WHERE key IN ('digest.lastMorning', 'digest.lastWeekly')
+              AND deleted_at IS NULL`,
+        )
+        .all() as Array<{ key: string }>;
+      expect(markersAfterFailure).toEqual([]);
+      const briefsAfterFailure = database.sqlite
+        .prepare(
+          `SELECT COUNT(*) AS n FROM activity
+            WHERE action IN ('brief.morning', 'brief.weekly')`,
+        )
+        .get() as { n: number };
+      expect(briefsAfterFailure.n).toBe(0);
+
+      const sent = await maybeSendDigests(database.sqlite, new Date(NOW), {
+        now: new Date(NOW),
+        config,
+        transport: {
+          async send() {
+            sends += 1;
+            return { statusCode: 201 };
+          },
+        },
+      });
+      expect(sent).toEqual({
+        morning: true,
+        weekly: true,
+        channels: { webpush: 2 },
+      });
+      expect(sends).toBe(4);
+      const markersAfterSuccess = database.sqlite
+        .prepare(
+          `SELECT key, value FROM settings
+            WHERE key IN ('digest.lastMorning', 'digest.lastWeekly')
+              AND deleted_at IS NULL
+            ORDER BY key`,
+        )
+        .all() as Array<{ key: string; value: string }>;
+      expect(markersAfterSuccess).toHaveLength(2);
+
+      const repeat = await maybeSendDigests(database.sqlite, new Date(NOW), {
+        now: new Date(NOW),
+        config,
+        transport: {
+          async send() {
+            sends += 1;
+            return { statusCode: 201 };
+          },
+        },
+      });
+      expect(repeat).toEqual({
+        morning: false,
+        weekly: false,
+        channels: { webpush: 0 },
+      });
+      expect(sends).toBe(4);
+    } finally {
+      database.close();
+    }
+  });
+});

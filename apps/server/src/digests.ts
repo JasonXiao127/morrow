@@ -31,12 +31,21 @@ export interface DigestSendResult {
 }
 
 function parseSetting(value: string): unknown {
+  let once: unknown;
   try {
-    const once: unknown = JSON.parse(value);
-    return typeof once === "string" ? JSON.parse(once) : once;
+    once = JSON.parse(value);
   } catch {
     return value;
   }
+  if (typeof once === "string") {
+    try {
+      return JSON.parse(once);
+    } catch {
+      // Single-encoded plain string (e.g. digest.lastMorning = "2026-11-08").
+      return once;
+    }
+  }
+  return once;
 }
 
 function normalizeTime(value: unknown, fallback: string): string {
@@ -280,7 +289,7 @@ async function deliver(
   userId: string,
   payload: { title: string; body: string },
   options: PushSendOptions,
-): Promise<{ webpush: number }> {
+): Promise<{ webpush: number; skipped: boolean }> {
   const push = await sendDirectPush(
     db,
     userId,
@@ -294,7 +303,10 @@ async function deliver(
     },
     options,
   );
-  return { webpush: push.sent };
+  // `skipped` covers the intentionally disabled/no-provider path consumed by
+  // existing deployments/tests; it is treated as handled below. A real send
+  // with zero successes (`sent: 0`, `failed > 0`, `skipped: false`) is not.
+  return { webpush: push.sent, skipped: push.skipped };
 }
 
 export interface DigestDueWindows {
@@ -378,20 +390,28 @@ export async function maybeSendDigests(
   if (due.morning) {
     const brief = briefText("morning", summary);
     const channels = await deliver(db, user.id, brief, options);
-    setSetting(db, "digest.lastMorning", localDate);
-    result.morning = true;
-    result.channels.webpush += channels.webpush;
-    recordBriefActivity(db, user.id, "brief.morning", brief, channels);
+    // Advance the period marker only when at least one device accepted the
+    // brief (or the push provider is intentionally disabled). A total
+    // transport failure must retry on the next tick instead of losing the
+    // brief for the whole day.
+    if (channels.webpush > 0 || channels.skipped) {
+      setSetting(db, "digest.lastMorning", localDate);
+      result.morning = true;
+      result.channels.webpush += channels.webpush;
+      recordBriefActivity(db, user.id, "brief.morning", brief, channels);
+    }
   }
 
   const weekKey = isoWeekKey(localDate);
   if (due.weekly) {
     const brief = briefText("weekly", summary);
     const channels = await deliver(db, user.id, brief, options);
-    setSetting(db, "digest.lastWeekly", weekKey);
-    result.weekly = true;
-    result.channels.webpush += channels.webpush;
-    recordBriefActivity(db, user.id, "brief.weekly", brief, channels);
+    if (channels.webpush > 0 || channels.skipped) {
+      setSetting(db, "digest.lastWeekly", weekKey);
+      result.weekly = true;
+      result.channels.webpush += channels.webpush;
+      recordBriefActivity(db, user.id, "brief.weekly", brief, channels);
+    }
   }
   return result;
 }
