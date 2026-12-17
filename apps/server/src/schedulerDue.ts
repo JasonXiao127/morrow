@@ -504,6 +504,8 @@ export function schedulerDueTasksQuery(
     nowIso,
     allDayLookback,
     allDayHorizon,
+    allDayLookback,
+    allDayHorizon,
     legacyHorizonExclusive,
   ];
   const tierSql = (): string => {
@@ -546,6 +548,7 @@ export function schedulerDueTasksQuery(
        JOIN users u ON u.id = t.user_id
        WHERE t.deleted_at IS NULL
          AND t.status = 'open'
+         AND t.reminder_disabled = 0
          AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
          AND t.id IN (
            SELECT id FROM tasks
@@ -568,6 +571,14 @@ export function schedulerDueTasksQuery(
             WHERE deleted_at IS NULL AND status = 'open'
               AND all_day = 1 AND due_date IS NOT NULL
               AND due_date >= ? AND due_date <= ?
+           UNION
+           SELECT id FROM tasks
+            WHERE deleted_at IS NULL AND status = 'open'
+              AND all_day = 1 AND rrule IS NOT NULL
+              AND (timezone IS NULL OR timezone = '')
+              AND next_occurrence_local IS NOT NULL
+              AND substr(next_occurrence_local, 1, 10) >= ?
+              AND substr(next_occurrence_local, 1, 10) <= ?
            UNION
            SELECT id FROM tasks
             WHERE deleted_at IS NULL AND status = 'open'

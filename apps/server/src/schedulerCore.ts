@@ -165,6 +165,7 @@ export interface TaskRow {
   timezone: string | null;
   user_timezone: string | null;
   remind_at: string | null;
+  reminder_disabled?: number | boolean;
   reminder_time_local: string | null;
   remind_offset_minutes: number | null;
   snoozed_until: string | null;

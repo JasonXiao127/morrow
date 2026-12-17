@@ -185,6 +185,7 @@ const TASK_UNDO_WRITABLE_COLUMNS = new Set([
   "all_day",
   "timezone",
   "remind_at",
+  "reminder_disabled",
   "reminder_time_local",
   "remind_offset_minutes",
   "snoozed_until",
@@ -2013,7 +2014,7 @@ export class TaskStore {
       const listAccessible = this.db
         .prepare(
           `SELECT 1 AS ok FROM lists l
-            WHERE l.id = ?
+            WHERE l.id = ? AND l.deleted_at IS NULL
               AND (l.user_id = ? OR EXISTS (
                 SELECT 1 FROM list_members lm
                  WHERE lm.list_id = l.id AND lm.user_id = ?

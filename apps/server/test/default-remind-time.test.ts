@@ -11,9 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { closeDb } from "@morrow/db";
+import { closeDb, getDb } from "@morrow/db";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
+import { enqueueDueWork } from "../src/scheduler.js";
 
 const PASSWORD = "correct-horse-battery-staple-99";
 const SETUP_TOKEN = "test-setup-token-defremind-01";
@@ -198,4 +199,83 @@ describe("defaultRemindTime creation-time derivation", () => {
     expect(body["remind_at"]).toBe("2027-02-01T17:00:00.000Z");
     expect(body["reminder_time_local"]).toBeNull();
   });
+
+describe("audit explicit reminder disable and next-boundary derivation", () => {
+  it("does not fall back to a due-date reminder after explicit remindAt null", async () => {
+    const pastDate = new Date(Date.now() - 2 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    const body = await createTask({
+      title: "Disabled all-day reminder",
+      allDay: true,
+      dueDate: pastDate,
+      remindAt: null,
+    });
+    const id = body["id"] as string;
+    expect(body["remind_at"]).toBeNull();
+    enqueueDueWork(getDb(), {
+      now: new Date(),
+      taskLimit: 5000,
+    });
+    let deliveries = (
+      getDb()
+        .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ?")
+        .get(id) as { n: number }
+    ).n;
+    expect(deliveries).toBe(0);
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      headers: { "if-match": `"rev-${body["rev"] as number}"` },
+      payload: { dueDate: pastDate },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    expect((patched.json() as Record<string, unknown>)["remind_at"]).toBeNull();
+    const stored = getDb()
+      .prepare("SELECT reminder_disabled, remind_at FROM tasks WHERE id = ?")
+      .get(id) as { reminder_disabled: number; remind_at: string | null };
+    expect(stored).toEqual({ reminder_disabled: 1, remind_at: null });
+    enqueueDueWork(getDb(), { now: new Date(), taskLimit: 5000 });
+    deliveries = (
+      getDb()
+        .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE task_id = ?")
+        .get(id) as { n: number }
+    ).n;
+    expect(deliveries).toBe(0);
+  });
+
+  it("derives remind_at from an explicit next occurrence on create and PATCH", async () => {
+    const created = await createTask({
+      title: "Explicit next boundary",
+      allDay: true,
+      timezone: "America/New_York",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-12-16T09:00:00",
+      reminderTimeLocal: "08:00:00",
+      nextOccurrenceAt: "2026-12-18T13:00:00.000Z",
+      nextOccurrenceLocal: "2026-12-18",
+    });
+    expect(created["next_occurrence_at"]).toBe("2026-12-18T13:00:00.000Z");
+    expect(created["remind_at"]).toBe("2026-12-18T13:00:00.000Z");
+
+    const series = await createTask({
+      title: "Patch explicit next boundary",
+      allDay: true,
+      timezone: "America/New_York",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-12-16T09:00:00",
+      reminderTimeLocal: "08:00:00",
+    });
+    const id = series["id"] as string;
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      headers: { "if-match": `"rev-${series["rev"] as number}"` },
+      payload: {
+        nextOccurrenceAt: "2026-12-18T13:00:00.000Z",
+        nextOccurrenceLocal: "2026-12-18",
+      },
+    });
+    expect(patched.statusCode, patched.body).toBe(200);
+    const body = patched.json() as Record<string, unknown>;
+    expect(body["next_occurrence_at"]).toBe("2026-12-18T13:00:00.000Z");
+    expect(body["remind_at"]).toBe("2026-12-18T13:00:00.000Z");
+  });
+});
 });

@@ -101,6 +101,7 @@ export function enqueueDueWork(
     );
     if (revival.length > 0) tasks = [...tasks, ...revival];
     for (const task of tasks) {
+      if (task.reminder_disabled === 1) continue;
       const cacheKey = `${task.user_id}|${task.list_id ?? ""}`;
       let subscriptions = subscriptionCache.get(cacheKey);
       if (!subscriptions) {

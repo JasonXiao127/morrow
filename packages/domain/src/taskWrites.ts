@@ -232,6 +232,7 @@ export const TASK_WRITE_COLUMNS = [
   "all_day",
   "timezone",
   "remind_at",
+  "reminder_disabled",
   "reminder_time_local",
   "remind_offset_minutes",
   "snoozed_until",
@@ -280,6 +281,7 @@ const TASK_UNDO_WRITABLE = new Set<string>([
   "all_day",
   "timezone",
   "remind_at",
+  "reminder_disabled",
   "reminder_time_local",
   "remind_offset_minutes",
   "snoozed_until",
@@ -344,6 +346,15 @@ function columnValue(
     const previous = (fallback as { ical_sequence?: unknown } | null)
       ?.ical_sequence;
     return typeof previous === "number" ? previous : 0;
+  }
+  if (column === "reminder_disabled") {
+    const value = (row as { reminder_disabled?: unknown }).reminder_disabled;
+    if (value === 1 || value === true) return 1;
+    if (value === 0 || value === false) return 0;
+    const previous = (
+      fallback as { reminder_disabled?: unknown } | null
+    )?.reminder_disabled;
+    return previous === 1 || previous === true ? 1 : 0;
   }
   return rowValue(row, column);
 }

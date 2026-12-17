@@ -142,6 +142,7 @@ const BACKUP_INTEGER_COLUMNS: Partial<
     ical_sequence: { nullable: false, min: 0 },
     priority: { nullable: false, min: 0, max: 4 },
     all_day: { nullable: false, booleanFlag: true },
+    reminder_disabled: { nullable: false, booleanFlag: true },
     remind_offset_minutes: { nullable: true },
     occurrence_seq: { nullable: false, min: 0 },
     recurrence_count: { nullable: true, min: 1 },

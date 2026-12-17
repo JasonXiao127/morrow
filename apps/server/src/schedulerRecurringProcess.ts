@@ -1,6 +1,7 @@
 import type { BetterDb } from "@morrow/db";
 import {
   hasReminderIntent,
+  isValidTimeZone,
   newId,
   nextOccurrenceAfter,
   rearmAfterAdvance,
@@ -16,6 +17,7 @@ import {
 } from "./schedulerCore.js";
 import {
   type DueOccurrence,
+  allDayReminderInstant,
   collectDueOccurrences,
   exceptionForOccurrence,
   isInvalidRecurrenceError,
@@ -135,6 +137,59 @@ function advanceResolvedPrefix(
   );
 }
 
+/**
+ * All-day recurring reminders are wall-clock preferences per recipient unless
+ * the task carries an explicit timezone (which pins one clock for everyone).
+ * Return only currently-due recipient subscriptions; an empty/unready result
+ * means this tick has nothing to deliver for that occurrence yet.
+ */
+function scopedAllDaySubscriptions(
+  task: TaskRow,
+  occurrenceKey: string,
+  ctx: ProcessContext,
+): { subscriptions: ProcessContext["subscriptions"]; ready: boolean } {
+  if (task.all_day !== 1) {
+    return { subscriptions: ctx.subscriptions, ready: true };
+  }
+  const keyDate = occurrenceKey.slice(0, 10);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(keyDate)
+    ? keyDate
+    : (task.next_occurrence_local?.slice(0, 10) ?? task.due_date);
+  if (!date) {
+    return { subscriptions: ctx.subscriptions, ready: true };
+  }
+  const occurrenceTask: TaskRow = {
+    ...task,
+    all_day: 1,
+    due_date: date,
+    due_at: null,
+  };
+  const explicitTimezone =
+    task.timezone && isValidTimeZone(task.timezone) ? task.timezone : null;
+  if (explicitTimezone) {
+    const instant = allDayReminderInstant(occurrenceTask, explicitTimezone);
+    return {
+      subscriptions: ctx.subscriptions,
+      ready: instant !== null && instant <= ctx.nowIso,
+    };
+  }
+  if (ctx.subscriptions.length === 0) {
+    const ownerInstant = allDayReminderInstant(
+      occurrenceTask,
+      safeTimezone(task),
+    );
+    return {
+      subscriptions: [],
+      ready: ownerInstant !== null && ownerInstant <= ctx.nowIso,
+    };
+  }
+  const eligible = ctx.subscriptions.filter((subscription) => {
+    const instant = allDayReminderInstant(occurrenceTask, subscription.timezone);
+    return instant !== null && instant <= ctx.nowIso;
+  });
+  return { subscriptions: eligible, ready: eligible.length > 0 };
+}
+
 export function processRecurringTask(
   db: BetterDb,
   task: TaskRow,
@@ -147,6 +202,7 @@ export function processRecurringTask(
     digests: 0,
     activities: [],
   };
+  if (task.reminder_disabled === 1) return result;
   if (!input) {
     // A task with `next_occurrence_at` but no usable rule cannot be advanced
     // by the recurrence engine. Deliver the stored boundary once, then clear
@@ -243,12 +299,15 @@ export function processRecurringTask(
     }
     if (due.length === 0) return result;
     const current = due[0]!;
+    const scope = scopedAllDaySubscriptions(task, current.occurrenceKey, ctx);
+    if (!scope.ready) return result;
     const created = createDeliveries(
       db,
       task,
       current.occurrenceKey,
       "reminder",
       ctx,
+      scope.subscriptions,
     );
     result.deliveries += created.inserted;
     if (created.inserted > 0) {
@@ -277,87 +336,92 @@ export function processRecurringTask(
   }
 
   if (due.length > 0) {
-    // With schedule-mode routines kept on their boundary until completion,
-    // lateness alone cannot distinguish downtime from an open routine (and
-    // would enqueue a second `digest` push for an occurrence that already got
-    // a `reminder`). Only a real multi-occurrence catch-up is a digest.
     const digest = due.length >= 2;
     const insertion = digest ? due[due.length - 1]! : due[0]!;
+    const scope = scopedAllDaySubscriptions(task, insertion.occurrenceKey, ctx);
+    if (scope.ready) {
+      // With schedule-mode routines kept on their boundary until completion,
+      // lateness alone cannot distinguish downtime from an open routine (and
+      // would enqueue a second `digest` push for an occurrence that already got
+      // a `reminder`). Only a real multi-occurrence catch-up is a digest.
+      const digest = due.length >= 2;
+      const insertion = digest ? due[due.length - 1]! : due[0]!;
 
-    if (digest) {
-      const insertMissed = db.prepare(
-        `INSERT OR IGNORE INTO task_completions
-           (id, task_id, occurrence_key, status, completed_at, source, rev, created_at)
-         VALUES (?, ?, ?, 'missed', ?, 'scheduler', 1, ?)`,
-      );
-      for (const occurrence of due) {
-        const info = insertMissed.run(
-          newId(),
-          task.id,
-          occurrence.occurrenceKey,
-          occurrence.instantIso,
-          ctx.nowIso,
+      if (digest) {
+        const insertMissed = db.prepare(
+          `INSERT OR IGNORE INTO task_completions
+             (id, task_id, occurrence_key, status, completed_at, source, rev, created_at)
+           VALUES (?, ?, ?, 'missed', ?, 'scheduler', 1, ?)`,
         );
-        if (info.changes > 0) {
-          result.missed += 1;
-          result.activities.push(
-            activity(
-              ctx.batchId,
-              ctx.owner,
-              "task.missed",
-              task,
-              ctx.nowIso,
-              {
-                occurrenceKey: occurrence.occurrenceKey,
-                status: "missed",
-                missedAt: occurrence.instantIso,
-              },
-              `Missed: "${task.title}" (${occurrence.occurrenceKey})`,
-            ),
+        for (const occurrence of due) {
+          const info = insertMissed.run(
+            newId(),
+            task.id,
+            occurrence.occurrenceKey,
+            occurrence.instantIso,
+            ctx.nowIso,
           );
+          if (info.changes > 0) {
+            result.missed += 1;
+            result.activities.push(
+              activity(
+                ctx.batchId,
+                ctx.owner,
+                "task.missed",
+                task,
+                ctx.nowIso,
+                {
+                  occurrenceKey: occurrence.occurrenceKey,
+                  status: "missed",
+                  missedAt: occurrence.instantIso,
+                },
+                `Missed: "${task.title}" (${occurrence.occurrenceKey})`,
+              ),
+            );
+          }
         }
       }
-    }
 
-    const created = createDeliveries(
-      db,
-      task,
-      insertion.occurrenceKey,
-      digest ? "digest" : "reminder",
-      ctx,
-    );
-    result.deliveries += created.inserted;
-    if (digest) result.digests += created.inserted;
-    if (created.inserted > 0) {
-      // A lone reminder is pure enqueue (no task update below). The digest
-      // and exception-prefix paths bump rev exactly once via the
-      // missed_count / occurrence-advance updates below.
-      const willBump = resolvedPrefix > 0 || result.missed > 0;
-      result.activities.push(
-        activity(
-          ctx.batchId,
-          ctx.owner,
-          digest ? "reminder.digest" : "reminder.enqueued",
-          task,
-          ctx.nowIso,
-          {
-            occurrenceKey: insertion.occurrenceKey,
-            deliveryIds: created.ids,
-            kind: digest ? "digest" : "reminder",
-            missedOccurrences: digest ? due.length : 0,
-            skippedNoDevices: created.skippedNoDevices,
-          },
-          created.skippedNoDevices
-            ? `Reminder due, no devices: "${task.title}"`
-            : digest
-              ? `Digest queued: "${task.title}" (${due.length} missed)`
-              : `Reminder queued: "${task.title}"`,
-          { rev: task.rev + (willBump ? 1 : 0) },
-        ),
+      const created = createDeliveries(
+        db,
+        task,
+        insertion.occurrenceKey,
+        digest ? "digest" : "reminder",
+        ctx,
+        scope.subscriptions,
       );
+      result.deliveries += created.inserted;
+      if (digest) result.digests += created.inserted;
+      if (created.inserted > 0) {
+        // A lone reminder is pure enqueue (no task update below). The digest
+        // and exception-prefix paths bump rev exactly once via the
+        // missed_count / occurrence-advance updates below.
+        const willBump = resolvedPrefix > 0 || result.missed > 0;
+        result.activities.push(
+          activity(
+            ctx.batchId,
+            ctx.owner,
+            digest ? "reminder.digest" : "reminder.enqueued",
+            task,
+            ctx.nowIso,
+            {
+              occurrenceKey: insertion.occurrenceKey,
+              deliveryIds: created.ids,
+              kind: digest ? "digest" : "reminder",
+              missedOccurrences: digest ? due.length : 0,
+              skippedNoDevices: created.skippedNoDevices,
+            },
+            created.skippedNoDevices
+              ? `Reminder due, no devices: "${task.title}"`
+              : digest
+                ? `Digest queued: "${task.title}" (${due.length} missed)`
+                : `Reminder queued: "${task.title}"`,
+            { rev: task.rev + (willBump ? 1 : 0) },
+          ),
+        );
+      }
     }
   }
-
   // An uncompleted schedule-mode routine keeps its occurrence boundary and
   // sequence. Only a leading run of exception-resolved occurrences may be
   // consumed, so a CalDAV complete/cancel does not pin the series forever.
@@ -402,6 +466,7 @@ export function processRecurringRemindAt(
     digests: 0,
     activities: [],
   };
+  if (task.reminder_disabled === 1) return result;
   if (!task.remind_at || task.remind_at > ctx.nowIso) return result;
 
   const occurrenceKey = task.next_occurrence_at

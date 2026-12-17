@@ -215,6 +215,9 @@ export const tasks = sqliteTable(
     allDay: integer("all_day", { mode: "boolean" }).notNull().default(false),
     timezone: text("timezone"),
     remindAt: text("remind_at"),
+    reminderDisabled: integer("reminder_disabled", { mode: "boolean" })
+      .notNull()
+      .default(false),
     reminderTimeLocal: text("reminder_time_local"),
     remindOffsetMinutes: integer("remind_offset_minutes"),
     snoozedUntil: text("snoozed_until"),

@@ -35,6 +35,7 @@ import {
   hasReminderIntent,
   initialSortKey,
   isOccurrenceKey,
+  isWallDate,
   listIdSchema,
   isUtcIso,
   mergeSchedulePatch,
@@ -55,6 +56,7 @@ import {
   timezoneSchema,
   todayKeyInTz,
   utcIsoSchema,
+  wallDateInZone,
   uuidSchema,
   wallDateOrDateTimeSchema,
   wallDateSchema,
@@ -102,6 +104,8 @@ export interface TaskRow {
   all_day: number | boolean;
   timezone: string | null;
   remind_at: string | null;
+  /** Optional in row literals; DB default 0 preserves legacy fallback rows. */
+  reminder_disabled?: number | boolean;
   reminder_time_local: string | null;
   remind_offset_minutes: number | null;
   snoozed_until: string | null;
@@ -319,6 +323,44 @@ function reopenScheduleSnapshot(
     restored.snoozed_until = snapshotNullableString(before["snoozed_until"]);
   }
   return restored;
+}
+
+/**
+ * Reminder instant for a caller-supplied explicit recurrence boundary: the
+ * normal deriveReminder path computes remind_at from the first RRULE
+ * occurrence, which can be in the past when nextOccurrenceAt/local was
+ * supplied explicitly.
+ */
+function remindAtForExplicitNext(options: {
+  allDay: boolean;
+  timezone: string | null;
+  fallbackTimezone: string;
+  reminderTimeLocal: string | null;
+  remindOffsetMinutes: number | null;
+  nextAt: string | null;
+  nextLocal: string | null;
+}): string | null {
+  const tz = options.timezone ?? options.fallbackTimezone;
+  if (options.allDay) {
+    const date =
+      options.nextLocal?.slice(0, 10) ??
+      (options.nextAt ? wallDateInZone(options.nextAt, tz) : null);
+    if (!date || !isWallDate(date)) return null;
+    try {
+      const time = options.reminderTimeLocal
+        ? normalizeWallTime(options.reminderTimeLocal)
+        : "09:00:00";
+      const resolved = resolveWallTime(`${date}T${time}`, tz);
+      return applyReminderOffset(
+        resolved.instantIso,
+        options.remindOffsetMinutes ?? 0,
+      );
+    } catch {
+      return null;
+    }
+  }
+  if (!options.nextAt) return null;
+  return applyReminderOffset(options.nextAt, options.remindOffsetMinutes ?? 0);
 }
 
 function liveList(userId: string, listId: string): boolean {
@@ -740,7 +782,8 @@ function mergedFromPatch(row: TaskRow, patch: TaskPatch): MergedTask {
 
 const TASK_COLUMNS = `id, user_id, list_id, title, notes, ical_uid, caldav_href,
   status, priority, due_at, due_date, all_day, timezone, remind_at,
-  reminder_time_local, remind_offset_minutes, snoozed_until, dtstart_local,
+  reminder_disabled, reminder_time_local, remind_offset_minutes,
+  snoozed_until, dtstart_local,
   next_occurrence_at, next_occurrence_local, occurrence_seq, rrule,
   recurrence_until_utc, recurrence_until_date, recurrence_count, wkst,
   recurrence_mode, clamp_policy, series_ended_at, missed_count, completed_at,
@@ -868,6 +911,20 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       (data.rrule ?? null) !== null &&
       !hasExplicitNextAt &&
       !hasExplicitNextLocal;
+    const derivedRemindAt =
+      data.remindAt === undefined &&
+      (data.rrule ?? null) !== null &&
+      (hasExplicitNextAt || hasExplicitNextLocal)
+        ? remindAtForExplicitNext({
+            allDay,
+            timezone: data.timezone ?? null,
+            fallbackTimezone: userTz,
+            reminderTimeLocal: effectiveReminderTimeLocal,
+            remindOffsetMinutes: data.remindOffsetMinutes ?? null,
+            nextAt: data.nextOccurrenceAt ?? null,
+            nextLocal: data.nextOccurrenceLocal ?? null,
+          })
+        : derived.remindAt;
     const candidate: TaskRow = {
       id,
       user_id: auth.user.id,
@@ -886,7 +943,8 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       all_day: allDay ? 1 : 0,
       timezone: data.timezone ?? null,
       remind_at:
-        data.remindAt !== undefined ? data.remindAt : derived.remindAt,
+        data.remindAt !== undefined ? data.remindAt : derivedRemindAt,
+      reminder_disabled: data.remindAt === null ? 1 : 0,
       reminder_time_local: effectiveReminderTimeLocal,
       remind_offset_minutes: data.remindOffsetMinutes ?? null,
       snoozed_until: data.snoozedUntil ?? null,
@@ -1278,6 +1336,18 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       existing.occurrence_seq;
     let rescheduled = false;
     let seriesReanchored = false;
+    let nextReminderDisabled = existing.reminder_disabled === 1 ? 1 : 0;
+    if (patch.remindAt !== undefined) {
+      nextReminderDisabled = patch.remindAt === null ? 1 : 0;
+    } else if (
+      nextReminderDisabled === 1 &&
+      (patch.remindOffsetMinutes != null ||
+        patch.reminderTimeLocal != null)
+    ) {
+      // Explicitly choosing a reminder clock/offset after "No reminder"
+      // re-arms it; schedule-only edits keep it disabled.
+      nextReminderDisabled = 0;
+    }
     if (scheduleTouched) {
       const derivedPatch = deriveReminder({
         dueAt: merged.due_at,
@@ -1392,6 +1462,32 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         finalNextAt = null;
         finalNextLocal = null;
       }
+      if (
+        patch.remindAt === undefined &&
+        merged.rrule &&
+        hasExplicitNext &&
+        nextReminderDisabled !== 1
+      ) {
+        finalRemindAt = remindAtForExplicitNext({
+          allDay: merged.all_day,
+          timezone:
+            patch.timezone !== undefined ? patch.timezone : existing.timezone,
+          fallbackTimezone: userTz,
+          reminderTimeLocal:
+            patch.reminderTimeLocal !== undefined
+              ? patch.reminderTimeLocal
+              : existing.reminder_time_local,
+          remindOffsetMinutes:
+            patch.remindOffsetMinutes !== undefined
+              ? patch.remindOffsetMinutes
+              : existing.remind_offset_minutes,
+          nextAt: finalNextAt,
+          nextLocal: finalNextLocal,
+        });
+      }
+      if (patch.remindAt === undefined && nextReminderDisabled === 1) {
+        finalRemindAt = null;
+      }
       const beforeKey = `${existing.due_at}|${existing.due_date}|${existing.all_day}|${existing.timezone}|${existing.reminder_time_local}|${existing.remind_offset_minutes}|${existing.rrule}|${existing.dtstart_local}|${existing.next_occurrence_at}`;
       const afterKey = `${merged.due_at}|${merged.due_date}|${merged.all_day ? 1 : 0}|${patch.timezone !== undefined ? patch.timezone : existing.timezone}|${patch.reminderTimeLocal !== undefined ? patch.reminderTimeLocal : existing.reminder_time_local}|${patch.remindOffsetMinutes !== undefined ? patch.remindOffsetMinutes : existing.remind_offset_minutes}|${merged.rrule}|${merged.dtstart_local}|${finalNextAt}`;
       rescheduled =
@@ -1460,6 +1556,7 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       timezone:
         patch.timezone !== undefined ? patch.timezone : existing.timezone,
       remind_at: finalRemindAt,
+      reminder_disabled: nextReminderDisabled,
       reminder_time_local:
         patch.reminderTimeLocal !== undefined
           ? patch.reminderTimeLocal

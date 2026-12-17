@@ -271,4 +271,46 @@ describe("retention watermark", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+describe("retention protects active occurrence dedupe rows", () => {
+  it("keeps the terminal row for an open task's active occurrence while pruning unrelated old rows", () => {
+    const { sqlite, close } = openDatabase({ path: ":memory:" });
+    try {
+      seedSecretsDb(sqlite as unknown as BackupDb);
+      sqlite
+        .prepare("UPDATE tasks SET due_at = ? WHERE id = ?")
+        .run("2026-01-01T09:00:00.000Z", SEED_TASK_ID);
+      const insertDelivery = sqlite.prepare(
+        `INSERT INTO deliveries
+           (id, task_id, occurrence_key, kind, channel, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'reminder', 'webpush', 'sent', ?, ?)`,
+      );
+      insertDelivery.run(
+        "d-active-fallback",
+        SEED_TASK_ID,
+        "2026-01-01T09:00:00.000Z",
+        OLD,
+        OLD,
+      );
+      insertDelivery.run(
+        "d-unrelated-old",
+        SEED_TASK_ID,
+        "2025-12-01T09:00:00.000Z",
+        OLD,
+        OLD,
+      );
+      const counts = runRetention(sqlite, {
+        now: NOW,
+        activityRetentionDays: 90,
+      });
+      expect(counts.deliveries).toBe(1);
+      const remaining = (
+        sqlite.prepare("SELECT id FROM deliveries").all() as Array<{ id: string }>
+      ).map((row) => row.id);
+      expect(remaining).toEqual(["d-active-fallback"]);
+    } finally {
+      close();
+    }
+  });
+});
 });

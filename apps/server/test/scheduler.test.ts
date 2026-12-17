@@ -4584,4 +4584,91 @@ describe("scheduler nightly backup logging", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+describe("audit scheduler reminder-disabled, retention, recurring all-day", () => {
+  it("skips tasks whose explicit reminder was disabled", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "No reminder",
+      dueAt: "2026-11-02T09:00:00.000Z",
+      timezone: "UTC",
+    });
+    database.sqlite
+      .prepare("UPDATE tasks SET reminder_disabled = 1 WHERE id = ?")
+      .run(taskId);
+    const result = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T12:00:00.000Z"),
+    });
+    expect(result.deliveriesInserted).toBe(0);
+    expect(count(database, "deliveries", "WHERE task_id = ?", taskId)).toBe(0);
+  });
+
+  it("delivers shared recurring all-day reminders at each recipient's local time", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-000000000002";
+    const memberSubId = "01900000-0000-7000-8000-0000000000bb";
+    const listId = "01900000-0000-7000-8000-0000000000cc";
+    const now = "2026-01-01T00:00:00.000Z";
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, timezone, created_at, updated_at)
+         VALUES (?, 'member', 'not-a-real-hash', 'Pacific/Auckland', ?, ?)`,
+      )
+      .run(memberId, now, now);
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-endpoint",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared recurring all-day', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(listId, USER_ID, now, now);
+    database.sqlite
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(listId, memberId, now);
+    const taskId = insertTask(database, {
+      title: "Shared recurring birthday",
+      listId,
+      allDay: true,
+      timezone: null,
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-03",
+      nextOccurrenceAt: "2026-11-03T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-03",
+    });
+    // 09:30 on 3 Nov in Auckland (UTC+13) is 20:30 on 2 Nov UTC.
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T20:30:00.000Z"),
+    });
+    let rows = database.sqlite
+      .prepare(
+        "SELECT subscription_id, status FROM deliveries WHERE task_id = ? ORDER BY created_at",
+      )
+      .all(taskId) as Array<{ subscription_id: string; status: string }>;
+    expect(rows).toEqual([{ subscription_id: memberSubId, status: "pending" }]);
+    // Owner UTC 09:00 arrives later; member row is not duplicated.
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:00:00.000Z"),
+    });
+    rows = database.sqlite
+      .prepare(
+        "SELECT subscription_id FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+      )
+      .all(taskId) as Array<{ subscription_id: string }>;
+    expect(rows.map((row) => row.subscription_id)).toEqual(
+      [SUB_ID, memberSubId].sort(),
+    );
+    const task = getTask(database, taskId);
+    expect(task["next_occurrence_at"]).toBe("2026-11-03T09:00:00.000Z");
+  });
+});
 });

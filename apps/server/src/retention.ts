@@ -64,10 +64,42 @@ export function pruneTerminalDeliveries(
     const info = db
       .prepare(
         `DELETE FROM deliveries WHERE id IN (
-           SELECT id FROM deliveries
-            WHERE status IN ('sent','failed','dead','skipped')
-              AND updated_at < ?
-            ORDER BY updated_at ASC, id ASC LIMIT ?
+           SELECT d.id FROM deliveries d
+            WHERE d.status IN ('sent','failed','dead','skipped')
+              AND d.updated_at < ?
+              AND NOT EXISTS (
+                SELECT 1 FROM tasks t
+                 WHERE t.id = d.task_id
+                   AND t.deleted_at IS NULL
+                   AND t.status = 'open'
+                   AND (
+                     (t.snoozed_until IS NOT NULL
+                       AND d.occurrence_key = 'snooze:' || t.snoozed_until)
+                     OR (t.rrule IS NOT NULL AND (
+                       (t.all_day = 0 AND t.next_occurrence_at IS NOT NULL
+                         AND d.occurrence_key >= t.next_occurrence_at)
+                       OR (t.all_day = 1
+                         AND COALESCE(t.next_occurrence_local, t.due_date) IS NOT NULL
+                         AND d.occurrence_key >= substr(COALESCE(t.next_occurrence_local, t.due_date), 1, 10))
+                     ))
+                     OR (t.rrule IS NULL AND (
+                       (t.next_occurrence_at IS NOT NULL AND (
+                         d.occurrence_key = t.next_occurrence_at
+                         OR (t.all_day = 1 AND d.occurrence_key = COALESCE(substr(t.next_occurrence_local, 1, 10), t.due_date))
+                       ))
+                       OR (t.remind_at IS NOT NULL AND (
+                         d.occurrence_key = t.remind_at
+                         OR (t.all_day = 1 AND d.occurrence_key = COALESCE(substr(t.next_occurrence_local, 1, 10), t.due_date, substr(t.remind_at, 1, 10)))
+                       ))
+                       OR (t.due_at IS NOT NULL AND d.occurrence_key =
+                         strftime('%Y-%m-%dT%H:%M:%fZ', t.due_at,
+                           printf('%+d minutes', COALESCE(t.remind_offset_minutes, 0))))
+                       OR (t.all_day = 1 AND t.due_date IS NOT NULL
+                         AND d.occurrence_key = substr(t.due_date, 1, 10))
+                     ))
+                   )
+              )
+            ORDER BY d.updated_at ASC, d.id ASC LIMIT ?
          )`,
       )
       .run(options.before, batchSize);

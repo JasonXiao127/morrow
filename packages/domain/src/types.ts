@@ -19,6 +19,8 @@ export interface TaskRow {
   all_day: number | boolean;
   timezone: string | null;
   remind_at: string | null;
+  /** Optional in row literals; DB default 0 preserves legacy fallback rows. */
+  reminder_disabled?: number | boolean;
   reminder_time_local: string | null;
   remind_offset_minutes: number | null;
   snoozed_until: string | null;

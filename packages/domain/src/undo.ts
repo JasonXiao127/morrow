@@ -144,6 +144,7 @@ const UNDO_WRITABLE_COLUMNS: Record<"tasks" | "lists", ReadonlySet<string>> = {
     "all_day",
     "timezone",
     "remind_at",
+    "reminder_disabled",
     "reminder_time_local",
     "remind_offset_minutes",
     "snoozed_until",

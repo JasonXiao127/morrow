@@ -43,6 +43,7 @@ function processOneOffTask(
     digests: 0,
     activities: [],
   };
+  if (task.reminder_disabled === 1) return result;
   // A recipient who lost list access while the armed reminder (or snooze) was
   // queued had their delivery row skipped. Once re-shared, revive that exact
   // occurrence row even though the armed field was already consumed (the
@@ -398,10 +399,16 @@ export function processTask(
         digests: 0,
         activities: [],
       };
-      // Only advance the recurrence when the occurrence itself is due. A future
-      // occurrence selected because `remind_at` fired must not be consumed
-      // early.
-      if (task.next_occurrence_at <= ctx.nowIso) {
+      // Only advance the recurrence when the occurrence itself is due. A
+      // future boundary selected because a shared all-day recipient's local
+      // reminder time arrived early is distributed per recipient without
+      // advancing the stored boundary; any other future reminder_at uses the
+      // pre-due path.
+      const earlyAllDayRecurring =
+        task.all_day === 1 &&
+        task.next_occurrence_local !== null &&
+        !(task.timezone && isValidTimeZone(task.timezone));
+      if (task.next_occurrence_at <= ctx.nowIso || earlyAllDayRecurring) {
         mergeResults(result, processRecurringTask(db, task, ctx));
       } else {
         mergeResults(result, processRecurringRemindAt(db, task, ctx));

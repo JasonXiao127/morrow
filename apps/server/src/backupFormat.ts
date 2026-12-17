@@ -229,6 +229,7 @@ export const BACKUP_TABLE_ALLOWLIST = {
     "all_day",
     "timezone",
     "remind_at",
+    "reminder_disabled",
     "reminder_time_local",
     "remind_offset_minutes",
     "snoozed_until",
