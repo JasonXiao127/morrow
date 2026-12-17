@@ -76,7 +76,7 @@ function processOneOffTask(
     dueKeys.length === 0 &&
     task.next_occurrence_at === null &&
     task.remind_at === null &&
-    !hasArmedReminderHistory(db, task.id)
+    !hasArmedReminderHistory(db, task)
   ) {
     const fallbackInstant = dueFallbackInstant(task);
     if (fallbackInstant && fallbackInstant <= ctx.nowIso) {
@@ -176,6 +176,9 @@ function processOneOffTask(
             occurrenceKey: entry.key,
             deliveryIds: created.ids,
             source: entry.source,
+            dueAt: task.due_at,
+            dueDate: task.due_date,
+            allDay: task.all_day === 1,
             skippedNoDevices: created.skippedNoDevices,
           },
           created.skippedNoDevices
@@ -347,6 +350,9 @@ function processSnooze(
           deliveryIds: created.ids,
           source: "snooze",
           snoozedUntil: until,
+          dueAt: task.due_at,
+          dueDate: task.due_date,
+          allDay: task.all_day === 1,
           skippedNoDevices: created.skippedNoDevices,
         },
         created.skippedNoDevices

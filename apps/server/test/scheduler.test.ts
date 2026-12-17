@@ -1773,6 +1773,76 @@ describe("scheduler enqueue", () => {
     );
   });
 
+  it("still delivers shared all-day recipients after an armed owner reminder is consumed", () => {
+    const database = setup();
+    const memberId = "01900000-0000-7000-8000-000000000002";
+    const memberSubId = "01900000-0000-7000-8000-0000000000bb";
+    const listId = "01900000-0000-7000-8000-0000000000cc";
+    const now = "2026-01-01T00:00:00.000Z";
+    database.sqlite
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, timezone, created_at, updated_at)
+         VALUES (?, 'member', 'not-a-real-hash', 'America/Los_Angeles', ?, ?)`,
+      )
+      .run(memberId, now, now);
+    insertSubscription(database);
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-la-endpoint",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared all-day armed', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(listId, USER_ID, now, now);
+    database.sqlite
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(listId, memberId, now);
+
+    const taskId = insertTask(database, {
+      title: "Shared birthday armed",
+      listId,
+      allDay: true,
+      dueDate: "2026-11-03",
+      timezone: null,
+      remindAt: "2026-11-03T09:00:00.000Z",
+    });
+
+    // Owner UTC 09:00 fires the armed owner reminder; clearing remind_at must
+    // not prevent the Los Angeles member's local 09:00 (17:00Z) delivery.
+    const ownerTick = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:00:00.000Z"),
+    });
+    expect(ownerTick.deliveriesInserted).toBe(1);
+    expect(getTask(database, taskId)["remind_at"]).toBeNull();
+
+    const memberTick = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T17:00:00.000Z"),
+    });
+    expect(memberTick.deliveriesInserted).toBe(1);
+    const rows = database.sqlite
+      .prepare(
+        "SELECT subscription_id, next_attempt_at FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+      )
+      .all(taskId) as Array<{
+      subscription_id: string;
+      next_attempt_at: string;
+    }>;
+    expect(rows.map((row) => row.subscription_id)).toEqual(
+      [SUB_ID, memberSubId].sort(),
+    );
+    expect(
+      rows.find((row) => row.subscription_id === memberSubId)!
+        .next_attempt_at,
+    ).toBe("2026-11-03T17:00:00.000Z");
+  });
+
   it("evaluates quiet hours in each recipient's timezone", () => {
     const database = setup();
     const memberId = "01900000-0000-7000-8000-000000000003";
@@ -2725,6 +2795,39 @@ describe("scheduler armed one-off sources vs legacy fallback", () => {
     const after = enqueueDueWork(database.sqlite, { now: AFTER_ARMED });
     expect(after.deliveriesInserted).toBe(0);
     expect(count(database, "deliveries")).toBe(1);
+  });
+
+  it("allows a new timed due-date fallback after the due_at changes following an armed reminder", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Timed re-armed due date",
+      dueAt: "2026-11-02T09:00:00.000Z",
+      remindAt: "2026-11-02T20:00:00.000Z",
+    });
+    const armed = enqueueDueWork(database.sqlite, { now: ARMED });
+    expect(armed.deliveriesInserted).toBe(1);
+    const after = enqueueDueWork(database.sqlite, { now: AFTER_ARMED });
+    expect(after.deliveriesInserted).toBe(0);
+
+    // Moving due_at to a new instant makes the old armed history irrelevant:
+    // the legacy fallback for the new due instant must fire normally.
+    database.sqlite
+      .prepare("UPDATE tasks SET due_at = ? WHERE id = ?")
+      .run("2026-11-02T21:00:00.000Z", taskId);
+    const fallback = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-02T21:00:05.000Z"),
+    });
+    expect(fallback.deliveriesInserted).toBe(1);
+    const rows = database.sqlite
+      .prepare(
+        "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY occurrence_key",
+      )
+      .all(taskId) as Array<{ occurrence_key: string }>;
+    expect(rows.map((row) => row.occurrence_key)).toEqual([
+      "2026-11-02T20:00:00.000Z",
+      "2026-11-02T21:00:00.000Z",
+    ]);
   });
 
   it("does not fire legacy timed fallback while a future next_occurrence_at is armed", () => {

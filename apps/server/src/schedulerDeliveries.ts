@@ -274,8 +274,15 @@ function fallbackOccurrenceKey(task: TaskRow): string | null {
  */
 export function hasArmedReminderHistory(
   db: BetterDb,
-  taskId: string,
+  task: TaskRow,
 ): boolean {
+  // All-day one-off occurrences share one fallback key per due date, so the
+  // eligibility/coverage check in `isDischargedFallback` already retires a
+  // discharged occurrence without blocking the next recipient's local 09:00
+  // tick. Only timed occurrences need the armed-source history check because
+  // their armed delivery key (remind_at/next_occurrence_at) differs from the
+  // due_at fallback key.
+  if (task.all_day === 1 || !task.due_at) return false;
   try {
     const row = db
       .prepare(
@@ -284,9 +291,10 @@ export function hasArmedReminderHistory(
             AND action = 'reminder.enqueued'
             AND json_extract(after_json, '$.source') IN
                 ('remind', 'remind_at', 'next', 'snooze')
+            AND json_extract(after_json, '$.dueAt') = ?
           LIMIT 1`,
       )
-      .get(taskId) as { found: number } | undefined;
+      .get(task.id, task.due_at) as { found: number } | undefined;
     return row !== undefined;
   } catch {
     return false;
@@ -330,7 +338,7 @@ export function isDischargedFallback(
   }
   const key = fallbackOccurrenceKey(task);
   if (!key) return false;
-  if (hasArmedReminderHistory(db, task.id)) return true;
+  if (hasArmedReminderHistory(db, task)) return true;
   const rows = db
     .prepare(
       `SELECT subscription_id, status, last_error FROM deliveries
