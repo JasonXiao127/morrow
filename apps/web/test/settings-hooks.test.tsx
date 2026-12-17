@@ -183,6 +183,7 @@ describe("Settings hook lifecycle guards", () => {
     );
     expect(mocks.backupRuns).toHaveBeenCalledTimes(1);
     rerender({ section: "devices" });
+    expect(result.current.backupRunsPending).toBe(false);
     rerender({ section: "backup" });
     expect(mocks.backupRuns).toHaveBeenCalledTimes(2);
     await act(async () => {
