@@ -33,6 +33,7 @@ import { reportConflict } from "./conflict";
 import { enqueueOutbox, isQueueableSettingsPatch } from "./outbox";
 import { bootstrapQueryOptions, invalidateTaskQueries, queryKeys, type TaskListKey } from "./query";
 import {
+  isCompletedRecurringOccurrence,
   isOpenTask,
   sortTasks,
   taskDayKey,
@@ -43,6 +44,7 @@ import {
   collectDoneTasksForList,
   getCachedTask,
   mapTaskInCaches,
+  optimisticTaskPatch,
   patchListInCaches,
   patchSettingsInCaches,
   removeDoneTasksForList,
@@ -196,10 +198,13 @@ function bootstrapTaskPage(
           .map((entry) => entry.taskId)
       : [],
   );
+  const zone = bootstrap.user?.timezone ?? undefined;
   const visible = bootstrap.tasks
     .filter(
       (task) =>
-        (params.includeDone || isOpenTask(task)) &&
+        (params.includeDone ||
+          (isOpenTask(task) &&
+            !isCompletedRecurringOccurrence(task, zone))) &&
         (!params.listId || task.listId === params.listId) &&
         (!params.tagId || tagged.has(task.id)) &&
         taskMatchesBootstrapView(
@@ -409,6 +414,19 @@ function beforeFrom(
   return before;
 }
 
+/** Update-only client normalization: an all-day PATCH must clear a legacy
+ * explicit task timezone (the server retains omitted fields on PATCH), while
+ * creates keep omitting it. */
+function normalizeUpdatePatch(patch: UpdateTaskInput): UpdateTaskInput {
+  if (
+    patch.allDay === true &&
+    !Object.prototype.hasOwnProperty.call(patch, "timezone")
+  ) {
+    return { ...patch, timezone: null };
+  }
+  return patch;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Mutations                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -515,16 +533,24 @@ export function useUpdateTask() {
       silent?: boolean;
       onResolved?: () => void;
     }) => {
+      const serverPatch = normalizeUpdatePatch(patch);
+      const optimisticPatch = {
+        ...serverPatch,
+        ...optimisticTaskPatch(
+          task as unknown as Task,
+          patch as Record<string, unknown>,
+        ),
+      } as UpdateTaskInput;
       const before = beforeFrom(
         task as unknown as Record<string, unknown>,
-        patch as Record<string, unknown>,
+        optimisticPatch as Record<string, unknown>,
       );
       const queue = async (): Promise<Task> => {
         const record = await enqueueOutbox({
           kind: "update",
           entityId: task.id,
           payload: {
-            patch,
+            patch: serverPatch,
             rev: task.rev,
             taskTitle: task.title,
             before,
@@ -532,7 +558,7 @@ export function useUpdateTask() {
         });
         return {
           ...task,
-          ...patch,
+          ...optimisticPatch,
           updatedAt: new Date().toISOString(),
           pendingSync: true,
           pendingOpId: record?.opId,
@@ -542,7 +568,7 @@ export function useUpdateTask() {
         return queue();
       }
       try {
-        return await taskApi.update(task, patch);
+        return await taskApi.update(task, serverPatch);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
         return queue();
@@ -551,9 +577,16 @@ export function useUpdateTask() {
     onMutate: async ({ task, patch }) => {
       await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
       const snapshot = snapshotTaskCaches(queryClient);
+      const optimisticPatch = {
+        ...normalizeUpdatePatch(patch),
+        ...optimisticTaskPatch(
+          task as unknown as Task,
+          patch as Record<string, unknown>,
+        ),
+      } as UpdateTaskInput;
       mapTaskInCaches(queryClient, task.id, (current) => ({
         ...current,
-        ...patch,
+        ...optimisticPatch,
         updatedAt: new Date().toISOString(),
         ...(typeof navigator !== "undefined" && !navigator.onLine
           ? { pendingSync: true }
@@ -564,6 +597,7 @@ export function useUpdateTask() {
     onError: (error, { task, patch, onResolved }, context) => {
       restoreTaskCaches(queryClient, context?.snapshot);
       if (isConcurrencyError(error)) {
+        const serverPatch = normalizeUpdatePatch(patch);
         reportWriteConflict(queryClient, error, {
           task,
           action: "save",
@@ -573,7 +607,7 @@ export function useUpdateTask() {
           },
           overwrite: async () => {
             const latest = await freshTask(queryClient, task.id);
-            const updated = await taskApi.update(latest, patch);
+            const updated = await taskApi.update(latest, serverPatch);
             upsertTaskInCaches(queryClient, updated);
             await invalidateTaskQueries(queryClient);
             announce(`Saved ${updated.title}.`);
@@ -587,6 +621,7 @@ export function useUpdateTask() {
     },
     onSuccess: async (updated, { task, patch, label, silent }) => {
       upsertTaskInCaches(queryClient, withoutPendingOpId(updated));
+      const serverPatch = normalizeUpdatePatch(patch);
       if (isPendingSync(updated)) {
         if (!silent) {
           announce(`Saved ${updated.title} on this device.`);
@@ -597,7 +632,7 @@ export function useUpdateTask() {
           // an explicit edit gets a queued inverse (before-field snapshot).
           const revert = beforeFrom(
             task as unknown as Record<string, unknown>,
-            patch as Record<string, unknown>,
+            serverPatch as Record<string, unknown>,
           );
           if (Object.keys(revert).length > 0) {
             pushPendingUndo(
@@ -609,7 +644,7 @@ export function useUpdateTask() {
                   patch: revert,
                   rev: task.rev,
                   taskTitle: task.title,
-                  before: patch as Record<string, unknown>,
+                  before: serverPatch as Record<string, unknown>,
                 },
               },
               updated.pendingOpId as string | undefined,
@@ -623,7 +658,7 @@ export function useUpdateTask() {
 
       const previous = task as unknown as Record<string, unknown>;
       const revert: Record<string, unknown> = {};
-      for (const key of Object.keys(patch)) {
+      for (const key of Object.keys(serverPatch)) {
         if (key in previous) revert[key] = previous[key];
       }
       pushUndo({

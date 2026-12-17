@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   enqueueOutbox: vi.fn(),
   complete: vi.fn(),
   snooze: vi.fn(),
+  update: vi.fn(),
 }));
 
 vi.mock("@/lib/outbox", () => ({ enqueueOutbox: mocks.enqueueOutbox }));
@@ -25,6 +26,7 @@ vi.mock("@/api", async (importOriginal) => {
       ...actual.taskApi,
       complete: mocks.complete,
       snooze: mocks.snooze,
+      update: mocks.update,
     },
   };
 });
@@ -36,8 +38,11 @@ vi.mock("sonner", () => {
   };
 });
 
-import { useCompleteTask, useSnoozeTask } from "@/lib/queries";
-import { makeTask } from "./helpers.js";
+import { completedTodayTasks, todayKeyInZone } from "@/lib/format";
+import { queryKeys } from "@/lib/query";
+import { useCompleteTask, useSnoozeTask, useUpdateTask } from "@/lib/queries";
+import { addDaysToDateKey } from "@/lib/schedule";
+import { makeTask, makePage } from "./helpers.js";
 
 function makeWrapper(client: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
@@ -51,6 +56,7 @@ describe("offline mutation fast path", () => {
   beforeEach(() => {
     vi.stubGlobal("navigator", { onLine: false });
     mocks.enqueueOutbox.mockResolvedValue(undefined);
+    mocks.update.mockReset();
   });
 
   afterEach(() => {
@@ -122,6 +128,196 @@ describe("offline mutation fast path", () => {
       status: "open",
       pendingSync: true,
     });
+  });
+
+  it("removes a recurring task from open lists after an optimistic completion", async () => {
+    const nowIso = new Date().toISOString();
+    const task = makeTask({
+      id: "task-recurring-list",
+      title: "Daily review",
+      rrule: "FREQ=DAILY",
+      dueAt: nowIso,
+      nextOccurrenceAt: nowIso,
+      completedAt: null,
+    });
+    const client = new QueryClient();
+    const todayKey = queryKeys.taskList({ view: "today" });
+    client.setQueryData(queryKeys.bootstrap, {
+      lists: [],
+      tasks: [task],
+      user: { id: "u1", timezone: "UTC" },
+      cursor: 1,
+    });
+    client.setQueryData(todayKey, {
+      pages: [makePage([task])],
+      pageParams: [null],
+    });
+    const { result } = renderHook(() => useCompleteTask(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({ task });
+    });
+
+    const page = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(todayKey);
+    expect(page?.pages[0]?.tasks).toEqual([]);
+    const bootstrap = client.getQueryData<{
+      tasks: Parameters<typeof completedTodayTasks>[0];
+    }>(queryKeys.bootstrap);
+    expect(completedTodayTasks(bootstrap!.tasks, "UTC")).toEqual([
+      expect.objectContaining({ id: "task-recurring-list" }),
+    ]);
+  });
+
+  it("clears stale next-occurrence fields on an offline recurring reschedule", async () => {
+    const today = todayKeyInZone("UTC");
+    const tomorrow = addDaysToDateKey(today, 1);
+    const task = makeTask({
+      id: "task-recurring-move",
+      title: "Weekly reset",
+      allDay: true,
+      dueDate: today,
+      rrule: "FREQ=WEEKLY",
+      dtstartLocal: today,
+      nextOccurrenceLocal: today,
+      nextOccurrenceAt: "2026-12-01T00:00:00.000Z",
+    });
+    const client = new QueryClient();
+    const todayKey = queryKeys.taskList({ view: "today" });
+    const upcomingKey = queryKeys.taskList({ view: "upcoming" });
+    client.setQueryData(queryKeys.bootstrap, {
+      lists: [],
+      tasks: [task],
+      user: { id: "u1", timezone: "UTC" },
+      cursor: 1,
+    });
+    client.setQueryData(todayKey, {
+      pages: [makePage([task])],
+      pageParams: [null],
+    });
+    client.setQueryData(upcomingKey, {
+      pages: [makePage([])],
+      pageParams: [null],
+    });
+    const { result } = renderHook(() => useUpdateTask(), {
+      wrapper: makeWrapper(client),
+    });
+
+    let optimistic: Awaited<ReturnType<typeof result.current.mutateAsync>>;
+    await act(async () => {
+      optimistic = await result.current.mutateAsync({
+        task,
+        patch: {
+          dueAt: null,
+          dueDate: tomorrow,
+          allDay: true,
+          rrule: "RRULE:FREQ=WEEKLY",
+          dtstartLocal: tomorrow,
+        },
+      });
+    });
+
+    expect(optimistic!).toMatchObject({
+      dueDate: tomorrow,
+      nextOccurrenceAt: null,
+      nextOccurrenceLocal: null,
+      pendingSync: true,
+    });
+    const todayPage = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(todayKey);
+    const upcomingPage = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(upcomingKey);
+    expect(todayPage?.pages[0]?.tasks).toEqual([]);
+    expect(upcomingPage?.pages[0]?.tasks.map((entry) => entry.id)).toEqual([
+      "task-recurring-move",
+    ]);
+    const enqueued = mocks.enqueueOutbox.mock.calls.at(-1)?.[0] as {
+      payload: { patch: Record<string, unknown> };
+    };
+    expect(enqueued.payload.patch).not.toHaveProperty("nextOccurrenceAt");
+  });
+
+  it("sends timezone null when an update converts a task to all-day", async () => {
+    const task = makeTask({
+      id: "task-all-day-update",
+      title: "Timed task",
+      allDay: false,
+      dueAt: "2026-12-01T14:00:00.000Z",
+      timezone: "America/New_York",
+    });
+    vi.stubGlobal("navigator", { onLine: true });
+    mocks.update.mockResolvedValueOnce({
+      ...task,
+      allDay: true,
+      dueDate: "2026-12-01",
+      dueAt: null,
+      timezone: null,
+    });
+    const client = new QueryClient();
+    const { result } = renderHook(() => useUpdateTask(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({
+        task,
+        patch: {
+          dueAt: null,
+          dueDate: "2026-12-01",
+          allDay: true,
+          rrule: null,
+          dtstartLocal: null,
+        },
+      });
+    });
+
+    expect(mocks.update).toHaveBeenCalledWith(task, {
+      dueAt: null,
+      dueDate: "2026-12-01",
+      allDay: true,
+      rrule: null,
+      dtstartLocal: null,
+      timezone: null,
+    });
+  });
+
+  it("queues an all-day update timezone reset offline", async () => {
+    const task = makeTask({
+      id: "task-all-day-queued",
+      title: "Timed task",
+      allDay: false,
+      dueAt: "2026-12-01T14:00:00.000Z",
+      timezone: "America/New_York",
+    });
+    const client = new QueryClient();
+    const { result } = renderHook(() => useUpdateTask(), {
+      wrapper: makeWrapper(client),
+    });
+
+    let optimistic: Awaited<ReturnType<typeof result.current.mutateAsync>>;
+    await act(async () => {
+      optimistic = await result.current.mutateAsync({
+        task,
+        patch: {
+          dueAt: null,
+          dueDate: "2026-12-01",
+          allDay: true,
+          rrule: null,
+          dtstartLocal: null,
+        },
+      });
+    });
+
+    expect(optimistic!.timezone).toBeNull();
+    const enqueued = mocks.enqueueOutbox.mock.calls.at(-1)?.[0] as {
+      payload: { patch: Record<string, unknown> };
+    };
+    expect(enqueued.payload.patch.timezone).toBeNull();
   });
 
   it("queues a snooze without calling the network", async () => {

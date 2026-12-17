@@ -7,7 +7,12 @@ import type {
   TaskList,
   TaskPage,
 } from "@/api";
-import { isOpenTask, taskDayKey, todayKeyInZone } from "./format";
+import {
+  isCompletedRecurringOccurrence,
+  isOpenTask,
+  taskDayKey,
+  todayKeyInZone,
+} from "./format";
 import { queryKeys, type TaskListKey } from "./query";
 
 /**
@@ -309,6 +314,11 @@ export function taskMatchesListKey(
   if (key.tagId && !tagIds?.has(key.tagId)) return false;
   // A done task belongs in a view only when the query asked for done tasks.
   if (!key.includeDone && !isOpenTask(task)) return false;
+  // A recurring task completed for its current occurrence (offline pending
+  // advance or stale series boundary) also leaves open views.
+  if (!key.includeDone && isCompletedRecurringOccurrence(task, timeZone)) {
+    return false;
+  }
   if (key.listId) return task.listId === key.listId;
   const day = taskDayKey(task, timeZone);
   const today = todayKeyInZone(timeZone);
@@ -781,6 +791,29 @@ function optimisticTaskFromPayload(record: QueuedOpLike): Task {
 }
 
 /**
+ * Client-side schedule fields implied by an optimistic task patch. When a
+ * schedule update changes a recurring series' due/rrule fields, the server
+ * derives nextOccurrenceAt/nextOccurrenceLocal; locally the stale occurrence
+ * boundary must be cleared so day/instant display follows the new due fields
+ * until replay/refetch returns the derived row. Non-recurring schedule
+ * updates need the same cleanup unless the patch supplies them explicitly.
+ */
+export function optimisticTaskPatch(
+  task: Task,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const touchesSchedule =
+    "dueAt" in patch ||
+    "dueDate" in patch ||
+    "dtstartLocal" in patch ||
+    "rrule" in patch ||
+    "allDay" in patch;
+  if (!touchesSchedule) return {};
+  if ("nextOccurrenceAt" in patch || "nextOccurrenceLocal" in patch) return {};
+  return { nextOccurrenceAt: null, nextOccurrenceLocal: null };
+}
+
+/**
  * Apply a queued op's effect to the caches immediately. Used for pending
  * undo inverses (the original mutation already patched on its own path).
  * `pendingSync: true` mirrors the task-op optimistic convention.
@@ -795,7 +828,12 @@ export function applyQueuedOp(client: QueryClient, record: QueuedOpLike): void {
     case "update": {
       const patch = asRecord(payload["patch"]) ?? {};
       mapTaskInCaches(client, record.entityId, (task) =>
-        pending({ ...task, ...patch, updatedAt: new Date().toISOString() }) as Task,
+        pending({
+          ...task,
+          ...patch,
+          ...optimisticTaskPatch(task, patch),
+          updatedAt: new Date().toISOString(),
+        }) as Task,
       );
       return;
     }

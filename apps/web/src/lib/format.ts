@@ -169,6 +169,27 @@ export function isCompletedOccurrenceToday(
 }
 
 /**
+ * A recurring task whose current occurrence boundary is already covered by
+ * `completedAt` (for example an offline optimistic completion that has not
+ * replayed/advanced the series yet). Open views hide it so the same task is
+ * not rendered as both open and completed.
+ */
+export function isCompletedRecurringOccurrence(
+  task: Task,
+  timeZone?: string,
+): boolean {
+  if (!task.rrule || !task.completedAt) return false;
+  const completed = new Date(task.completedAt);
+  if (Number.isNaN(completed.getTime())) return false;
+  if (isDateOnlyTask(task)) {
+    const day = taskDayKey(task, timeZone);
+    return Boolean(day && day <= dateKeyInZone(completed, timeZone));
+  }
+  const occurrence = taskInstant(task);
+  return Boolean(occurrence && completed.getTime() >= occurrence.getTime());
+}
+
+/**
  * Tasks that belong in Today's Completed group: one-off done tasks and
  * recurring routines whose latest occurrence was completed today in the
  * account timezone. Newest completion first.
