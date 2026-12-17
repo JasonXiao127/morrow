@@ -421,10 +421,28 @@ export interface PushNotificationPayload {
 }
 
 function safeSameOriginPath(value: unknown): string {
-  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) {
+  if (typeof value !== "string" || value === "") return "/today";
+  // Reject control characters (URL parsers strip tabs/newlines, turning
+  // "/\t/evil.example" into protocol-relative "//evil.example") and
+  // backslashes; require an absolute path that resolves to the app origin.
+  if (/[\u0000-\u001f\u007f]/.test(value)) return "/today";
+  if (value.includes("\\")) return "/today";
+  if (!value.startsWith("/") || value.startsWith("//")) return "/today";
+  try {
+    const base = "https://morrow.invalid";
+    const resolved = new URL(value, base);
+    if (resolved.origin !== base) return "/today";
+  } catch {
     return "/today";
   }
-  if (value.startsWith("/api/") || value === "/api/events" || value.startsWith("/api/events?")) {
+  if (
+    value === "/api" ||
+    value.startsWith("/api/") ||
+    value === "/api/events" ||
+    value.startsWith("/api/events?") ||
+    value === "/events" ||
+    value.startsWith("/events?")
+  ) {
     return "/today";
   }
   return value.slice(0, 512);

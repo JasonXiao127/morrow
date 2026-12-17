@@ -17,6 +17,7 @@ import {
   recurrenceLabel,
   snoozeUntilLabel,
 } from "@/lib/format";
+import { scheduleForTask } from "@/lib/schedule";
 import type { TaskEditField } from "./TaskDetailEditForm";
 
 export function TaskDetailSummary({
@@ -50,11 +51,14 @@ export function TaskDetailSummary({
   // edit-button names ("Edit list, currently Home" and so on).
   const listLabel = list ? listDisplayName(list) : "Inbox";
   const whenLabel = formatTaskDate(task, accountTimezone);
+  const schedule = scheduleForTask(task, accountTimezone);
   const repeatSummary = `${recurrence ?? "Doesn’t repeat"}${
-    task.recurrenceCount
-      ? ` · ${task.recurrenceCount} times`
-      : task.recurrenceUntilDate
-        ? ` · until ${task.recurrenceUntilDate.slice(0, 10)}`
+    schedule.recurrence !== "none" && schedule.repeatEndMode === "count"
+      ? ` · ${schedule.repeatCount ?? "10"} times`
+      : schedule.recurrence !== "none" &&
+          schedule.repeatEndMode === "date" &&
+          schedule.repeatUntilDate
+        ? ` · until ${schedule.repeatUntilDate}`
         : ""
   }`;
   const priorityLabel =

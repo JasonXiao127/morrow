@@ -3197,6 +3197,42 @@ describe("push payload / endpoint guards", () => {
     expect(Buffer.byteLength(payload, "utf8")).toBeLessThan(2048);
   });
 
+  it("rejects unsafe push payload URLs without letting control chars escape the origin", () => {
+    for (const url of [
+      "https://evil.example/steal",
+      "//evil.example/phish",
+      "/\\evil.example",
+      "/\t/evil.example",
+      "/\n/evil.example",
+      "/api/secret",
+      "/api/events?lastEventId=1",
+      "/events?lastEventId=1",
+    ]) {
+      const payload = JSON.parse(
+        serializePushPayload({
+          title: "Unsafe URL",
+          body: "body",
+          url,
+          taskId: "task-1",
+          deliveryId: "delivery-url",
+          kind: "reminder",
+        }),
+      ) as { url: string };
+      expect(payload.url).toBe("/today");
+    }
+    const safe = JSON.parse(
+      serializePushPayload({
+        title: "Safe URL",
+        body: "body",
+        url: "/tasks/abc",
+        taskId: "task-1",
+        deliveryId: "delivery-url",
+        kind: "reminder",
+      }),
+    ) as { url: string };
+    expect(safe.url).toBe("/tasks/abc");
+  });
+
   it("includes the task revision for notification actions", () => {
     const payload = JSON.parse(
       serializePushPayload({

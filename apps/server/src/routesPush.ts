@@ -173,33 +173,37 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
       const reclaimingOtherAccount =
         existing !== undefined && existing.user_id !== auth.user.id;
 
-      if (!existing || reclaimingOtherAccount) {
-        if (
-          existing !== undefined &&
-          existing.enabled === 1 &&
-          existing.deleted_at === null
-        ) {
-          return conflict(
-            req,
-            reply,
-            "subscription_owned",
-            "This push subscription belongs to another account.",
-          );
-        }
-        const count = db
-          .prepare(
-            `SELECT COUNT(*) AS n FROM push_subscriptions
-             WHERE user_id = ? AND deleted_at IS NULL AND enabled = 1`,
-          )
-          .get(auth.user.id) as { n: number };
-        if ((count?.n ?? 0) >= MAX_SUBSCRIPTIONS) {
-          return conflict(
-            req,
-            reply,
-            "too_many_subscriptions",
-            `At most ${MAX_SUBSCRIPTIONS} devices can receive push. Remove one first.`,
-          );
-        }
+      if (
+        existing !== undefined &&
+        reclaimingOtherAccount &&
+        existing.enabled === 1 &&
+        existing.deleted_at === null
+      ) {
+        return conflict(
+          req,
+          reply,
+          "subscription_owned",
+          "This push subscription belongs to another account.",
+        );
+      }
+      // Count every other active device the caller owns: this covers new
+      // endpoints AND re-enabling/reclaiming a previously disabled row (which
+      // used to skip the cap), while keeping an idempotent re-POST of an
+      // already-enabled endpoint allowed at the limit.
+      const count = db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM push_subscriptions
+           WHERE user_id = ? AND deleted_at IS NULL AND enabled = 1
+             AND id <> ?`,
+        )
+        .get(auth.user.id, existing?.id ?? "") as { n: number };
+      if ((count?.n ?? 0) >= MAX_SUBSCRIPTIONS) {
+        return conflict(
+          req,
+          reply,
+          "too_many_subscriptions",
+          `At most ${MAX_SUBSCRIPTIONS} devices can receive push. Remove one first.`,
+        );
       }
 
       const now = nowIso();

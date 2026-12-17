@@ -1216,6 +1216,42 @@ describe("TaskDetail summary rows, panel-footer save actions, and editor Escape"
     ).toBeTruthy();
   });
 
+  it("shows inline COUNT and UTC UNTIL bounds in the repeat summary", () => {
+    render(
+      <TaskDetail
+        task={rowTask({
+          allDay: true,
+          dueDate: "2026-03-04",
+          rrule: "RRULE:FREQ=WEEKLY;COUNT=4",
+        })}
+        lists={rowLists}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Edit repeat, currently Every week · 4 times",
+      }),
+    ).toBeTruthy();
+    cleanup();
+
+    render(
+      <TaskDetail
+        task={rowTask({
+          allDay: true,
+          dueDate: "2026-03-04",
+          rrule: "RRULE:FREQ=DAILY",
+          recurrenceUntilUtc: "2026-12-31T23:59:59.000Z",
+        })}
+        lists={rowLists}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Edit repeat, currently Every day · until 2026-12-31",
+      }),
+    ).toBeTruthy();
+  });
+
   it("enters edit mode and focuses the date/repeat fields from their row buttons", () => {
     const dateRaf = stubRequestAnimationFrameQueue();
     try {

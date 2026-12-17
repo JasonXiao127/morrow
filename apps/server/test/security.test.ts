@@ -1031,6 +1031,60 @@ describe("formerly pending on M1–M4 (now covered)", () => {
 });
 
 describe("push SSRF guard (M2)", () => {
+  it("caps active push devices even when re-enabling a disabled subscription", async () => {
+    const { app } = await freshApp();
+    const cookie = await setupAndLogin(app);
+    process.env["VAPID_PUBLIC_KEY"] = "test-public-key-cap";
+    process.env["VAPID_PRIVATE_KEY"] = "test-private-key-cap";
+    const { resetPushConfigCache } = await import("../src/push.js");
+    resetPushConfigCache();
+    const subscribe = (slug: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/push/subscriptions",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          "sec-fetch-site": "same-origin",
+        },
+        payload: {
+          subscription: {
+            endpoint: `https://fcm.googleapis.com/fcm/send/cap-${slug}`,
+            keys: { p256dh: `p-${slug}`, auth: `a-${slug}` },
+          },
+        },
+      });
+    try {
+      for (let i = 0; i < 25; i += 1) {
+        const res = await subscribe(`seed-${i}`);
+        expect(res.statusCode).toBe(200);
+      }
+      const disabled = await app.inject({
+        method: "DELETE",
+        url: "/api/push/subscriptions",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          "sec-fetch-site": "same-origin",
+        },
+        payload: { endpoint: "https://fcm.googleapis.com/fcm/send/cap-seed-0" },
+      });
+      expect(disabled.statusCode).toBe(200);
+      // Refill the freed slot with a different endpoint, leaving seed-0
+      // disabled in the table.
+      expect((await subscribe("replacement")).statusCode).toBe(200);
+      const reenabled = await subscribe("seed-0");
+      expect(reenabled.statusCode).toBe(409);
+      expect((reenabled.json() as { code?: string }).code).toBe(
+        "too_many_subscriptions",
+      );
+    } finally {
+      delete process.env["VAPID_PUBLIC_KEY"];
+      delete process.env["VAPID_PRIVATE_KEY"];
+      resetPushConfigCache();
+    }
+  });
+
   it("rejects private/loopback push endpoints", async () => {
     const { app } = await freshApp();
     const cookie = await setupAndLogin(app);
