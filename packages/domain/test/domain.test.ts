@@ -556,6 +556,46 @@ describe("CalDAV recurrence-exception undo", () => {
     expect(restored["recurrence_id"]).toBe(live["recurrence_id"]);
   });
 
+  it("revives an exception-skipped delivery when undo removes a terminal exception", () => {
+    const row = createViaService();
+    const exception = insertExceptionRow(row.id, {
+      status: "done",
+    });
+    const deliveryId = newId();
+    db.prepare(
+      `INSERT INTO deliveries
+         (id, task_id, occurrence_key, kind, channel, subscription_id,
+          status, attempts, last_error, rev, created_at, updated_at)
+       VALUES (?, ?, ?, 'reminder', 'webpush', '', 'skipped', 0,
+               'occurrence completed', 1, ?, ?)`,
+    ).run(deliveryId, row.id, exception["recurrence_id"], NOW, NOW);
+    const seq = recordActivity(db, {
+      actor: "caldav",
+      actorId: USER_ID,
+      action: "task.recurrence_exception.upsert",
+      entityType: "task",
+      entityId: row.id,
+      before: null,
+      after: exception,
+    });
+    undoActivity(db, seq, { actorId: USER_ID });
+    const revived = db
+      .prepare(
+        `SELECT status, last_error, attempts, next_attempt_at
+           FROM deliveries WHERE id = ?`,
+      )
+      .get(deliveryId) as {
+      status: string;
+      last_error: string | null;
+      attempts: number;
+      next_attempt_at: string | null;
+    };
+    expect(revived.status).toBe("pending");
+    expect(revived.last_error).toBeNull();
+    expect(revived.attempts).toBe(0);
+    expect(revived.next_attempt_at).not.toBeNull();
+  });
+
   it("undoes a base-name journal row when it carries a full exception snapshot", () => {
     const row = createViaService();
     const exception = insertExceptionRow(row.id);

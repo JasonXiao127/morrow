@@ -3810,6 +3810,145 @@ describe("CalDAV write parity", () => {
     expect(exdateRow["last_error"]).toBe("occurrence cancelled");
   });
 
+  it("revives exception-skipped reminders when the occurrence reopens", async () => {
+    // 1. Removing an EXDATE reopens its cancelled occurrence.
+    const exdateUid = "exdate-reopen-delivery@example.test";
+    const exdateHref = "exdate-reopen-delivery.ics";
+    const exdateOccurrence = "2026-01-18T09:00:00.000Z";
+    const exdateBase = (extra: string[]): string =>
+      vtodo(exdateUid, "EXDATE reopen delivery series", [
+        "DTSTART:20260115T090000Z",
+        "DUE:20260115T093000Z",
+        "RRULE:FREQ=DAILY;COUNT=5",
+        ...extra,
+      ]);
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exdateHref}`, {
+          body: exdateBase([]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const exdateTaskId = taskIdForUid(exdateUid);
+    const exdateDeliveryId = pendingOccurrenceDelivery(
+      exdateTaskId,
+      exdateOccurrence,
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exdateHref}`, {
+          body: exdateBase(["EXDATE:20260118T090000Z"]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(deliveryRow(exdateDeliveryId)["last_error"]).toBe(
+      "occurrence cancelled",
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${exdateHref}`, {
+          body: exdateBase([]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const revivedExdate = deliveryRow(exdateDeliveryId);
+    expect(revivedExdate["status"]).toBe("pending");
+    expect(revivedExdate["last_error"]).toBeNull();
+    expect(revivedExdate["attempts"]).toBe(0);
+    expect(revivedExdate["next_attempt_at"]).not.toBeNull();
+
+    // 2. Turning a terminal RECURRENCE-ID override back to open reopens it.
+    const overrideUid = "override-reopen-delivery@example.test";
+    const overrideHref = "override-reopen-delivery-series.ics";
+    const overrideExceptionHref = "override-reopen-delivery-exception.ics";
+    const overrideOccurrence = "2026-01-16T09:00:00.000Z";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${overrideHref}`, {
+          body: vtodo(overrideUid, "Override reopen delivery series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const overrideTaskId = taskIdForUid(overrideUid);
+    const overrideDeliveryId = pendingOccurrenceDelivery(
+      overrideTaskId,
+      overrideOccurrence,
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${overrideExceptionHref}`, {
+          body: vtodo(overrideUid, "Cancelled occurrence", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "STATUS:CANCELLED",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(deliveryRow(overrideDeliveryId)["last_error"]).toBe(
+      "occurrence cancelled",
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${overrideExceptionHref}`, {
+          body: vtodo(overrideUid, "Reopened occurrence", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "STATUS:NEEDS-ACTION",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const revivedOverride = deliveryRow(overrideDeliveryId);
+    expect(revivedOverride["status"]).toBe("pending");
+    expect(revivedOverride["last_error"]).toBeNull();
+
+    // 3. Deleting a completed override also reopens its occurrence.
+    const deleteUid = "override-delete-reopen-delivery@example.test";
+    const deleteHref = "override-delete-reopen-series.ics";
+    const deleteExceptionHref = "override-delete-reopen-exception.ics";
+    const deleteOccurrence = "2026-01-17T09:00:00.000Z";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${deleteHref}`, {
+          body: vtodo(deleteUid, "Delete reopen delivery series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=4",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const deleteTaskId = taskIdForUid(deleteUid);
+    const deleteDeliveryId = pendingOccurrenceDelivery(
+      deleteTaskId,
+      deleteOccurrence,
+    );
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${deleteExceptionHref}`, {
+          body: vtodo(deleteUid, "Completed occurrence", [
+            "RECURRENCE-ID:20260117T090000Z",
+            "STATUS:COMPLETED",
+            "COMPLETED:20260117T090500Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(deliveryRow(deleteDeliveryId)["last_error"]).toBe(
+      "occurrence completed",
+    );
+    expect(
+      (await dav("DELETE", `/calendars/inbox/${deleteExceptionHref}`))
+        .statusCode,
+    ).toBe(204);
+    const revivedDelete = deliveryRow(deleteDeliveryId);
+    expect(revivedDelete["status"]).toBe("pending");
+    expect(revivedDelete["last_error"]).toBeNull();
+  });
+
   it("preserves a stored timezone when the client omits TZID", async () => {
     const uid = "tz-preserve@example.test";
     const first = await dav("PUT", "/calendars/inbox/tz-preserve.ics", {

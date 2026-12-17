@@ -89,6 +89,7 @@ import {
 } from "./caldavExceptions.js";
 import { importIcsInto, importTarget } from "./caldavImport.js";
 import { upsertTask } from "./caldavTaskWrites.js";
+import { resetExceptionSkippedDeliveriesForOccurrence } from "./deliveries.js";
 import {
   caldavError,
   collectionProps,
@@ -905,11 +906,21 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
                 )
                 .get(exception.id) as CalDavExceptionRow | undefined) ??
               exception;
+            const wasTerminal =
+              exception.status === "done" || exception.status === "cancelled";
             db.prepare(
               `UPDATE task_recurrence_exceptions
                   SET deleted_at = ?, rev = rev + 1, updated_at = ?
                 WHERE id = ?`,
             ).run(now, now, exception.id);
+            if (wasTerminal) {
+              resetExceptionSkippedDeliveriesForOccurrence(
+                db,
+                base.id,
+                exception.recurrence_id,
+                new Date(now),
+              );
+            }
             if (isExdateException(exception)) {
               touchBaseForExdateChange(exception.task_id, now);
             }

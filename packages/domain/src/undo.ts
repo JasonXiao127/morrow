@@ -29,7 +29,10 @@ import {
   softDeleteTaskRow,
 } from "./taskWrites.js";
 import { canAccessList, canAccessTask } from "./access.js";
-import { cancelPendingDeliveriesForOccurrence } from "./deliveries.js";
+import {
+  cancelPendingDeliveriesForOccurrence,
+  resetExceptionSkippedDeliveriesForOccurrence,
+} from "./deliveries.js";
 
 const UNDOABLE_TABLES = {
   task: "tasks",
@@ -831,6 +834,10 @@ function cancelDeliveriesForTerminalException(
   }
 }
 
+function isTerminalExceptionStatus(status: unknown): boolean {
+  return status === "done" || status === "cancelled";
+}
+
 interface ParsedTxWorkSidecar {
   addedTagIds: string[];
   removedTagIds: string[];
@@ -1011,11 +1018,28 @@ function applyTxWorkInverse(
   }
   for (const added of sidecar.addedExceptions) {
     softDeleteExceptionRow(db, added.id, entityId, now);
+    if (isTerminalExceptionStatus(added.status)) {
+      resetExceptionSkippedDeliveriesForOccurrence(
+        db as BetterDb,
+        entityId,
+        added.recurrence_id,
+        new Date(now),
+      );
+    }
   }
   for (const recurrenceId of sidecar.addedExceptionKeys) {
     const live = readLiveExceptionByRecurrence(db, entityId, recurrenceId);
     if (live) {
+      const wasTerminal = isTerminalExceptionStatus(live["status"]);
       softDeleteExceptionRow(db, String(live["id"]), entityId, now);
+      if (wasTerminal) {
+        resetExceptionSkippedDeliveriesForOccurrence(
+          db as BetterDb,
+          entityId,
+          recurrenceId,
+          new Date(now),
+        );
+      }
     }
   }
   for (const removed of sidecar.removedExceptions) {
@@ -1249,9 +1273,28 @@ export function undoActivity(
             softDeleteExceptionRow(db, String(current["id"]), entityId, now);
           }
           restoreExceptionRow(db, beforeExc, entityId, baseUserId, now);
+          if (
+            isTerminalExceptionStatus(afterExc.status) &&
+            !isTerminalExceptionStatus(beforeExc.status)
+          ) {
+            resetExceptionSkippedDeliveriesForOccurrence(
+              db as BetterDb,
+              entityId,
+              afterExc.recurrence_id,
+              new Date(now),
+            );
+          }
           cancelDeliveriesForTerminalException(db, entityId, beforeExc, now);
         } else {
           softDeleteExceptionRow(db, String(current["id"]), entityId, now);
+          if (isTerminalExceptionStatus(afterExc.status)) {
+            resetExceptionSkippedDeliveriesForOccurrence(
+              db as BetterDb,
+              entityId,
+              afterExc.recurrence_id,
+              new Date(now),
+            );
+          }
         }
         if (isBareExdateException(beforeExc) !== isBareExdateException(afterExc)) {
           db.prepare(

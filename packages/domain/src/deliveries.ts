@@ -173,6 +173,49 @@ export function cancelPendingDeliveriesForOccurrence(
   }
 }
 
+/**
+ * Revive queued reminders skipped solely because an exception cancelled or
+ * completed their occurrence. When that EXDATE / terminal RECURRENCE-ID is
+ * removed or changed back to open, the unique dedupe key would otherwise
+ * suppress any new delivery forever. Only the two exception markers qualify;
+ * attempts reset so the reopened reminder has the normal retry budget, and
+ * the scheduler re-checks quiet hours/access/state at send time.
+ */
+export function resetExceptionSkippedDeliveriesForOccurrence(
+  db: BetterDb,
+  taskId: string,
+  occurrenceKey: string,
+  now: Date = new Date(),
+): number {
+  try {
+    const nowIso = toUtcIso(now);
+    const info = db
+      .prepare(
+        `UPDATE deliveries
+            SET status = 'pending',
+                attempts = 0,
+                next_attempt_at = ?,
+                last_status = NULL,
+                last_error = NULL,
+                claim_token = NULL,
+                lease_until = NULL,
+                sent_at = NULL,
+                deleted_at = NULL,
+                updated_at = ?,
+                rev = rev + 1
+          WHERE task_id = ?
+            AND occurrence_key = ?
+            AND status = 'skipped'
+            AND last_error IN ('occurrence cancelled', 'occurrence completed')`,
+      )
+      .run(nowIso, nowIso, taskId, occurrenceKey);
+    return Number(info.changes);
+  } catch {
+    // Delivery lifecycle is best-effort; the scheduler rechecks at send time.
+    return 0;
+  }
+}
+
 /** Cancel by explicit task ids (list delete unlinks tasks first). */
 export function cancelPendingDeliveriesForTaskIds(
   db: BetterDb,

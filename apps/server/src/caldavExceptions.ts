@@ -5,7 +5,10 @@
 import crypto from "node:crypto";
 import { getDb } from "@morrow/db";
 import { newId, nowIso } from "@morrow/shared";
-import { cancelPendingDeliveriesForOccurrence } from "./deliveries.js";
+import {
+  cancelPendingDeliveriesForOccurrence,
+  resetExceptionSkippedDeliveriesForOccurrence,
+} from "./deliveries.js";
 import { publishAfterCommit, writeActivityTx } from "./httpSupport.js";
 import { taskMutationService } from "./taskWrites.js";
 import {
@@ -219,6 +222,12 @@ export function syncExdates(
   for (const row of existing) {
     if (isExdateException(row) && !desired.has(row.recurrence_id)) {
       remove.run(now, now, row.id);
+      resetExceptionSkippedDeliveriesForOccurrence(
+        db,
+        base.id,
+        row.recurrence_id,
+        new Date(now),
+      );
     }
   }
 
@@ -371,13 +380,25 @@ export function upsertException(
 
     // A terminal occurrence must cancel reminders already queued for exactly
     // this occurrence. The delivery ledger keeps a skipped row so the
-    // cancellation is visible; the scheduler also rechecks at send time.
+    // cancellation is visible; reopening the exception (or updating an open
+    // exception to terminal) reverses only those marker rows below.
     if (status === "done" || status === "cancelled") {
       cancelPendingDeliveriesForOccurrence(
         db,
         base.id,
         recurrenceId,
         status === "done" ? "occurrence completed" : "occurrence cancelled",
+        new Date(now),
+      );
+    } else if (
+      existing &&
+      (existing.exception.status === "done" ||
+        existing.exception.status === "cancelled")
+    ) {
+      resetExceptionSkippedDeliveriesForOccurrence(
+        db,
+        base.id,
+        recurrenceId,
         new Date(now),
       );
     }

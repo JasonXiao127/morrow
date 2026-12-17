@@ -10,4 +10,5 @@ export {
   cancelPendingDeliveriesForTaskIds,
   deletePendingDeliveriesForTask,
   deliveryRecipientLostAccess,
+  resetExceptionSkippedDeliveriesForOccurrence,
 } from "@morrow/domain";
