@@ -77,8 +77,11 @@ export function isValidTimeZone(timezone: string): boolean {
   if (cached !== undefined) return cached;
   let valid: boolean;
   try {
-    // Intl validates IANA names; Temporal accepts the same names.
+    // Intl accepts ICU legacy aliases (PST/CST/AST/...) that Temporal
+    // rejects; require both so validation cannot admit a zone that
+    // recurrence/reminder resolution will later throw on.
     new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(0);
+    Temporal.Instant.fromEpochMilliseconds(0).toZonedDateTimeISO(timezone);
     valid = true;
   } catch {
     valid = false;

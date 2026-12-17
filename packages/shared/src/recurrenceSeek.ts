@@ -69,6 +69,16 @@ export function restartExpansionOptions(
       return null;
     }
   }
+  if (
+    freq === Frequency.WEEKLY &&
+    (isSet(options.bymonthday) ||
+      isSet(options.bynmonthday) ||
+      isSet(options.byyearday) ||
+      isSet(options.byweekno) ||
+      isSet(options.byeaster))
+  ) {
+    return null;
+  }
   const dtstart = floatingFromWall(parsed.dtstart);
   const out: Partial<Options> = {};
   if (!isSet(options.byminute)) out.byminute = [dtstart.getUTCMinutes()];
@@ -101,7 +111,9 @@ export function restartExpansionOptions(
     if (
       !isSet(options.bymonth) &&
       !isSet(options.byweekday) &&
-      !isSet(options.bynweekday)
+      !isSet(options.bynweekday) &&
+      !isSet(options.bymonthday) &&
+      !isSet(options.bynmonthday)
     ) {
       out.bymonth = [dtstart.getUTCMonth() + 1];
     }
@@ -355,7 +367,9 @@ function countWeeklyBefore(
     isSet(options.byweekno) ||
     isSet(options.byeaster) ||
     isSet(options.byyearday) ||
-    isSet(options.bynweekday)
+    isSet(options.bynweekday) ||
+    isSet(options.bymonthday) ||
+    isSet(options.bynmonthday)
   ) {
     return null;
   }

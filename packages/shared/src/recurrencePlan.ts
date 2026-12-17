@@ -383,6 +383,11 @@ export function steppedSelectedOffsets(parsed: ParsedRecurrence): number[] | nul
     for (const minute of minutes)
       for (const second of seconds)
         offsets.push((minute * 60 + second) * 1000);
+    // Duplicate BYMINUTE values combined with multiple BYSECOND values
+    // cross-product in non-adjacent order otherwise; rrule emits a sorted
+    // mask (duplicates preserved adjacently), which also keeps duplicate
+    // instants consecutive for the collector's window/count collapse.
+    offsets.sort((a, b) => a - b);
   } else {
     for (const hour of hours!)
       for (const minute of minutes)

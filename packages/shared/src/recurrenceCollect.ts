@@ -224,6 +224,33 @@ function createFixedOffsetDayResolver(
   };
 }
 
+/**
+ * Unsorted time-expansion shapes (e.g. DAILY;BYHOUR=17,9) can emit a
+ * candidate past UNTIL before an earlier same-period candidate that still
+ * satisfies it. Widen only the generation stop by one period so the
+ * collector sees the whole containing period before terminating.
+ */
+function unsortedGenerationSlackMs(parsed: ParsedRecurrence): number {
+  switch (parsed.options.freq) {
+    case Frequency.YEARLY:
+      return 366 * 86_400_000;
+    case Frequency.MONTHLY:
+      return 31 * 86_400_000;
+    case Frequency.WEEKLY:
+      return 7 * 86_400_000;
+    case Frequency.DAILY:
+      return 86_400_000;
+    case Frequency.HOURLY:
+      return 3_600_000;
+    case Frequency.MINUTELY:
+      return 60_000;
+    case Frequency.SECONDLY:
+      return 1_000;
+    default:
+      return 0;
+  }
+}
+
 export function collectOccurrences(
   parsed: ParsedRecurrence,
   maxScan: number,
@@ -237,6 +264,10 @@ export function collectOccurrences(
   exhausted: boolean;
   countSatisfied: boolean;
 } {
+  const generationOrderSafe = stopModelGenerationOrderSafe(parsed);
+  const unsortedSlackMs = generationOrderSafe
+    ? 0
+    : unsortedGenerationSlackMs(parsed);
   // Floating-time bound for a UTC UNTIL, mirroring the `upTo` slack in recurrenceCalendar:
   // floating times past wall(until)+2d cannot resolve to an instant at or
   // before UNTIL in any zone, so scanning may stop there. Local UNTIL
@@ -268,11 +299,17 @@ export function collectOccurrences(
   );
   const floatingStopMs =
     floatingStops.length > 0 ? Math.min(...floatingStops) : null;
+  const generationFloatingStopMs =
+    floatingStopMs === null ? null : floatingStopMs + unsortedSlackMs;
+  const untilUtcTerminalStopMs =
+    untilUtcFloatingStopMs === null
+      ? null
+      : untilUtcFloatingStopMs + unsortedSlackMs;
   const fillHorizonMs = clampFillHorizonMs(
     parsed,
     stopAt,
     afterMs,
-    floatingStopMs,
+    generationFloatingStopMs,
   );
   const out: Occurrence[] = [];
   let validCount = 0;
@@ -457,7 +494,19 @@ export function collectOccurrences(
     prevCandidateDate = date;
     prevCandidateStale = false;
     if (parsed.until && isAfterUntil(occurrence, parsed.until)) {
-      if (parsed.until.kind === "local") return true;
+      if (parsed.until.kind === "local") {
+        if (generationOrderSafe) return true;
+        // Unsorted expansions can emit a past-UNTIL candidate before an
+        // earlier same-period candidate that still qualifies; keep scanning
+        // through the one-period slack window.
+        if (
+          localUntilFloatingMs !== null &&
+          date.getTime() > localUntilFloatingMs + unsortedSlackMs
+        ) {
+          return true;
+        }
+        continue;
+      }
       // UTC UNTIL compares instants, which are NOT monotonic in floating
       // order: skipped wall times (e.g. Pacific/Apia skipping 2011-12-30)
       // resolve a day later, so instants rise past UNTIL and then drop back
@@ -467,8 +516,8 @@ export function collectOccurrences(
       // base generation is capped by `baseLimit`/`maxScan` (and by the
       // `upTo` floating sentinel when `upTo` is present).
       if (
-        untilUtcFloatingStopMs !== null &&
-        date.getTime() > untilUtcFloatingStopMs
+        untilUtcTerminalStopMs !== null &&
+        date.getTime() > untilUtcTerminalStopMs
       ) {
         return true;
       }
@@ -538,7 +587,6 @@ export function collectOccurrences(
   // across a restart. Both gates below therefore fail closed to
   // the recollect-with-growing-cap path, which re-enumerates from
   // DTSTART in plain rrule order and is always correct.
-  const generationOrderSafe = stopModelGenerationOrderSafe(parsed);
   const frozen = generationOrderSafe ? restartExpansionOptions(parsed) : null;
   const seek =
     generationOrderSafe && afterMs !== null
@@ -555,7 +603,7 @@ export function collectOccurrences(
             parsed,
             maxScan,
             baseLimit,
-            floatingStopMs,
+            generationFloatingStopMs,
             stopAt,
             afterMs,
             null,
@@ -564,7 +612,7 @@ export function collectOccurrences(
             parsed,
             tryMax,
             tryMax,
-            floatingStopMs,
+            generationFloatingStopMs,
             stopAt,
             afterMs,
             null,
@@ -617,8 +665,8 @@ export function collectOccurrences(
     for (;;) {
       if (
         segSeed !== null &&
-        floatingStopMs !== null &&
-        segStartMs > floatingStopMs
+        generationFloatingStopMs !== null &&
+        segStartMs > generationFloatingStopMs
       ) {
         break;
       }
@@ -626,7 +674,7 @@ export function collectOccurrences(
         segParsed,
         segMaxScan,
         segBaseLimit,
-        floatingStopMs,
+        generationFloatingStopMs,
         stopAt,
         afterMs,
         segSeed,

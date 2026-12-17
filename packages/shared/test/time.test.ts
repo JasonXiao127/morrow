@@ -213,6 +213,12 @@ describe("isValidTimeZone", () => {
     expect(isValidTimeZone("x".repeat(129))).toBe(false);
   });
 
+  it("rejects ICU legacy zone aliases Temporal cannot resolve", () => {
+    for (const zone of ["PST", "CST", "AST", "IST", "JST", "BST"]) {
+      expect(isValidTimeZone(zone), zone).toBe(false);
+    }
+  });
+
   it("stays correct across the bounded cache filling and clearing", () => {
     // Timing-agnostic: flooding >64 distinct names forces the
     // clear-when-full eviction; every answer must still match a fresh

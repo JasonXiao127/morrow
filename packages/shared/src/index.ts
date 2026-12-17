@@ -479,8 +479,7 @@ export const taskUpdateSchema = z
     missedCount: z.number().int().min(0).optional(),
     completedAt: utcIsoSchema.nullable().optional(),
   })
-  .partial()
-  .superRefine(refineTaskFields);
+  .partial();
 
 /** Full persisted task representation (server responses/backup restore). */
 export const taskSchema = z.object({

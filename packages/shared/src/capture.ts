@@ -190,9 +190,10 @@ function instantFromWallWithOffset(
   offsetMinutes: number,
 ): string {
   const [year, month, day] = dateWall.split("-").map(Number);
-  const ms =
-    Date.UTC(year!, month! - 1, day!, time.hour, time.minute, time.second) -
-    offsetMinutes * 60_000;
+  const wall = new Date(0);
+  wall.setUTCFullYear(year!, month! - 1, day!);
+  wall.setUTCHours(time.hour, time.minute, time.second, 0);
+  const ms = wall.getTime() - offsetMinutes * 60_000;
   return new Date(ms).toISOString();
 }
 
@@ -1423,6 +1424,7 @@ export function parseCapture(
   let untilWallDateTime: string | null = null;
   let untilInstantMs: number | null = null;
   let untilMatchText: string | null = null;
+  let invalidUntil = false;
   if (rrule) {
     const untilRe = new RegExp(
       `\\buntil\\s+(${DATE_PHRASE_SRC})(?![\\w'])`,
@@ -1445,7 +1447,15 @@ export function parseCapture(
         untilDateWall = interpreted.dateWall;
         untilKindSeen = true;
       }
-      if (untilKindSeen) {
+      if (!untilKindSeen) {
+        // Explicit but unparseable UNTIL (Feb 30 etc.) fails safe below
+        // instead of silently dropping the bound and creating an unbounded
+        // recurrence. Detach it like a valid UNTIL so the suppression
+        // branch can restore the original phrase order in the title.
+        invalidUntil = true;
+        untilMatchText = (untilMatch[0] as string).trim();
+        rest = removeSpan(rest, untilMatch.index, untilMatch[0].length);
+      } else {
         untilMatchText = (untilMatch[0] as string).trim();
         let removeIndex = untilMatch.index;
         let removeLength = untilMatch[0].length;
@@ -1816,14 +1826,19 @@ export function parseCapture(
       allDay = true;
       reminderTimeLocal = "09:00:00";
     } else if (time && tzOffsetMinutes !== undefined) {
-      // Time without a date at a fixed TZ offset: same today/tomorrow
-      // roll, read at the abbrev's offset.
+      // Time without a date at a fixed TZ offset: roll today/tomorrow on
+      // the calendar date at that offset, not the parse-timezone date.
+      const offsetTodayWall = new Date(
+        now.getTime() + tzOffsetMinutes * 60_000,
+      )
+        .toISOString()
+        .slice(0, 10);
       let startWall =
         Date.parse(
-          instantFromWallWithOffset(ctx.todayWall, time, tzOffsetMinutes),
+          instantFromWallWithOffset(offsetTodayWall, time, tzOffsetMinutes),
         ) > now.getTime()
-          ? ctx.todayWall
-          : addWallDays(ctx.todayWall, 1);
+          ? offsetTodayWall
+          : addWallDays(offsetTodayWall, 1);
       if (rrule === WEEKDAYS_RRULE) {
         startWall = nextWeekdayWallDate(startWall);
       }
@@ -1926,7 +1941,28 @@ export function parseCapture(
       untilSuffix = `${untilDateWall.replaceAll("-", "")}T235959`;
       untilBeforeStart = untilDateWall < dtstartLocal.slice(0, 10);
     }
-    if (rrule && untilSuffix && !untilBeforeStart) {
+    if (rrule && invalidUntil) {
+      // Explicit but invalid UNTIL: fail safe like UNTIL-before-start.
+      // Keep the invalid until text (still in `rest`) plus the recurrence
+      // phrase visible in the title and harvest no unbounded series.
+      rrule = null;
+      dtstartLocal = null;
+      sawRecurrence = false;
+      const retained = [recurrenceText, untilMatchText]
+        .filter((part): part is string => Boolean(part))
+        .join(" ");
+      if (retained) rest = `${rest} ${retained} `;
+      const explicitStart =
+        winner !== undefined && winner.source !== "anchor";
+      if (!explicitStart) {
+        dueAt = null;
+        dueDate = null;
+        allDay = false;
+        remindAt = null;
+        reminderTimeLocal = null;
+        remindOffsetMinutes = null;
+      }
+    } else if (rrule && untilSuffix && !untilBeforeStart) {
       rrule = `${rrule};UNTIL=${untilSuffix}`;
     } else if (rrule && untilSuffix && untilBeforeStart) {
       // Fail safe, NOT fail open: an UNTIL before the series start used

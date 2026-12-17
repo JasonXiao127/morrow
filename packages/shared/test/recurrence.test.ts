@@ -680,4 +680,88 @@ describe("COUNT-satisfied undershoot retry exclusion", () => {
     );
     expect(occurrences).toEqual([]);
   }, 5_000);
+
+describe("recurrence parser/seek edge regressions", () => {
+  it("keeps YEARLY BYMONTHDAY cadence across chunked restarts", () => {
+    const input: RecurrenceInput = {
+      rrule: "FREQ=YEARLY;BYMONTHDAY=15",
+      dtstartLocal: "2026-01-15T09:00:00",
+      timezone: "UTC",
+    };
+    const prefix = generateOccurrences(input, { limit: 3 });
+    expect(prefix.map((o) => o.local)).toEqual([
+      "2026-01-15T09:00:00",
+      "2026-02-15T09:00:00",
+      "2026-03-15T09:00:00",
+    ]);
+    const after = generateOccurrences(input, {
+      after: "2050-01-01T00:00:00.000Z",
+      limit: 3,
+    });
+    expect(after.map((o) => [o.index, o.local])).toEqual([
+      [288, "2050-01-15T09:00:00"],
+      [289, "2050-02-15T09:00:00"],
+      [290, "2050-03-15T09:00:00"],
+    ]);
+  });
+
+  it("keeps WEEKLY BYMONTHDAY without BYDAY exact", () => {
+    const input: RecurrenceInput = {
+      rrule: "FREQ=WEEKLY;BYMONTHDAY=1",
+      dtstartLocal: "2026-10-15T00:30:00",
+      timezone: "UTC",
+    };
+    const after = generateOccurrences(input, {
+      after: "2026-12-01T00:00:00.000Z",
+      limit: 3,
+    });
+    expect(after.map((o) => [o.index, o.local])).toEqual([
+      [2, "2026-12-01T00:30:00"],
+      [3, "2027-01-01T00:30:00"],
+      [4, "2027-02-01T00:30:00"],
+    ]);
+  });
+
+  it("keeps local UNTIL valid occurrences after an unsorted BYHOUR candidate", () => {
+    const input: RecurrenceInput = {
+      rrule: "FREQ=DAILY;BYHOUR=17,9;UNTIL=20260102T100000",
+      dtstartLocal: "2026-01-01T00:00:00",
+      timezone: "UTC",
+    };
+    const result = generateOccurrences(input, { limit: 20 });
+    expect(result.map((o) => o.local)).toContain("2026-01-02T09:00:00");
+    for (const occurrence of result) {
+      expect(occurrence.local <= "2026-01-02T10:00:00").toBe(true);
+    }
+  });
+
+  it("keeps HOURLY duplicate expansion window results equal to filtered prefix", () => {
+    const input: RecurrenceInput = {
+      rrule: "FREQ=HOURLY;BYHOUR=0,12;BYMINUTE=0,0;BYSECOND=0,30",
+      dtstartLocal: "2026-01-01T00:00:00",
+      timezone: "UTC",
+    };
+    const plain = generateOccurrences(input, { limit: 6 });
+    const bounded = generateOccurrences(input, {
+      limit: 6,
+      upTo: "2026-01-01T01:00:00.000Z",
+    });
+    expect(bounded).toEqual(
+      plain.filter((o) => o.instantIso <= "2026-01-01T01:00:00.000Z"),
+    );
+    expect(new Set(plain.map((o) => o.instantIso)).size).toBe(plain.length);
+  });
+
+  it("preserves years 0000-0099 in recurrence carriers", () => {
+    const out = generateOccurrences(
+      {
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "0099-01-01T09:00:00",
+        timezone: "UTC",
+      },
+      { limit: 1 },
+    );
+    expect(out[0]?.local).toBe("0099-01-01T09:00:00");
+  });
+});
 });

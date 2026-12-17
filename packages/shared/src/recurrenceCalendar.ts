@@ -13,17 +13,12 @@ import type { ParsedRecurrence } from "./recurrenceTypes.js";
 
 export function floatingFromWall(wall: string): Date {
   const dt = Temporal.PlainDateTime.from(normalizeWallDateTime(wall));
-  return new Date(
-    Date.UTC(
-      dt.year,
-      dt.month - 1,
-      dt.day,
-      dt.hour,
-      dt.minute,
-      dt.second,
-      0,
-    ),
-  );
+  // Date.UTC maps years 0..99 onto 1900..1999; setUTCFullYear preserves
+  // proleptic calendar years in the full Temporal range.
+  const out = new Date(0);
+  out.setUTCFullYear(dt.year, dt.month - 1, dt.day);
+  out.setUTCHours(dt.hour, dt.minute, dt.second, 0);
+  return out;
 }
 
 function pad(value: number, width = 2): string {
@@ -32,7 +27,7 @@ function pad(value: number, width = 2): string {
 
 export function wallFromFloating(date: Date): WallDateTime {
   return (
-    `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
+    `${pad(date.getUTCFullYear(), 4)}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
     `T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`
   );
 }

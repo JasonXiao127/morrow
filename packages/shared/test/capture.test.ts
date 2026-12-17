@@ -1338,4 +1338,24 @@ describe("parseCapture — boundary, seconds, noon/midnight fixes", () => {
       expect(out.dueDate).toBe(expectedDate);
     }
   });
+
+describe("parseCapture — audit edge regressions", () => {
+  it("suppresses recurrence when an explicit UNTIL is invalid", () => {
+    const out = parseCapture("Take medicine every day until Feb 30", "UTC", NOW);
+    expect(out.rrule).toBeNull();
+    expect(out.dtstartLocal).toBeNull();
+    expect(out.title).toBe("Take medicine every day until Feb 30");
+  });
+
+  it("rolls fixed-offset time-only tasks using the offset's local date", () => {
+    const early = new Date("2026-11-04T01:00:00.000Z");
+    const out = parseCapture("Call 9pm EST", "UTC", early);
+    expect(out.dueAt).toBe("2026-11-04T02:00:00.000Z");
+  });
+
+  it("preserves years 0000-0099 for fixed-offset capture instants", () => {
+    const out = parseCapture("Call 9am EST 0099-01-01", "UTC", NOW);
+    expect(out.dueAt).toBe("0099-01-01T14:00:00.000Z");
+  });
+});
 });

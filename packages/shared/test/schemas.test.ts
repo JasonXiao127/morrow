@@ -6,6 +6,7 @@ import {
   taskCreateSchema,
   taskSchema,
   taskUpdateSchema,
+  timezoneSchema,
 } from "../src/index.js";
 
 const TASK_ID = "01900000-0000-7000-8000-000000000001";
@@ -152,6 +153,10 @@ describe("task schemas", () => {
 
   it("allows patch updates and completion payloads", () => {
     expect(taskUpdateSchema.parse({ status: "done" }).status).toBe("done");
+    expect(taskUpdateSchema.parse({ rrule: "FREQ=DAILY" }).rrule).toBe(
+      "FREQ=DAILY",
+    );
+    expect(timezoneSchema.safeParse("PST").success).toBe(false);
     expect(
       completeTaskSchema.parse({
         occurrenceKey: "2026-11-02",
