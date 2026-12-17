@@ -165,6 +165,7 @@ describe("useTags live query", () => {
     });
 
     const client = makeClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     const { result } = renderHook(
       () => ({ tags: useTags(), create: useCreateTag() }),
       { wrapper: makeWrapper(client) },
@@ -190,6 +191,15 @@ describe("useTags live query", () => {
     expect(mocks.bootstrap.mock.calls.length).toBeGreaterThan(
       bootstrapCallsBefore,
     );
+    // Tag-keyed task list caches invalidate along with tag metadata.
+    expect(
+      invalidate.mock.calls.some(
+        (call) =>
+          Array.isArray((call[0] as { queryKey?: unknown[] })?.queryKey) &&
+          JSON.stringify((call[0] as { queryKey?: unknown[] }).queryKey) ===
+            JSON.stringify(["tasks"]),
+      ),
+    ).toBe(true);
   });
 });
 

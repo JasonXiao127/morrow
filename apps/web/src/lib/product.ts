@@ -78,6 +78,9 @@ async function invalidateTagQueries(
     queryClient.invalidateQueries({
       queryKey: taskId ? taskTagsQueryKey(taskId) : ["task-tags"],
     }),
+    // Tag-keyed task list caches carry membership implicitly; a tag edit,
+    // delete, or membership change must stale them along with task rows.
+    queryClient.invalidateQueries({ queryKey: queryKeys.tasks }),
   ]);
 }
 
@@ -474,6 +477,9 @@ export function useSetTaskTags() {
         );
         return;
       }
+      // Apply the server membership locally first so any cached tag-page
+      // list updates immediately, then invalidate for a fresh read.
+      setTaskTagsInCaches(queryClient, taskId, tags);
       await invalidateTagQueries(queryClient, taskId);
     },
     onError: (error, _variables, context) => {

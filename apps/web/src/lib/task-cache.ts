@@ -76,12 +76,84 @@ export function restoreTaskCaches(
   }
 }
 
+
+/** Cached tag membership for one task, or null when no source is cached. */
+function taskTagIdsFor(
+  client: QueryClient,
+  taskId: string,
+): Set<string> | null {
+  const query = client
+    .getQueryCache()
+    .find({ queryKey: ["task-tags", taskId], exact: true });
+  const data = query?.state.data;
+  if (Array.isArray(data)) {
+    const ids = new Set<string>();
+    for (const tag of data) {
+      const id = asRecord(tag)?.["id"];
+      if (typeof id === "string" && id !== "") ids.add(id);
+    }
+    return ids;
+  }
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  if (bootstrap && Array.isArray(bootstrap.taskTags)) {
+    return new Set(
+      bootstrap.taskTags
+        .filter((entry) => entry.taskId === taskId)
+        .map((entry) => entry.tagId),
+    );
+  }
+  return null;
+}
+
+/** Keep tag-keyed list caches in sync with one task's live membership. */
+function syncTagListCachesForTask(client: QueryClient, taskId: string): void {
+  const task = getCachedTask(client, taskId);
+  const tagIds = taskTagIdsFor(client, taskId) ?? new Set<string>();
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  const zone = bootstrap?.user?.timezone ?? undefined;
+  for (const query of taskCacheQueries(client)) {
+    const key = query.queryKey;
+    if (key[1] !== "list") continue;
+    const params = key[2] as TaskListKey | undefined;
+    if (!params?.tagId) continue;
+    const data = query.state.data;
+    if (!isTaskPages(data)) continue;
+    if (!tagIds.has(params.tagId)) {
+      const present = data.pages.some((page) =>
+        page.tasks.some((candidate) => candidate.id === taskId),
+      );
+      if (!present) continue;
+      client.setQueryData(key, {
+        ...data,
+        pages: data.pages.map((page) => ({
+          ...page,
+          tasks: page.tasks.filter((candidate) => candidate.id !== taskId),
+        })),
+      });
+      continue;
+    }
+    if (!task) continue;
+    if (!taskMatchesListKey(task, params, zone, tagIds)) continue;
+    const exists = data.pages.some((page) =>
+      page.tasks.some((candidate) => candidate.id === taskId),
+    );
+    if (exists) continue;
+    const [first, ...rest] = data.pages;
+    if (!first) continue;
+    client.setQueryData(key, {
+      ...data,
+      pages: [{ ...first, tasks: [task, ...first.tasks] }, ...rest],
+    });
+  }
+}
+
 function patchPagesWithMembership(
   data: TaskPages,
   id: string,
   updater: (task: Task) => Task | null,
   params: TaskListKey | undefined,
   timeZone: string | undefined,
+  tagIds: ReadonlySet<string> | null,
   onTransition: (before: Task, after: Task | null) => void,
 ): TaskPages {
   let changed = false;
@@ -102,8 +174,8 @@ function patchPagesWithMembership(
       // reschedule makes offline views show impossible duplicates.
       if (
         params &&
-        taskMatchesListKey(task, params, timeZone) &&
-        !taskMatchesListKey(next, params, timeZone)
+        taskMatchesListKey(task, params, timeZone, tagIds) &&
+        !taskMatchesListKey(next, params, timeZone, tagIds)
       ) {
         continue;
       }
@@ -124,6 +196,7 @@ export function mapTaskInCaches(
 ): void {
   const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
   const zone = bootstrap?.user?.timezone ?? undefined;
+  const tagIds = taskTagIdsFor(client, id);
   let transition: { before: Task; after: Task | null } | null = null;
   const recordTransition = (before: Task, after: Task | null): void => {
     if (!transition) transition = { before, after };
@@ -151,6 +224,7 @@ export function mapTaskInCaches(
             updater,
             params,
             zone,
+            tagIds,
             recordTransition,
           ),
         );
@@ -186,8 +260,8 @@ export function mapTaskInCaches(
       if (key[1] !== "list") continue;
       const params = key[2] as TaskListKey | undefined;
       if (!params) continue;
-      if (taskMatchesListKey(before, params, zone)) continue;
-      if (!taskMatchesListKey(after, params, zone)) continue;
+      if (taskMatchesListKey(before, params, zone, tagIds)) continue;
+      if (!taskMatchesListKey(after, params, zone, tagIds)) continue;
       const data = query.state.data;
       if (!isTaskPages(data)) continue;
       const exists = data.pages.some((page) =>
@@ -229,7 +303,10 @@ export function taskMatchesListKey(
   task: Task,
   key: TaskListKey,
   timeZone?: string,
+  tagIds?: ReadonlySet<string> | null,
 ): boolean {
+  // A tag-scoped view only contains tasks currently carrying that tag.
+  if (key.tagId && !tagIds?.has(key.tagId)) return false;
   // A done task belongs in a view only when the query asked for done tasks.
   if (!key.includeDone && !isOpenTask(task)) return false;
   if (key.listId) return task.listId === key.listId;
@@ -256,11 +333,12 @@ export function upsertTaskInCaches(client: QueryClient, task: Task): void {
 
   const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
   const zone = bootstrap?.user?.timezone ?? undefined;
+  const tagIds = taskTagIdsFor(client, task.id);
   for (const query of taskCacheQueries(client)) {
     const key = query.queryKey;
     if (key[1] !== "list") continue;
     const params = key[2] as TaskListKey | undefined;
-    if (!params || !taskMatchesListKey(task, params, zone)) continue;
+    if (!params || !taskMatchesListKey(task, params, zone, tagIds)) continue;
     const data = query.state.data;
     if (!isTaskPages(data)) continue;
     const exists = data.pages.some((page) =>
@@ -386,6 +464,7 @@ export function patchTagCaches(client: QueryClient, tag: Tag): void {
 }
 
 export function removeTagFromCaches(client: QueryClient, tagId: string): void {
+  const affectedTasks = new Set<string>();
   const current = client.getQueryData<Tag[]>(tagsCacheQueryKey);
   if (Array.isArray(current)) {
     client.setQueryData(
@@ -401,10 +480,15 @@ export function removeTagFromCaches(client: QueryClient, tagId: string): void {
     if (!data.some((candidate) => asRecord(candidate)?.["id"] === tagId)) {
       continue;
     }
+    if (typeof key[1] === "string") affectedTasks.add(key[1]);
     client.setQueryData(
       key,
       data.filter((candidate) => asRecord(candidate)?.["id"] !== tagId),
     );
+  }
+  const bootstrap = client.getQueryData<BootstrapData>(queryKeys.bootstrap);
+  for (const entry of bootstrap?.taskTags ?? []) {
+    if (entry.tagId === tagId) affectedTasks.add(entry.taskId);
   }
   patchBootstrap(client, (bootstrap) => ({
     ...bootstrap,
@@ -413,6 +497,7 @@ export function removeTagFromCaches(client: QueryClient, tagId: string): void {
       (entry) => entry.tagId !== tagId,
     ),
   }));
+  for (const taskId of affectedTasks) syncTagListCachesForTask(client, taskId);
 }
 
 /** Capture tag memberships before a queued delete so discard can restore them. */
@@ -475,6 +560,7 @@ export function restoreTagInCaches(
       client.setQueryData(key, [...current, tag]);
     }
   }
+  for (const entry of restored) syncTagListCachesForTask(client, entry.taskId);
 }
 
 /**
@@ -499,6 +585,7 @@ export function setTaskTagsInCaches(
       ],
     };
   });
+  syncTagListCachesForTask(client, taskId);
 }
 
 /**

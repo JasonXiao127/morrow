@@ -381,6 +381,53 @@ describe("outbox v3 mutation hooks (offline)", () => {
     ).toEqual(["tag-2"]);
   });
 
+  it("updates loaded tag-page task caches when queued tag membership changes", async () => {
+    const client = new QueryClient();
+    seedBootstrap(client);
+    const openTask = makeTask({
+      id: "task-1",
+      title: "Tagged task",
+      status: "open",
+      listId: null,
+    });
+    client.setQueryData(queryKeys.bootstrap, {
+      user: { id: "u1", timezone: "UTC" },
+      settings: {},
+      lists: [],
+      tasks: [openTask],
+      tags: [
+        { id: "tag-1", name: "Work", color: null, rev: 1 },
+        { id: "tag-2", name: "Home", color: null, rev: 1 },
+      ],
+      taskTags: [{ taskId: "task-1", tagId: "tag-1" }],
+      cursor: 1,
+    });
+    client.setQueryData(queryKeys.taskList({ tagId: "tag-1" }), {
+      pages: [{ tasks: [openTask], nextCursor: null, hasMore: false, source: "server" }],
+      pageParams: [null],
+    });
+    client.setQueryData(queryKeys.taskList({ tagId: "tag-2" }), {
+      pages: [{ tasks: [], nextCursor: null, hasMore: false, source: "server" }],
+      pageParams: [null],
+    });
+    const { result } = renderHook(() => useSetTaskTags(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({ taskId: "task-1", tagIds: ["tag-2"] });
+    });
+
+    const tagOne = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(queryKeys.taskList({ tagId: "tag-1" }));
+    const tagTwo = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(queryKeys.taskList({ tagId: "tag-2" }));
+    expect(tagOne?.pages[0]?.tasks).toEqual([]);
+    expect(tagTwo?.pages[0]?.tasks.map((task) => task.id)).toEqual(["task-1"]);
+  });
+
   it("queues clearing all task tags with a pending undo snapshot", async () => {
     const client = new QueryClient();
     seedBootstrap(client);

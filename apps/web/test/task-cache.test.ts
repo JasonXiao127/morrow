@@ -399,6 +399,68 @@ describe("task cache lookups and list matching", () => {
     ).toBe(true);
   });
 
+  it("keeps tag-scoped list caches membership-aware", () => {
+    const tagList = queryKeys.taskList({ tagId: "tag-a" });
+    const tagBList = queryKeys.taskList({ tagId: "tag-b" });
+    const tagged = makeTask({ id: "tagged", title: "Tagged" });
+    const untagged = makeTask({ id: "untagged", title: "Untagged" });
+    client.setQueryData(queryKeys.bootstrap, {
+      ...bootstrap([tagged, untagged]),
+      tags: [
+        { id: "tag-a", name: "A" },
+        { id: "tag-b", name: "B" },
+      ],
+      taskTags: [{ taskId: "tagged", tagId: "tag-a" }],
+    } as BootstrapData);
+    client.setQueryData(tagList, {
+      pages: [makePage([tagged])],
+      pageParams: [null],
+    });
+    client.setQueryData(tagBList, {
+      pages: [makePage([])],
+      pageParams: [null],
+    });
+
+    expect(
+      taskMatchesListKey(tagged, { tagId: "tag-a" }, undefined, new Set(["tag-a"])),
+    ).toBe(true);
+    expect(
+      taskMatchesListKey(untagged, { tagId: "tag-a" }, undefined, new Set(["tag-b"])),
+    ).toBe(false);
+    expect(taskMatchesListKey(untagged, { tagId: "tag-a" })).toBe(false);
+
+    // Upserting an unrelated task (e.g. detail GET or create) must not leak
+    // it into loaded tag pages.
+    upsertTaskInCaches(client, makeTask({ id: "new-untagged", title: "New" }));
+    expect(pages(client, tagList)[0]?.tasks.map((task) => task.id)).toEqual([
+      "tagged",
+    ]);
+    expect(pages(client, tagBList)[0]?.tasks).toEqual([]);
+
+    // A task carrying tag-b is added only to tag-b's loaded list.
+    upsertTaskInCaches(
+      client,
+      makeTask({ id: "tagged-b", title: "Tagged B" }),
+    );
+    client.setQueryData(queryKeys.bootstrap, {
+      ...cachedBootstrap(client)!,
+      taskTags: [
+        ...(cachedBootstrap(client)?.taskTags ?? []),
+        { taskId: "tagged-b", tagId: "tag-b" },
+      ],
+    });
+    upsertTaskInCaches(
+      client,
+      makeTask({ id: "tagged-b", title: "Tagged B updated" }),
+    );
+    expect(pages(client, tagBList)[0]?.tasks.map((task) => task.id)).toEqual([
+      "tagged-b",
+    ]);
+    expect(pages(client, tagList)[0]?.tasks.map((task) => task.id)).toEqual([
+      "tagged",
+    ]);
+  });
+
   it("returns only usable activity ids", () => {
     expect(activityIdOf(makeTask({ activityId: "activity-1" }))).toBe(
       "activity-1",
