@@ -264,14 +264,44 @@ function fallbackOccurrenceKey(task: TaskRow): string | null {
 }
 
 /**
+ * True when this task has already delivered a reminder from an armed source
+ * (`remind_at`, `next_occurrence_at`, or a snooze). A legacy due-date
+ * fallback must never fire for such a row after the armed fields are
+ * consumed: e.g. an explicit remind_at 20:00 on a 09:00-due timed task clears
+ * remind_at at 20:00, and the next tick must not synthesize a second fallback
+ * keyed 09:00. Activity retains the delivery source in `after_json`; the
+ * fallback lookback (<= 7 days) is well inside activity retention.
+ */
+export function hasArmedReminderHistory(
+  db: BetterDb,
+  taskId: string,
+): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT 1 AS found FROM activity
+          WHERE entity_type = 'task' AND entity_id = ?
+            AND action = 'reminder.enqueued'
+            AND json_extract(after_json, '$.source') IN
+                ('remind', 'remind_at', 'next', 'snooze')
+          LIMIT 1`,
+      )
+      .get(taskId) as { found: number } | undefined;
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when a fallback-only one-off task has already been discharged for
- * its current occurrence: no armed source is due (an armed `next_*` /
- * `remind_at` still has to be consumed by the full path, which clears it),
- * and every currently eligible subscription already carries the
- * reminder/webpush row `createDeliveries` would insert for the fallback
- * key — or, with no subscriptions, the `''` skipped row it would insert.
- * The lookup rides the `(task_id, occurrence_key)` prefix of
- * `deliveries_dedupe_unique`.
+ * its current occurrence: no armed source is armed or due (an armed
+ * `next_*` / `remind_at` still has to be consumed by the full path, which
+ * clears it; any prior armed delivery retires the legacy fallback), and every
+ * currently eligible subscription already carries the reminder/webpush row
+ * `createDeliveries` would insert for the fallback key — or, with no
+ * subscriptions, the `''` skipped row it would insert. The lookup rides the
+ * `(task_id, occurrence_key)` prefix of `deliveries_dedupe_unique`.
  *
  * Coverage, not mere existence, is the discharge condition: a shared
  * all-day occurrence delivers one recipient per tick as each local
@@ -295,14 +325,12 @@ export function isDischargedFallback(
   nowIso: string,
   subscriptions: SubscriptionRow[],
 ): boolean {
-  if (
-    (task.next_occurrence_at !== null && task.next_occurrence_at <= nowIso) ||
-    (task.remind_at !== null && task.remind_at <= nowIso)
-  ) {
+  if (task.next_occurrence_at !== null || task.remind_at !== null) {
     return false;
   }
   const key = fallbackOccurrenceKey(task);
   if (!key) return false;
+  if (hasArmedReminderHistory(db, task.id)) return true;
   const rows = db
     .prepare(
       `SELECT subscription_id, status, last_error FROM deliveries

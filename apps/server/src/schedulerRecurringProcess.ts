@@ -4,6 +4,7 @@ import {
   newId,
   nextOccurrenceAfter,
   rearmAfterAdvance,
+  type RecurrenceInput,
 } from "@morrow/shared";
 import { updateTaskRow } from "@morrow/domain";
 import {
@@ -87,6 +88,51 @@ function retireUnresolvableRecurringTask(
     { updatedAt: ctx.nowIso, requireLive: true },
   );
   return result;
+}
+
+/**
+ * Consume a leading run of resolved per-occurrence exceptions: move the
+ * stored boundary to the occurrence after `lastResolvedInstantIso`, re-arm
+ * the reminder offset, advance the sequence, and end the series when there is
+ * no next occurrence. Shared by schedule and completion modes so a CalDAV
+ * complete/EXDATE cancel cannot pin either series forever.
+ */
+function advanceResolvedPrefix(
+  db: BetterDb,
+  task: TaskRow,
+  input: RecurrenceInput,
+  lastResolvedInstantIso: string,
+  missed: number,
+  ctx: ProcessContext,
+): void {
+  const next = nextOccurrenceAfter(input, lastResolvedInstantIso);
+  const rearm = rearmAfterAdvance({
+    next,
+    timezone: safeTimezone(task),
+    reminderTimeLocal: task.reminder_time_local,
+    remindOffsetMinutes: task.remind_offset_minutes,
+    hadReminderIntent: hasReminderIntent({
+      remindAt: task.remind_at,
+      remindOffsetMinutes: task.remind_offset_minutes,
+      reminderTimeLocal: task.reminder_time_local,
+    }),
+  });
+  updateTaskRow(
+    db,
+    task.id,
+    {
+      next_occurrence_at: rearm.nextOccurrenceAt,
+      next_occurrence_local: rearm.nextOccurrenceLocal,
+      remind_at: rearm.remindAt,
+      occurrence_seq: rearm.occurrenceSeq ?? task.occurrence_seq,
+      missed_count: task.missed_count + missed,
+      series_ended_at:
+        rearm.nextOccurrenceAt === null
+          ? ctx.nowIso
+          : task.series_ended_at,
+    },
+    { updatedAt: ctx.nowIso, requireLive: true },
+  );
 }
 
 export function processRecurringTask(
@@ -181,6 +227,20 @@ export function processRecurringTask(
 
   const completionMode = task.recurrence_mode === "completion";
   if (completionMode) {
+    // Consume a leading run of completed/cancelled exceptions before the
+    // early return. Otherwise the series stays pinned on the resolved
+    // occurrence forever and never reaches a deliverable one.
+    if (resolvedPrefix > 0) {
+      const lastResolved = rawDue[resolvedPrefix - 1]!;
+      advanceResolvedPrefix(
+        db,
+        task,
+        input,
+        lastResolved.instantIso,
+        0,
+        ctx,
+      );
+    }
     if (due.length === 0) return result;
     const current = due[0]!;
     const created = createDeliveries(
@@ -208,8 +268,8 @@ export function processRecurringTask(
           created.skippedNoDevices
             ? `Reminder due, no devices: "${task.title}"`
             : `Reminder queued: "${task.title}"`,
-          // Pure enqueue: completion mode never touches the task row.
-          { rev: task.rev },
+          // Pure enqueue unless the resolved-prefix advance above bumped rev.
+          { rev: task.rev + (resolvedPrefix > 0 ? 1 : 0) },
         ),
       );
     }
@@ -303,33 +363,13 @@ export function processRecurringTask(
   // consumed, so a CalDAV complete/cancel does not pin the series forever.
   if (resolvedPrefix > 0) {
     const lastResolved = rawDue[resolvedPrefix - 1]!;
-    const next = nextOccurrenceAfter(input, lastResolved.instantIso);
-    const rearm = rearmAfterAdvance({
-      next,
-      timezone: safeTimezone(task),
-      reminderTimeLocal: task.reminder_time_local,
-      remindOffsetMinutes: task.remind_offset_minutes,
-      hadReminderIntent: hasReminderIntent({
-        remindAt: task.remind_at,
-        remindOffsetMinutes: task.remind_offset_minutes,
-        reminderTimeLocal: task.reminder_time_local,
-      }),
-    });
-    updateTaskRow(
+    advanceResolvedPrefix(
       db,
-      task.id,
-      {
-        next_occurrence_at: rearm.nextOccurrenceAt,
-        next_occurrence_local: rearm.nextOccurrenceLocal,
-        remind_at: rearm.remindAt,
-        occurrence_seq: rearm.occurrenceSeq ?? task.occurrence_seq,
-        missed_count: task.missed_count + result.missed,
-        series_ended_at:
-          rearm.nextOccurrenceAt === null
-            ? ctx.nowIso
-            : task.series_ended_at,
-      },
-      { updatedAt: ctx.nowIso, requireLive: true },
+      task,
+      input,
+      lastResolved.instantIso,
+      result.missed,
+      ctx,
     );
   } else if (result.missed > 0) {
     // Keep the boundary pinned, but the digest payload derives its

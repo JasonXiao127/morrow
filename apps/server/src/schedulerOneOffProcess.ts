@@ -23,6 +23,7 @@ import {
 import {
   createDeliveries,
   deliveryExistsForOccurrence,
+  hasArmedReminderHistory,
   isDischargedFallback,
 } from "./schedulerDeliveries.js";
 import {
@@ -66,9 +67,17 @@ function processOneOffTask(
     }
   }
   // Due-date fallback for tasks created with only dueAt/dueDate (legacy rows
-  // or clients that bypass derivation). The unique delivery key keeps a
-  // repeat tick a no-op; the armed fields are backfilled below.
-  if (dueKeys.length === 0) {
+  // or clients that bypass derivation). Never synthesize this fallback while
+  // any armed field exists (even a future remind_at/next_occurrence_at: the
+  // armed instant is authoritative), nor after an armed delivery was already
+  // consumed. The unique delivery key keeps a repeat tick a no-op; the armed
+  // fields are backfilled below.
+  if (
+    dueKeys.length === 0 &&
+    task.next_occurrence_at === null &&
+    task.remind_at === null &&
+    !hasArmedReminderHistory(db, task.id)
+  ) {
     const fallbackInstant = dueFallbackInstant(task);
     if (fallbackInstant && fallbackInstant <= ctx.nowIso) {
       const key =
@@ -105,7 +114,12 @@ function processOneOffTask(
       (derivedOwner !== null &&
         Math.abs(Date.parse(task.remind_at) - Date.parse(derivedOwner)) <
           1_000);
-    if (derivedTiming) {
+    // A future next_occurrence_at is an explicit armed boundary; do not
+    // distribute the due-date fallback before that occurrence is due.
+    const futureNextOccurrence =
+      task.next_occurrence_at !== null &&
+      task.next_occurrence_at > ctx.nowIso;
+    if (derivedTiming && !futureNextOccurrence) {
       const ownerDue = derivedOwner !== null && derivedOwner <= ctx.nowIso;
       scopedSubscriptions = ctx.subscriptions.filter((subscription) => {
         const instant = instantFor(subscription.timezone);

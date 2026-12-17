@@ -260,7 +260,8 @@ function writeDueCursor(
        ON CONFLICT(key) DO UPDATE
          SET value = excluded.value,
              rev = settings.rev + 1,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at,
+             deleted_at = NULL`,
     ).run(DUE_CURSOR_SETTING_KEY, JSON.stringify(cursor), nowIso);
     persisted = true;
   } catch {

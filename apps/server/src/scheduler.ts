@@ -17,9 +17,11 @@
  *   complete/skip (anchored on `max(occurrence, completed_at)`), a snooze that
  *   consumes a stale boundary, or a CalDAV recurrence exception advances the
  *   series, so an open routine stays on Today until the user handles it.
- * - Completion mode: the scheduler never advances `next_occurrence_*` and
- *   never writes `missed` rows. The occurrence stays due until the user
- *   completes or skips it; the delivery unique key prevents repeat pushes.
+ * - Completion mode: the scheduler never writes `missed` rows and keeps the
+ *   current occurrence due until the user completes or skips it; the delivery
+ *   unique key prevents repeat pushes. A leading run of resolved per-occurrence
+ *   exceptions (completed RECURRENCE-ID / cancelled EXDATE) is still consumed
+ *   so the series cannot stay pinned on a resolved occurrence forever.
  * - Deliveries use `INSERT OR IGNORE` on
  *   `(task_id, occurrence_key, kind, channel, subscription_id)`, so a retry of
  *   the same tick (crash, duplicate process, repeated catch-up) is a no-op.
@@ -71,10 +73,12 @@
 
 export {
   DEFAULT_LEASE_MS,
+  DELIVERY_SEND_CONCURRENCY,
   DIGEST_DOWNTIME_MS,
   MAX_CLAIM_PER_TICK,
   SCHEDULER_TICK_MS,
   URGENT_PRIORITY,
+  WORST_CASE_SEND_WINDOW_MS,
   type ClaimedDelivery,
   type ClaimOptions,
   type EnqueueOptions,
@@ -101,6 +105,8 @@ export {
   claimDeliveries,
   markSent,
   releaseSchedulerLease,
+  renewDeliveryClaims,
+  renewSchedulerLease,
 } from "./schedulerLease.js";
 export {
   runSchedulerTick,

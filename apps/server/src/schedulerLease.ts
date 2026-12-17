@@ -38,6 +38,57 @@ export function acquireSchedulerLease(
   return info.changes > 0;
 }
 
+/**
+ * Extend an already-held scheduler lease. The `lease_owner = ?` guard makes
+ * renewal an ownership check too: a worker that lost the lease to another
+ * owner cannot take it back by heartbeating.
+ */
+export function renewSchedulerLease(
+  db: BetterDb,
+  owner: string,
+  now: Date = new Date(),
+  leaseMs = DEFAULT_LEASE_MS,
+): boolean {
+  const nowIso = asIso(now);
+  const until = asIso(new Date(now.getTime() + leaseMs));
+  const info = db
+    .prepare(
+      `UPDATE scheduler_state
+       SET lease_until = ?, last_tick_at = ?
+       WHERE id = 1 AND lease_owner = ?`,
+    )
+    .run(until, nowIso, owner);
+  return info.changes === 1;
+}
+
+/**
+ * Extend the claim leases for the tokens this tick still owns. Only rows
+ * still in `sending` with a matching claim_token are touched, so a token that
+ * was already reclaimed/cleared can never be refreshed.
+ */
+export function renewDeliveryClaims(
+  db: BetterDb,
+  claimTokens: string[],
+  now: Date = new Date(),
+  leaseMs = DEFAULT_LEASE_MS,
+): number {
+  const tokens = claimTokens.filter((token) => token.length > 0);
+  if (tokens.length === 0) return 0;
+  const effectiveLeaseMs = Math.max(1_000, leaseMs);
+  const leaseUntil = asIso(new Date(now.getTime() + effectiveLeaseMs));
+  const placeholders = tokens.map(() => "?").join(", ");
+  const info = db
+    .prepare(
+      `UPDATE deliveries
+       SET lease_until = ?
+       WHERE status = 'sending'
+         AND deleted_at IS NULL
+         AND claim_token IN (${placeholders})`,
+    )
+    .run(leaseUntil, ...tokens);
+  return info.changes;
+}
+
 export function releaseSchedulerLease(
   db: BetterDb,
   owner: string,

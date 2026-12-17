@@ -85,9 +85,45 @@ export function isQuietHoursAt(
 }
 
 /**
+ * During a fall-back fold `resolveWallTime` (`compatible`) returns the
+ * earlier occurrence of an ambiguous wall time. If that instant is already at
+ * or before `now` (we are in the second repeated hour), the same wall clock
+ * also occurs once more at the later fold; return that instant when it still
+ * maps to the requested wall time.
+ */
+function laterFoldInstant(
+  resolved: ReturnType<typeof resolveWallTime>,
+  requestedWall: string,
+  timezone: string,
+): Date | null {
+  try {
+    const transition = resolved.zoned.getTimeZoneTransition("next");
+    if (!transition) return null;
+    const deltaNs =
+      Number(resolved.zoned.offsetNanoseconds) -
+      Number(transition.offsetNanoseconds);
+    // Only a fall-back transition repeats a wall time (offset decreases).
+    if (!(deltaNs > 0)) return null;
+    const candidate = new Date(
+      Number(resolved.instant.epochMilliseconds) + deltaNs / 1_000_000,
+    );
+    if (
+      wallDateTimeInZone(candidate, timezone).slice(0, 19) !== requestedWall
+    ) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Next local `end` instant strictly after `now`, resolved with Temporal
  * (`compatible`), so spring-forward 02:30 -> 03:30 and fold-first semantics
- * match the rest of the recurrence engine.
+ * match the rest of the recurrence engine. If the compatible (earlier fold)
+ * instant is already behind `now` during the repeated hour, the later fold of
+ * the same wall-clock end is considered before advancing to tomorrow.
  */
 export function quietHoursEnd(
   now: Date,
@@ -102,10 +138,16 @@ export function quietHoursEnd(
     date = now.toISOString().slice(0, 10);
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const requestedWall = `${date}T${quiet.end}`;
     try {
-      const resolved = resolveWallTime(`${date}T${quiet.end}`, tz);
-      if (resolved.instant.epochMilliseconds > now.getTime()) {
-        return new Date(Number(resolved.instant.epochMilliseconds));
+      const resolved = resolveWallTime(requestedWall, tz);
+      const firstMs = Number(resolved.instant.epochMilliseconds);
+      if (firstMs > now.getTime()) {
+        return new Date(firstMs);
+      }
+      const later = laterFoldInstant(resolved, requestedWall, tz);
+      if (later && later.getTime() > now.getTime()) {
+        return later;
       }
     } catch {
       // Fall through to tomorrow / UTC fallback.

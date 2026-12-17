@@ -1,11 +1,35 @@
 import type { BetterDb } from "@morrow/db";
 import { isValidTimeZone, toUtcIso } from "@morrow/shared";
 import type { ActivityEventRow } from "./sse.js";
-import type { PushSendOptions } from "./push.js";
+import { PUSH_TIMEOUT_MS, type PushSendOptions } from "./push.js";
 
 export const SCHEDULER_TICK_MS = 15_000;
 export const MAX_CLAIM_PER_TICK = 50;
-export const DEFAULT_LEASE_MS = 60_000;
+/**
+ * Worker cap in `sendClaimedDeliveries` (`push.ts`). Keep this in sync: the
+ * claim lease calculation below assumes at most this many sends in flight.
+ */
+export const DELIVERY_SEND_CONCURRENCY = 5;
+/**
+ * Worst-case network window for one default claim batch:
+ *   ceil(MAX_CLAIM_PER_TICK / DELIVERY_SEND_CONCURRENCY) waves
+ *     = ceil(50 / 5) = 10 waves
+ *   * PUSH_TIMEOUT_MS (5s per send) = 50s.
+ */
+export const WORST_CASE_SEND_WINDOW_MS =
+  Math.ceil(MAX_CLAIM_PER_TICK / DELIVERY_SEND_CONCURRENCY) * PUSH_TIMEOUT_MS;
+/**
+ * Claim / scheduler lease horizon. Must comfortably exceed the worst-case
+ * send window so a second worker cannot reclaim active `sending` rows (and
+ * duplicate pushes) while the first worker is still draining its batch. 2x
+ * the 50s network window plus 20s headroom for enqueue/claim work, send-time
+ * DNS guards and ledger bookkeeping = 120s. Long ticks additionally renew
+ * both leases via the tick heartbeat (`schedulerTick.ts`).
+ */
+export const DEFAULT_LEASE_MS = Math.max(
+  60_000,
+  WORST_CASE_SEND_WINDOW_MS * 2 + 20_000,
+);
 /**
  * Legacy single-occurrence lateness threshold. Schedule-mode digests now
  * require `>= 2` due occurrences; kept because it documents the old contract.
