@@ -46,6 +46,7 @@ export function useTaskNoteEditor({
     "idle",
   );
   const [noteFocused, setNoteFocused] = useState(false);
+  const skipNextBlurFlushRef = useRef(false);
   const noteTimer = useRef<number | null>(null);
   const noteSavedRef = useRef(task.notes ?? "");
   const noteStateRef = useRef<NoteSaveState>({
@@ -308,9 +309,28 @@ export function useTaskNoteEditor({
     }, 500);
   };
 
-  const handleNoteBlur = () => {
+  const suppressNextBlurFlush = () => {
+    skipNextBlurFlushRef.current = true;
+  };
+
+  const handleNoteBlur = (event?: {
+    relatedTarget?: EventTarget | null;
+  }) => {
     setNoteFocused(false);
     clearNoteTimer();
+    const suppressed = skipNextBlurFlushRef.current;
+    skipNextBlurFlushRef.current = false;
+    const target = event?.relatedTarget;
+    if (
+      suppressed ||
+      (target instanceof Element &&
+        target.closest("[data-note-actions]"))
+    ) {
+      // Focus moved to Save/Cancel in the note footer (or pointer down there
+      // before blur): those handlers own the decision (Save persists; Cancel
+      // must discard without an auto-save).
+      return;
+    }
     const state = noteStateRef.current;
     if (state.draft !== state.saved) void flushNoteState(state);
   };
@@ -332,6 +352,7 @@ export function useTaskNoteEditor({
     openHermesForNote,
     scheduleNoteSave,
     handleNoteBlur,
+    suppressNextBlurFlush,
   };
 }
 
@@ -366,6 +387,7 @@ export function TaskDetailNotesSection({
     openHermesForNote,
     scheduleNoteSave,
     handleNoteBlur,
+    suppressNextBlurFlush,
   } = notes;
 
   return (
@@ -490,7 +512,11 @@ export function TaskDetailNotesSection({
             </p>
           ) : null}
           {noteEditing && variant === "page" ? (
-            <div className="mt-2 flex items-center justify-end gap-2">
+            <div
+              className="mt-2 flex items-center justify-end gap-2"
+              data-note-actions
+              onMouseDown={suppressNextBlurFlush}
+            >
               <button
                 type="button"
                 className="btn btn-ghost min-h-9 px-2 text-12"

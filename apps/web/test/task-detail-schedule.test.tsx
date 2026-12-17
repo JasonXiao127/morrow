@@ -998,6 +998,29 @@ describe("TaskDetail inline note autosave races", () => {
     ).toBeTruthy();
   });
 
+  it("discards the draft on Cancel without blur auto-save", async () => {
+    const task = makeTask({
+      id: "task-1",
+      title: "Call Sam",
+      notes: "old note",
+      rev: 1,
+    });
+    const { server } = gatedNoteServer(task);
+    const { input } = openPageNoteEditor(task);
+    fireEvent.change(input, { target: { value: "discard me" } });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    fireEvent.mouseDown(cancel);
+    fireEvent.blur(input, { relatedTarget: cancel });
+    fireEvent.click(cancel);
+    expect(noteCalls()).toHaveLength(0);
+    expect(server.notes).toBe("old note");
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(noteCalls()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: /Edit note/ })).toBeTruthy();
+  });
+
   it("preserves an inline inspector note across rev bumps and flushes on blur", async () => {
     const task = makeTask({
       id: "task-1",

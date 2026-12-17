@@ -315,7 +315,42 @@ async function runNotificationAction(
   await focusOrOpen(new URL(target, sw.location.origin).href, target);
 }
 
-const inFlightPushDeliveries = new Map<string, Promise<void>>();
+const inFlightPushDeliveries = new Map<string, Promise<boolean>>();
+
+/**
+ * Claim the right to show one delivery, coalescing concurrent duplicates.
+ * A duplicate waits for the in-flight attempt; if that attempt fails (and does
+ * not record the dedupe marker), the waiter retries so the push is not lost.
+ */
+async function reservePushDelivery(
+  cacheFactory: DedupeCacheFactory,
+  deliveryId: string,
+): Promise<{
+  release: (shown: boolean) => void;
+} | null> {
+  for (;;) {
+    if (await hasSeenDelivery(cacheFactory, deliveryId)) return null;
+    const existing = inFlightPushDeliveries.get(deliveryId);
+    if (existing) {
+      const shown = await existing.catch(() => false);
+      if (shown) return null;
+      continue;
+    }
+    let resolveGate!: (shown: boolean) => void;
+    const gate = new Promise<boolean>((resolve) => {
+      resolveGate = resolve;
+    });
+    inFlightPushDeliveries.set(deliveryId, gate);
+    return {
+      release: (shown: boolean) => {
+        if (inFlightPushDeliveries.get(deliveryId) === gate) {
+          inFlightPushDeliveries.delete(deliveryId);
+        }
+        resolveGate(shown);
+      },
+    };
+  }
+}
 
 sw.addEventListener("push", (event: PushEvent) => {
   event.waitUntil(
@@ -326,24 +361,15 @@ sw.addEventListener("push", (event: PushEvent) => {
 
       // Dedupe replayed deliveries. Check before showing, but persist the
       // marker only after showNotification resolves so a failed show can be
-      // retried on replay. The in-flight map coalesces concurrent duplicates.
-      let releaseInFlight: (() => void) | null = null;
+      // retried on replay. The in-flight map coalesces concurrent duplicates
+      // and lets a waiter retry if the first attempt fails.
+      let reservation: { release: (shown: boolean) => void } | null = null;
       if (data.deliveryId) {
-        const deliveryId = data.deliveryId;
-        if (inFlightPushDeliveries.has(deliveryId)) return;
-        if (await hasSeenDelivery(cacheFactory, deliveryId)) return;
-        if (inFlightPushDeliveries.has(deliveryId)) return;
-        let resolveGate!: () => void;
-        const gate = new Promise<void>((resolve) => {
-          resolveGate = resolve;
-        });
-        inFlightPushDeliveries.set(deliveryId, gate);
-        releaseInFlight = () => {
-          inFlightPushDeliveries.delete(deliveryId);
-          resolveGate();
-        };
+        reservation = await reservePushDelivery(cacheFactory, data.deliveryId);
+        if (!reservation) return;
       }
 
+      let shown = false;
       try {
         // `tag` is the server's Topic (<=32 chars). Same-tag notifications
         // replace/coalesce on most platforms; iOS may ignore it, so the server
@@ -379,13 +405,14 @@ sw.addEventListener("push", (event: PushEvent) => {
           renotify?: boolean;
           actions?: Array<{ action: string; title: string }>;
         });
+        shown = true;
 
         if (data.deliveryId) {
           await markDeliverySeen(cacheFactory, data.deliveryId);
         }
         await setBadge(data.badgeCount ?? 1);
       } finally {
-        releaseInFlight?.();
+        reservation?.release(shown);
       }
     })(),
   );
