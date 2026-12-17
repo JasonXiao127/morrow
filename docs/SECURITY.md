@@ -1,6 +1,6 @@
 # Security
 
-v0.3 security model, in short:
+v1.1.0 security model, in short:
 
 - First setup: an atomic first-run claim. The shipped `.env.example` defaults
   to setup-token mode; open mode is available only by explicit opt-in.
@@ -39,8 +39,14 @@ and their exact limits.
   `409 setup_complete` before checking the token, so a valid token is not an
   oracle after provisioning.
 - In token mode, success deletes `SECRETS_DIR/setup_token` (ENOENT is ignored)
-  and issues the session cookie. A token left in `.env` is inert; blank it after
-  setup to reduce exposure.
+  and issues the session cookie. A token left in `.env` is inert after setup
+  (every later attempt is `409 setup_complete`), but leave it configured while
+  `SETUP_MODE=token`: `loadConfig()` requires a token at boot even after
+  provisioning, so blanking it makes the next start fail. A file-only
+  deployment (`SECRETS_DIR/setup_token` with a blank `.env SETUP_TOKEN`) is
+  therefore a restart trap: setup deletes that file, so keep a copy (or another
+  valid token) in `.env` or restore the token file before restarting. Keeping
+  the inert token is required and harmless.
 - Rotating the token only matters before setup: replace the value/file and
   restart the app (config is cached). After setup, use the CLI
   `reset-password` path instead; the setup token cannot recover or reset a
@@ -137,16 +143,28 @@ rather than step-up.
 
 ## MCP bearer tokens
 
-The MCP listener is a separate Fastify instance on **:3001**. It is never
-published by default, never proxied by Caddy, and is not part of the app’s
-`/api` surface. `MCP_HOST` binds the listener (the app's static `agent`-network
-address in Compose; loopback when unset). `compose.hermes.yaml` adds an opt-in
-loopback publish; a Docker-hosted Hermes can attach to `morrow_agent` and use
-`http://app:3001/mcp` instead.
+The MCP listener is a separate Fastify instance on **:3001** by default
+(`MCP_PORT`). It is never published by default, never proxied by Caddy, and is
+not part of the app’s `/api` surface. `MCP_HOST` binds the listener (the app's
+static `agent`-network address in Compose; loopback when unset). A wildcard
+bind only logs a warning (it is not refused) and is never set by Compose; do
+not use one. `compose.hermes.yaml` adds an opt-in loopback publish for a
+host-run Hermes (`MORROW_MCP_PORT`); a Docker-hosted Hermes can attach to
+`morrow_agent` and use `http://app:3001/mcp` instead.
 
-`MCP_ENABLED=false` never starts the listener. With MCP enabled and zero
-tokens, the listener starts and returns `401` until the owner mints one. The
-DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
+`MCP_ENABLED=false` (case-insensitive) never starts the listener; any other
+value leaves it enabled unless the DB kill switch is off. `MCP_ALLOWED_HOSTS`
+is the comma-separated Host/Origin hostname allowlist (code default
+`app,localhost,127.0.0.1,::1,[::1]`; `.env.example` adds the default
+agent-network IP). With MCP enabled and zero tokens, the listener starts and
+returns `401` until an allowed account mints one. The DB kill switch
+(`PATCH /api/mcp`) answers `503` before authentication.
+
+Tenancy is owner-only by default: only `MCP_TENANCY=per_user`
+(case-insensitive, trimmed) gives members their own bearer and proposal inbox
+(ADR-06); every other value, including typos, stays `owner`. Global settings,
+the listener kill switch, backups, and the owner's tokens remain owner-only in
+both modes.
 
 - Bearer only: `Authorization: Bearer <token>`. Tokens live in the
   `mcp_tokens` table as SHA-256 hashes plus id, name, scopes, `createdAt`,
@@ -167,15 +185,25 @@ DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
   user approval unless the owner explicitly opted into a small create-only
   auto-apply policy.
 - The in-app pocket (`POST /api/hermes/ask`) reads model credentials only from
-  `HERMES_LLM_API_KEY`/`OPENAI_API_KEY` and related environment or SECRETS_DIR
-  files. They are never returned by bootstrap/settings or exported in backups.
-  The direct-LLM endpoint (`HERMES_LLM_BASE_URL`) is operator-environment-
-  configured only and intentionally not urlGuard-pinned (a LAN/loopback model
-  endpoint is allowed by design, since the operator who sets it also holds
-  the API key); a DB-writable gateway URL **is** urlGuard-checked and pinned.
+  `SECRETS_DIR/hermes_llm_api_key` (0600, file-first), then
+  `HERMES_LLM_API_KEY`, then `OPENAI_API_KEY`. They are never returned by
+  bootstrap/settings or exported in backups. `HERMES_MODE` (default `off`),
+  `HERMES_GATEWAY_URL`, `HERMES_LLM_BASE_URL`, `HERMES_LLM_MODEL`, and
+  `HERMES_UPSTREAM_TIMEOUT_MS` are environment fallbacks; non-empty DB
+  `hermesMode`/`hermesGatewayUrl` settings take precedence. The direct-LLM
+  endpoint (`HERMES_LLM_BASE_URL`) is operator-environment-configured only and
+  intentionally not urlGuard-pinned (a LAN/loopback model endpoint is allowed
+  by design, since the operator who sets it also holds the API key); an
+  environment or DB gateway URL **is** urlGuard-checked and DNS-pinned at call
+  time.
+- Gateway guard relaxations require the exact value `1`:
+  `HERMES_GATEWAY_ALLOW_HTTP`, `HERMES_GATEWAY_ALLOW_PRIVATE` (legacy aliases
+  `HERMES_ALLOW_HTTP`/`HERMES_ALLOW_PRIVATE`), and
+  `HERMES_GATEWAY_ALLOW_LOOPBACK` (also enables private). Enable them only for
+  a trusted gateway you control; they weaken the SSRF/private-URL guard.
 - Rotation (`POST /api/mcp/tokens/rotate`, step-up) returns the new plaintext
-  once and revokes every previous live token, including the env bootstrap;
-  update Hermes's bearer header.
+  once and revokes the caller's previous live tokens (for that account),
+  including the env bootstrap; update Hermes's bearer header.
   Revoking individually is `DELETE /api/mcp/tokens/:id`; `GET /api/mcp/status`
   lists metadata without hashes.
 - Kill switches: env `MCP_ENABLED=false` (prevents listener start on the next
@@ -192,8 +220,8 @@ DB kill switch (`PATCH /api/mcp`) answers `503` before authentication.
 
 ## Backup format, allowlist, and integrity
 
-JSON `morrow.backup` v1, schema version 3. Only allowlisted columns leave the
-database:
+JSON `morrow.backup` document version 2 (import accepts v1), schema version 3.
+Only allowlisted columns leave the database:
 
 - Tables: `lists`, `list_members`, `tags`, `daily_notes` (`dailyNotes` in
   JSON), `tasks`, `task_tags`, `subtasks`,
@@ -229,7 +257,11 @@ database:
   backup, and should be protected and pruned with the rest of the volume.
 - JSON backups cap activity at the newest 5,000 rows. Activity is audit/undo
   history, not core reminder data; the live DB prunes rows older than
-  `ACTIVITY_RETENTION_DAYS` (default 90; 0 disables) once per day.
+  `ACTIVITY_RETENTION_DAYS` (default 90; unparseable values fall back to 90; 0
+  disables activity pruning) once per day. Other retention windows are fixed:
+  terminal deliveries 90 days, idempotency operations 7 days, legacy agent
+  messages 90 days, terminal proposals 30 days, and expired/revoked sessions
+  30 days.
 
 Integrity:
 
@@ -238,21 +270,26 @@ Integrity:
   and also requires the uploaded bytes to equal the canonical serialization, so
   pretty-printing, reordering, or any byte edit fails.
 - Optional `hmac` is HMAC-SHA256 over the same payload bytes. The key is
-  `BACKUP_HMAC_KEY` or `SECRETS_DIR/backup_hmac_key` (0600) and loading it from
-  inside `BACKUP_DIR` is refused. If the backup has an HMAC but the verifier has
-  no key, the result is `hmac: "unchecked"` and verification can still pass on
-  SHA-256/canonical form. Configure the key on both export and import when you
-  need tamper resistance; SHA-256 alone detects corruption, not a deliberate
-  re-sign. When a key **is** configured it is required: a backup with no
-  `hmac` is rejected rather than downgrading to SHA-only. When no key is
-  configured, boot warns that backups are integrity-checked by SHA-256
-  only and verification proceeds on SHA-256/canonical form.
-- Age encryption is implemented. Setting `BACKUP_AGE_RECIPIENT` writes an
-  `age` envelope (`*.json.age`) and plaintext never touches the backup
-  directory in that mode. Restore needs `BACKUP_AGE_IDENTITY` (file in
-  `SECRETS_DIR/backup_age_identity` or the environment) for encrypted input;
-  keep the identity outside the backup directory and never export it. An
-  invalid configured recipient never fails boot (warn-only); export/run
+  file-first: `SECRETS_DIR/backup_hmac_key` (0600) wins over
+  `BACKUP_HMAC_KEY`; loading it from inside `BACKUP_DIR` is refused. If the
+  backup has an HMAC but the verifier has no key, the result is
+  `hmac: "unchecked"` and verification can still pass on SHA-256/canonical
+  form. Configure the key on both export and import when you need tamper
+  resistance; SHA-256 alone detects corruption, not a deliberate re-sign. When
+  a key **is** configured it is required: a backup with no `hmac` is rejected
+  rather than downgrading to SHA-only. When no key is configured, boot warns
+  that backups are integrity-checked by SHA-256 only and verification proceeds
+  on SHA-256/canonical form.
+- `BACKUP_DIR` must not overlap `SECRETS_DIR` (including through symlinks); an
+  export refuses to write if they overlap, so a backup archive can never
+  accidentally include secret files. Keep backup key files outside
+  `BACKUP_DIR` as well.
+- Setting `BACKUP_AGE_RECIPIENT` (public `age1…`) writes an `age` envelope
+  (`*.json.age`) and plaintext never touches the backup directory in that
+  mode. Restore needs `BACKUP_AGE_IDENTITY` (file-first
+  `SECRETS_DIR/backup_age_identity` 0600, then the environment) for encrypted
+  input; keep the identity outside the backup directory and never export it.
+  An invalid configured recipient never fails boot (warn-only); export/run
   then return `503 backup_encryption_unavailable`, and plaintext is never
   written while a recipient is set.
 
@@ -294,6 +331,7 @@ protected for 7 days so the undo button survives a crowded day.
 | Backup single string | 1,000,000 characters |
 | Multipart fields | 10 fields, 1 file, 1 KiB field size, 100-byte field name |
 | Push payload | 2,048 bytes (strictly < 2 KiB) |
+| SSE connections per process | 100 global default (`SSE_MAX_CONNECTIONS`), 10 per user default (`SSE_MAX_CONNECTIONS_PER_USER`); parsed `<=0` disables that cap; invalid falls back to the default |
 | MCP request body | 256 KiB |
 | Settings value | 100,000 characters per value |
 | Static JSON body (default Fastify) | 1 MiB; only the import route raises it |
@@ -340,31 +378,38 @@ URL credentials, and a host ending in one of:
 `web.push.apple.com`, `push.apple.com`, `notify.windows.com`,
 `push.yandex.ru`.
 
-`PUSH_ENDPOINT_ALLOWLIST` (comma-separated) replaces this default host list;
-the protocol, port, credential, and private-IP checks still apply. The suffix
-match requires a dot boundary, so `evilnotify.windows.com` is not
-`notify.windows.com`. It rejects localhost/`.localhost`, `.local`, `.internal`,
-`.home.arpa`, `.lan`, private IPv4 (RFC1918, loopback, link-local/metadata,
-CGNAT, documentation, multicast/reserved), and private IPv6 (loopback,
-link-local, unique-local, multicast, IPv4-mapped private). No redirects are
-followed and the send timeout is 5 seconds. `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT=1`
-is an explicit opt-in for a certified self-hosted relay; the private/loopback
-and protocol checks still apply. Known-provider endpoints rely on provider
-DNS at send time (no send-time resolution/pinning on the built-in allowlist
-path); custom-relay endpoints are resolved, guarded, and DNS-pinned at send.
-VAPID subject must be a real `mailto:` or
-`https:` contact; Apple rejects localhost.
+`PUSH_ENDPOINT_ALLOWLIST` (comma-separated exact hostnames or parent domains,
+without scheme, path, or leading dot) replaces this default host list; the
+protocol, port, credential, and private-IP checks still apply. The match
+requires an exact entry or a dot boundary, so `evilnotify.windows.com` is not
+`notify.windows.com`. It rejects
+localhost/`.localhost`, `.local`, `.internal`, `.home.arpa`, `.lan`, private
+IPv4 (RFC1918, loopback, link-local/metadata, CGNAT, documentation,
+multicast/reserved), and private IPv6 (loopback, link-local, unique-local,
+multicast, IPv4-mapped private). No redirects are followed and the send timeout
+is 5 seconds. Only the exact value `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT=1` enables
+the explicit opt-in for a certified self-hosted relay; unset is strict, and
+the private/loopback/metadata/reserved and protocol checks still apply.
+Known-provider endpoints rely on provider DNS at send time (no send-time
+resolution/pinning on the built-in allowlist path); custom-relay endpoints
+(including the allow-any opt-in) are resolved, guarded, and DNS-pinned at send.
+VAPID subject must be a real `mailto:` or `https:` contact; Apple rejects
+localhost (the unset fallback may be `mailto:morrow@localhost` in dev only).
 
 ## Rate limits
 
 Limits are in-memory per app process (Compose runs one app replica); a restart
 clears them. They are blast-radius controls, not a billing quota. “Per IP”
-means Fastify’s `req.ip`; behind a proxy, set `TRUST_PROXY` to its exact CIDR
-(or a comma-separated list for a chain; see RUNBOOK) or every client shares
-the proxy’s address. When the app runs in Docker, a host-level proxy (bundled
-Caddy, Tailscale Serve, or an external proxy publishing a Docker port) arrives
-as the `edge` gateway, so trust the `edge` subnet. `127.0.0.1/32` is only for
-an app running on the host or with host networking.
+means Fastify’s `req.ip`; behind a proxy, set `TRUST_PROXY` to its exact CIDR/IP
+entries (or a comma-separated list for a chain; see RUNBOOK) or every client
+shares the proxy’s address. `TRUST_PROXY` accepts exact IP/CIDR entries only:
+`true`, `*`, invalid entries, and any `/0` prefix are rejected at boot. Compose
+derives its default from `MORROW_EDGE_SUBNET`; when the app runs in Docker, a
+host-level proxy (bundled Caddy, Tailscale Serve, or an external proxy
+publishing a Docker port) arrives as the `edge` gateway, so trust the `edge`
+subnet. `127.0.0.1/32` is only for an app running on the host or with host
+networking; a bare-metal app reached directly with no proxy should leave
+`TRUST_PROXY` unset.
 
 | Surface | Limit |
 |---|---|
@@ -407,9 +452,16 @@ but browsers only honour it on a potentially trustworthy origin (HTTPS, or
 
 The server has one reader (`apps/server/src/config.ts:readSecret`). Generic
 secrets are **file-first**: `SECRETS_DIR/<name>` (0600) wins over the env value,
-then the env fallback. This covers `SETUP_TOKEN`, `VAPID_*`, `READYZ_TOKEN`,
-`BACKUP_HMAC_KEY`, `BACKUP_AGE_IDENTITY`, and
-`REMINDERS_MCP_TOKEN`. A file inside `BACKUP_DIR` is refused.
+then the env fallback. This covers `SETUP_TOKEN` (`setup_token`), `VAPID_*`
+(`vapid_public_key`, `vapid_private_key`), `READYZ_TOKEN` (`readyz_token`),
+`BACKUP_HMAC_KEY` (`backup_hmac_key`), `BACKUP_AGE_IDENTITY`
+(`backup_age_identity`), `REMINDERS_MCP_TOKEN` (`reminders_mcp_token`), and
+`HERMES_LLM_API_KEY` (`hermes_llm_api_key`, with `OPENAI_API_KEY` as the last
+env fallback). Loading a backup key file from inside `BACKUP_DIR` is refused,
+and `BACKUP_DIR` must not overlap `SECRETS_DIR`. Direct env-only values not
+read through `readSecret`: `SESSION_SECRET` (currently not read by the server),
+`CALDAV_TOKEN` (deprecated owner fallback), `EMAIL_ALLOWED_FROM`,
+`BACKUP_AGE_RECIPIENT` (public recipient), and `VAPID_SUBJECT`.
 
 Web Push custom-relay send-time DNS checks (`resolveGuardedUrl`) pin the
 validated address into the HTTPS agent's `lookup`, so a second DNS answer
@@ -434,24 +486,28 @@ pins both configurations.
 
 | Secret | Where | Rotation and effect |
 |---|---|---|
-| `SETUP_TOKEN` | `.env` or `SECRETS_DIR/setup_token` | Used only with `SETUP_MODE=token`. Replace before setup and restart; after setup it is inert (`409`). Lost pre-setup token: generate a new one. |
-| `SESSION_SECRET` | `.env` | Generated 0600 for deployment hygiene, but v0.1 auth does not sign/encrypt session tokens with it. Rotating it alone does **not** revoke sessions; use session revoke/reset-password. |
+| `SETUP_TOKEN` | `.env` or `SECRETS_DIR/setup_token` | Used only with `SETUP_MODE=token` (file wins over env). Replace before setup and restart; after setup it is inert (`409`), but keep it configured while `SETUP_MODE=token` because boot requires a token. Lost pre-setup token: generate a new one. |
+| `SESSION_SECRET` | `.env` | Generated 0600 for deployment hygiene, but the server does not currently read it; session tokens are independent random values hashed in SQLite. Rotating it alone does **not** revoke sessions; use session revoke/reset-password. |
 | Owner password | Argon2 hash in `users` | `sg docker -c 'docker compose exec -T app node apps/server/dist/reset-password.js --user owner "<new>"'` (omit `--user` for the default owner); hashes the named account and revokes only that account's sessions. Prefer piping the password on stdin with `-`. |
-| `REMINDERS_MCP_TOKEN` | `.env` / `SECRETS_DIR/reminders_mcp_token` | Prefer `POST /api/mcp/tokens/rotate` with step-up; copy the one-time plaintext into Hermes. Rotation revokes every previous live token. If editing env directly and restarting the app, the primary hash is replaced unless already revoked. |
-| VAPID key pair | `.env` / `SECRETS_DIR/vapid_*` | Generate a new pair, restart the app, then remove/re-enable push on every device. Existing `PushSubscription`s were created with the old applicationServerKey; launch resync reuses them, so it cannot repair a VAPID rotation by itself. Old subscriptions are disabled on 401/403/410. |
-| `BACKUP_HMAC_KEY` | env or `SECRETS_DIR/backup_hmac_key` | New exports use the new key. Keep the old key for the retention window to verify old backups; without it old HMACs show `unchecked` but SHA/canonical checks still apply. Never store the key inside `BACKUP_DIR`. |
+| `REMINDERS_MCP_TOKEN` | `.env` / `SECRETS_DIR/reminders_mcp_token` | Prefer `POST /api/mcp/tokens/rotate` with step-up; copy the one-time plaintext into Hermes. Rotation revokes every previous live token for the account. If editing env directly and restarting the app, the primary hash is replaced unless already revoked. |
+| VAPID key pair | `.env` (`VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`) / `SECRETS_DIR/vapid_public_key`, `SECRETS_DIR/vapid_private_key` | Generate a new pair, restart the app, then remove/re-enable push on every device. Existing `PushSubscription`s were created with the old applicationServerKey; launch resync reuses them, so it cannot repair a VAPID rotation by itself. Old subscriptions are disabled on 401/403/410. Both keys are required for push; an incomplete pair leaves push off. |
+| `BACKUP_HMAC_KEY` | env or `SECRETS_DIR/backup_hmac_key` | New exports use the new key. Keep the old key for the retention window to verify old backups; without it old HMACs show `unchecked` but SHA/canonical checks still apply. If a key is configured on import, every accepted backup must carry a matching HMAC. Never store the key inside `BACKUP_DIR`. |
+| age key pair (`BACKUP_AGE_RECIPIENT` / `BACKUP_AGE_IDENTITY`) | public recipient in env; secret identity in env or `SECRETS_DIR/backup_age_identity` (file wins) | Replace recipient and identity together, restart, and keep old identities until encrypted backups made with them expire/purge. The identity file may carry multiple age key lines during a transition. An invalid recipient warns at boot and blocks export/run without writing plaintext; missing identity fails encrypted restores closed. Keep the identity outside `BACKUP_DIR`. |
+| `HERMES_LLM_API_KEY` / `OPENAI_API_KEY` | env; file `SECRETS_DIR/hermes_llm_api_key` wins | Rotate the provider key in the file or env and revoke the old key at the provider; the server reads it per request (no restart required). `OPENAI_API_KEY` is only a fallback when the file and `HERMES_LLM_API_KEY` are unset/blank. Never returned by settings or backups. |
+| `CALDAV_TOKEN` (deprecated) | `.env` only | Prefer a per-user `kind=caldav` token from Settings → Integrations and revoke old tokens. The env fallback maps only to the workspace owner; change it in env and restart, or unset it to disable the fallback. It is not read from `SECRETS_DIR`. |
 | `READYZ_TOKEN` | env or `SECRETS_DIR/readyz_token` | Change, restart, update the monitor’s `X-Readyz-Token`. Removing it makes `/readyz` open. |
 | Session signing/cookie material | opaque tokens in `sessions` | Revoke a session via `DELETE /api/auth/sessions/:id` (step-up for other devices), or `reset-password --user <name>` to revoke that account's sessions (default owner). A restore also revokes all. |
 
 Suspected compromise checklist: take the instance off the public edge or set
 `MCP_ENABLED=false`; revoke MCP tokens and sessions; reset the owner password;
-rotate VAPID/HMAC/READYZ secrets; inspect `activity` and `backup_runs`; verify
-Compose publishes no `3001` and has no Docker socket mount; rebuild from pinned
-digests; then re-run the restore drill and
+rotate VAPID/HMAC/READYZ secrets and the age identity/provider keys if exposed;
+unset deprecated `CALDAV_TOKEN` in favor of per-user tokens; inspect `activity`
+and `backup_runs`; verify Compose publishes no `3001` and has no Docker socket
+mount; rebuild from pinned digests; then re-run the restore drill and
 `apps/server/test/headers.test.ts` before re-exposing. Backup exports
 deliberately omit secrets, so never add them back to “make restore easier.”
 
-## v0.3 surfaces
+## Product surfaces (v1.1.0)
 
 - **Roles:** `users.role` is `owner` or `member` (default `member`). Setup
   creates the first user as owner; migrations/startup promote the earliest
@@ -508,9 +564,10 @@ deliberately omit secrets, so never add them back to “make restore easier.”
   permissions outside SQLite; downloads require the session and re-check task
   access. HTML/SVG uploads are served as attachment downloads with
   `nosniff`.
-- **CalDAV:** Basic auth with username `owner` plus a `kind = caldav` token
-  (or `CALDAV_TOKEN`). The username is literally `owner` for members too;
-  identity comes from the token. Capture tokens are rejected. Tokens are
+- **CalDAV:** Basic auth with username `owner` or an empty username plus a
+  `kind = caldav` token (or `CALDAV_TOKEN`). The accepted usernames are the
+  same for members; identity comes from the token. Capture tokens are
+  rejected. Tokens are
   hashed at rest; CalDAV writes go through the same soft-delete/task policy as
   the API. The calendar home exposes one collection per accessible Morrow
   list plus the user's virtual Inbox; shared lists follow `list_members`, and
@@ -527,8 +584,10 @@ deliberately omit secrets, so never add them back to “make restore easier.”
   per-object failures, and rejects components carrying `RECURRENCE-ID` or
   `EXDATE` rather than silently dropping their exceptions.
 - **age backups:** ciphertext is written when `BACKUP_AGE_RECIPIENT` is set;
-  the identity stays in `SECRETS_DIR/backup_age_identity` (0600) or the
-  environment. Plaintext never touches the backup directory in that mode.
+  the identity stays in `SECRETS_DIR/backup_age_identity` (0600, file-first)
+  or the environment. Plaintext never touches the backup directory in that
+  mode.
 - **Email webhook:** token-authenticated; optionally restrict senders with
-  `EMAIL_ALLOWED_FROM`. HTML is stripped before parsing; no attachments are
-  ingested.
+  `EMAIL_ALLOWED_FROM` (comma-separated exact addresses, case-insensitive;
+  when set, a missing sender is rejected). HTML is stripped before parsing;
+  no attachments are ingested.

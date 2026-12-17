@@ -48,7 +48,8 @@ history live in a database on your machine. No company sits in the middle.
 - Capture from Shortcuts, Siri, voice, email, or the share menu. Type
   things like "call Sam Friday 9am #p1 @Work" and Morrow fills in the rest.
 - Accounts for a household or small team. Lists can be shared. Each person
-  keeps their own timezone and quiet hours.
+  keeps their own timezone; quiet hours are workspace-wide and evaluated in
+  each recipient's local time.
 - Optional Hermes AI help, written up below. The core app needs no AI and
   no model account, and it works the same with AI turned off.
 
@@ -59,11 +60,13 @@ history live in a database on your machine. No company sits in the middle.
 
 ## Status
 
-Version 1.1.0, MIT license (see `LICENSE`). The automated test suite has
-2319 tests and passes. The encrypted backup drill passes
-(`pnpm drill:restore`, 20 checks). Two checks are still manual: push on a
-real phone, and Morrow inside real calendar apps. See
-`docs/CALDAV-INTEROP.md` for that list.
+Version 1.1.0, MIT license (see `LICENSE`). The automated test suite passes.
+The encrypted backup drill passes (`pnpm drill:restore`, 20 checks).
+Automated checks include a local Web Push receiver and a Radicale CalDAV
+protocol-interop check (`pnpm verify:caldav`); two checks are still manual:
+push arriving on a real phone, and Morrow inside real physical calendar apps.
+See `docs/CALDAV-INTEROP.md` for the calendar checklist and `docs/RUNBOOK.md`
+for the manual release gates.
 
 Start with `AGENTS.md` for the code map. `docs/ROADMAP.md` lists ideas that
 are not promised.
@@ -98,7 +101,7 @@ file, and never commit that file.
 5. Make a task with a due date. The reminder arms on its own. The scheduler
    checks every 15 seconds. Settings shows which devices got past
    reminders and when.
-6. Turn on notifications in Settings, under Devices. Your browser asks for
+6. Turn on notifications in Settings, under Devices & notifications. Your browser asks for
    permission. Send the test ping. Push needs HTTPS, except on localhost.
    Push keys come from step 2.
 7. Backups: the app saves a JSON backup every night on its own. It keeps
@@ -133,7 +136,7 @@ of your proxy. Never set it to `true`, `*`, or a `/0` range.
 | Way | Command | Notes |
 | --- | --- | --- |
 | Bundled Caddy (default) | `docker compose up -d --build` | Caddy takes ports 80 and 443 |
-| Tailscale Serve | `docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app` | App on `127.0.0.1:3300`. Then run `tailscale serve --bg --https=8443 http://127.0.0.1:3300` and set `APP_URL` to your tailnet name. Set `TRUST_PROXY` to the Docker `edge` network |
+| Tailscale Serve | `docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app` | App on `127.0.0.1:3300`. Then run `tailscale serve --bg --https=8443 http://127.0.0.1:3300` and set `APP_URL=https://<machine>.<tailnet>.ts.net:8443` (your Tailscale Serve URL). Set `TRUST_PROXY` to the Docker `edge` network |
 | Your own HTTPS proxy | `docker compose -f compose.yaml -f compose.external.yaml up -d --build app` | App on `127.0.0.1:3300` by default |
 | Caddy plus Tailscale | `docker compose -f compose.yaml -f compose.loopback.yaml up -d --build app caddy` | Caddy keeps 80 and 443 for other sites. Morrow sits on loopback for Tailscale or your proxy |
 | Local development | `pnpm dev` | App on port 3100. Not for production |
@@ -147,7 +150,8 @@ the full setup matrix.
 - `Caddyfile`: the bundled web server setup.
 - `Dockerfile.app`: builds the app image. Non-root user, pinned base
   images, health check included.
-- `deploy/`: setup scripts, health check, backup snapshot tool.
+- `deploy/`: setup scripts, health check, backup cron, and image pin/upgrade
+  scripts.
 - `integrations/hermes/`: ready-made settings for the optional Hermes
   agent. No secrets in this folder.
 - `apps/server`: the server. Accounts, tasks, scheduler, push, backups,
@@ -170,12 +174,28 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
 - `pnpm dev`: local development. App on port 3100 by default (set
   `MORROW_DEV_PORT` to change it).
 - `pnpm typecheck`: type-check every package.
-- `pnpm test`: all tests (2439 total: server 1082, web 785, shared 370,
-  db 86, agent 88, domain 28).
+- `pnpm test`: all unit/integration tests across workspaces (no network or
+  paid models); includes the local Web Push receiver real-transport test.
+- `pnpm bench:recurrence`: relative-budget recurrence benchmark kept out of
+  the unit suite so wall-clock noise cannot flake functional tests.
 - `./scripts/release-gate.sh`: full automated release gate on a clean
-  committed tree. Runs build, typecheck, tests, the restore drill,
-  dependency audit, image pin check, all Compose configs, and desktop plus
-  mobile browser e2e. Add `--chaos` to run the 200-sequence fuzzer.
+  committed tree. Runs build, typecheck, tests, the recurrence benchmark, the
+  restore drill, HTTP contract and backup round-trip checks, dependency
+  audit, image pin check, all six Compose configs, Radicale CalDAV interop,
+  and desktop plus mobile browser e2e. Add `--chaos` to run the 200-sequence
+  fuzzer.
+- `pnpm verify:http` / `pnpm verify:backup`: fresh throwaway-server HTTP
+  contract probes and cross-server JSON backup round-trip parity. Both need
+  `pnpm build` first and accept `--keep` / `--help`.
+- `pnpm verify:caldav`: isolated digest-pinned Radicale container plus a
+  throwaway Morrow server for protocol-level CalDAV VTODO interop (needs Docker
+  and `pnpm build`; or reuse a disposable instance with `MORROW_URL` and
+  `MORROW_CALDAV_TOKEN`). It does not replace the physical-client matrix in
+  `docs/CALDAV-INTEROP.md`.
+- `pnpm test:push-local` / `pnpm push:receiver --help`: run the local Web Push
+  receiver real-transport test alone, or use the loopback-only in-memory
+  receiver (`--generate-keys`, optional TLS) for manual checks. Never use
+  production keys or live data.
 - `pnpm e2e` or `./e2e.sh`: full browser tests on desktop and phone
   sizes, plus the API tests. Uses a fresh database.
 - `QA_CHAOS=1 npx playwright test e2e-browser/chaos-state-machine.spec.ts --project=desktop`
@@ -189,7 +209,8 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
   quick calendar check. It does not replace the real calendar app list in
   `docs/CALDAV-INTEROP.md`.
 - `docker compose config`: check the Docker setup files are valid.
-- `./deploy/healthcheck.sh`: check the app and its database are alive.
+- `./deploy/healthcheck.sh`: check app liveness via `/healthz` (use `/readyz`
+  for DB/schema/scheduler readiness).
 
 ## Limits, stated plainly
 
@@ -205,21 +226,34 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
   loads the first 5,000 open tasks and says when it does. A stock install
   can back up and restore about 50,000 tasks; raise `BACKUP_MAX_MB` and
   `BACKUP_MAX_NODES` for more. See `docs/SECURITY.md`.
-- Calendar writes cover tasks only. You cannot upload files over CalDAV,
-  and "this and future" edits to a repeating task are not supported yet.
-  The real calendar app list is still open. See `docs/CALDAV-INTEROP.md`.
+- Calendar writes cover tasks only: VTODO task create/update/delete and sync
+  are supported, but CalDAV attachment/file uploads (RFC 8607) and "this and
+  future" edits to a repeating task are not. Automated Radicale protocol
+  interop exists (`pnpm verify:caldav`), but the real calendar app list is
+  still open. See `docs/CALDAV-INTEROP.md`.
 - The agent can suggest, never delete on its own. Bulk changes, deletes,
   and repeat-rule changes always wait for your approval.
 
 ## Release checks
 
-Run `./scripts/release-gate.sh` on a clean committed tree with Node 22. CI runs
-the same automated gates, including desktop and mobile browser e2e, with the
-dependency audit and a nightly chaos run.
+Run `./scripts/release-gate.sh` on a clean committed tree with Node 22. Its
+automated checks include build, typecheck, tests, the recurrence benchmark,
+restore drill, HTTP contract and backup round-trip probes, dependency audit,
+image digest pin check, all six Compose configs, Radicale CalDAV interop, and
+desktop plus mobile browser e2e. CI runs these as named jobs (`validate` —
+Build, typecheck, test, audit; `Recurrence benchmark`; `CalDAV Radicale
+interop`; `API and browser e2e`; and `Build image and validate Compose`) with a
+nightly chaos workflow.
 
 Two checks need real hardware and humans: a push arriving on a real phone, and
-Morrow working inside real calendar apps. Tag a release only after the
-automated gate and those two manual checks pass. Deploy with
-`./deploy/upgrade.sh`, which requires a clean tree, labels the image with its
-Git revision, smoke-tests the candidate image on a throwaway volume, and
-verifies the running revision after cutover.
+Morrow working inside real physical calendar apps. The automated local Web Push
+receiver and Radicale protocol-interop check reduce risk but do not replace
+those manual gates. Tag a release only after the automated gate and those two
+manual checks pass. Deploy with `./deploy/upgrade.sh`, which requires a clean
+tree, labels the image with its Git revision, smoke-tests the candidate image
+on a throwaway volume, verifies the running revision after cutover, and
+automatically restores the previous app image when cutover or post-cutover
+verification fails (image-only rollback: forward-only schema migrations still
+require manual snapshot restore if the schema advanced). Combined UI-behavior
+and test-expectation changes require explanation and independent non-author
+review (see `CONTRIBUTING.md`).

@@ -47,8 +47,9 @@ truth.
 - `reviewUrl` and the clock block appear in model-facing text, not only in
   structured data. `structuredContent` is never emitted.
 - The MCP listener is not published by default. `compose.hermes.yaml` adds an
-  opt-in loopback or `agent`-network attachment with documented
-  `MCP_ALLOWED_HOSTS` and firewall rules.
+  opt-in loopback publish with documented `MCP_ALLOWED_HOSTS` and firewall
+  rules; Docker-hosted Hermes can instead attach to the internal `agent`
+  network.
 - A `412 stale_revision` response returns only `{ id, rev }` or wraps
   `currentTask` in the nonce-delimited untrusted block.
 
@@ -72,5 +73,5 @@ truth.
   token rotation.
 - Burst/refill 10-step test and 20-task brain dump via one
   `morrow_propose_changes`.
-- Live SSE for all six mutating tools plus REST apply/undo.
+- Live SSE for MCP proposal activity plus REST apply/undo.
 - Manual `scripts/hermes-smoke.mjs` gate on the pinned version.

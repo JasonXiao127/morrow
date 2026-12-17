@@ -26,6 +26,8 @@ sg docker -c 'docker compose up -d --build'
 local P-256 VAPID keys, then `chmod 600 .env`. It never prints or overwrites a
 secret that is already set. `SETUP_TOKEN` is used when `SETUP_MODE=token` (the
 `.env.example` default); `SETUP_MODE=open` is an explicit LAN opt-in.
+`init-env.sh` honors `ENV_FILE` (default `.env`) and `MORROW_DATA_DIR` (default
+`./data`) for host-side paths; neither is read by the app at runtime.
 
 Set the public address **before** first start if you have a domain. `APP_URL`
 is the canonical origin (`scheme://host[:port]`, no trailing slash) used for
@@ -59,24 +61,31 @@ curl -fsS -H "X-Readyz-Token: $READYZ_TOKEN" http://127.0.0.1:3300/readyz
 ```
 
 `/healthz` is liveness (no auth, no DB). `/readyz` reports DB, schema, and
-scheduler state; it is open when `READYZ_TOKEN` is unset, so set a 0600
-`SECRETS_DIR/readyz_token` (or `READYZ_TOKEN`) and pass `X-Readyz-Token` from
-your monitor. MCP is not part of readiness; reminders and delivery work with
-the listener off.
+scheduler state; it is open when no readyz token is configured, so set a 0600
+`SECRETS_DIR/readyz_token` (wins over env) or `READYZ_TOKEN` (init-env writes
+one to `.env`) and pass `X-Readyz-Token` from your monitor. If your shell did
+not export `READYZ_TOKEN`, read it with
+`grep '^READYZ_TOKEN=' .env | cut -d= -f2-`. MCP is not part of readiness;
+reminders and delivery work with the listener off.
 
-Behind the bundled Caddy, set `TRUST_PROXY` to the exact `edge` network CIDR so
+Behind the bundled Caddy, the app must trust the exact `edge` network CIDR so
 login/IP rate limits see client addresses instead of Caddy’s container IP:
 
 ```sh
 sg docker -c 'docker network inspect morrow_edge --format "{{range .IPAM.Config}}{{.Subnet}}{{end}}"'
-# default: TRUST_PROXY=172.22.0.0/16 (MORROW_EDGE_SUBNET) in .env, then restart
+# compose.yaml already injects TRUST_PROXY=${TRUST_PROXY:-${MORROW_EDGE_SUBNET:-172.22.0.0/16}}
+# set TRUST_PROXY in .env only to override it, then restart the app.
 ```
 
 The compose bundle pins the `edge` subnet with `MORROW_EDGE_SUBNET`
-(default `172.22.0.0/16`). If you change it, change `TRUST_PROXY` to match.
-Use exact CIDRs only; the app refuses `true`, `*`, and any `/0` prefix
-(`config.ts` rejects every `/0`, not just `0.0.0.0/0`). Leave it
-unset when no proxy is in front and you do not need forwarded client IPs.
+(default `172.22.0.0/16`); when `TRUST_PROXY` is unset, Compose derives it from
+that subnet, so changing `MORROW_EDGE_SUBNET` also moves the default. If you
+set `TRUST_PROXY` explicitly, keep it aligned with the actual proxy hop (the
+`edge` subnet for the bundled Caddy or a proxy container/host proxy publishing
+to Docker). Use exact CIDR/IP entries only; the app refuses `true`, `*`,
+invalid entries, and any `/0` prefix (`config.ts` rejects every `/0`, not just
+`0.0.0.0/0`). For a bare-metal app reached directly with no proxy in front,
+leave `TRUST_PROXY` unset.
 
 ## First-run setup
 
@@ -98,13 +107,28 @@ unset when no proxy is in front and you do not need forwarded client IPs.
 5. In token mode, the server deletes `SECRETS_DIR/setup_token` after success;
    the `.env` copy is inert. Leave `SETUP_TOKEN` in place: `SETUP_MODE=token`
    requires it at boot, and it cannot claim the workspace after setup (every
-   later attempt is `409 setup_complete`).
+   later attempt is `409 setup_complete`). If you configured only
+   `SECRETS_DIR/setup_token` and left `.env SETUP_TOKEN` blank, setup deletes
+   the only copy and the next boot fails; keep the `.env` copy or restore a
+   token file before restarting.
 6. Log in, create a task, then install the PWA and enable notifications
    (`docs/PWA.md`). `init-env.sh` generates VAPID P-256 keys locally with
-   Node's `crypto` module; to replace them, generate a P-256 key pair
-   yourself and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and a real
+   Node's `crypto` module; both keys are required (missing either leaves push
+   disabled with `503 push_not_configured`). Prefer 0600 files
+   `SECRETS_DIR/vapid_public_key` and `SECRETS_DIR/vapid_private_key` (they win
+   over env), or set `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`, and a real
    `VAPID_SUBJECT` (`mailto:you@example.com` or `https://…`). Apple rejects
-   `localhost`. Restart the app after changing VAPID keys.
+   `localhost`/the local dev fallback. Restart the app after changing VAPID
+   keys, then re-enable push on every device.
+
+   Push endpoint validation uses the built-in provider allowlist by default.
+   Set `PUSH_ENDPOINT_ALLOWLIST` to comma-separated exact hostnames/parent
+   domains only for a self-hosted relay you control; it replaces the built-in
+   list. `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT=1` (only the exact value `1`) accepts
+   any public HTTPS port-443 endpoint host; it weakens SSRF protection, so use
+   it only for a trusted relay you control. Private/loopback/link-local/
+   metadata/reserved targets stay blocked, and custom/any-public endpoints are
+   re-resolved, guarded, and DNS-pinned at send time; see `docs/SECURITY.md`.
 
 Lost the password after setup? The setup token cannot recover it. Use the CLI
 on the app container. It resets the named account (default: the workspace
@@ -138,6 +162,16 @@ invoke the same code inside the container:
 
 Retention is **14 daily + 8 weekly + 6 monthly**, newest per period; a
 `pre-restore` snapshot is protected for its first 7 days even on a crowded day.
+Backup environment: `BACKUP_DIR` must not overlap `SECRETS_DIR` (exports refuse
+otherwise). Set `BACKUP_AGE_RECIPIENT` (public `age1…`) to write only encrypted
+`.json.age` files; an invalid recipient warns at boot and export/run return
+`503 backup_encryption_unavailable` without ever writing plaintext. Restoring
+encrypted files requires `BACKUP_AGE_IDENTITY` (file-first
+`SECRETS_DIR/backup_age_identity` 0600 wins over env; keep it outside
+`BACKUP_DIR`). Set `BACKUP_HMAC_KEY` or `SECRETS_DIR/backup_hmac_key` to sign
+exports and require HMAC on imports; backup key files inside `BACKUP_DIR` are
+refused. `BACKUP_MAX_MB` and `BACKUP_MAX_NODES` cap uploads/restores
+(invalid/out-of-range values fall back to defaults; see `docs/SECURITY.md`).
 Check the ledger from Settings → Backup or:
 
 ```sh
@@ -154,8 +188,10 @@ hours, or when any expected run has `fileExists: false`.
 
 `deploy/backup-cron.sh` makes a SQLite-level copy with `sqlite3 .backup`, or
 `better-sqlite3`'s online backup when the CLI is absent; it keeps the newest
-`KEEP_DAILY` (default 14). It fails closed rather than falling back to a plain
-`cp`, which is not WAL-safe. The script’s own cron contract:
+`KEEP_DAILY` (default 14, must be a positive integer or the script exits
+non-zero before writing or pruning). It fails closed rather than falling back
+to a plain `cp`, which is not WAL-safe; `MORROW_SERVER_DIR` can override the
+`better-sqlite3` lookup for host runs. The script’s own cron contract:
 
 ```sh
 0 3 * * * cd /opt/morrow && sg docker -c 'docker compose exec -T app /app/deploy/backup-cron.sh' >>/var/log/morrow-backup.log 2>&1
@@ -417,20 +453,22 @@ repair duplicate Inboxes and CalDAV identities before upgrading; do not edit
 `0020`.
 
 For a source checkout, `deploy/upgrade.sh` performs the pre-upgrade SQLite
-snapshot, build, candidate smoke test, recreate, revision check, and readiness
-poll in one step:
+snapshot, build, candidate smoke test, recreate, revision check, readiness
+poll, and automatic previous-image rollback on post-cutover verification
+failure in one step:
 
 ```sh
 sg docker -c './deploy/upgrade.sh'
-# Tailscale overlay:
+# Tailscale overlay (or COMPOSE_FILES="compose.yaml compose.tailscale.yaml"):
 sg docker -c 'COMPOSE_OVERLAY=compose.tailscale.yaml ./deploy/upgrade.sh'
 ```
 
 The script refuses an uncommitted working tree so the built image has a
 reproducible source revision. `ALLOW_DIRTY_DEPLOY=1` is a development-only
-override that labels the image revision with `-dirty`. It passes the current
-Git commit as `GIT_SHA`; `Dockerfile.app` records it in the
-`org.opencontainers.image.revision` label and the script verifies both the
+override that labels the image revision with `-dirty`. It sets
+`MORROW_GIT_SHA` for Compose, passes the current Git commit as build-arg
+`GIT_SHA`, and `Dockerfile.app` records it in the
+`org.opencontainers.image.revision` label; the script verifies both the
 built image and the running container match it:
 
 ```sh
@@ -438,21 +476,58 @@ sg docker -c 'docker inspect morrow-app-1 --format "{{json .Config.Labels}}"'
 # The JSON includes: "org.opencontainers.image.revision":"<git commit>"
 ```
 
+The script resolves the app image reference from Compose (so overlays apply),
+refuses digest-pinned app image references because they cannot be retagged for
+rollback, uses an upgrade lock (with stale-lock recovery) to prevent
+concurrent upgrades, and captures any existing app container's image ID and
+revision (even when the container is stopped). Before building it preserves the previous image under a temporary
+`rollback-<timestamp>` tag; if an existing container's image cannot be
+inspected/tagged, it refuses to upgrade.
+
 Before replacing the live container, the script starts the candidate image on a
 throwaway tmpfs `/data` volume with a read-only root filesystem and no network,
 then requires `/healthz` and `/api/setup/status` to answer. That smoke test uses
 a fresh database; it proves the image boots and resolves its workspace packages
-but does not exercise migrations against a copy of live data.
+but does not exercise migrations against a copy of live data. If the build,
+candidate start/smoke test, or built revision-label check fails before cutover,
+the EXIT trap restores the previous image tag and cleans up temporary tags.
+
+After `docker compose up -d --remove-orphans`, it checks that the app container
+exists, its image ID matches the built candidate, its
+`org.opencontainers.image.revision` label matches `GIT_SHA`, and `/readyz`
+answers. If cutover `docker compose up` itself fails or any of those
+post-cutover checks fail, it:
+
+- preserves the failed image as `<image>:failed-<timestamp>` for inspection;
+- retags the previous image as the app image and recreates with
+  `docker compose up -d --no-build --pull never --force-recreate --remove-orphans`;
+- verifies the restored container's image ID, revision label, and `/readyz`;
+- prints `ROLLBACK SUCCEEDED` and the pre-upgrade snapshot path, removes the
+  temporary rollback tag, and exits non-zero.
+
+If no previous app container existed, the script leaves the failed container in
+place and prints `ROLLBACK FAILED` with the snapshot path. Any rollback attempt
+prints a caveat that automatic rollback restores only the container image and
+cannot undo forward-only database migrations. Every `ROLLBACK FAILED` path
+reports the snapshot path and keeps the previous image's rollback tag when one
+was created, for manual recovery. Only the restored-container readiness-failure
+branch additionally prints an explicit warning that the database schema may
+have been migrated forward and gives snapshot-restore guidance before starting
+the previous image. The pre-upgrade snapshot is never restored automatically:
+if the failed build already migrated the database, stop the stack and restore
+the pre-upgrade/pre-migration snapshot before starting the previous image.
 
 The snapshot runs inside the running `app` container on a separate
 `better-sqlite3` handle with `busy_timeout=5000`, writes
 `/data/backups/pre-upgrade-<timestamp>.db` with `VACUUM INTO`, and rejects the
 upgrade if `integrity_check` is not clean. The backup directory is kept
-owner-only (`0700`) and snapshot files are `0600`. Do not copy plaintext live
-database snapshots into `/tmp` or other shared scratch directories. The script
-never passes `-v`, so named volumes are preserved. If the `app` container is
-stopped, the pre-upgrade snapshot is skipped and the upgrade continues without
-one.
+owner-only (`0700`) and snapshot files are `0600`. The script prints the
+snapshot path as `Pre-upgrade snapshot: <path>` after taking it and in
+rollback/failure reporting (or says none was taken). Do not copy plaintext live
+database snapshots into `/tmp` or other shared scratch directories. The script never passes `-v`, so named
+volumes are preserved. If the `app` container is stopped, the pre-upgrade
+snapshot is skipped (the stopped container's image is still captured for
+rollback) and the upgrade continues without one.
 
 Apply manually when images are already pinned:
 
@@ -504,14 +579,16 @@ should be 0 after startup; `newer` means the database was migrated by a newer
 app and this build refused to start.
 
 Activity/audit rows are pruned daily by the scheduler. `ACTIVITY_RETENTION_DAYS`
-defaults to 90; set it to 0 to disable activity pruning. The same daily pass
-prunes terminal deliveries (90 days), idempotency operations (7 days), legacy
-agent messages (90 days), terminal proposals (30 days), and expired/revoked
-sessions (30 days). Core reminder data is never pruned. JSON backups cap
+defaults to 90 (unparseable values also fall back to 90); set it to 0 to
+disable activity pruning. The same daily pass prunes terminal deliveries
+(90 days), idempotency operations (7 days), legacy agent messages (90 days),
+terminal proposals (30 days), and expired/revoked sessions (30 days); those
+other windows are fixed. Core reminder data is never pruned. JSON backups cap
 activity at the newest 5,000 rows, and the upload/restore caps are
 `BACKUP_MAX_MB` (default 128, range 1–512) and `BACKUP_MAX_NODES` (default
-2,500,000, range 1,000–50,000,000) — both must be raised together for large
-workspaces. Per-scale minimums and the planning formula are in
+2,500,000, range 1,000–50,000,000; invalid/out-of-range values fall back to
+defaults) — both must be raised together for large workspaces. Per-scale
+minimums and the planning formula are in
 `docs/SECURITY.md` (Caps and size limits); an over-cap export still
 downloads but logs `backup_not_restorable` and carries
 `x-morrow-backup-restorable: false`.
@@ -531,6 +608,16 @@ SSE reconnect, and the contract suite in a source checkout
 
 Rollback:
 
+- If cutover or post-cutover verification fails (including a failed cutover
+  `docker compose up`), `deploy/upgrade.sh` automatically restores the previous
+  app image and verifies `/readyz` (see Upgrades); the failed image is kept as
+  `<image>:failed-<timestamp>` and the snapshot path is printed. This is an
+  image rollback only: it does not revert forward-only schema migrations or
+  restore the database automatically. If the new image already migrated the
+  database, stop the stack and restore the pre-upgrade `.bak` or
+  pre-upgrade/volume snapshot below before starting the previous image. If the
+  script reports `ROLLBACK FAILED`, it keeps the previous image's rollback tag
+  for recovery; use the manual steps below.
 - Pin the previous image digests and keep the pre-upgrade JSON + volume
   snapshot until the new version has run for a full backup cycle.
 - If the new app still runs, restore the pre-upgrade JSON through the normal
@@ -559,35 +646,87 @@ committed tree. Run the automated gate:
 ./scripts/release-gate.sh --chaos
 ```
 
-It runs these automated gates in order and aborts on the first failure:
+The script first refuses a dirty tree, wrong Node/pnpm version,
+`SKIP_BROWSER=1`/`SKIP_FRESH_GATE=1`, or missing Docker CLI / Compose v2 /
+running Docker daemon, prints the candidate commit
+(and tag when HEAD is tagged; an untagged HEAD is noted), and then runs these
+automated gates in order, aborting on the first failure:
 
 1. `pnpm build`
 2. `pnpm typecheck`
-3. `pnpm test` (includes the version-agreement guard)
-4. `pnpm drill:restore` (needs the build; 20 checks on a throwaway database)
-5. `pnpm audit --prod --audit-level high`
-6. `./deploy/pin-images.sh --check` (exits non-zero while any image is
-   mutable; pin digests before a production tag)
-7. All six `docker compose config` combinations
-8. `./e2e.sh` (fresh-database API suite plus desktop and mobile Playwright)
-9. The 200-sequence chaos fuzzer (`--chaos`)
+3. `pnpm test` (includes the local Web Push receiver real-transport test and
+   tooling/policy guards)
+4. `pnpm bench:recurrence` (relative-budget recurrence benchmark)
+5. `pnpm drill:restore` (needs the build; 20 checks on a throwaway database)
+6. `pnpm verify:http` (fresh throwaway-server HTTP contract probes)
+7. `pnpm verify:backup` (cross-server JSON backup round-trip parity)
+8. `pnpm audit --prod --audit-level high`
+9. `./deploy/pin-images.sh --check` (checks compose/base images and the
+   Radicale interop image constant; exits non-zero while any image is mutable;
+   pin digests before a production tag)
+10. All six `docker compose config` combinations (temporarily copies
+    `.env.example` to `.env` only if `.env` is absent, then removes it)
+11. `pnpm verify:caldav` with `MORROW_URL`/`MORROW_CALDAV_TOKEN` cleared
+    (isolated digest-pinned Radicale + throwaway Morrow server protocol-level
+    CalDAV interop; never reuses a live instance)
+12. `./e2e.sh` (fresh-database API suite plus desktop and mobile Playwright)
+13. The 200-sequence chaos fuzzer (`--chaos`)
+14. Final tree check (fails if the gate dirtied the tree)
 
 Before tagging, complete the version sweep below so all twelve locations
 agree, then finish the manual gates.
 
-CI runs the build, typecheck, tests, restore drill, production audit, API and
-browser e2e, digest-pin check, and Docker build/boot on Node 22. A nightly
-workflow runs the chaos fuzzer. The local gate additionally checks the toolchain
-and requires a clean tree.
+CI (`.github/workflows/ci.yml`) runs on Node 22 with pnpm 9.12.3 in named
+jobs: `validate` ("Build, typecheck, test, audit": production audit, build,
+typecheck, tests, restore drill, HTTP contract verification, backup round-trip
+verification); `recurrence-benchmark` ("Recurrence benchmark": build shared
+package, `pnpm bench:recurrence`); `caldav-interop` ("CalDAV Radicale
+interop": build, `pnpm verify:caldav`); `browser` ("API and browser e2e":
+Chromium install, `./e2e.sh`); and `docker` ("Build image and validate
+Compose": digest-pin check, revision-labelled image build, six Compose configs,
+fresh-database and built-in-default image boot checks). A nightly workflow
+("Nightly chaos") runs the 200-sequence chaos fuzzer. The local gate
+additionally checks the toolchain, clean tree, and final tree; it covers the
+build, tests, benchmark, restore drill, HTTP/backup probes, audit, digest-pin
+check, Compose configs, Radicale interop, and browser e2e (plus chaos with
+`--chaos`), but the Docker image build/revision-label and boot checks are
+CI-only (`docker` job) and are not run by `./scripts/release-gate.sh`.
 
 Manual gates (not covered by the automated suite):
 
-- Push arriving on a real phone (real-device Web Push).
-- Morrow inside real CalDAV clients (see `docs/CALDAV-INTEROP.md`).
+- Push arriving on a real phone (real-device Web Push). The local receiver test
+  proves VAPID/encryption/410 transport but does not replace a physical device.
+- Morrow inside real physical CalDAV clients (see `docs/CALDAV-INTEROP.md`).
+  The Radicale interop check is protocol-level only; the physical-client
+  matrix remains **NOT RUN**.
 
 Tag step: tag the release only after the automated gate and both manual gates
-pass. The 2026-12-16 session audit and its remediation record live in
+pass. If a PR changes UI behavior and test expectations together, it also
+requires explanation in the PR and independent review by someone who did not
+author the change (CI cannot verify reviewer identity; see
+`CONTRIBUTING.md` and `.github/pull_request_template.md`). The 2026-12-16
+session audit and its remediation record live in
 `docs/audits/2026-12-16-muse-ember-session-audit.md`.
+
+Repeatable probes and benchmarks can also be run individually from the repo
+root after `pnpm build`:
+
+- `pnpm bench:recurrence` — relative-budget recurrence benchmark (only the
+  `@morrow/shared` build is strictly required; CI builds that package first).
+- `pnpm verify:http` / `pnpm verify:backup` — throwaway-server HTTP contract
+  and cross-server backup round-trip checks; pass `--keep` to retain temp
+  artifacts and `--help` for usage (`pnpm verify:http --keep`, etc.).
+- `pnpm verify:caldav` — isolated Radicale + Morrow interop (needs Docker and
+  `pnpm build`); when run directly you can reuse a disposable test instance
+  with `MORROW_URL` and `MORROW_CALDAV_TOKEN` (the release gate clears those
+  vars and always spawns a throwaway server).
+- `pnpm test:push-local` — only the local Web Push receiver real-transport
+  test. `pnpm push:receiver --help` documents the loopback-only receiver CLI
+  (`--generate-keys`, `--tls-cert`/`--tls-key`, subscription JSON). It keeps
+  received notifications in memory and does not read `.env` or live Morrow
+  data; pass generated/test keys explicitly (`--vapid-public-key`) and do not
+  run it with an ambient production `VAPID_PUBLIC_KEY`, since that environment
+  variable is a fallback.
 
 Version sweep - twelve locations, all must hold the same version. The first
 seven are `package.json` `version` fields:
@@ -606,8 +745,8 @@ only by line number, in case lines move):
 - `apps/server/src/routes.ts` - `APP_VERSION`
 - `apps/server/src/index.ts` - OpenAPI `info.version` (`title: "Morrow API"`)
 - `apps/server/src/backup.ts` - `BACKUP_APP_VERSION`
-- `apps/web/src/pages/SettingsPage.tsx` - the `Version` row in the
-  "This build" panel
+- `apps/web/src/components/settings/SettingsAboutSection.tsx` - the
+  `Version` row in the "This build" panel
 - `packages/agent/src/tools.ts` - the `McpServer` version in
   `createRemindersMcpServer` (`name: "morrow-reminders"`)
 
@@ -688,8 +827,10 @@ on an inconsistent migration history.` The watermark alone can still read
 ## TLS options
 
 `APP_URL` must match the browser origin exactly; changing TLS scheme/host means
-changing `APP_URL` and restarting. `TRUST_PROXY` must be an exact proxy CIDR
-(never `true`/`*`); omit it when the app is reached directly.
+changing `APP_URL` and restarting. `TRUST_PROXY` must be exact proxy CIDR/IP
+entries (never `true`, `*`, invalid entries, or any `/0` prefix; the app refuses
+them at boot). Compose derives its default from `MORROW_EDGE_SUBNET`; for a
+bare-metal app reached directly with no proxy, leave it unset.
 
 ### Public domain (recommended)
 
@@ -903,11 +1044,14 @@ model.
 MCP_ENABLED=false
 ```
 
-The MCP listener is not started. `REMINDERS_MCP_TOKEN` is optional; blank is
-supported. `/readyz` checks DB, schema, and scheduler only. Do not publish
-`:3001`; when MCP is enabled it binds the app's `agent`-network address. Keep
-`MCP_HOST` equal to that address; a wildcard would expose the listener on every
-attached network.
+The MCP listener is not started. Only `MCP_ENABLED=false` (case-insensitive)
+disables it via env; any other value leaves the listener enabled unless the DB
+kill switch is off. `REMINDERS_MCP_TOKEN` is optional; blank is supported.
+`/readyz` checks DB, schema, and scheduler only. `MCP_PORT` defaults to 3001,
+and `MCP_HOST` defaults to loopback `127.0.0.1` outside Compose; Compose binds
+it to the app's static `agent`-network address (`MORROW_AGENT_IP`). Do not
+publish `:3001`; keep `MCP_HOST` on that address (a wildcard warns and would
+expose the listener on every attached network).
 
 ```sh
 sg docker -c 'docker compose up -d caddy app'
@@ -915,9 +1059,10 @@ sg docker -c 'docker compose up -d caddy app'
 
 ## Hermes MCP operations
 
-Owner-only and optional. See [`docs/MCP.md`](MCP.md) and
-`integrations/hermes/`. There is no in-app chat, model catalog, provider
-credential API, or sidecar.
+Owner-only by default and optional. See [`docs/MCP.md`](MCP.md) and
+`integrations/hermes/`. There is no persistent in-app chat history, model
+catalog, provider credential API, or sidecar; the stateless in-app pocket uses
+the operator-configured direct-LLM/gateway environment described below.
 
 ### Mint, rotate, revoke
 
@@ -941,11 +1086,39 @@ MCP_TENANCY=per_user
 Then restart the app. A member signs in, opens **Settings → Hermes / MCP**, and
 mints a token; it acts as that member only. The owner still controls the global
 listener kill switch and can revoke any token, but cannot read a member's
-proposals. Any other value, including a typo, keeps the owner-only default.
-Immediate MCP batch undo (`/api/assistant/undo`) is account-scoped in
-`per_user` mode: a member can undo a batch their own token wrote, a foreign
-batch is `404`, and the owner cannot use it to reach a member's task. Proposal
-undo is available to the proposing account.
+proposals. Only `per_user` (case-insensitive, after trimming) opts in; any
+other value, including a typo such as `per-user` or `true`, keeps the
+owner-only default. Immediate MCP batch undo (`/api/assistant/undo`) is
+account-scoped in `per_user` mode: a member can undo a batch their own token
+wrote, a foreign batch is `404`, and the owner cannot use it to reach a
+member's task. Proposal undo is available to the proposing account.
+
+### Model and gateway environment
+
+The optional stateless in-app pocket is configured by DB settings
+(`hermesMode`, `hermesGatewayUrl`; validated on `PATCH /api/settings`) with
+environment fallbacks. Non-empty DB settings win; `HERMES_MODE` defaults to
+`off` when unset/invalid (`off | direct_llm | hermes_gateway`), and
+`HERMES_GATEWAY_URL` is the fallback gateway URL (if a DB setting is cleared,
+the env fallback applies).
+
+- Direct LLM: credentials come only from `SECRETS_DIR/hermes_llm_api_key`
+  (0600, wins over env), then `HERMES_LLM_API_KEY`, then `OPENAI_API_KEY`.
+  `HERMES_LLM_BASE_URL` defaults to `https://api.openai.com/v1` and
+  `HERMES_LLM_MODEL` to `gpt-4o-mini`. The base URL is operator-environment
+  only and intentionally not urlGuard-pinned, so point it only at a trusted
+  OpenAI-compatible endpoint (a LAN/loopback model endpoint is allowed by
+  design). These credentials are never returned by settings/bootstrap or
+  exported in backups.
+- Gateway: the configured URL is resolved, urlGuard-checked, and DNS-pinned at
+  call time. Private/loopback hosts and plain HTTP are rejected unless you
+  explicitly relax the guard with the exact value `1`:
+  `HERMES_GATEWAY_ALLOW_PRIVATE=1`, `HERMES_GATEWAY_ALLOW_HTTP=1` (legacy
+  aliases `HERMES_ALLOW_PRIVATE`/`HERMES_ALLOW_HTTP`;
+  `HERMES_GATEWAY_ALLOW_LOOPBACK=1` also enables private). Enable these only
+  for a trusted gateway you control.
+- `HERMES_UPSTREAM_TIMEOUT_MS` overrides the per-call upstream budget (default
+  `20000` ms; invalid/non-positive values fall back to the default).
 
 ### Host-run Hermes
 
@@ -979,5 +1152,64 @@ unaffected.
 MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs http://127.0.0.1:3001
 ```
 
+`MORROW_MCP_TOKEN` (or `REMINDERS_MCP_TOKEN` as a fallback) is required;
+`MORROW_MCP_URL` overrides the base URL (default `http://127.0.0.1:3001`).
 It checks `initialize`, the exact four `morrow_*` tools, and (with
 `HERMES_SMOKE_MUTATE=1`) a proposal.
+
+## Environment reference
+
+`.env.example` is the commented template for all runtime settings. Most are
+read at boot or first use, so restart/recreate the app container after changing
+them (some Hermes settings are read per request); Compose-layer variables
+(`MORROW_*` network/port overlays) are read when Compose runs. Prefer 0600
+files under `SECRETS_DIR` over env values for secrets (file-first names are
+listed in `.env.example` and `docs/SECURITY.md`).
+
+### Application and security
+
+| Area | Variables | Notes |
+| --- | --- | --- |
+| Origin/proxy | `APP_URL`, `SITE_ADDRESS`, `TRUST_PROXY` | `APP_URL` is the canonical origin (no trailing slash; code default `http://localhost:${PORT}`); `SITE_ADDRESS` drives bundled Caddy and must match its origin. `TRUST_PROXY` is exact CIDR/IP entries only; Compose derives its default from `MORROW_EDGE_SUBNET`, and the app refuses `true`/`*`/invalid/any `/0`. |
+| Runtime/paths | `HOST`, `PORT`, `NODE_ENV`, `LOG_LEVEL`, `TZ`, `DATABASE_PATH`, `BACKUP_DIR`, `ATTACHMENTS_DIR`, `SECRETS_DIR` | Code defaults: `HOST=0.0.0.0`, `PORT=3000`, `NODE_ENV=development`, `LOG_LEVEL=info`; Compose defaults `TZ=UTC`. The image sets `NODE_ENV=production` and pins `/data` paths (`BACKUP_DIR`/`ATTACHMENTS_DIR` derive next to `DATABASE_PATH` when unset). `BACKUP_DIR` must not overlap `SECRETS_DIR`. |
+| First-run/readyz | `SETUP_MODE`, `SETUP_TOKEN`, `READYZ_TOKEN`, `SESSION_SECRET` | `SETUP_MODE=token` is the default and requires a token at boot; `SETUP_TOKEN` file `setup_token` wins over env and is deleted after setup. `READYZ_TOKEN` file `readyz_token` wins; `/readyz` is open when unset. `SESSION_SECRET` is generated but currently not read by the server (sessions are independent opaque tokens). |
+| Retention/limits | `ACTIVITY_RETENTION_DAYS`, `SSE_MAX_CONNECTIONS`, `SSE_MAX_CONNECTIONS_PER_USER` | Activity defaults 90 days, `0` disables it; fixed windows: deliveries 90d, operations 7d, legacy agent messages 90d, terminal proposals 30d, expired/revoked sessions 30d. SSE defaults 100 global / 10 per user; parsed `<=0` disables that cap. |
+| Backups | `BACKUP_MAX_MB`, `BACKUP_MAX_NODES`, `BACKUP_HMAC_KEY`, `BACKUP_AGE_RECIPIENT`, `BACKUP_AGE_IDENTITY` | Caps default 128 MiB / 2,500,000 nodes (invalid/out-of-range falls back). Files `backup_hmac_key` and `backup_age_identity` win over env and must stay outside `BACKUP_DIR`. Invalid `BACKUP_AGE_RECIPIENT` warns at boot and blocks export/run without writing plaintext. See `docs/SECURITY.md`. |
+| Push | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, `PUSH_ENDPOINT_ALLOWLIST`, `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT` | Files `vapid_public_key`/`vapid_private_key` win over env; both keys are required. `VAPID_SUBJECT` should be a real `mailto:`/`https:` contact. `PUSH_ENDPOINT_ALLOWLIST` replaces the default allowlist; `PUSH_ALLOW_ANY_PUBLIC_ENDPOINT=1` (exact value only) weakens SSRF protection and is only for a trusted relay. |
+| Integrations | `CALDAV_TOKEN`, `EMAIL_ALLOWED_FROM` | `CALDAV_TOKEN` is a deprecated env-only owner fallback (prefer per-user CalDAV tokens). `EMAIL_ALLOWED_FROM` is a comma-separated exact sender allowlist; when set, missing senders are rejected. |
+| MCP | `MCP_ENABLED`, `MCP_TENANCY`, `MCP_HOST`, `MCP_PORT`, `MCP_ALLOWED_HOSTS`, `REMINDERS_MCP_TOKEN`, `MORROW_MCP_PORT` | `MCP_ENABLED=false` (case-insensitive) disables the listener; `MCP_TENANCY` opts into `per_user` only (case-insensitive, trimmed; any other value stays owner-only). `MCP_HOST` defaults loopback / Compose agent address; `MCP_ALLOWED_HOSTS` is the Host+Origin hostname allowlist (no wildcards). `REMINDERS_MCP_TOKEN` file `reminders_mcp_token` wins over env; `MORROW_MCP_PORT` is only the `compose.hermes.yaml` loopback publish port. |
+| Hermes | `HERMES_MODE`, `HERMES_GATEWAY_URL`, `HERMES_LLM_API_KEY`, `OPENAI_API_KEY`, `HERMES_LLM_BASE_URL`, `HERMES_LLM_MODEL`, `HERMES_GATEWAY_ALLOW_HTTP`, `HERMES_ALLOW_HTTP`, `HERMES_GATEWAY_ALLOW_PRIVATE`, `HERMES_ALLOW_PRIVATE`, `HERMES_GATEWAY_ALLOW_LOOPBACK`, `HERMES_UPSTREAM_TIMEOUT_MS` | AI-off/default is `HERMES_MODE=off`. Direct-LLM key order: file `hermes_llm_api_key`, `HERMES_LLM_API_KEY`, `OPENAI_API_KEY`. Gateway guard relaxations require exact `1` and weaken SSRF protection. See “Model and gateway environment” above. |
+| Compose networks/ports | `MORROW_EDGE_SUBNET`, `MORROW_AGENT_SUBNET`, `MORROW_AGENT_IP`, `MORROW_PROXY_BIND`, `MORROW_LOOPBACK_PORT`, `MORROW_DEV_PORT`, `MORROW_MCP_PORT`, `MORROW_GIT_SHA` | Compose-only defaults: edge `172.22.0.0/16`, agent `172.30.250.0/24`/`172.30.250.10`, loopback bind `127.0.0.1:3300`, dev `3100`, Hermes loopback `3001`; `MORROW_GIT_SHA` defaults to `unknown` on direct builds (set by `deploy/upgrade.sh`). |
+
+### Host scripts, deploy, and test tooling
+
+These are not app runtime settings and do not belong in `.env` unless noted:
+
+- `deploy/init-env.sh`: `ENV_FILE` (target env file, default repo `.env`),
+  `MORROW_DATA_DIR` (host mirror for `/data`, default `./data`). It also reads
+  the `DATABASE_PATH`, `BACKUP_DIR`, `SECRETS_DIR`, VAPID, and auth variables
+  already described above from the target env file.
+- `deploy/backup-cron.sh`: `DATABASE_PATH`, `BACKUP_DIR`, `KEEP_DAILY`
+  (positive integer, default 14), `MORROW_SERVER_DIR` (override
+  `better-sqlite3` lookup for host runs). It does not source `.env`.
+- `deploy/upgrade.sh`: `COMPOSE_OVERLAY`, `COMPOSE_FILES`, `ALLOW_DIRTY_DEPLOY=1`
+  (development-only `-dirty` label), and it exports `MORROW_GIT_SHA` for
+  Compose; the in-container snapshot/readiness helpers use the app's
+  `DATABASE_PATH`, `BACKUP_DIR`, `SECRETS_DIR`, and `READYZ_TOKEN` (or
+  `SECRETS_DIR/readyz_token`).
+- `deploy/healthcheck.sh`: positional base URL, else `APP_URL`, else
+  `http://127.0.0.1:3000`.
+- Manual probes/tests: `MORROW_URL` and `MORROW_CALDAV_TOKEN`
+  (`verify:caldav` reuse mode, `caldav-smoke.mjs`); `MORROW_MCP_URL`,
+  `MORROW_MCP_TOKEN`/`REMINDERS_MCP_TOKEN`, `HERMES_SMOKE_MUTATE=1`
+  (`hermes-smoke.mjs`); `PUSH_RECEIVER_HOST`, `PUSH_RECEIVER_PORT`,
+  `PUSH_RECEIVER_VAPID_PUBLIC_KEY` (falls back to `VAPID_PUBLIC_KEY`),
+  `PUSH_RECEIVER_SUBSCRIPTIONS`, `PUSH_RECEIVER_AUDIENCE`,
+  `PUSH_RECEIVER_TLS_CERT`, `PUSH_RECEIVER_TLS_KEY` (`push:receiver`; keep
+  test-only keys, never ambient production keys); `RUN_RADICALE_INTEROP=1`,
+  `QA_CHAOS=1`, `QA_CHAOS_RUNS`, `QA_SEED` (opt-in test suites);
+  `QA_BASE`, `QA_STEPS`, `E2E_PASSWORD` (`scripts/qa-*.sh`/`.mjs` and
+  Playwright); `PORT`, `E2E_BASE`, `E2E_WORKERS`, `SETUP_TOKEN`,
+  `SKIP_FRESH_GATE=1`, `SKIP_BROWSER=1` (`e2e.sh`/Playwright);
+  `VITE_API_PROXY` (Vite dev-server API proxy). Never commit secrets or point
+  these tools at live production data.

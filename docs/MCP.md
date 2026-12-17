@@ -7,8 +7,8 @@ and digests. The default compose file never publishes `:3001`; use
 
 ## Authentication
 
-- Owner-only by default (ADR-01). Members never receive global settings, MCP
-  controls, backups, proposals, or agent access.
+- Owner-only by default (ADR-01). In the default `owner` mode, members never
+  receive global settings, MCP controls, backups, proposals, or agent access.
 - `MCP_TENANCY=per_user` opts into ADR-06: a member mints a bearer that acts as
   that member, sees only their own token metadata and proposals, and cannot
   reach the owner's tasks, proposals, or SSE proposal events. The global kill
@@ -35,8 +35,8 @@ and digests. The default compose file never publishes `:3001`; use
 - Stateless Streamable HTTP. `initialize` and `tools/list` work with a bearer
   token; `tools/call` rejects unknown/missing scopes.
 - Host and Origin are checked against `MCP_ALLOWED_HOSTS` (default
-  `app,localhost,127.0.0.1,::1`). The listener binds `MCP_HOST` (agent address
-  in compose, loopback in dev) and never defaults to `0.0.0.0`.
+  `app,localhost,127.0.0.1,::1,[::1]`). The listener binds `MCP_HOST` (agent
+  address in compose, loopback in dev) and never defaults to `0.0.0.0`.
 - Request body cap 256 KiB; 120 requests/minute per token and 240/minute per IP.
 - The unauthenticated `/healthz` stays on the agent-only listener.
 - The default compose publishes no `:3001` port. `compose.hermes.yaml` adds
@@ -120,8 +120,8 @@ Idempotent replays do not consume quota.
 
 ## In-app Hermes pocket
 
-`POST /api/hermes/ask` is a stateless single-turn endpoint for the right-rail
-pocket. It accepts `{ prompt, context?: { activeView, activeListId?,
+`POST /api/hermes/ask` is a stateless endpoint for the right-rail pocket. It
+accepts `{ prompt, context?: { activeView, activeListId?,
 activeDate?, selectedItemId?, selectedItemNotes?, dailyNote?,
 listHeaderNote? }, turns?: up to 3 }` (strict top-level schema; `context`
 is optional as a whole, `activeView` is required inside it, and extra

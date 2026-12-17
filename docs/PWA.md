@@ -97,7 +97,7 @@ supported for access, but:
 
 Settings → Devices & notifications → **Send test ping** calls
 `POST /api/push/test` (authenticated, same-origin). It is rate-limited to
-6/minute and returns counts `{sent, failed, disabled}`:
+6/minute and returns `{ok, sent, failed, disabled, errors?}`:
 
 - `503 push_not_configured` when VAPID is missing;
 - `409 no_subscriptions` when this account has no registered device;
@@ -211,9 +211,10 @@ tasks as pending sync instead of pretending they reached the server.
   last authenticated bootstrap for up to 7 days. The request is best-effort;
   a denied result does not block the app.
 - Offline reads: the app shell and the last bootstrap/task cache are available
-  as a read-only snapshot. `/api/*`, `/events`, `/healthz`, and `/readyz` are
-  `NetworkOnly` in the service worker; authenticated API responses and 401s are
-  never cached. Proposals and settings are online-only.
+  as a read-only snapshot. `/api/*` (including `/api/events`), `/caldav/*`,
+  `/.well-known/*`, `/healthz`, and `/readyz` are `NetworkOnly` in the service
+  worker; authenticated API responses and 401s are never cached. Proposals and
+  settings are online-only.
 - Sign-out warning: signing out clears the local caches and the outbox (per
   the Settings security note). Do not sign out with unsynced work unless you
   intend to discard it; queued offline changes are deleted, not kept.
@@ -223,7 +224,7 @@ delivered twice (deduped by `deliveryId` where possible), and a queued mutation
 can be retried after a dropped response (deduped by `Idempotency-Key`). Neither
 is exactly-once.
 
-## v0.3 capture surfaces
+## Capture surfaces (v1.1.0)
 
 - The manifest declares a `share_target` (`/today`, GET, `title`/`text`/`url`).
   Android/desktop share sheets prefill the capture sheet; the URL is stripped

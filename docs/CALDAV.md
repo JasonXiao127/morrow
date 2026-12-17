@@ -216,9 +216,12 @@ collections for unambiguous addresses.
 
 ## Client interop notes
 
-The automated suite and `scripts/caldav-smoke.mjs` prove the server surface.
-They do not prove a physical client: use the manual, evidence-recording
+The automated suite, `scripts/caldav-smoke.mjs`, and the isolated real-server
+Radicale interop check (`pnpm verify:caldav`, `scripts/caldav-radicale-interop.mjs`)
+cover the server surface and protocol-level interop. They do not prove a
+physical client: use the manual, evidence-recording
 [`CALDAV-INTEROP.md`](CALDAV-INTEROP.md) runbook before claiming compatibility.
+The physical-client matrix there remains **NOT RUN**.
 
 - **Thunderbird Tasks** is expected to work with the VTODO object shape and
   relative alarms. Live-client testing is still pending; the automated suite
@@ -286,8 +289,8 @@ They do not prove a physical client: use the manual, evidence-recording
   while a push is queued still prevents the send. EXDATE-created cancellations
   cancel queued reminders the same way. An open override still uses the base
   reminder timing: moving only an occurrence's due time does not move its
-  reminder. This is a documented experimental limitation of the v0.3 recurrence
-  MVP, not a promised behavior.
+  reminder. This is a documented experimental limitation of the current
+  recurrence implementation, not a promised behavior.
 - Attachments are exposed read-only as `ATTACH;FMTTYPE=…;FILENAME=…:
   /caldav/attachments/<id>`; the download route accepts the same CalDAV
   credential and re-checks task access. Uploads remain in the REST attachment
@@ -327,9 +330,10 @@ their start/end to a task due date; it never emits VEVENT for a task.
 - Uploading/managed attachments over CalDAV (RFC 8607) and attachment bytes in
   JSON backups.
 - A real-client interoperability matrix (Thunderbird/DAVx5/Tasks.org); the
-  automated suite covers the protocol surface but not physical devices. Run
-  the manual checklist in [`CALDAV-INTEROP.md`](CALDAV-INTEROP.md); its rows
-  are deliberately marked NOT RUN until a real client pass is recorded.
+  automated suite and the Radicale interop check (`pnpm verify:caldav`) cover
+  the protocol surface and protocol-level real-server interop but not physical
+  devices. Run the manual checklist in [`CALDAV-INTEROP.md`](CALDAV-INTEROP.md);
+  its rows are deliberately marked NOT RUN until a real client pass is recorded.
 
 ## Tests
 
@@ -349,6 +353,15 @@ their start/end to a task due date; it never emits VEVENT for a task.
 - `scripts/caldav-smoke.mjs` — dependency-free HTTP pre-flight for a running
   instance (discovery, VTODO PUT/GET/conditional update, reports, sync token,
   delete). It does not replace the physical-client runbook.
+- `scripts/caldav-radicale-interop.mjs` (root script `pnpm verify:caldav`) —
+  repeatable protocol-level interop against a digest-pinned Radicale container
+  plus an isolated temporary Morrow server (discovery; Morrow → Radicale
+  exact-representation all-day and timed `TZID`/`VTIMEZONE` VTODO PUT/GET
+  verification; Radicale-origin UTC timed VTODO imported into Morrow with
+  calendar-query time-range; ETag conditionals on both servers;
+  calendar-query REPORT; DELETE/404 on both). `apps/server/test/caldav-radicale-interop.test.ts`
+  guards the script contract; it still does not replace the physical-client
+  runbook.
 
 
 ## Write parity

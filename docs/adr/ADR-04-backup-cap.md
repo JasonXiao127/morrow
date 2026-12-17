@@ -1,8 +1,16 @@
 # ADR-04: Keep the 25 MiB backup cap and warn on unsafe caps
 
-- **Status:** Accepted (locked for v5.1)
+- **Status:** Accepted (locked for v5.1); amended — current default is 128 MiB
 - **Date:** 2026-11-26
 - **Supersedes:** none
+
+> **Amendment (current state):** the default cap was later raised to **128 MiB**
+> (`BACKUP_MAX_MB`, range 1–512) with `BACKUP_MAX_NODES` default 2,500,000 so a
+> stock install can restore roughly 50,000 tasks. The boot warning now triggers
+> above 4% of container memory; single-parse exact-byte SHA-256/HMAC
+> verification, fail-closed checks, and the operator's responsibility to
+> measure RSS remain unchanged. The Phase 0 decision text below is kept as the
+> historical rationale for the warning and non-streaming constraint.
 
 ## Context
 

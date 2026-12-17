@@ -1,10 +1,10 @@
 # Web unit tests
 
-`apps/web` uses [Vitest](https://vitest.dev/) for unit and component tests. The
-default suite runs in the `node` environment: pure-logic tests need no browser
-or DOM. Event-bus modules use a small `EventTarget` fake and IndexedDB is
-mocked. Component tests opt in per file with `// @vitest-environment jsdom` and
-use `@testing-library/react`; only the assistant panel currently needs a DOM.
+`apps/web` uses [Vitest](https://vitest.dev/) for unit and component tests.
+The default suite runs in the `node` environment: pure-logic tests need no
+browser or DOM. IndexedDB tests import `fake-indexeddb/auto` for a real
+in-memory IndexedDB implementation. Component and DOM tests opt in per file
+with `// @vitest-environment jsdom` and use `@testing-library/react`.
 
 ## Run
 
@@ -24,32 +24,32 @@ Run one file:
 pnpm --filter @morrow/web exec vitest run test/schedule.test.ts
 ```
 
+`vitest.config.ts` pins `TZ=America/New_York` so the scheduling and DST
+assertions are deterministic on any machine.
+
 ## Layout
 
-| File | Covers |
-| --- | --- |
-| `schedule.test.ts` | Schedule payloads, all-day/timed fields, recurrence values and labels, capture/task hydration, snooze helpers, DST gaps and folds. |
-| `format.test.ts` | Local date keys, task day/instant selection, grouping, sorting, display formatting, recurrence summaries. |
-| `timezone.test.ts` | Detected zone, zone list fallbacks, local time formatting, DST edge behaviour. |
-| `conflict.test.ts` | Conflict event bus and resolver callback handoff. |
-| `outbox.test.ts` | FIFO replay, same-tab coalescing, conflict/offline stops, retry re-basing (mocked IndexedDB and API). |
-| `undo.test.ts` | Undo registration, persistence cap, activity-history undo, local fallbacks, conflict reporting. |
-| `task-cache.test.ts` | Paginated list updates, bootstrap/detail sync, upserts/removals, snapshot rollback. |
-| `push-dedupe.test.ts` | Service-worker delivery dedupe, payload normalisation, VAPID key decoding. |
-| `assistant-panel.test.tsx` | Assistant conversation bootstrap: existing/new conversation, StrictMode, failure and retry. |
+| Area | Examples | Covers |
+| --- | --- | --- |
+| Scheduling and views | `schedule.test.ts`, `format.test.ts`, `timezone.test.ts`, `calendar-month.test.tsx`, `daily-notes.test.ts`, `task-cache.test.ts` | Schedule payloads, recurrence values, local date keys, DST gaps/folds, month-grid behavior, task caches. |
+| Offline and IndexedDB | `outbox.test.ts`, `outbox-real-idb.test.ts`, `outbox-v3-*.test.*`, `idb-upgrade.test.ts`, `idb-blocked.test.ts`, `offline-reads.test.tsx` | FIFO replay, conflict/offline stops, rebasing, v1→v3 IndexedDB upgrades, blocked-open recovery, offline reads. |
+| PWA and push | `push-dedupe.test.ts`, `push-secure-context.test.ts`, `push-status.test.tsx`, `pwa-storage-install.test.ts`, `pwa-update.test.ts`, `sw-offline-fallback.test.ts`, `badge.test.ts` | Service-worker delivery dedupe, secure-context gating, launch/update flows, storage persistence, offline fallback. |
+| Proposals, Hermes, MCP | `assistant-proposal.test.ts`, `proposal-card.test.tsx`, `proposals-approve-all.test.tsx`, `hermes-mcp-panel.test.tsx`, `hermes-progress.test.tsx`, `mcp-tenancy.test.ts` | Proposal inbox/receipts, AI-off behavior, Hermes progress streaming, owner-only/per-user MCP panel states. |
+| UI components | `task-row.test.tsx`, `task-detail-schedule.test.tsx`, `capture-sheet.test.tsx`, `sidebar-*.test.tsx`, `settings-*.test.tsx`, `command-palette.test.tsx`, `subtasks.test.tsx` | Task editing, tags/subtasks/attachments, capture, settings, keyboard and focus behavior. |
+| Keyboard and mobile | `app-keyboard.test.ts`, `dialog-*.test.tsx`, `bottom-sheet.test.tsx`, `mobile-*.test.tsx`, `touch-*.test.ts`, `visual-viewport-keyboard.test.tsx` | Dialog/bottom-sheet keyboard handling, mobile tabs/toasts, touch targets, visual-viewport changes. |
 
-`vitest.config.ts` pins `TZ=America/New_York` so the DST assertions are
-deterministic on any machine.
+Current suite counts live in `AGENTS.md`.
 
 ## Browser E2E stays separate
 
-Browser end-to-end tests live in `apps/web/e2e-browser/` (Playwright) and the
-Node API suite in `apps/web/e2e/`. They are intentionally not part of
-`pnpm --filter @morrow/web test`; run them from the repository root with:
+Browser end-to-end tests live in `apps/web/e2e-browser/` (Playwright, documented
+in its own `README.md`) and the Node API suite in `apps/web/e2e/`. They are
+intentionally not part of `pnpm --filter @morrow/web test`; run them from the
+repository root with:
 
 ```bash
 ./e2e.sh
 ```
 
-The proposal/MCP AI-off test runs in the default suite. There is no in-app
+The proposal/MCP AI-off coverage runs in the default suite. There is no in-app
 assistant runtime or sidecar to gate.

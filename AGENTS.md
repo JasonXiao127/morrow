@@ -5,8 +5,9 @@ Guidance for coding agents and orchestrators working on Morrow. Read this with
 `docs/ROADMAP.md`. Deep operator details live in `docs/RUNBOOK.md`; this file is
 the short map, the commands, and the invariants not to break.
 
-Morrow is a self-hosted reminders PWA (v1.1.0). Hermes is an optional,
-owner-only MCP client. Core reminders, proposals, undo, offline use, push,
+Morrow is a self-hosted reminders PWA (v1.1.0). Hermes is optional and
+owner-only by default (opt-in `MCP_TENANCY=per_user` adds per-account tokens
+and proposal inboxes). Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with no agent running.
 
 Phase 0 evidence and locked contracts live in `docs/PHASE-0-BASELINE.md`,
@@ -40,7 +41,7 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 - `compose.yaml` + `compose.*.yaml` — bundled Caddy, Tailscale Serve, external
   proxy, loopback, and dev overlays.
 - `docs/` — architecture, API, MCP, agent, PWA, CalDAV, security, runbook,
-  roadmap. `apps/desktop` is a legacy stub and is not built or shipped.
+  roadmap. The PWA is the only client; there is no bundled desktop app.
 
 ## Commands
 
@@ -53,6 +54,12 @@ pnpm typecheck      # all workspaces
 pnpm test           # Vitest unit/integration, no network or paid models
 pnpm build          # all workspaces (server, web PWA, shared, db, domain, agent)
 pnpm drill:restore  # age-encrypted export/tamper/restore gate (needs build)
+pnpm bench:recurrence       # relative-budget recurrence benchmark (needs shared build)
+pnpm verify:http            # throwaway-server HTTP contract probes (needs build)
+pnpm verify:backup          # cross-server JSON backup round-trip parity (needs build)
+pnpm verify:caldav          # isolated Radicale CalDAV interop (needs Docker + build)
+pnpm push:receiver --help   # local loopback Web Push receiver CLI
+pnpm test:push-local        # local Web Push receiver real-transport test only
 ./scripts/release-gate.sh  # full automated release gate on a clean tree
 pnpm e2e            # Node API + Playwright desktop/mobile browser e2e
 ./e2e.sh
@@ -64,26 +71,49 @@ docker compose -f compose.yaml -f compose.external.yaml config
 
 Local setup: `cp .env.example .env && ./deploy/init-env.sh`, then
 `docker compose up -d --build`. Do not use sudo or touch a live deployment as a
-side effect of code changes. The local AI harness is documented in
+side effect of code changes. Hermes/MCP operator details are documented in
 `docs/AGENT.md` and `docs/RUNBOOK.md`.
 
 ## Test expectations
 
-- CI runs `pnpm install --frozen-lockfile`, production audit, `pnpm build`,
-  `pnpm typecheck`, `pnpm test`, the restore drill, API plus desktop/mobile
-  browser e2e, digest-pin checks, and Docker build/boot on Node 22 with pnpm
-  9.12.3. A nightly workflow runs the chaos fuzzer. Build first: workspace
-  packages resolve each other through `dist/*` declarations on a clean runner.
-  Keep every gate green.
-- The current suite is 2439 tests: server 1082, web 785, shared 370, db 86, agent
-  88, domain 28. Counts may grow; do not weaken or delete tests to pass.
+- CI runs on Node 22 with pnpm 9.12.3 in named jobs: `validate` ("Build,
+  typecheck, test, audit": `pnpm install --frozen-lockfile`, production audit,
+  `pnpm build`, `pnpm typecheck`, `pnpm test`, `pnpm drill:restore`,
+  `pnpm verify:http`, `pnpm verify:backup`); `recurrence-benchmark`
+  ("Recurrence benchmark": build `@morrow/shared`, `pnpm bench:recurrence`);
+  `caldav-interop` ("CalDAV Radicale interop": build, `pnpm verify:caldav`);
+  `browser` ("API and browser e2e": build, Chromium install, `./e2e.sh`
+  desktop/mobile); and `docker` ("Build image and validate Compose":
+  digest-pin checks, revision-labelled image build, six Compose configs,
+  fresh-DB and built-in-default boot checks). A nightly workflow runs the
+  chaos fuzzer. `pnpm test` includes the local Web Push receiver
+  real-transport test. Build first: workspace packages resolve each other
+  through `dist/*` declarations on a clean runner. Keep every gate green.
+- The current suite is 2,565 tests (2,564 passing, 1 conditionally skipped):
+  server 1,162 (1,161 pass + 1 opt-in Radicale full-run guard skipped by
+  default), web 831, shared 370, db 86, agent 88, domain 28. Counts may grow;
+  do not weaken or delete tests to pass.
 - Releases use `./scripts/release-gate.sh` on a clean committed tree with Node
-  22. Live upgrades use `deploy/upgrade.sh`, which refuses dirty trees, labels
+  22; it runs build, typecheck, tests, the recurrence benchmark, restore drill,
+  HTTP/backup probes, audit, digest-pin check, all six Compose configs,
+  Radicale CalDAV interop, desktop/mobile browser e2e, and optional chaos.
+  Live upgrades use `deploy/upgrade.sh`, which refuses dirty trees, labels
   images with the Git revision, smoke-tests the candidate image on a throwaway
-  volume, and verifies the deployed revision.
+  volume, verifies the deployed revision, and automatically restores the
+  previous app image on pre-cutover/cutover failures and failed post-cutover
+  verification (including cutover `compose up` failure, missing container,
+  image/revision mismatch, or `/readyz` timeout), preserving the failed image
+  as `<image>:failed-<timestamp>` and keeping the rollback tag on rollback
+  failure. Automatic rollback is image-only: forward-only schema migrations
+  still require manual pre-upgrade/pre-migration snapshot restore if the schema
+  advanced.
 - Add focused tests for behavior changes. Server integration tests use the
   in-memory/temp-DB helpers in `apps/server/test/helpers.ts`; policy and undo
   invariants have dedicated tests.
+- When UI behavior and test expectations change together, the PR must explain
+  why test expectations changed and an independent reviewer who did not author
+  the change must review it; CI cannot verify reviewer identity (see
+  `CONTRIBUTING.md` and `.github/pull_request_template.md`).
 - A confirmed P0/P1 browser-QA finding is an open bug. Convert it into a failing
   automated test (or a tracked issue with an owner) before calling the QA pass
   complete; a QA report alone is not a release gate. Run `./e2e.sh` before
@@ -118,9 +148,12 @@ side effect of code changes. The local AI harness is documented in
   its list.
 - **Lists carry `mode` and `pinned`.** `tasks` and `checklist` are the only
   modes; schema changes are forward-only (`0026`).
-- **Hermes/MCP is owner-only and workspace-global.** Members do not get
-  tokens, proposals, global settings, backups, or MCP controls. Do not leak
-  one account's proposals or activity into another.
+- **Hermes/MCP is owner-only and workspace-global by default.** In default
+  `MCP_TENANCY=owner`, members do not get tokens, proposals, global settings,
+  backups, or MCP controls. Opt-in `MCP_TENANCY=per_user` (ADR-06) gives each
+  account its own token and proposal inbox; global settings, the listener kill
+  switch, backups, and the owner's tokens stay owner-only. Do not leak one
+  account's proposals or activity into another.
 - **`APP_URL` is the canonical origin** used for absolute links and default
   VAPID subject. Keep the browser origin, `APP_URL`, and `SITE_ADDRESS` (Caddy)
   consistent. Same-origin relative PWA/CalDAV/push URLs must keep working.
@@ -172,11 +205,15 @@ side effect of code changes. The local AI harness is documented in
   immediate undo. There is still no per-user provider/model configuration or
   per-user Hermes conversation store.
 - Manual release gates are not all proven on this snapshot: real-device Web
-  Push at scale and physical-client CalDAV
-  interop (`docs/CALDAV-INTEROP.md` is not run against real clients). The
-  age-encrypted restore drill is automated (`pnpm drill:restore`, 20 checks).
+  Push on a physical phone at scale and physical-client CalDAV interop
+  (`docs/CALDAV-INTEROP.md` matrix remains NOT RUN). Automated coverage
+  includes the local Web Push receiver real-transport test and protocol-level
+  Radicale interop (`pnpm verify:caldav`), but neither replaces physical
+  devices or clients. The age-encrypted restore drill is automated
+  (`pnpm drill:restore`, 20 checks).
 - No full E2EE, native mobile/Electron app, IMAP polling, attachments in JSON
-  backups, CRDT offline merge, or CalDAV uploads.
+  backups, CRDT offline merge, or CalDAV attachment/file uploads (RFC 8607;
+  VTODO PUT task writes are implemented).
 - Offline outbox stops on conflicts rather than last-write-wins.
 - Images and containers should be pinned by digest before any production claim;
   the repository is an evaluation snapshot, not a production-ready release.

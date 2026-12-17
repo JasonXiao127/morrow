@@ -39,7 +39,8 @@ Remove the in-app chat in v1:
    remains.
 3. Proposal review still supports item selection, overrides, apply, dismiss, and undo in the contextual rail/bottom sheet.
 4. Deterministic `Plan my day` remains available without a model.
-5. No proposal can be applied without an owner session and the existing
+5. No proposal can be applied without an authorized session (owner in default
+   mode; the proposing member in `MCP_TENANCY=per_user`) and the existing
    `baseRev`/payload-hash checks.
 
 ## Consequences

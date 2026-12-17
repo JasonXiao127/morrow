@@ -32,8 +32,9 @@ runtime, provider catalog, or in-app conversation store.
   `MCP_TENANCY=per_user` (ADR-06) lets each member mint a token and see only
   their own token metadata and proposals; the listener kill switch stays
   owner-only. Proposal batch undo through `/api/proposals/:id/undo` is
-  account-scoped in both modes: a member can undo their own batch only, and a
-  foreign batch is `404`.
+  account-scoped in both modes: in `per_user` a member can undo their own batch
+  only and a foreign batch is `404`; in default `owner` mode members receive
+  `403 owner_only`.
 - Mint/rotate returns plaintext once; only SHA-256 hashes live in
   `mcp_tokens`. Revoke is per token and scoped to the account; the owner keeps
   an administrative roster. `MCP_ENABLED=false` stops the listener.
@@ -47,8 +48,10 @@ Exactly four coarse `morrow_*` tools:
 
 - `morrow_get_workspace` — timezone-aware snapshot of lists, counts, and items.
 - `morrow_search_items` — title/notes search.
-- `morrow_propose_changes` — one batch of create/update/complete/delete item or
-  create-list operations.
+- `morrow_propose_changes` — one batch of item/list operations:
+  `create_item`, `update_item`, `complete_item`, `delete_item`, `create_list`,
+  `update_task_note`, `uncomplete_task`, `update_daily_note`, or
+  `update_list_note`.
 - `morrow_get_proposals` — the review queue.
 
 No delete, shell, file, web, or browser tool. Every response carries a `clock`;

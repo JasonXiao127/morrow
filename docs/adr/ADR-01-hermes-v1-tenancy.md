@@ -1,6 +1,7 @@
 # ADR-01: Hermes v1 is owner-only
 
-- **Status:** Accepted (locked for v5.1)
+- **Status:** Accepted (locked for v5.1); amended by ADR-06 (opt-in per-user
+  MCP and proposal tenancy; owner-only remains the default)
 - **Date:** 2026-11-26
 - **Supersedes:** none
 

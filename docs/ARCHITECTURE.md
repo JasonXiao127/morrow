@@ -16,9 +16,9 @@ with a proposal inbox and command palette, never a chat home.
   certificate with Caddy disabled; `compose.external.yaml` publishes the app
   on loopback for nginx/Traefik/host Caddy. In every mode the app sees an
   exact `TRUST_PROXY` hop list and `APP_URL` is the canonical origin.
-- **App server (Node 22 + Fastify + better-sqlite3):** owns auth (open
-  first-run claim or optional setup token, Argon2id, Strict cookies, CSRF,
-  step-up), domain data (lists/tasks with ETag
+- **App server (Node 22 + Fastify + better-sqlite3):** owns auth (setup token
+  required by default, or explicit open first-run claim, Argon2id, Strict
+  cookies, CSRF, step-up), domain data (lists/tasks with ETag
   + `If-Match` + idempotency), scheduler (15s tick, lease, enqueue/claim/send,
   quiet hours, catch-up digest, at-least-once with `deliveryId` dedupe),
   Web Push (VAPID, TTL/urgency/Topic, 404/410 disable, 429/5xx backoff),
@@ -46,8 +46,9 @@ with a proposal inbox and command palette, never a chat home.
   (Shortcuts/email webhook), `caldav` (VEVENT feed + VTODO CalDAV collection),
   and `digests` (morning/weekly briefs). `access.ts` is the single
   source of truth for
-  owner-or-shared-list task access; `list_members` is duplicated into backup
-  schema v2.
+  owner-or-shared-list task access; `list_members` is part of the JSON backup
+  allowlist (current backup `schemaVersion` is 3, which also includes
+  recurrence exceptions).
 - **Inbox invariant:** exactly one active (`is_inbox = 1`, not deleted) Inbox
   row per user, enforced by a partial unique index. User creation seeds it,
   bootstrap uses the same idempotent helper, and restore dedupes legacy backups
@@ -97,8 +98,10 @@ send (outside TX, mark `sent` only with claim token) → ledger activity. Backup
 tick (same lease, daily): `runBackupNow()` → JSON + retention + `/api/backup/runs`.
 Hermes (optional) → app `/mcp` (MCP Streamable HTTP) →
 `TaskStore`/`packages/domain` → activity + SSE fan-out to the PWA. Proposals
-are applied by the owner through `/api/proposals/:id/apply`; there is no
-in-app chat runtime, model catalog, or provider credential in the browser.
+are applied by the proposing account through `/api/proposals/:id/apply`
+(owner-only by default; opt-in `per_user` gives each account its own proposal
+inbox and apply/undo); there is no in-app chat runtime, model catalog, or
+provider credential in the browser.
 
 ## Database upgrades
 

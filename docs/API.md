@@ -156,7 +156,7 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   in-app conversation store. Hermes is an external MCP client; see
   [`docs/MCP.md`](MCP.md).
 
-## v0.3 product surfaces
+## Product surfaces (v1.1.0)
 
 ### Tags
 
@@ -344,9 +344,9 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   Its shape is unchanged by the VTODO work.
 - `GET /api/tasks.ics?token=…` separate read-only **VTODO** feed for task
   subscribers.
-- `/caldav/` discovery: `/.well-known/caldav` (GET/PROPFIND redirect),
+- `/caldav/` discovery: `/.well-known/caldav` (GET/HEAD/PROPFIND redirect),
   `/caldav/principal/`, `/caldav/calendars/`, `/caldav/calendars/morrow/`;
-  Basic auth with username `owner` and a
+  Basic auth with username `owner` (or empty) and a
   `kind: "caldav"` token. `CALDAV_TOKEN` is a deprecated headless fallback and
   maps only to the workspace owner (never an arbitrary first account).
 - The CalDAV home lists one VTODO collection per Morrow list plus a virtual
@@ -377,8 +377,9 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   `/caldav/attachments/:id` with the CalDAV credential. See
   [`docs/CALDAV.md`](CALDAV.md) for the exact support matrix and remaining
   gaps (`RANGE`, open-override reminder timing, managed attachment upload,
-  live clients). CalDAV Basic auth requires the literal username `owner` even
-  for a member token; identity comes from the token, not the username.
+  live clients). CalDAV Basic auth accepts the username `owner` (or an empty
+  username) even for a member token; identity comes from the token, not the
+  username.
 
 ### Delivery, briefs, and backups
 

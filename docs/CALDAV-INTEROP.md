@@ -3,9 +3,11 @@
 **Status: not run against physical clients in this workspace.** The automated
 server suite proves the protocol surface (discovery, PROPFIND, PUT/GET/DELETE,
 ETags, reports, sync tokens, timezone output, recurrence exceptions, and
-read-only attachments). It does not prove a particular desktop or mobile client.
-Do not mark the v0.3 release gate complete until at least Thunderbird Tasks and
-DAVx5 + Tasks.org pass on real devices, with evidence recorded below.
+read-only attachments), and `pnpm verify:caldav` runs a protocol-level interop
+check against a real digest-pinned Radicale server. Neither proves a particular
+desktop or mobile client. Do not mark the release gate complete until at least
+Thunderbird Tasks and DAVx5 + Tasks.org pass on real devices, with evidence
+recorded below.
 
 ## Preconditions
 
@@ -38,8 +40,42 @@ not replace the manual checks. The script sends the token only in a Basic
 authorization header and cleans up its resource on a best-effort basis.
 
 Last automated pre-flight: **2026-11-27**, against a fresh isolated server
-(`TZ=America/New_York`), all 17 checks passed. That result only proves the
+(`TZ=America/New_York`), all 18 checks passed. That result only proves the
 server surface; the physical-client matrix below remains **NOT RUN**.
+
+### Automated Radicale protocol interop
+
+Run the repeatable real-server VTODO interoperability check from the repository
+root after `pnpm build`, with a running Docker daemon:
+
+```sh
+pnpm verify:caldav
+```
+
+`scripts/caldav-radicale-interop.mjs` starts a throwaway digest-pinned
+`kozea/radicale:3.9.3@sha256:93f3677e53cab716562b33fa377457ffc994f684ef7df3764ec391bc51b42797`
+container on a random loopback port with temporary config/storage, plus a fresh
+isolated Morrow server with temp DB/secrets and `MCP_ENABLED=false` (or reuses
+a disposable test instance with `MORROW_URL` and `MORROW_CALDAV_TOKEN`). It
+checks discovery PROPFIND on both servers; Morrow → Radicale
+exact-representation PUT/GET of an all-day VTODO and a timed
+`TZID`/`VTIMEZONE` (Europe/Berlin) VTODO, verifying fields and
+`DUE`/`TZID`/`VTIMEZONE` survive; a Radicale-origin UTC timed VTODO
+(`DUE:20310315T143000Z`) parsed and reported by Morrow, including
+calendar-query time-range inclusion/exclusion; ETag conditional updates (stale
+`If-Match` → `412` with no mutation, current → `204`) on both servers;
+calendar-query REPORT on both servers; and DELETE with `If-Match` followed by
+`GET` `404` on both servers. It prints PASS/FAIL per check, exits non-zero on
+failure, and cleans up its container, server, and temp directories; it never
+reads `.env` or `./data`. CI job `CalDAV Radicale interop` and
+`./scripts/release-gate.sh` run it. `apps/server/test/caldav-radicale-interop.test.ts`
+guards the script contract; its full Docker run is opt-in with
+`RUN_RADICALE_INTEROP=1` when Docker is available.
+
+A passing run proves repeatable protocol-level interoperability with a real
+CalDAV server. It does not exercise Thunderbird, DAVx5, or Tasks.org, so the
+physical-client matrix below remains **NOT RUN** and the release decision is
+unchanged.
 
 ## Manual matrix
 
@@ -107,10 +143,13 @@ For each client:
 ## Known limits to state honestly
 
 - `RANGE=THISANDFUTURE` recurrence changes are rejected.
-- An open per-occurrence override keeps the base reminder timing in v0.3;
-  moving only the occurrence's due time does not move its reminder.
+- An open per-occurrence override keeps the base reminder timing in the
+  current implementation; moving only the occurrence's due time does not move
+  its reminder.
 - `ATTACH` is read-only and only supports Morrow-uploaded attachments.
-  RFC 8607 managed attachments and CalDAV uploads are deferred.
+  RFC 8607 managed attachments and CalDAV attachment/file uploads are deferred
+  (VTODO PUT task writes and synchronization remain supported; uploading
+  attachment bytes over CalDAV is not).
 - Unknown `TZID` values are rejected; clients should use IANA zone names.
 - The legacy `/caldav/calendars/morrow/` alias is readable for old
   subscriptions but rejects writes and is not advertised.
@@ -121,5 +160,6 @@ For each client:
 
 Leave the plan checkbox for the interoperability matrix unchecked until the
 matrix above has real passes. A single-client pass is not enough for the
-release gate. If a client fails, link the failing row to an issue and state the
-limitation in `docs/CALDAV.md` rather than claiming compatibility.
+release gate, and a passing Radicale protocol-interop run does not replace the
+physical-client matrix. If a client fails, link the failing row to an issue and
+state the limitation in `docs/CALDAV.md` rather than claiming compatibility.
