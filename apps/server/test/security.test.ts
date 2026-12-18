@@ -184,6 +184,206 @@ describe("setup and login", () => {
     expect(users.n).toBe(1);
   });
 
+  it("does not mint a session when replaying setup after the account state changes", async () => {
+    // Password change: rev bumps and the old setup session is rotated.
+    const changedApp = await freshApp({ setupMode: "token" });
+    const key = "setup-replay-after-password-change";
+    const headers = { "idempotency-key": key };
+    const payload = { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" };
+    const first = await changedApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const setupCookie = cookieFrom(
+      first as unknown as { headers: Record<string, unknown> },
+    );
+    const changed = await changedApp.app.inject({
+      method: "POST",
+      url: "/api/auth/change-password",
+      headers: { cookie: setupCookie },
+      payload: {
+        currentPassword: PASSWORD,
+        newPassword: "rotated-setup-password-02",
+      },
+    });
+    expect(changed.statusCode).toBe(200);
+    const replay = await changedApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(replay.statusCode).toBe(201);
+    expect(replay.headers["idempotent-replayed"]).toBe("true");
+    expect(replay.headers["set-cookie"]).toBeUndefined();
+    const { getDb } = await import("@morrow/db");
+    expect(
+      (getDb().prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number }).n,
+    ).toBe(1);
+
+    // Logout/session revocation removes the setup-time session.
+    const logoutApp = await freshApp({ setupMode: "token" });
+    const logoutKey = "setup-replay-after-logout";
+    const logoutHeaders = { "idempotency-key": logoutKey };
+    const setup = await logoutApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: logoutHeaders,
+      payload,
+    });
+    expect(setup.statusCode).toBe(201);
+    const cookie = cookieFrom(
+      setup as unknown as { headers: Record<string, unknown> },
+    );
+    expect(
+      (
+        await logoutApp.app.inject({
+          method: "POST",
+          url: "/api/logout",
+          headers: { cookie },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const replayAfterLogout = await logoutApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: logoutHeaders,
+      payload,
+    });
+    expect(replayAfterLogout.statusCode).toBe(201);
+    expect(replayAfterLogout.headers["idempotent-replayed"]).toBe("true");
+    expect(replayAfterLogout.headers["set-cookie"]).toBeUndefined();
+    expect(
+      (getDb().prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number }).n,
+    ).toBe(0);
+
+    // Restore's login_reset_required advisory blocks session minting too.
+    const flagApp = await freshApp({ setupMode: "token" });
+    const flagKey = "setup-replay-login-reset";
+    const flagHeaders = { "idempotency-key": flagKey };
+    const flagSetup = await flagApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: flagHeaders,
+      payload,
+    });
+    expect(flagSetup.statusCode).toBe(201);
+    getDb()
+      .prepare(
+        "INSERT OR REPLACE INTO settings (key, value, rev, updated_at) VALUES ('login_reset_required', 'true', 1, ?)",
+      )
+      .run(new Date().toISOString());
+    const replayFlag = await flagApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: flagHeaders,
+      payload,
+    });
+    expect(replayFlag.statusCode).toBe(201);
+    expect(replayFlag.headers["set-cookie"]).toBeUndefined();
+
+    // Rotating the configured setup token blocks an old-token replay.
+    const tokenApp = await freshApp({ setupMode: "token" });
+    const tokenKey = "setup-replay-token-rotation";
+    const tokenHeaders = { "idempotency-key": tokenKey };
+    const tokenSetup = await tokenApp.app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: tokenHeaders,
+      payload,
+    });
+    expect(tokenSetup.statusCode).toBe(201);
+    try {
+      process.env["SETUP_TOKEN"] = "rotated-setup-token-02";
+      const { resetConfigCache } = await import("../src/config.js");
+      resetConfigCache();
+      const replayOldToken = await tokenApp.app.inject({
+        method: "POST",
+        url: "/api/setup",
+        headers: tokenHeaders,
+        payload,
+      });
+      expect(replayOldToken.statusCode).toBe(201);
+      expect(replayOldToken.headers["idempotent-replayed"]).toBe("true");
+      expect(replayOldToken.headers["set-cookie"]).toBeUndefined();
+    } finally {
+      process.env["SETUP_TOKEN"] = SETUP_TOKEN;
+      const { resetConfigCache } = await import("../src/config.js");
+      resetConfigCache();
+    }
+  });
+
+  it("replays pre-v3 setup operation rows across deploy but still enforces current account state", async () => {
+    const { app } = await freshApp({ setupMode: "token" });
+    const key = "setup-legacy-v2-key-1";
+    const headers = { "idempotency-key": key };
+    const payload = { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" };
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const { getDb } = await import("@morrow/db");
+    const { sha256Json } = await import("../src/httpSupport.js");
+    const oldHash = `v2:${sha256Json({ tz: "UTC" })}`;
+    getDb()
+      .prepare("UPDATE operations SET payload_hash = ? WHERE op_id = ?")
+      .run(oldHash, `setup:${key}`);
+
+    const replay = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(replay.statusCode).toBe(201);
+    expect(replay.headers["idempotent-replayed"]).toBe("true");
+    expect(replay.headers["set-cookie"]).toBeTruthy();
+    const replayCookie = cookieFrom(
+      replay as unknown as { headers: Record<string, unknown> },
+    );
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/me",
+          headers: { cookie: replayCookie },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const firstCookie = cookieFrom(
+      first as unknown as { headers: Record<string, unknown> },
+    );
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/auth/change-password",
+          headers: { cookie: firstCookie },
+          payload: {
+            currentPassword: PASSWORD,
+            newPassword: "legacy-v2-rotated-password-02",
+          },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const unsafeReplay = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers,
+      payload,
+    });
+    expect(unsafeReplay.statusCode).toBe(201);
+    expect(unsafeReplay.headers["idempotent-replayed"]).toBe("true");
+    expect(unsafeReplay.headers["set-cookie"]).toBeUndefined();
+  });
+
   it("open first run creates the owner without a token", async () => {
     const { app } = await freshApp();
     const res = await app.inject({

@@ -452,6 +452,51 @@ describe("Idempotency-Key replay and conflicts", () => {
     );
   });
 
+  it("lists: replays pre-v3 operation rows whose hash omitted id/sortKey", async () => {
+    const key = "list-legacy-v2-key-1";
+    const headers = { "idempotency-key": key };
+    const payload = { name: "LegacyV2List" };
+    const first = await api("POST", "/api/lists", { payload, headers });
+    expect(first.statusCode).toBe(201);
+    const firstId = (first.json() as { id: string }).id;
+    const legacyHash = `v2:${crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          name: "LegacyV2List",
+          color: null,
+          icon: null,
+          mode: "tasks",
+          pinned: 0,
+          pinnedOrder: null,
+          headerNote: null,
+          headerNoteCollapsed: false,
+        }),
+      )
+      .digest("hex")}`;
+    const op = getDb()
+      .prepare("SELECT op_id FROM operations WHERE op_id LIKE ?")
+      .get(`%:${key}`) as { op_id: string } | undefined;
+    expect(op).toBeTruthy();
+    getDb()
+      .prepare("UPDATE operations SET payload_hash = ? WHERE op_id = ?")
+      .run(legacyHash, op!.op_id);
+
+    const replay = await api("POST", "/api/lists", { payload, headers });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.headers["idempotent-replayed"]).toBe("true");
+    expect((replay.json() as { id: string }).id).toBe(firstId);
+
+    const conflict = await api("POST", "/api/lists", {
+      payload: { name: "LegacyV2ListChanged" },
+      headers,
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect((conflict.json() as { code?: string }).code).toBe(
+      "idempotency_conflict",
+    );
+  });
+
   it("plan-my-day: same key replays the prior proposal, different payload 409s", async () => {
     await makeTask("Phase3 plan replay task");
     const headers = { "idempotency-key": "plan-key-1" };

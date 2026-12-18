@@ -212,6 +212,9 @@ function clearSessionCookie(reply: FastifyReply): void {
 
 import {
   checkIdempotencyKey,
+  legacyPayloadHashFor,
+  lookupOperation,
+  operationPayloadMatches,
   payloadHashFor,
   replayOrConflict,
   storeOperationTx,
@@ -692,17 +695,106 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           ),
         })
       : null;
+    // Pre-v3 setup rows hashed only the timezone. Accept them for retries
+    // across deploys, but still require the replay to prove the account is
+    // unchanged below before any session cookie is minted.
+    const legacyPayloadHashes = opKey
+      ? [legacyPayloadHashFor({ tz: parsed.data.timezone ?? null })]
+      : undefined;
+
+    // A setup replay may only mint a fresh session when the account still
+    // matches its setup-time state: same credentials, still the original
+    // owner revision, no restore/reset advisory, current setup-token policy,
+    // and the setup session has not been revoked. Otherwise return the
+    // idempotent body without a cookie (the operation stores no secrets).
+    let safeReplayUserId: string | null = null;
+    if (opId) {
+      try {
+        const prior = lookupOperation(opId);
+        if (
+          prior &&
+          operationPayloadMatches(
+            prior.payload_hash,
+            payloadHash,
+            legacyPayloadHashes,
+          )
+        ) {
+          const body = JSON.parse(prior.result_json) as {
+            user?: { id?: unknown };
+          } | null;
+          const candidateId = body?.user?.id;
+          if (typeof candidateId === "string" && candidateId !== "") {
+            const candidate = getUserById(candidateId);
+            const candidateRev = (
+              candidate as unknown as { rev?: unknown } | null
+            )?.rev;
+            const cfg = loadConfig();
+            const tokenAllowed =
+              cfg.setupMode !== "token" ||
+              (typeof cfg.setupToken === "string" &&
+                cfg.setupToken !== "" &&
+                setupTokensEqual(parsed.data.token ?? "", cfg.setupToken));
+            const now = nowIso();
+            const setupSessionExists = candidate
+              ? Boolean(
+                  getDb()
+                    .prepare(
+                      `SELECT 1 AS found FROM sessions
+                        WHERE user_id = ? AND created_at = ?
+                          AND revoked_at IS NULL AND deleted_at IS NULL
+                          AND expires_at > ? AND absolute_expires_at > ?
+                        LIMIT 1`,
+                    )
+                    .get(
+                      candidate.id,
+                      candidate.created_at,
+                      now,
+                      now,
+                    ),
+                )
+              : false;
+            if (
+              candidate &&
+              candidate.role === "owner" &&
+              candidateRev === 1 &&
+              !candidate.password_hash.startsWith("UNUSABLE-RESTORED-") &&
+              !Boolean(readSettings()["login_reset_required"]) &&
+              tokenAllowed &&
+              setupSessionExists &&
+              (await verifyPassword(
+                candidate.password_hash,
+                parsed.data.password,
+              ))
+            ) {
+              safeReplayUserId = candidate.id;
+            }
+          }
+        }
+      } catch {
+        safeReplayUserId = null;
+      }
+    }
+
     const replay = replayOrConflict(req, reply, opId, payloadHash, {
       status: 201,
       etag: false,
+      legacyPayloadHashes,
       beforeSend: (body) => {
+        if (!safeReplayUserId) return;
         const userId = (body as { user?: { id?: unknown } } | null)?.user?.id;
-        if (typeof userId !== "string" || userId === "") return;
+        if (typeof userId !== "string" || userId !== safeReplayUserId) return;
         const user = getUserById(userId);
-        if (!user) return;
+        if (
+          !user ||
+          user.role !== "owner" ||
+          (user as unknown as { rev?: unknown }).rev !== 1
+        ) {
+          return;
+        }
         // The operation stores no session token (secrets never land in
         // operations). The replay request re-presented the exact hashed
-        // token/password payload, so issue a fresh session for that user.
+        // token/password payload and the account still matches setup-time
+        // state, so issue a fresh session for that user.
         const { token } = createSession(user.id, {
           ip: req.ip,
           userAgent: req.headers["user-agent"],

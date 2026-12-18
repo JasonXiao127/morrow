@@ -45,6 +45,7 @@ import {
 import {
   checkIdempotencyKey,
   checkIfMatch,
+  legacyPayloadHashFor,
   payloadHashFor,
   publishAfterCommit,
   replayOrConflict,
@@ -499,7 +500,25 @@ export async function registerListRoutes(app: FastifyInstance): Promise<void> {
           headerNoteCollapsed: headerNoteCollapsed.value,
         })
       : null;
-    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    // Pre-v3 list-create rows hashed without id/sortKey; accept those exact
+    // old-shape hashes so an in-flight retry across the deploy still replays.
+    const legacyPayloadHashes = key
+      ? [
+          legacyPayloadHashFor({
+            name,
+            color,
+            icon,
+            mode,
+            pinned,
+            pinnedOrder: pinnedOrder.value,
+            headerNote: headerNote.value,
+            headerNoteCollapsed: headerNoteCollapsed.value,
+          }),
+        ]
+      : undefined;
+    const replay = replayOrConflict(req, reply, opId, payloadHash, {
+      legacyPayloadHashes,
+    });
     if (replay) return replay;
 
     // Client-UUID replay: same id, live row → identical result (not a copy).
