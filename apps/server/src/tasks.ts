@@ -1353,18 +1353,33 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
         existing.remind_at,
         derivedRemindAtForRow(existing, existing.timezone ?? userTz),
       );
+    // Compare merged schedule values instead of field presence. Full-object
+    // PATCH clients commonly echo unchanged schedule fields (`allDay`,
+    // `dueDate`, `rrule`, ...); treating those as rewrites re-anchors the
+    // series back at DTSTART, rewinds occurrence_seq, and retires completion
+    // history. Only an actual schedule-defining change may re-anchor.
     const scheduleAnchorChanged =
-      patch.dueAt !== undefined ||
-      patch.dueDate !== undefined ||
-      patch.allDay !== undefined ||
-      patch.rrule !== undefined ||
-      patch.dtstartLocal !== undefined ||
-      patch.recurrenceUntilUtc !== undefined ||
-      patch.recurrenceUntilDate !== undefined ||
-      patch.recurrenceCount !== undefined ||
-      patch.wkst !== undefined ||
-      patch.recurrenceMode !== undefined ||
-      patch.clampPolicy !== undefined;
+      (merged.due_at ?? null) !== (existing.due_at ?? null) ||
+      (merged.due_date ?? null) !== (existing.due_date ?? null) ||
+      merged.all_day !== isAllDay(existing) ||
+      (merged.rrule ?? null) !== (existing.rrule ?? null) ||
+      (merged.dtstart_local ?? null) !== (existing.dtstart_local ?? null) ||
+      (merged.recurrence_until_utc ?? null) !==
+        (existing.recurrence_until_utc ?? null) ||
+      (merged.recurrence_until_date ?? null) !==
+        (existing.recurrence_until_date ?? null) ||
+      (merged.recurrence_count ?? null) !==
+        (existing.recurrence_count ?? null) ||
+      ((patch.wkst !== undefined ? patch.wkst : existing.wkst) ?? null) !==
+        (existing.wkst ?? null) ||
+      ((patch.recurrenceMode !== undefined
+        ? patch.recurrenceMode
+        : existing.recurrence_mode) ?? null) !==
+        (existing.recurrence_mode ?? null) ||
+      ((patch.clampPolicy !== undefined
+        ? patch.clampPolicy
+        : existing.clamp_policy) ?? null) !==
+        (existing.clamp_policy ?? null);
     const reminderConfigEdited =
       patch.reminderTimeLocal !== undefined ||
       patch.remindOffsetMinutes !== undefined;

@@ -866,6 +866,71 @@ describe("complete / snooze / skip", () => {
     expect(body.next_occurrence_at).toBe(nextOccurrence);
   });
 
+  it("keeps an advanced all-day series and its completions when a PATCH echoes unchanged schedule fields", async () => {
+    const id = newId();
+    const start = shiftDay(-1);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Echoed all-day series",
+        allDay: true,
+        dueDate: start,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: start,
+        timezone: "UTC",
+        reminderTimeLocal: "09:00:00",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const done = await api("POST", `/api/tasks/${id}/complete`, {
+      payload: {},
+      headers: { "if-match": '"rev-1"' },
+    });
+    expect(done.statusCode).toBe(200);
+    const advanced = done.json() as {
+      next_occurrence_at: string | null;
+      next_occurrence_local: string | null;
+      occurrence_seq: number;
+      rev: number;
+    };
+    expect(advanced.next_occurrence_at).not.toBeNull();
+    expect(advanced.next_occurrence_local).not.toBeNull();
+    expect(advanced.occurrence_seq).toBe(1);
+
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      payload: {
+        title: "Echoed all-day series renamed",
+        allDay: true,
+        dueDate: start,
+        rrule: "FREQ=DAILY",
+        dtstartLocal: start,
+        timezone: "UTC",
+        reminderTimeLocal: "09:00:00",
+      },
+      headers: { "if-match": `"rev-${advanced.rev}"` },
+    });
+    expect(patched.statusCode).toBe(200);
+    const body = patched.json() as {
+      title: string;
+      next_occurrence_at: string | null;
+      next_occurrence_local: string | null;
+      occurrence_seq: number;
+    };
+    expect(body.title).toBe("Echoed all-day series renamed");
+    expect(body.next_occurrence_at).toBe(advanced.next_occurrence_at);
+    expect(body.next_occurrence_local).toBe(advanced.next_occurrence_local);
+    expect(body.occurrence_seq).toBe(advanced.occurrence_seq);
+
+    const completion = getDb()
+      .prepare(
+        `SELECT deleted_at FROM task_completions
+          WHERE task_id = ? ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get(id) as { deleted_at: string | null } | undefined;
+    expect(completion).toBeTruthy();
+    expect(completion?.deleted_at).toBeNull();
+  });
+
   it("snooze requires If-Match and bumps rev", async () => {
     const id = newId();
     await api("POST", "/api/tasks", { payload: { id, title: "Snoozable" } });
