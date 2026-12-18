@@ -310,6 +310,46 @@ describe("SPA fallback", () => {
       "public, max-age=0, must-revalidate",
     );
   });
+
+  it("never returns SPA HTML for /api, encoded API/assets paths, CalDAV, or probes", async () => {
+    const app = await freshApp();
+    await setup(app);
+
+    for (const url of [
+      "/api",
+      "/api?x=1",
+      "/%61pi",
+      "/%61pi/nope",
+      "/healthz/",
+      "/%63aldavz/nope",
+    ]) {
+      const res = await app.inject({
+        method: "GET",
+        url,
+        headers: { accept: "text/html" },
+      });
+      expect(res.statusCode, url).toBe(404);
+      expect(String(res.headers["content-type"] ?? ""), url).toContain(
+        "application/problem+json",
+      );
+      expect(res.headers["cache-control"], url).toBe("no-store");
+      expect(res.body, url).not.toContain("<!doctype html");
+      expect((res.json() as { code?: string }).code, url).toBe("not_found");
+    }
+
+    for (const url of ["/assets/nope.js", "/%61ssets/nope.js"]) {
+      const res = await app.inject({
+        method: "GET",
+        url,
+        headers: { accept: "text/html" },
+      });
+      expect(res.statusCode, url).toBe(404);
+      expect(res.payload, url).toBe("");
+      expect(String(res.headers["content-type"] ?? ""), url).not.toContain(
+        "text/html",
+      );
+    }
+  });
 });
 
 describe("COOP", () => {

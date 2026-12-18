@@ -134,6 +134,13 @@ import {
   sseHandler,
 } from "./sse.js";
 import { readWorkspaceEpoch } from "./workspaceEpoch.js";
+import {
+  decodedPathname,
+  isApiPath,
+  isAssetsPath,
+  isCalDavPath,
+  isHealthPath,
+} from "./requestPath.js";
 
 const APP_VERSION = "1.1.0";
 
@@ -2323,23 +2330,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     // stale `/assets/*.js` masks the real miss as a blank page. Genuine
     // client routes and `/sw.js` (served by the static plugin when it
     // exists) are unaffected; `/api/*` 404s keep their problem+json.
-    const requestPathname = req.url.split("?")[0] ?? "";
-    if (requestPathname.startsWith("/assets/")) {
+    // Classification uses the canonical decoded segments, so `/api`,
+    // `/%61pi/nope`, and `/%61ssets/nope.js` cannot slip through as SPA HTML.
+    if (isAssetsPath(req.url)) {
       return reply.code(404).send();
     }
     if (
       (req.method === "GET" || req.method === "HEAD") &&
-      !req.url.startsWith("/api/") &&
-      !req.url.startsWith("/caldav") &&
-      req.url !== "/healthz" &&
-      req.url !== "/readyz"
+      !isApiPath(req.url) &&
+      !isCalDavPath(req.url) &&
+      !isHealthPath(req.url)
     ) {
       const accept = String(req.headers["accept"] ?? "");
       if (accept.includes("text/html") || !accept.includes("application/")) {
         // First-run routing happens before the SPA boots: a fresh instance
         // must never show a sign-in or "session expired" screen. These are
         // document requests only, so asset/API traffic is untouched.
-        const pathname = (req.url.split("?")[0] ?? "").replace(/\/+$/, "") || "/";
+        const pathname = decodedPathname(req.url);
         let users = 0;
         try {
           users = countUsers();

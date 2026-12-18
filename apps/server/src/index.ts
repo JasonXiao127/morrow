@@ -76,6 +76,11 @@ import { registerPushRoutes } from "./routesPush.js";
 import { registerSubtaskRoutes } from "./subtasks.js";
 import { registerTagRoutes } from "./tags.js";
 import { startScheduler, stopScheduler } from "./scheduler.js";
+import {
+  hasDecodedSegments,
+  isApiPath,
+  stripQueryAndFragment,
+} from "./requestPath.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -95,59 +100,6 @@ const UNSAFE_METHODS = new Set([
 // WebDAV reads still hit SQLite, so they must be tracked during the swap just
 // like GET/HEAD. OPTIONS is excluded: it does not touch the database.
 const TRACKED_READ_METHODS = new Set(["GET", "HEAD", "PROPFIND", "REPORT"]);
-
-/**
- * Strip the query/fragment before any decoding, so an encoded `?`/`#`
- * (%3F/%23) stays inside its path segment and a malformed "%zz" in the query
- * can never reach decodeURIComponent.
- */
-function stripQueryAndFragment(rawUrl: string): string {
-  let end = rawUrl.length;
-  const queryIndex = rawUrl.indexOf("?");
-  if (queryIndex !== -1 && queryIndex < end) end = queryIndex;
-  const fragmentIndex = rawUrl.indexOf("#");
-  if (fragmentIndex !== -1 && fragmentIndex < end) end = fragmentIndex;
-  return rawUrl.slice(0, end);
-}
-
-/** Decode one path segment exactly once; malformed escapes fall back raw. */
-function decodePathSegmentOnce(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
-  }
-}
-
-/**
- * Canonical decoded segments for /api detection only.
- *
- * Decoding is scoped per segment (single decodeURIComponent per segment), NOT
- * on the whole path: the router matches segment-by-segment after decoding, so
- * `/%61pi/tasks` reaches the /api/tasks handler while `/api%2ftasks` is one
- * segment ("api/tasks") that matches nothing and stays 404. Decoding the
- * whole path would wrongly promote `%2f` to a separator. CalDAV hrefs and
- * every non-/api route are never decoded or normalised by this helper.
- */
-function decodedPathSegments(rawUrl: string): string[] {
-  return stripQueryAndFragment(rawUrl)
-    .split("/")
-    .map(decodePathSegmentOnce);
-}
-
-function hasDecodedSegments(rawUrl: string, expected: string[]): boolean {
-  const segments = decodedPathSegments(rawUrl);
-  return (
-    segments.length === expected.length &&
-    expected.every((segment, index) => segments[index] === segment)
-  );
-}
-
-/** True for `/api`, `/api/...`, and encoded equivalents such as `/%61pi/...`. */
-function isApiPath(rawUrl: string): boolean {
-  const segments = decodedPathSegments(rawUrl);
-  return segments[0] === "" && segments[1] === "api";
-}
 
 function isRestoreRoute(req: { method: string; url: string }): boolean {
   if (req.method !== "POST") return false;
@@ -625,6 +577,20 @@ export async function buildApp() {
 
   // Never cache API responses (§8 no-store).
   app.addHook("onSend", async (req, reply, payload) => {
+    // Static Range slices describe the uncompressed representation in
+    // Content-Range. Compressing a 206 body would leave Content-Encoding and
+    // Content-Range describing different byte sequences; keep 206 identity
+    // (the route-level compress hook runs after this global hook) and mark
+    // the response as varying on Accept-Encoding.
+    if (reply.statusCode === 206) {
+      req.headers["accept-encoding"] = "identity";
+      const vary = reply.getHeader("vary");
+      if (vary === undefined) {
+        reply.header("vary", "Accept-Encoding");
+      } else if (!String(vary).toLowerCase().includes("accept-encoding")) {
+        reply.header("vary", `${String(vary)}, Accept-Encoding`);
+      }
+    }
     if (
       isApiPath(req.url) ||
       req.url === "/healthz" ||
@@ -756,6 +722,24 @@ export async function buildApp() {
   // sees plugin-direct responses): map them to the same rate_limited
   // problem shape so every throttled caller sees one contract.
   app.setErrorHandler((err, req, reply) => {
+    // Preserve headers carried by framework/plugin errors (e.g. the static
+    // sender's 416 `Content-Range: bytes */<size>`). The unified problem+json
+    // envelope replaces the error body, but RFC 9110 still requires this
+    // header on 416 responses.
+    const errHeaders = (err as { headers?: unknown } | null)?.headers;
+    if (
+      errHeaders &&
+      typeof errHeaders === "object" &&
+      !Array.isArray(errHeaders)
+    ) {
+      for (const [name, value] of Object.entries(
+        errHeaders as Record<string, unknown>,
+      )) {
+        if (typeof value === "string" && /^[a-z0-9-]+$/i.test(name)) {
+          reply.header(name, value);
+        }
+      }
+    }
     // Argon2 backpressure is retryable. Keep it distinct from a credential
     // failure and from an internal 500.
     if (
