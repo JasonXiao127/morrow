@@ -21,8 +21,11 @@
  *   `id:` line carrying the (clamped/current) cursor. Reasons:
  *   `malformed_cursor` (non-numeric Last-Event-ID), `cursor_clamped` (cursor
  *   was ahead of MAX(seq)), `replay_truncated` (more than REPLAY_MAX visible
- *   rows sat behind the cursor; the middle of the backlog is skipped and the
- *   stream continues live from the current MAX(seq)). Clients must refetch
+ *   rows, or more than REPLAY_MAX_BYTES serialized payload, sat behind the
+ *   cursor; the middle of the backlog is skipped and the stream continues live
+ *   from the current MAX(seq)), and `cursor_expired` (the requested cursor
+ *   precedes the oldest retained activity row, so retention already deleted
+ *   rows after it). Clients must refetch
  *   bootstrap/all queries on `resync` — events between the old cursor and the
  *   new one were not (and will not be) delivered on this stream.
  * - Every activity insert publishes its exact row after commit. The domain
@@ -42,6 +45,12 @@ import { TASK_ACCESS_SQL } from "./access.js";
 const HEARTBEAT_MS = 20_000;
 const REPLAY_BATCH = 200;
 const REPLAY_MAX = 5_000;
+/**
+ * Serialized-byte ceiling for one connect replay. A single task-notes edit
+ * snapshots both full rows (~200 KB), so 5,000 rows can exceed 1 GB; cap the
+ * replay payload too and resync instead of buffering/writing it in one burst.
+ */
+export const REPLAY_MAX_BYTES = 4 * 1024 * 1024;
 
 export interface ActivityEventRow {
   seq: number;
@@ -559,8 +568,41 @@ export function resetSseSlots(): void {
   sseUserCounts.clear();
 }
 
-function writeRaw(res: ServerResponse, chunk: string): void {
-  res.write(chunk);
+function writeRaw(res: ServerResponse, chunk: string): boolean {
+  return res.write(chunk);
+}
+
+/** Resolve once a backpressured response can accept more data or closes. */
+function waitForDrain(
+  res: ServerResponse,
+  isClosed: () => boolean,
+): Promise<void> {
+  if (isClosed() || res.destroyed || res.writableEnded) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const done = (): void => {
+      res.off("drain", done);
+      res.off("close", done);
+      res.off("error", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+    res.once("error", done);
+  });
+}
+
+/** Write one replay frame and wait for `drain` when the socket is full. */
+async function writeReplayFrame(
+  res: ServerResponse,
+  chunk: string,
+  isClosed: () => boolean,
+): Promise<void> {
+  if (isClosed()) return;
+  if (!writeRaw(res, chunk)) {
+    await waitForDrain(res, isClosed);
+  }
 }
 
 function formatActivity(row: ActivityEventRow): string {
@@ -584,7 +626,8 @@ function formatHello(cursor: number): string {
 export type SseResyncReason =
   | "malformed_cursor"
   | "cursor_clamped"
-  | "replay_truncated";
+  | "replay_truncated"
+  | "cursor_expired";
 
 function formatResync(cursor: number, reason: SseResyncReason): string {
   // Named event like `hello`; the `id:` line makes EventSource adopt the
@@ -612,8 +655,8 @@ export interface ResolvedSseCursor {
  * Resolve a raw `Last-Event-ID` / `?lastEventId=` value against the current
  * MAX(seq). Pure (no DB) so the clamp rules are unit-testable:
  * - absent/empty → fresh connect at maxSeq, no replay;
- * - non-numeric (`parseInt` → NaN) → fresh connect at maxSeq + resync
- *   (`malformed_cursor`): the client has no trustworthy baseline;
+ * - non-numeric or partially numeric (`12abc`) → fresh connect at maxSeq +
+ *   resync (`malformed_cursor`): the client has no trustworthy baseline;
  * - fractional → truncated toward zero by `parseInt` ("12.9" → 12), as before;
  * - negative → clamped to 0 and replayed from the start;
  * - ahead of maxSeq (including > MAX_SAFE_INTEGER, restored-DB reconnects)
@@ -628,7 +671,13 @@ export function resolveSseCursor(
   if (raw === undefined || raw.trim() === "") {
     return { cursor: max, replay: false };
   }
-  const value = Number.parseInt(raw, 10);
+  const trimmed = raw.trim();
+  // Accept an integer with optional sign/fraction, but reject trailing junk
+  // that parseInt would silently drop ("12abc" must not look like cursor 12).
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
+    return { cursor: max, replay: false, resync: "malformed_cursor" };
+  }
+  const value = Number.parseInt(trimmed, 10);
   if (Number.isNaN(value)) {
     return { cursor: max, replay: false, resync: "malformed_cursor" };
   }
@@ -660,6 +709,7 @@ interface ActivityLightRow {
   entity_type: string | null;
   entity_id: string | null;
   private_sidecar: number;
+  byte_size: number;
 }
 
 function loadActivityRowsLight(
@@ -671,30 +721,37 @@ function loadActivityRowsLight(
       `SELECT seq, actor_id, action, entity_type, entity_id,
               CASE WHEN instr(COALESCE(after_json, ''), '"__txWork"') > 0
                      OR instr(COALESCE(before_json, ''), '"__txWork"') > 0
-                   THEN 1 ELSE 0 END AS private_sidecar
+                   THEN 1 ELSE 0 END AS private_sidecar,
+              (length(CAST(COALESCE(before_json, '') AS BLOB))
+               + length(CAST(COALESCE(after_json, '') AS BLOB))
+               + length(CAST(COALESCE(summary, '') AS BLOB))
+               + 512) AS byte_size
        FROM activity WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
     )
     .all(since, limit) as ActivityLightRow[];
 }
 
 /**
- * Count visible rows behind `cursor`, stopping as soon as the count exceeds
- * REPLAY_MAX. Used before replay so an over-long backlog yields one `resync`
- * frame instead of REPLAY_MAX doomed frames followed by a silent live jump.
- * Visibility needs no JSON bodies, so the scan selects light columns only.
- * Scanning more than `scanCap` raw rows (mostly invisible to this user)
- * also treats the backlog as exceeded - the same resync path - instead of
- * scanning an unbounded history; exactness below the cap is unchanged.
+ * Count visible rows and payload bytes behind `cursor`, stopping as soon as
+ * either exceeds REPLAY_MAX / REPLAY_MAX_BYTES. Used before replay so an
+ * over-long/oversized backlog yields one `resync` frame instead of thousands
+ * of doomed frames followed by a silent live jump. Visibility needs no JSON
+ * parsing, so the scan selects light columns plus SQL-computed byte lengths.
+ * Scanning more than `scanCap` raw rows (mostly invisible to this user) also
+ * treats the backlog as exceeded - the same resync path - instead of scanning
+ * an unbounded history; exactness below the cap is unchanged.
  */
 export function visibleBacklogExceedsReplayMax(
   cursor: number,
   userId: string | null,
-  options: { scanCap?: number; replayMax?: number } = {},
+  options: { scanCap?: number; replayMax?: number; maxBytes?: number } = {},
 ): boolean {
   const scanCap = options.scanCap ?? REPLAY_SCAN_CAP;
   const replayMax = options.replayMax ?? REPLAY_MAX;
+  const maxBytes = options.maxBytes ?? REPLAY_MAX_BYTES;
   let counted = 0;
   let scanned = 0;
+  let bytes = 0;
   let since = cursor;
   for (;;) {
     const rows = loadActivityRowsLight(since, 500);
@@ -704,7 +761,8 @@ export function visibleBacklogExceedsReplayMax(
       if (scanned > scanCap) return true;
       if (!userId || activityVisibleTo(row, userId)) {
         counted += 1;
-        if (counted > replayMax) return true;
+        bytes += row.byte_size ?? 0;
+        if (counted > replayMax || bytes > maxBytes) return true;
       }
       since = row.seq;
     }
@@ -733,6 +791,18 @@ function maxActivitySeq(): number {
     return row?.m ?? 0;
   } catch {
     return 0;
+  }
+}
+
+/** Oldest retained activity seq, or null when the table is empty. */
+function minActivitySeq(): number | null {
+  try {
+    const row = getDb()
+      .prepare("SELECT MIN(seq) AS m FROM activity")
+      .get() as { m: number | null };
+    return typeof row?.m === "number" ? row.m : null;
+  } catch {
+    return null;
   }
 }
 
@@ -858,15 +928,26 @@ export async function sseHandler(
   client.lastSeq = lastSeq;
   let resyncReason = resolved.resync;
   let replay = resolved.replay;
-  if (replay && visibleBacklogExceedsReplayMax(lastSeq, client.userId)) {
-    // More visible rows sit behind the cursor than one replay may send.
-    // Sending REPLAY_MAX frames and then jumping live would permanently skip
-    // the middle of the backlog; instead resync from the current MAX(seq)
-    // and let the client's bootstrap refetch fill the gap.
-    resyncReason = "replay_truncated";
-    replay = false;
-    lastSeq = maxActivitySeq();
-    client.lastSeq = lastSeq;
+  if (replay) {
+    const oldestSeq = minActivitySeq();
+    if (oldestSeq !== null && oldestSeq > lastSeq + 1) {
+      // Retention/cleanup deleted the rows immediately after the client's
+      // cursor: replaying only the retained tail would silently skip the
+      // pruned gap, so resync and let bootstrap refetch the current state.
+      resyncReason = "cursor_expired";
+      replay = false;
+      lastSeq = maxActivitySeq();
+      client.lastSeq = lastSeq;
+    } else if (visibleBacklogExceedsReplayMax(lastSeq, client.userId)) {
+      // More visible rows/bytes sit behind the cursor than one replay may
+      // send. Sending REPLAY_MAX frames and then jumping live would
+      // permanently skip the middle of the backlog; instead resync from the
+      // current MAX(seq) and let the client's bootstrap refetch fill the gap.
+      resyncReason = "replay_truncated";
+      replay = false;
+      lastSeq = maxActivitySeq();
+      client.lastSeq = lastSeq;
+    }
   }
 
   // Register BEFORE replay: publishes racing the replay are buffered on the
@@ -876,16 +957,22 @@ export async function sseHandler(
   // that buffer — do not add one without keeping the flush.
   client.replaying = true;
   clients.add(client);
-  writeRaw(res, formatHello(lastSeq));
-  if (resyncReason) {
-    writeRaw(res, formatResync(lastSeq, resyncReason));
+  await writeReplayFrame(res, formatHello(lastSeq), () => closed);
+  if (!closed && resyncReason) {
+    await writeReplayFrame(
+      res,
+      formatResync(lastSeq, resyncReason),
+      () => closed,
+    );
   }
 
-  if (replay) {
+  if (replay && !closed) {
     let replayed = 0;
+    let replayedBytes = 0;
     try {
       let rows = loadActivityRows(lastSeq);
       while (!closed && rows.length > 0 && replayed < REPLAY_MAX) {
+        let budgetExceeded = false;
         for (const row of rows) {
           if (closed) break;
           if (row.seq <= lastSeq) continue;
@@ -894,12 +981,33 @@ export async function sseHandler(
             client.lastSeq = row.seq;
             continue;
           }
-          writeRaw(res, formatActivity(row));
+          const frame = formatActivity(row);
+          const frameBytes = Buffer.byteLength(frame, "utf8");
+          if (replayedBytes + frameBytes > REPLAY_MAX_BYTES) {
+            // Pre-scan under-estimated (e.g. JSON re-serialization expansion)
+            // or history grew during replay: stop shipping frames and resync
+            // from the current MAX(seq), matching the truncated path.
+            resyncReason = "replay_truncated";
+            replay = false;
+            budgetExceeded = true;
+            lastSeq = maxActivitySeq();
+            client.lastSeq = lastSeq;
+            await writeReplayFrame(
+              res,
+              formatResync(lastSeq, resyncReason),
+              () => closed,
+            );
+            break;
+          }
+          await writeReplayFrame(res, frame, () => closed);
+          replayedBytes += frameBytes;
+          replayed += 1;
           lastSeq = row.seq;
           client.lastSeq = row.seq;
-          replayed += 1;
         }
-        if (rows.length < REPLAY_BATCH) break;
+        if (!replay || budgetExceeded || closed || rows.length < REPLAY_BATCH) {
+          break;
+        }
         rows = loadActivityRows(lastSeq);
       }
     } catch {
@@ -917,6 +1025,7 @@ export async function sseHandler(
       client.lastSeq = row.seq;
     }
   }
+  if (closed) return;
 
   heartbeat = setInterval(() => {
     if (closed) return;
