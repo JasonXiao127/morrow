@@ -42,9 +42,23 @@ declare -A SECRETS=(
 )
 
 get_val() {
-  local key="$1" line
+  local key="$1" line value quote
   line="$(grep -E "^${key}=" "$ENV_FILE" | tail -n1 || true)"
-  echo "${line#*=}"
+  value="${line#*=}"
+  # Match dotenv-style values: trim surrounding whitespace/CR, then strip one
+  # matching pair of single or double quotes. Quoted empty strings count as
+  # unset so init-env generates the secret and paths map correctly.
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ ${#value} -ge 2 ]]; then
+    quote="${value:0:1}"
+    if [[ "$quote" == '"' || "$quote" == "'" ]] && [[ "${value: -1}" == "$quote" ]]; then
+      value="${value:1:${#value}-2}"
+    fi
+  fi
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
 }
 
 set_val() {
@@ -117,24 +131,25 @@ ensure_dir "$SECRETS_HOST"
 PUB_VAL="$(get_val VAPID_PUBLIC_KEY)"
 PRIV_VAL="$(get_val VAPID_PRIVATE_KEY)"
 if [[ -z "$PUB_VAL" && -z "$PRIV_VAL" ]]; then
-  if command -v node >/dev/null 2>&1; then
-    echo "Generating VAPID keys (local P-256)…"
-    VAPID_OUT="$(node -e 'const {generateKeyPairSync}=require("node:crypto");const {privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});const jwk=privateKey.export({format:"jwk"});const pub=Buffer.concat([Buffer.from([4]),Buffer.from(jwk.x,"base64url"),Buffer.from(jwk.y,"base64url")]).toString("base64url");process.stdout.write(pub+"\n"+jwk.d+"\n")' 2>/dev/null || true)"
-    PUB="$(printf '%s\n' "$VAPID_OUT" | sed -n '1p' | tr -d '\r' || true)"
-    PRIV="$(printf '%s\n' "$VAPID_OUT" | sed -n '2p' | tr -d '\r' || true)"
-    if [[ -n "$PUB" && -n "$PRIV" ]]; then
-      set_val "VAPID_PUBLIC_KEY" "$PUB" && echo "Generated VAPID_PUBLIC_KEY"
-      set_val "VAPID_PRIVATE_KEY" "$PRIV" && echo "Generated VAPID_PRIVATE_KEY"
-    else
-      echo "Could not generate VAPID keys; set them manually (P-256, base64url)."
-    fi
-  else
-    echo "node not found; set VAPID keys manually (P-256, base64url)."
+  if ! command -v node >/dev/null 2>&1; then
+    echo "FAIL: VAPID keys are empty but node is not installed; install Node 22 or set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY manually (P-256, base64url)." >&2
+    exit 1
   fi
+  echo "Generating VAPID keys (local P-256)…"
+  VAPID_OUT="$(node -e 'const {generateKeyPairSync}=require("node:crypto");const {privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});const jwk=privateKey.export({format:"jwk"});const pub=Buffer.concat([Buffer.from([4]),Buffer.from(jwk.x,"base64url"),Buffer.from(jwk.y,"base64url")]).toString("base64url");process.stdout.write(pub+"\n"+jwk.d+"\n")' 2>/dev/null || true)"
+  PUB="$(printf '%s\n' "$VAPID_OUT" | sed -n '1p' | tr -d '\r' || true)"
+  PRIV="$(printf '%s\n' "$VAPID_OUT" | sed -n '2p' | tr -d '\r' || true)"
+  if [[ -z "$PUB" || -z "$PRIV" ]]; then
+    echo "FAIL: could not generate VAPID keys; set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY manually (P-256, base64url)." >&2
+    exit 1
+  fi
+  set_val "VAPID_PUBLIC_KEY" "$PUB" && echo "Generated VAPID_PUBLIC_KEY"
+  set_val "VAPID_PRIVATE_KEY" "$PRIV" && echo "Generated VAPID_PRIVATE_KEY"
 elif [[ -z "$PUB_VAL" || -z "$PRIV_VAL" ]]; then
   # Filling only the missing half with a freshly generated key would silently
   # pair unrelated keys and break every push. Refuse and let the operator fix.
-  echo "VAPID key pair is incomplete; set both keys or blank both." >&2
+  echo "FAIL: VAPID key pair is incomplete; set both keys or blank both." >&2
+  exit 1
 else
   echo "Kept existing VAPID keys"
 fi

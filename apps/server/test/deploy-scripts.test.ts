@@ -39,6 +39,7 @@ const REPO_ROOT = path.resolve(
   "../../..",
 );
 const SCRIPT = path.join(REPO_ROOT, "deploy", "backup-cron.sh");
+const INIT_ENV_SCRIPT = path.join(REPO_ROOT, "deploy", "init-env.sh");
 const HEALTHCHECK_SCRIPT = path.join(REPO_ROOT, "deploy", "healthcheck.sh");
 
 type BetterSqlite3Ctor = new (
@@ -232,6 +233,210 @@ describe("deploy/backup-cron.sh", () => {
       expect(existsSync(derivedDir)).toBe(false);
     },
   );
+});
+
+/*
+ * deploy/init-env.sh coverage.
+ *
+ * Runs the real script against throwaway ENV_FILE and MORROW_DATA_DIR
+ * paths: quoted empty secrets and /data paths are normalized, generated
+ * VAPID keys stay valid, and incomplete-pair or Node-less bootstrap fails
+ * non-zero instead of leaving push half-configured.
+ */
+describe("deploy/init-env.sh", () => {
+  function runInitEnv(env: Record<string, string | undefined>) {
+    const clean: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) clean[key] = value;
+    }
+    delete clean["ENV_FILE"];
+    delete clean["MORROW_DATA_DIR"];
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete clean[key];
+      else clean[key] = value;
+    }
+    return spawnSync("/bin/bash", [INIT_ENV_SCRIPT], {
+      cwd: REPO_ROOT,
+      env: clean,
+      encoding: "utf8",
+    });
+  }
+
+  function commandOnlyPath(commands: string[]): string {
+    const binDir = sandbox();
+    for (const command of commands) {
+      const found = spawnSync(
+        "/bin/sh",
+        ["-c", 'command -v "$1"', "sh", command],
+        { encoding: "utf8" },
+      );
+      if (found.status !== 0) continue;
+      const target = found.stdout.trim();
+      if (!target) continue;
+      symlinkSync(target, path.join(binDir, command));
+    }
+    return binDir;
+  }
+
+  it("treats quoted empty secrets as unset and maps quoted /data paths", () => {
+    const root = sandbox();
+    const envPath = path.join(root, ".env");
+    const dataRoot = path.join(root, "data");
+    writeFileSync(
+      envPath,
+      [
+        'SESSION_SECRET=""',
+        "SETUP_TOKEN=''",
+        'REMINDERS_MCP_TOKEN=""',
+        'READYZ_TOKEN="  "',
+        'VAPID_PUBLIC_KEY=""',
+        "VAPID_PRIVATE_KEY=''",
+        'VAPID_SUBJECT=""',
+        'BACKUP_DIR="/data/backups"',
+        'SECRETS_DIR="/data/secrets"',
+        'DATABASE_PATH="/data/morrow.db"',
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+
+    const result = runInitEnv({ ENV_FILE: envPath, MORROW_DATA_DIR: dataRoot });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+
+    const envText = readFileSync(envPath, "utf8");
+    for (const key of [
+      "SESSION_SECRET",
+      "SETUP_TOKEN",
+      "REMINDERS_MCP_TOKEN",
+      "READYZ_TOKEN",
+    ]) {
+      expect(envText).toMatch(
+        new RegExp(`^${key}=[0-9a-f]{64}$`, "m"),
+      );
+    }
+    expect(envText).toMatch(/^VAPID_PUBLIC_KEY=[A-Za-z0-9_-]{80,}$/m);
+    expect(envText).toMatch(/^VAPID_PRIVATE_KEY=[A-Za-z0-9_-]{40,}$/m);
+    expect(envText).toMatch(/^VAPID_SUBJECT=mailto:admin@example\.com$/m);
+    expect(envText).not.toContain('=""');
+    expect(envText).not.toContain("=''");
+    expect(statSync(envPath).mode & 0o777).toBe(0o600);
+
+    const backups = path.join(dataRoot, "backups");
+    const secrets = path.join(dataRoot, "secrets");
+    expect(existsSync(backups)).toBe(true);
+    expect(existsSync(secrets)).toBe(true);
+    expect(statSync(backups).mode & 0o777).toBe(0o700);
+    expect(statSync(secrets).mode & 0o777).toBe(0o700);
+    for (const name of readdirSync(dataRoot)) {
+      expect(name).not.toContain('"');
+      expect(name).not.toContain("'");
+    }
+  });
+
+  it("fails non-zero on a partial VAPID key pair without overwriting it", () => {
+    const root = sandbox();
+    const envPath = path.join(root, ".env");
+    writeFileSync(
+      envPath,
+      'VAPID_PUBLIC_KEY="keep-me"\nVAPID_PRIVATE_KEY=""\n',
+      { mode: 0o600 },
+    );
+
+    const result = runInitEnv({
+      ENV_FILE: envPath,
+      MORROW_DATA_DIR: path.join(root, "data"),
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("VAPID key pair is incomplete");
+    const envText = readFileSync(envPath, "utf8");
+    expect(envText).toContain('VAPID_PUBLIC_KEY="keep-me"');
+    expect(envText).toContain('VAPID_PRIVATE_KEY=""');
+  });
+
+  it("fails non-zero when VAPID keys are empty and node is unavailable", () => {
+    const root = sandbox();
+    const envPath = path.join(root, ".env");
+    const dataRoot = path.join(root, "data");
+    writeFileSync(
+      envPath,
+      [
+        'SESSION_SECRET=""',
+        'VAPID_PUBLIC_KEY=""',
+        'VAPID_PRIVATE_KEY=""',
+        'BACKUP_DIR="/data/backups"',
+        'SECRETS_DIR="/data/secrets"',
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    const pathWithoutNode = commandOnlyPath([
+      "grep",
+      "tail",
+      "sed",
+      "chmod",
+      "cp",
+      "install",
+      "dirname",
+      "openssl",
+      "head",
+      "od",
+      "tr",
+    ]);
+
+    const result = runInitEnv({
+      ENV_FILE: envPath,
+      MORROW_DATA_DIR: dataRoot,
+      PATH: pathWithoutNode,
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("node is not installed");
+    expect(result.stdout).not.toContain("Prepared host data dirs");
+    expect(existsSync(path.join(dataRoot, "backups"))).toBe(true);
+    expect(existsSync(path.join(dataRoot, "secrets"))).toBe(true);
+    for (const name of readdirSync(dataRoot)) {
+      expect(name).not.toContain('"');
+    }
+  });
+
+  it("fails non-zero when node cannot generate VAPID keys", () => {
+    const root = sandbox();
+    const envPath = path.join(root, ".env");
+    writeFileSync(
+      envPath,
+      'VAPID_PUBLIC_KEY=""\nVAPID_PRIVATE_KEY=""\n',
+      { mode: 0o600 },
+    );
+    const binDir = commandOnlyPath([
+      "grep",
+      "tail",
+      "sed",
+      "chmod",
+      "cp",
+      "install",
+      "dirname",
+      "openssl",
+      "head",
+      "od",
+      "tr",
+    ]);
+    writeFileSync(
+      path.join(binDir, "node"),
+      "#!/bin/sh\nexit 1\n",
+      { mode: 0o755 },
+    );
+
+    const result = runInitEnv({
+      ENV_FILE: envPath,
+      MORROW_DATA_DIR: path.join(root, "data"),
+      PATH: binDir,
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("could not generate VAPID keys");
+    const envText = readFileSync(envPath, "utf8");
+    expect(envText).toContain('VAPID_PUBLIC_KEY=""');
+    expect(envText).toContain('VAPID_PRIVATE_KEY=""');
+  });
 });
 
 /*
