@@ -782,6 +782,40 @@ describe("outbox v3 mutation hooks (offline)", () => {
     ).toBe("Europe/Paris");
     expect(mocks.updateTimezone).not.toHaveBeenCalled();
   });
+
+  it("sends the cached daily-note rev online and stores the returned rev", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    const client = new QueryClient();
+    seedBootstrap(client);
+    mocks.dailySave.mockResolvedValue({
+      date: "2026-07-15",
+      content: "new daily",
+      rev: 2,
+      updatedAt: "2026-07-15T12:00:00.000Z",
+    });
+    const { result } = renderHook(() => useSaveDailyNote(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({
+        date: "2026-07-15",
+        content: "new daily",
+      });
+    });
+
+    expect(mocks.dailySave).toHaveBeenCalledWith(
+      "2026-07-15",
+      "new daily",
+      undefined,
+      1,
+    );
+    expect(
+      client.getQueryData<{
+        dailyNotes?: Array<{ rev: number; content: string }>;
+      }>(queryKeys.bootstrap)?.dailyNotes?.[0],
+    ).toMatchObject({ content: "new daily", rev: 2 });
+  });
 });
 
 describe("pending-sync undo (outbox v3)", () => {
@@ -923,5 +957,49 @@ describe("pending-sync undo (outbox v3)", () => {
         dailyNotes?: Array<{ content: string }>;
       }>(queryKeys.bootstrap)?.dailyNotes?.[0]?.content,
     ).toBe("old daily");
+  });
+});
+
+describe("product online TypeError fallback", () => {
+  beforeEach(() => {
+    vi.stubGlobal("navigator", { onLine: true });
+    mocks.enqueueOutbox.mockReset().mockImplementation(async (input: {
+      kind: string;
+      entityId: string;
+      payload: Record<string, unknown>;
+    }) => ({
+      opId: `op-${input.kind}`,
+      kind: input.kind,
+      entityId: input.entityId,
+      payload: input.payload,
+      createdAt: "2026-07-15T00:00:00.000Z",
+      attempts: 0,
+    }));
+    mocks.replayOutbox.mockReset().mockResolvedValue({
+      replayed: 0,
+      remaining: 0,
+      conflicts: 0,
+    });
+    mocks.subtaskCreate.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("kicks an outbox replay after a subtask create queues on TypeError", async () => {
+    const client = new QueryClient();
+    seedBootstrap(client);
+    mocks.subtaskCreate.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { result } = renderHook(() => useSubtaskMutations("task-1"), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.create.mutateAsync("Step one");
+    });
+
+    expect(mocks.enqueueOutbox).toHaveBeenCalledTimes(1);
+    expect(mocks.replayOutbox).toHaveBeenCalledTimes(1);
   });
 });

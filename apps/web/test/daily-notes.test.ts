@@ -148,6 +148,35 @@ describe("dailyNotesApi", () => {
     );
   });
 
+  it("sends If-Match when a revision is supplied without changing the body", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        date: "2026-12-06",
+        content: "Cas",
+        rev: 4,
+        updatedAt: null,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const saved = await dailyNotesApi.save(
+      "2026-12-06",
+      "Cas",
+      undefined,
+      3,
+    );
+
+    expect(saved.rev).toBe(4);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/daily-notes/2026-12-06",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ content: "Cas" }),
+        headers: expect.objectContaining({ "If-Match": '"rev-3"' }),
+      }),
+    );
+  });
+
   it("normalizes a bare date as an empty note", () => {
     expect(normalizeDailyNote({ date: "2026-12-06" })).toEqual({
       date: "2026-12-06",

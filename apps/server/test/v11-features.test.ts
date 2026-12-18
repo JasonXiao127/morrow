@@ -653,6 +653,75 @@ describe("v1.1 daily notes", () => {
     ).toEqual(["2026-12-05"]);
   });
 
+  it("enforces optional If-Match revisions on whole-document PUT without breaking legacy upserts", async () => {
+    const first = await api("PUT", "/api/daily-notes/2026-12-07", {
+      content: "v1",
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.headers["etag"]).toBe('"rev-1"');
+
+    const updated = await api(
+      "PUT",
+      "/api/daily-notes/2026-12-07",
+      { content: "v2" },
+      { "if-match": '"rev-1"' },
+    );
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json()).toMatchObject({ content: "v2", rev: 2 });
+    expect(updated.headers["etag"]).toBe('"rev-2"');
+
+    const stale = await api(
+      "PUT",
+      "/api/daily-notes/2026-12-07",
+      { content: "stale overwrite" },
+      { "if-match": '"rev-1"' },
+    );
+    expect(stale.statusCode).toBe(412);
+    expect(stale.headers["etag"]).toBe('"rev-2"');
+    expect(stale.json()).toMatchObject({
+      code: "stale_revision",
+      current: { date: "2026-12-07", content: "v2", rev: 2 },
+    });
+    const malformed = await api(
+      "PUT",
+      "/api/daily-notes/2026-12-07",
+      { content: "malformed" },
+      { "if-match": "not-an-etag" },
+    );
+    expect(malformed.statusCode).toBe(412);
+
+    const afterConflict = await api("GET", "/api/daily-notes/2026-12-07");
+    expect(afterConflict.json()).toMatchObject({ content: "v2", rev: 2 });
+
+    // Requests without If-Match keep the legacy last-write-wins upsert.
+    const legacy = await api("PUT", "/api/daily-notes/2026-12-07", {
+      content: "v3",
+    });
+    expect(legacy.statusCode).toBe(200);
+    expect(legacy.json()).toMatchObject({ content: "v3", rev: 3 });
+
+    const staleClear = await api(
+      "PUT",
+      "/api/daily-notes/2026-12-07",
+      { content: "   " },
+      { "if-match": '"rev-2"' },
+    );
+    expect(staleClear.statusCode).toBe(412);
+    const cleared = await api(
+      "PUT",
+      "/api/daily-notes/2026-12-07",
+      { content: "   " },
+      { "if-match": '"rev-3"' },
+    );
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json()).toEqual({
+      date: "2026-12-07",
+      content: "",
+      rev: 0,
+      updatedAt: null,
+    });
+  });
+
   it("rejects malformed dates, ranges, and bodies", async () => {
     for (const url of [
       "/api/daily-notes/2026-02-30",

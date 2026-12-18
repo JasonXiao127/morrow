@@ -11,12 +11,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   enqueueOutbox: vi.fn(),
+  replayOutbox: vi.fn(),
   complete: vi.fn(),
   snooze: vi.fn(),
   update: vi.fn(),
 }));
 
-vi.mock("@/lib/outbox", () => ({ enqueueOutbox: mocks.enqueueOutbox }));
+vi.mock("@/lib/outbox", () => ({
+  enqueueOutbox: mocks.enqueueOutbox,
+  replayOutbox: mocks.replayOutbox,
+}));
 
 vi.mock("@/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api")>();
@@ -55,7 +59,14 @@ function makeWrapper(client: QueryClient) {
 describe("offline mutation fast path", () => {
   beforeEach(() => {
     vi.stubGlobal("navigator", { onLine: false });
-    mocks.enqueueOutbox.mockResolvedValue(undefined);
+    mocks.enqueueOutbox.mockReset().mockResolvedValue(undefined);
+    mocks.replayOutbox.mockReset().mockResolvedValue({
+      replayed: 0,
+      remaining: 0,
+      conflicts: 0,
+    });
+    mocks.complete.mockReset();
+    mocks.snooze.mockReset();
     mocks.update.mockReset();
   });
 
@@ -391,5 +402,23 @@ describe("offline mutation fast path", () => {
       snoozedUntil: "2026-07-15T09:00:00.000Z",
       pendingSync: true,
     });
+  });
+
+  it("kicks an outbox replay after an online network TypeError fallback", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    const task = makeTask({ id: "task-offline-fallback", rev: 2, title: "Pay" });
+    mocks.complete.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCompleteTask(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({ task });
+    });
+
+    expect(mocks.complete).toHaveBeenCalledTimes(1);
+    expect(mocks.enqueueOutbox).toHaveBeenCalledTimes(1);
+    expect(mocks.replayOutbox).toHaveBeenCalledTimes(1);
   });
 });

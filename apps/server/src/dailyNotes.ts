@@ -7,7 +7,14 @@
  */
 import type { FastifyInstance } from "fastify";
 import { getDb } from "@morrow/db";
-import { isWallDate, nowIso } from "@morrow/shared";
+import {
+  etagForRev,
+  ifMatchAllows,
+  isWallDate,
+  nowIso,
+  parseIfMatch,
+  problem,
+} from "@morrow/shared";
 import { requireAuth } from "./authz.js";
 import { badRequest } from "./errors.js";
 import { checkIdempotencyKey } from "./httpSupport.js";
@@ -168,18 +175,43 @@ export async function registerDailyNoteRoutes(
     }
 
     const db = getDb();
+    const current = getDailyNote(auth.user.id, date);
+    // Optional optimistic concurrency: clients that know the revision send
+    // If-Match so a stale whole-document PUT cannot silently erase another
+    // tab/device's text. Clients without the header keep the legacy upsert.
+    if (req.headers["if-match"] !== undefined) {
+      const parsed = parseIfMatch(req.headers["if-match"]);
+      if (!ifMatchAllows(parsed, current.rev)) {
+        const traceId = (req.id ?? "") as string;
+        return reply
+          .code(412)
+          .header("content-type", "application/problem+json")
+          .header("cache-control", "no-store")
+          .header("ETag", etagForRev(current.rev))
+          .send({
+            ...problem(412, "Precondition Failed", {
+              detail: `Stale revision. Current rev is ${current.rev}.`,
+              code: "stale_revision",
+              ...(traceId ? { traceId } : {}),
+              details: { current },
+            }),
+          });
+      }
+    }
     const now = nowIso();
     if (!isNonEmpty(content)) {
       db.prepare("DELETE FROM daily_notes WHERE user_id = ? AND date = ?").run(
         auth.user.id,
         date,
       );
-      return reply.send({
-        date,
-        content: "",
-        rev: 0,
-        updatedAt: null,
-      } satisfies DailyNote);
+      return reply
+        .header("ETag", etagForRev(0))
+        .send({
+          date,
+          content: "",
+          rev: 0,
+          updatedAt: null,
+        } satisfies DailyNote);
     }
 
     const tx = db.transaction(() => {
@@ -194,6 +226,7 @@ export async function registerDailyNoteRoutes(
       ).run(auth.user.id, date, content, now, now);
     });
     tx();
-    return reply.send(getDailyNote(auth.user.id, date));
+    const saved = getDailyNote(auth.user.id, date);
+    return reply.header("ETag", etagForRev(saved.rev)).send(saved);
   });
 }

@@ -698,6 +698,7 @@ export function setDailyNoteInCaches(
   client: QueryClient,
   date: string,
   content: string,
+  rev?: number,
 ): void {
   patchBootstrap(client, (bootstrap) => {
     const existing = bootstrap.dailyNotes ?? [];
@@ -712,7 +713,10 @@ export function setDailyNoteInCaches(
       ...previous,
       date,
       content,
-      rev: previous?.rev ?? 0,
+      rev:
+        typeof rev === "number" && Number.isFinite(rev)
+          ? rev
+          : (previous?.rev ?? 0),
     };
     return {
       ...bootstrap,

@@ -12,8 +12,10 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   precondition_required`; stale → `412 stale_revision` with the current
   compact representation and a fresh `ETag`. Guarded: task
   `PATCH`/`DELETE`/`complete`/`snooze`/`skip`, list `PATCH`/`DELETE`, and
-  tag `PATCH`/`DELETE`. Not guarded (no `If-Match` check): subtask
-  `PATCH`/`DELETE` and attachment `DELETE`. An empty task patch (`{}` /
+  tag `PATCH`/`DELETE`. Daily-note `PUT` accepts an optional `If-Match`
+  (absent keeps the legacy upsert; stale returns 412 `stale_revision`). Not
+  guarded (no `If-Match` check): subtask `PATCH`/`DELETE` and attachment
+  `DELETE`. An empty task patch (`{}` /
   unknown-only / `baseRev`-only — no recognized field) is `400
   invalid_task` and writes no revision bump or activity row.
 - `Idempotency-Key` replays the stored result with `200` +
@@ -201,7 +203,10 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   dates return `400`.
 - `PUT /api/daily-notes/:date` `{ content }` upserts and increments `rev`;
   whitespace-only content deletes the row so empty scratchpads never appear in
-  calendars, search, or backups. Content is capped at 100,000 characters.
+  calendars, search, or backups. Content is capped at 100,000 characters. An
+  optional `If-Match: "rev-N"` guards against stale whole-document overwrites
+  (`412 stale_revision` with the current note and ETag on mismatch); requests
+  without the header keep the legacy upsert.
 - `GET /api/bootstrap` includes the account's non-empty `dailyNotes`.
 - `POST /api/lists` and `PATCH /api/lists/:id` accept `pinnedOrder` (integer
   or null), `headerNote` (string or null, ≤100,000), and `headerNoteCollapsed`

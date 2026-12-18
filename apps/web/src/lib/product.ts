@@ -21,7 +21,7 @@ import {
   type Task,
 } from "@/api";
 import { announce } from "./announce";
-import { enqueueOutbox } from "./outbox";
+import { enqueueOutbox, replayOutbox } from "./outbox";
 import { bootstrapQueryOptions, invalidateBootstrap, queryKeys } from "./query";
 import { useAppData } from "./queries";
 import {
@@ -143,6 +143,24 @@ function isOfflineNow(): boolean {
   return typeof navigator !== "undefined" && !navigator.onLine;
 }
 
+/** Kick a replay/backoff after an online TypeError fallback queues an op. */
+async function queueAfterNetworkFallback<T>(
+  queued: Promise<T>,
+): Promise<T> {
+  const result = await queued;
+  if (typeof navigator !== "undefined" && navigator.onLine) {
+    try {
+      const replay = replayOutbox as unknown;
+      if (typeof replay === "function") {
+        void (replay as () => Promise<unknown>)().catch(() => undefined);
+      }
+    } catch {
+      // Replay scheduling must never turn a queued save into a failure.
+    }
+  }
+  return result;
+}
+
 function isPendingSyncTag(tag: Tag): boolean {
   return tag.pendingSync === true;
 }
@@ -180,7 +198,7 @@ export function useCreateTag() {
       try {
         return await tagApi.create({ id, name: input.name, color });
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -246,7 +264,7 @@ export function useUpdateTag() {
       try {
         return await tagApi.update(tag, patch);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -323,7 +341,7 @@ export function useDeleteTag() {
         await tagApi.remove(tag);
         return { queued: false };
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -423,7 +441,7 @@ export function useSetTaskTags() {
       try {
         return await tagApi.setForTask(taskId, tagIds);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -551,7 +569,7 @@ export function useSubtaskMutations(taskId: string | null) {
       try {
         return await subtaskApi.create(ownerTaskId, { id, title });
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -616,7 +634,7 @@ export function useSubtaskMutations(taskId: string | null) {
       try {
         return await subtaskApi.update(subtask, patch);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -683,7 +701,7 @@ export function useSubtaskMutations(taskId: string | null) {
         await subtaskApi.remove(subtask);
         return { queued: false };
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },

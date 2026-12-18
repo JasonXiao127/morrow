@@ -30,7 +30,8 @@ import {
 } from "@/api";
 import { announce } from "./announce";
 import { reportConflict } from "./conflict";
-import { enqueueOutbox, isQueueableSettingsPatch } from "./outbox";
+import { enqueueOutbox, isQueueableSettingsPatch, replayOutbox } from "./outbox";
+import { withDailyNoteLock } from "./daily-note-lock";
 import { bootstrapQueryOptions, invalidateTaskQueries, queryKeys, type TaskListKey } from "./query";
 import {
   isCompletedRecurringOccurrence,
@@ -429,6 +430,28 @@ function normalizeUpdatePatch(patch: UpdateTaskInput): UpdateTaskInput {
   return patch;
 }
 
+/**
+ * An online mutation that fell back to the outbox after a network TypeError
+ * must kick a replay right away (the browser never fires `online` when
+ * navigator.onLine stayed true and no backoff timer exists yet).
+ */
+async function queueAfterNetworkFallback<T>(
+  queued: Promise<T>,
+): Promise<T> {
+  const result = await queued;
+  if (typeof navigator !== "undefined" && navigator.onLine) {
+    try {
+      const replay = replayOutbox as unknown;
+      if (typeof replay === "function") {
+        void (replay as () => Promise<unknown>)().catch(() => undefined);
+      }
+    } catch {
+      // Replay scheduling must never turn a queued save into a failure.
+    }
+  }
+  return result;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Mutations                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -456,7 +479,7 @@ export function useCreateTask() {
       try {
         return await taskApi.create(input);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -573,7 +596,7 @@ export function useUpdateTask() {
         return await taskApi.update(task, serverPatch);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        return queue();
+        return queueAfterNetworkFallback(queue());
       }
     },
     onMutate: async ({ task, patch }) => {
@@ -729,7 +752,7 @@ export function useCompleteTask() {
         return await taskApi.complete(task, occurrenceKey);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        return queue();
+        return queueAfterNetworkFallback(queue());
       }
     },
     onMutate: async ({ task, occurrenceKey }) => {
@@ -878,7 +901,7 @@ export function useReopenTask() {
         return await taskApi.update(task, patch);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        return queue();
+        return queueAfterNetworkFallback(queue());
       }
     },
     onMutate: async (task) => {
@@ -1005,7 +1028,7 @@ export function useSnoozeTask() {
         return await taskApi.snooze(task, until);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        return queue();
+        return queueAfterNetworkFallback(queue());
       }
     },
     onMutate: async ({ task, until }) => {
@@ -1109,7 +1132,7 @@ export function useSkipTask() {
         return await taskApi.skip(task, occurrenceKey);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        return queue();
+        return queueAfterNetworkFallback(queue());
       }
     },
     onMutate: async ({ task }) => {
@@ -1202,7 +1225,7 @@ export function useDeleteTask() {
         return { queued: false };
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        return queue();
+        return queueAfterNetworkFallback(queue());
       }
     },
     onMutate: async (task) => {
@@ -1282,7 +1305,7 @@ export function useCreateList() {
       try {
         return await listApi.create(input);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1360,7 +1383,7 @@ export function useClearCheckedList() {
         const result = await listApi.clearChecked(list);
         return { ...result, queued: false };
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1443,7 +1466,7 @@ export function useUpdateList() {
       try {
         return await listApi.update(list, patch);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1531,7 +1554,7 @@ export function useDeleteList() {
         await listApi.remove(list);
         return { queued: false };
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1614,7 +1637,7 @@ export function useUpdateListNote() {
       try {
         return await listApi.update(list, patch);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1648,9 +1671,11 @@ export function useSaveDailyNote() {
     mutationFn: async ({
       date,
       content,
+      rev,
     }: {
       date: string;
       content: string;
+      rev?: number;
     }) => {
       // Capture the pre-save text here (before any optimistic patch) so the
       // queued op's rollback/undo inverse returns to it. The outbox
@@ -1662,17 +1687,26 @@ export function useSaveDailyNote() {
         (candidate) => candidate.date === date,
       );
       const beforeContent = existingNote?.content ?? "";
+      const expectedRev =
+        typeof rev === "number" && Number.isFinite(rev)
+          ? rev
+          : existingNote?.rev;
       const queue = async () => {
         const record = await enqueueOutbox({
           kind: "daily-note.put",
           entityId: date,
-          payload: { date, content, beforeContent },
+          payload: {
+            date,
+            content,
+            beforeContent,
+            ...(typeof expectedRev === "number" ? { rev: expectedRev } : {}),
+          },
         });
         setDailyNoteInCaches(queryClient, date, content);
         return {
           date,
           content,
-          rev: existingNote?.rev ?? 0,
+          rev: expectedRev ?? 0,
           updatedAt: new Date().toISOString(),
           pendingSync: true,
           pendingOpId: record?.opId,
@@ -1681,16 +1715,21 @@ export function useSaveDailyNote() {
       };
       if (typeof navigator !== "undefined" && !navigator.onLine) return queue();
       try {
-        return await dailyNotesApi.save(date, content);
+        return await dailyNotesApi.save(date, content, undefined, expectedRev);
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
     onMutate: async () => ({ snapshot: snapshotTaskCaches(queryClient) }),
     onSuccess: (note, { date, content }) => {
       const clean = withoutPendingOpId(note as Record<string, unknown>) as typeof note;
-      setDailyNoteInCaches(queryClient, date, clean.content ?? content);
+      setDailyNoteInCaches(
+        queryClient,
+        date,
+        clean.content ?? content,
+        typeof clean.rev === "number" ? clean.rev : undefined,
+      );
       if ((note as { pendingSync?: unknown }).pendingSync === true) {
         // Quiet (autosave): text is safe in the queue, DailyScratchpad's own
         // status line reports Saved. Undo inverse = prior content.
@@ -1736,26 +1775,50 @@ export function useSendTaskToScratchpad() {
       date: string;
       existing: string;
     }) => {
-      const noteLines = (task.notes ?? "")
-        .trim()
-        .split("\n")
-        .filter((line) => line.trim() !== "")
-        .map((line) => `  ${line}`)
-        .join("\n");
-      const bullet = `- ${task.title}${noteLines ? `\n${noteLines}` : ""}`;
-      const content = existing.trim()
-        ? `${existing.trimEnd()}\n${bullet}`
-        : bullet;
-      const saved = await dailyNotesApi.save(date, content);
-      try {
-        await taskApi.remove(task);
-      } catch (error) {
-        // The note write is not part of the task delete; compensate so a
-        // failed archive cannot leave duplicated scratchpad text.
-        await dailyNotesApi.save(date, existing).catch(() => {});
-        throw error;
-      }
-      return { saved, content };
+      return withDailyNoteLock(date, async () => {
+        // Read the latest cached scratchpad inside the same-origin lock: a
+        // debounced unmount flush may have just saved newer text than the
+        // render-time `existing` captured by the caller.
+        const bootstrap = queryClient.getQueryData<BootstrapData>(
+          queryKeys.bootstrap,
+        );
+        const cachedNote = (bootstrap?.dailyNotes ?? []).find(
+          (candidate) => candidate.date === date,
+        );
+        const baseExisting = cachedNote?.content ?? existing;
+        const baseRev = cachedNote?.rev;
+        const noteLines = (task.notes ?? "")
+          .trim()
+          .split("\n")
+          .filter((line) => line.trim() !== "")
+          .map((line) => `  ${line}`)
+          .join("\n");
+        const bullet = `- ${task.title}${noteLines ? `\n${noteLines}` : ""}`;
+        const content = baseExisting.trim()
+          ? `${baseExisting.trimEnd()}\n${bullet}`
+          : bullet;
+        const saved = await dailyNotesApi.save(
+          date,
+          content,
+          undefined,
+          baseRev,
+        );
+        try {
+          await taskApi.remove(task);
+        } catch (error) {
+          // Compensate only the exact write we made: the CAS rev ensures a
+          // later edit from another tab/device is never overwritten.
+          if (typeof saved.rev === "number") {
+            await dailyNotesApi
+              .save(date, baseExisting, undefined, saved.rev)
+              .catch(() => {});
+          } else {
+            await dailyNotesApi.save(date, baseExisting).catch(() => {});
+          }
+          throw error;
+        }
+        return { saved, content, beforeContent: baseExisting };
+      });
     },
     onMutate: async (input) => {
       await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
@@ -1786,7 +1849,20 @@ export function useSendTaskToScratchpad() {
       const undoId = pushUndo({
         label: `send “${input.task.title}” to today’s scratchpad`,
         fallback: async () => {
-          await dailyNotesApi.save(input.date, input.existing);
+          try {
+            if (typeof result.saved.rev === "number") {
+              await dailyNotesApi.save(
+                input.date,
+                result.beforeContent,
+                undefined,
+                result.saved.rev,
+              );
+            } else {
+              await dailyNotesApi.save(input.date, result.beforeContent);
+            }
+          } catch {
+            // Later scratchpad edits win; still restore the reminder.
+          }
           await trashApi.restoreTask(input.task.id);
         },
       });
@@ -1856,7 +1932,7 @@ export function useUpdateSettings() {
         const result = await api.updateSettings(patch);
         return { settings: result.settings as Record<string, unknown> };
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1929,7 +2005,7 @@ export function useUpdateAccountTimezone() {
         await userApi.updateTimezone(timezone);
         return {};
       } catch (error) {
-        if (error instanceof TypeError) return queue();
+        if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },

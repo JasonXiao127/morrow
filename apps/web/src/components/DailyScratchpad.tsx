@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Plus, Sparkles } from "lucide-react";
+import { withDailyNoteLock } from "@/lib/daily-note-lock";
 import { formatGroupDate } from "@/lib/format";
 import { useAppData, useCreateTask, useSaveDailyNote } from "@/lib/queries";
 import { scheduleFields } from "@/lib/schedule";
@@ -156,7 +157,9 @@ export function DailyScratchpad({
           saveStateRef.current === state && !state.detached;
         if (isCurrent()) setStatus("saving");
         try {
-          await runSaveMutation({ date: state.date, content });
+          await withDailyNoteLock(state.date, () =>
+            runSaveMutation({ date: state.date, content }),
+          );
           if (seq === state.seq) {
             state.saved = content;
             if (saveStateRef.current === state) {

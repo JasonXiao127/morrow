@@ -987,12 +987,14 @@ export const dailyNotesApi = {
     date: string,
     content: string,
     signal?: AbortSignal,
+    rev?: number,
   ): Promise<DailyNote> {
     const raw = await apiFetch<unknown>(
       `/daily-notes/${encodeURIComponent(date)}`,
       {
         method: "PUT",
         body: { content },
+        headers: ifMatchHeaders(rev),
         signal,
       },
     );

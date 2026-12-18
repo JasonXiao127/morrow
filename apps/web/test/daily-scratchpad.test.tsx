@@ -451,6 +451,31 @@ describe("DailyScratchpad", () => {
     });
   });
 
+  describe("same-origin serialization", () => {
+    it("runs each date's PUT inside the shared daily-note Web Lock", async () => {
+      const request = vi.fn(
+        (_name: string, fn: () => Promise<unknown>) => fn(),
+      );
+      vi.stubGlobal("navigator", { onLine: true, locks: { request } });
+      try {
+        render(<DailyScratchpad date="2026-12-06" />);
+        const input = screen.getByLabelText("Scratchpad for 2026-12-06");
+        fireEvent.focus(input);
+        fireEvent.change(input, { target: { value: "locked text" } });
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+        await settle();
+        expect(request).toHaveBeenCalledWith(
+          "morrow-daily-note:2026-12-06",
+          expect.any(Function),
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   describe("Tab boundary handling (no focus trap)", () => {
     const setup = (value: string, caret: number) => {
       render(<DailyScratchpad date="2026-12-06" />);
