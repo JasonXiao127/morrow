@@ -118,15 +118,26 @@ export function upsertTask(
   const timedZoneValue = [parsed.dtstart, parsed.due].some(
     (value) => Boolean(value?.instant),
   );
-  const tz =
-    clientZone ??
-    (existing?.timezone && isValidTimeZone(existing.timezone)
+  const dateOnlyAllDay =
+    !hasTimedValue &&
+    !timedZoneValue &&
+    Boolean(parsed.due?.date || parsed.dtstart?.date);
+  const storedExistingZone =
+    existing?.timezone && isValidTimeZone(existing.timezone)
       ? existing.timezone
-      : hasTimedValue || timedZoneValue
-        ? "UTC"
-        : isValidTimeZone(user.timezone)
-          ? user.timezone
-          : "UTC");
+      : null;
+  const inheritedZone =
+    hasTimedValue || timedZoneValue
+      ? "UTC"
+      : isValidTimeZone(user.timezone)
+        ? user.timezone
+        : "UTC";
+  // A DATE-valued VTODO without a client TZID inherits the account timezone:
+  // persist NULL so account-timezone rebases keep working, while still using
+  // the resolved account zone for derivation/serialization here.
+  const persistedTimezone =
+    clientZone ?? storedExistingZone ?? (dateOnlyAllDay ? null : inheritedZone);
+  const tz = persistedTimezone ?? inheritedZone;
   const now = nowIso();
   const id = existing?.id ?? idFromHref(href) ?? newId();
   const existingFull = existing
@@ -413,7 +424,7 @@ export function upsertTask(
     let preservedNextAt = existingFull.next_occurrence_at;
     const preservedNextLocal = existingFull.next_occurrence_local;
     occurrenceSeq = existingFull.occurrence_seq;
-    const tzChanged = existingFull.timezone !== tz;
+    const tzChanged = (existingFull.timezone ?? null) !== persistedTimezone;
     const reminderClockChanged =
       allDay && existingFull.reminder_time_local !== reminderTimeLocal;
     if (
@@ -592,7 +603,7 @@ export function upsertTask(
     due_at: dueAt,
     due_date: dueDate,
     all_day: allDay ? 1 : 0,
-    timezone: tz,
+    timezone: persistedTimezone,
     remind_at: effectiveRemindAt,
     reminder_disabled: reminderDisabled,
     reminder_time_local: reminderTimeLocal,

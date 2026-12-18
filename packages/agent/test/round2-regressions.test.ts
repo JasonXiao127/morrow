@@ -406,4 +406,99 @@ describe("round-2 agent regressions", () => {
       database.close();
     }
   });
+
+  it("leaves agent-created all-day tasks inherited from the account timezone", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite, USER_ID);
+      const operations = normalizeItemOperations(store, [
+        {
+          kind: "create_item",
+          title: "All-day inherited",
+          dueDate: "2026-12-10",
+        },
+        {
+          kind: "create_item",
+          title: "All-day inherited series",
+          dueDate: "2026-12-10",
+          repeat: "daily",
+        },
+      ]);
+      for (const operation of operations) {
+        expect(operation.kind).toBe("create_task");
+        if (operation.kind === "create_task") {
+          expect(operation.input.timezone).toBeUndefined();
+        }
+      }
+      const proposal = createProposal(store, {
+        conversationId: null,
+        summary: "Create all-day items",
+        operations,
+      });
+      applyStored(store, proposal.id);
+
+      const rows = database.sqlite
+        .prepare(
+          `SELECT title, all_day, timezone, remind_at, next_occurrence_at,
+                  dtstart_local
+             FROM tasks
+            WHERE title LIKE 'All-day inherited%'
+            ORDER BY title`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      expect(rows).toEqual([
+        {
+          title: "All-day inherited",
+          all_day: 1,
+          timezone: null,
+          remind_at: "2026-12-10T09:00:00.000Z",
+          next_occurrence_at: null,
+          dtstart_local: null,
+        },
+        {
+          title: "All-day inherited series",
+          all_day: 1,
+          timezone: null,
+          remind_at: "2026-12-10T09:00:00.000Z",
+          next_occurrence_at: "2026-12-10T09:00:00.000Z",
+          dtstart_local: "2026-12-10T09:00:00",
+        },
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("leaves an agent all-day apply override inherited from the account timezone", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite, USER_ID);
+      const operations = normalizeItemOperations(store, [
+        {
+          kind: "create_item",
+          title: "All-day overridden",
+          dueDate: "2026-12-10",
+        },
+      ]);
+      const proposal = createProposal(store, {
+        conversationId: null,
+        summary: "Create and override an all-day item",
+        operations,
+      });
+      applyStored(store, proposal.id, { 0: { dueDate: "2026-12-20" } });
+      const row = taskRow(
+        database,
+        (
+          database.sqlite
+            .prepare("SELECT id FROM tasks WHERE title = ?")
+            .get("All-day overridden") as { id: string }
+        ).id,
+      );
+      expect(row["all_day"]).toBe(1);
+      expect(row["timezone"]).toBeNull();
+      expect(row["remind_at"]).toBe("2026-12-20T09:00:00.000Z");
+    } finally {
+      database.close();
+    }
+  });
 });

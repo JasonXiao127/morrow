@@ -790,7 +790,6 @@ function withOverride(
         dueDate: date,
         dueAt: null,
         allDay: true,
-        timezone,
         remindAt: null,
         reminderTimeLocal: null,
       };
@@ -881,7 +880,6 @@ function withOverride(
         dueDate: date,
         dueAt: null,
         allDay: true,
-        timezone,
       };
       if (sourceHadReminder) {
         const boundaryTime = reminderTime ?? sourceTime ?? "09:00:00";

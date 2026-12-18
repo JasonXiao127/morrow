@@ -301,6 +301,100 @@ describe("CalDAV audit regressions", () => {
     }
   });
 
+  it("leaves DATE-valued VTODO timezones inherited and rebases their reminders", async () => {
+    const reset = await api("PATCH", "/api/me", {
+      payload: { timezone: "UTC" },
+    });
+    expect(reset.statusCode).toBe(200);
+    const uid = "audit-tz-allday-inherit@example.test";
+    const put = await dav("PUT", "/calendars/inbox/audit-tz-allday-inherit.ics", {
+      body: vtodo(uid, "All-day inherited zone", [
+        "DTSTART;VALUE=DATE:20261110",
+        "DUE;VALUE=DATE:20261110",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "TRIGGER:-PT30M",
+        "END:VALARM",
+      ]),
+    });
+    expect(put.statusCode).toBe(201);
+    const taskId = taskIdForUid(uid);
+    type Row = {
+      timezone: string | null;
+      all_day: number;
+      reminder_time_local: string | null;
+      reminder_disabled: number;
+      remind_at: string | null;
+    };
+    const read = () =>
+      getDb()
+        .prepare(
+          `SELECT timezone, all_day, reminder_time_local, reminder_disabled, remind_at
+             FROM tasks WHERE id = ?`,
+        )
+        .get(taskId) as Row;
+    expect(read()).toEqual({
+      timezone: null,
+      all_day: 1,
+      reminder_time_local: "09:00:00",
+      reminder_disabled: 0,
+      remind_at: "2026-11-10T08:30:00.000Z",
+    });
+    try {
+      const patched = await api("PATCH", "/api/me", {
+        payload: { timezone: "Asia/Tokyo" },
+      });
+      expect(patched.statusCode).toBe(200);
+      expect(read().timezone).toBeNull();
+      expect(read().remind_at).toBe("2026-11-09T23:30:00.000Z");
+    } finally {
+      const restore = await api("PATCH", "/api/me", {
+        payload: { timezone: "UTC" },
+      });
+      expect(restore.statusCode).toBe(200);
+    }
+    expect(read().remind_at).toBe("2026-11-10T08:30:00.000Z");
+
+    // A client-supplied TZID stays pinned instead of inheriting the account.
+    const pinnedUid = "audit-tz-allday-pinned@example.test";
+    const pinnedPut = await dav(
+      "PUT",
+      "/calendars/inbox/audit-tz-allday-pinned.ics",
+      {
+        body: vtodo(pinnedUid, "All-day pinned zone", [
+          "DTSTART;TZID=America/New_York;VALUE=DATE:20261110",
+          "DUE;TZID=America/New_York;VALUE=DATE:20261110",
+          "BEGIN:VALARM",
+          "ACTION:DISPLAY",
+          "TRIGGER:-PT30M",
+          "END:VALARM",
+        ]),
+      },
+    );
+    expect(pinnedPut.statusCode).toBe(201);
+    const pinnedId = taskIdForUid(pinnedUid);
+    const pinnedRow = () =>
+      getDb()
+        .prepare("SELECT timezone, remind_at FROM tasks WHERE id = ?")
+        .get(pinnedId) as { timezone: string | null; remind_at: string | null };
+    expect(pinnedRow()).toEqual({
+      timezone: "America/New_York",
+      remind_at: "2026-11-10T13:30:00.000Z",
+    });
+    await api("PATCH", "/api/me", { payload: { timezone: "Asia/Tokyo" } });
+    try {
+      expect(pinnedRow()).toEqual({
+        timezone: "America/New_York",
+        remind_at: "2026-11-10T13:30:00.000Z",
+      });
+    } finally {
+      const restore = await api("PATCH", "/api/me", {
+        payload: { timezone: "UTC" },
+      });
+      expect(restore.statusCode).toBe(200);
+    }
+  });
+
   it("moves inherited exception timing when the base series is rescheduled", async () => {
     const uid = "audit-inherited-ex-timing@example.test";
     const seriesHref = "/calendars/inbox/audit-inherited-series.ics";

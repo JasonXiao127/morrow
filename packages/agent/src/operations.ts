@@ -207,7 +207,8 @@ export function scheduleFields(
       bits.dueDate = effectiveDate;
       bits.dueAt = null;
       bits.allDay = true;
-      bits.timezone = timezone;
+      // An all-day date inherits the account timezone: leave the task-level
+      // timezone unset so future account-timezone changes rebase its reminder.
     }
   } else if (remindTime) {
     effectiveDate = fallbackDate;
