@@ -121,6 +121,26 @@ function taskRow(overrides: BackupRow): BackupRow {
   };
 }
 
+function exceptionRow(overrides: BackupRow): BackupRow {
+  return {
+    id: "01900000-0000-7000-8000-0000000000a1",
+    task_id: TASK_A,
+    user_id: OWNER_A,
+    recurrence_id: "2026-11-02",
+    caldav_href: "task.ics~ex.ics",
+    ical_sequence: 0,
+    patch_json: "{}",
+    status: null,
+    completed_at: null,
+    ical_extra_json: null,
+    rev: 1,
+    created_at: OLD,
+    updated_at: OLD,
+    deleted_at: null,
+    ...overrides,
+  };
+}
+
 function activityRow(overrides: BackupRow): BackupRow {
   return {
     seq: 1,
@@ -680,6 +700,284 @@ describe("dedupeInboxLists legacy identity collisions", () => {
         { integrity_check: "ok" },
       ]);
       expect(target.sqlite.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      target.close();
+    }
+  });
+});
+
+describe("restore primary owner without exported rows", () => {
+  it("creates the signed owner stub on fresh restore even when only member rows exist", async () => {
+    const data: BackupData = {
+      lists: [listRow({ id: LIST_B, user_id: MEMBER_B, created_at: OLD })],
+      listMembers: [],
+      tags: [],
+      dailyNotes: [],
+      tasks: [
+        taskRow({
+          id: TASK_B,
+          user_id: MEMBER_B,
+          list_id: LIST_B,
+          title: "Member task",
+          created_at: OLD,
+        }),
+      ],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [],
+      settings: {},
+      activity: [],
+    };
+    const { document } = createBackupDocument(data, {
+      exportedAt: NOW,
+      primaryOwnerId: OWNER_A,
+    });
+    expect(document.primaryOwnerId).toBe(OWNER_A);
+
+    const fresh = open();
+    try {
+      const outcome = restoreIntoDb(
+        fresh.sqlite as unknown as BackupDb,
+        document,
+      );
+      expect(outcome.stubbedUsers).toEqual([
+        `restored-${MEMBER_B.replaceAll("-", "").slice(0, 8)}`,
+      ]);
+      const owner = fresh.sqlite
+        .prepare("SELECT username, role, password_hash FROM users WHERE id = ?")
+        .get(OWNER_A) as {
+        username: string;
+        role: string;
+        password_hash: string;
+      };
+      expect(owner).toMatchObject({ username: "owner", role: "owner" });
+      expect(owner.password_hash.startsWith("UNUSABLE-RESTORED-")).toBe(true);
+      expect(
+        fresh.sqlite
+          .prepare("SELECT username, role FROM users WHERE id = ?")
+          .get(MEMBER_B),
+      ).toEqual({
+        username: `restored-${MEMBER_B.replaceAll("-", "").slice(0, 8)}`,
+        role: "member",
+      });
+      expect(
+        fresh.sqlite.prepare("SELECT user_id FROM lists WHERE id = ?").get(LIST_B),
+      ).toEqual({ user_id: MEMBER_B });
+      expect(
+        fresh.sqlite.prepare("SELECT user_id FROM tasks WHERE id = ?").get(TASK_B),
+      ).toEqual({ user_id: MEMBER_B });
+    } finally {
+      fresh.close();
+    }
+  });
+
+  it("creates the signed owner stub when the entire backup has no row references", async () => {
+    const data: BackupData = {
+      lists: [],
+      listMembers: [],
+      tags: [],
+      dailyNotes: [],
+      tasks: [],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [],
+      settings: {},
+      activity: [],
+    };
+    const { document } = createBackupDocument(data, {
+      exportedAt: NOW,
+      primaryOwnerId: OWNER_A,
+    });
+    const fresh = open();
+    try {
+      restoreIntoDb(fresh.sqlite as unknown as BackupDb, document);
+      expect(
+        fresh.sqlite
+          .prepare("SELECT username, role FROM users WHERE id = ?")
+          .get(OWNER_A),
+      ).toEqual({ username: "owner", role: "owner" });
+    } finally {
+      fresh.close();
+    }
+  });
+});
+
+describe("dedupeInboxLists recurrence-exception href repair", () => {
+  it("renames moved exceptions that collide with keeper tasks or exceptions", async () => {
+    const duplicate = "01900000-0000-7000-8000-0000000000f9";
+    const taskDup = "01900000-0000-7000-8000-0000000000fa";
+    const exKeeper = "01900000-0000-7000-8000-0000000000e1";
+    const exMoved = "01900000-0000-7000-8000-0000000000e2";
+    const exTaskCollision = "01900000-0000-7000-8000-0000000000e3";
+    const data: BackupData = {
+      lists: [
+        listRow({ id: LIST_A, created_at: OLD }),
+        listRow({ id: duplicate, created_at: NOW }),
+      ],
+      listMembers: [],
+      tags: [],
+      dailyNotes: [],
+      tasks: [
+        taskRow({
+          id: TASK_A,
+          list_id: LIST_A,
+          ical_uid: "dup-series",
+          caldav_href: "dup-series.ics",
+          rrule: "RRULE:FREQ=DAILY",
+        }),
+        taskRow({
+          id: taskDup,
+          list_id: duplicate,
+          title: "Duplicate series",
+          ical_uid: "dup-series",
+          caldav_href: "dup-series.ics",
+          rrule: "RRULE:FREQ=DAILY",
+          created_at: NOW,
+        }),
+      ],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [
+        exceptionRow({
+          id: exKeeper,
+          task_id: TASK_A,
+          recurrence_id: "2026-11-02",
+          caldav_href: "dup-series.ics~ex-abc.ics",
+          created_at: OLD,
+        }),
+        exceptionRow({
+          id: exMoved,
+          task_id: taskDup,
+          recurrence_id: "2026-11-02",
+          caldav_href: "dup-series.ics~ex-abc.ics",
+          created_at: NOW,
+        }),
+        exceptionRow({
+          id: exTaskCollision,
+          task_id: taskDup,
+          recurrence_id: "2026-11-03",
+          caldav_href: "dup-series.ics",
+          created_at: NOW,
+        }),
+      ],
+      settings: {},
+      activity: [],
+    };
+    const { bytes, document } = createBackupDocument(data, {
+      exportedAt: NOW,
+      primaryOwnerId: OWNER_A,
+    });
+    expect(verifyBackupBytes(bytes).ok).toBe(true);
+
+    const target = open();
+    try {
+      await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      expect(
+        target.sqlite
+          .prepare(
+            "SELECT id FROM lists WHERE user_id = ? AND is_inbox = 1 AND deleted_at IS NULL",
+          )
+          .all(OWNER_A),
+      ).toEqual([{ id: LIST_A }]);
+      const rows = target.sqlite
+        .prepare(
+          "SELECT id, task_id, caldav_href FROM task_recurrence_exceptions ORDER BY id",
+        )
+        .all() as Array<{
+        id: string;
+        task_id: string;
+        caldav_href: string;
+      }>;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      expect(byId.get(exKeeper)?.caldav_href).toBe(
+        "dup-series.ics~ex-abc.ics",
+      );
+      expect(byId.get(exMoved)?.caldav_href).toBe(
+        `dup-series.ics~ex-abc.ics~${exMoved}`,
+      );
+      expect(byId.get(exTaskCollision)?.caldav_href).toBe(
+        `dup-series.ics~${exTaskCollision}`,
+      );
+      expect(new Set(rows.map((row) => row.caldav_href)).size).toBe(3);
+      for (const row of rows) {
+        expect(row.caldav_href.length).toBeLessThanOrEqual(512);
+        for (const segment of row.caldav_href.split("/")) {
+          expect(segment.length).toBeLessThanOrEqual(128);
+          expect(segment).not.toBe("");
+        }
+      }
+      expect(target.sqlite.pragma("integrity_check")).toEqual([
+        { integrity_check: "ok" },
+      ]);
+      expect(target.sqlite.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      target.close();
+    }
+  });
+
+  it("clamps renamed exception hrefs to normalizeHref segment limits", async () => {
+    const duplicate = "01900000-0000-7000-8000-0000000000f9";
+    const taskDup = "01900000-0000-7000-8000-0000000000fa";
+    const longBase = `${"a".repeat(120)}.ics`;
+    const exMoved = "01900000-0000-7000-8000-0000000000e4";
+    const data: BackupData = {
+      lists: [
+        listRow({ id: LIST_A, created_at: OLD }),
+        listRow({ id: duplicate, created_at: NOW }),
+      ],
+      listMembers: [],
+      tags: [],
+      dailyNotes: [],
+      tasks: [
+        taskRow({
+          id: TASK_A,
+          list_id: LIST_A,
+          ical_uid: "long-series",
+          caldav_href: longBase,
+          rrule: "RRULE:FREQ=DAILY",
+        }),
+        taskRow({
+          id: taskDup,
+          list_id: duplicate,
+          title: "Duplicate long series",
+          ical_uid: "long-series",
+          caldav_href: longBase,
+          rrule: "RRULE:FREQ=DAILY",
+          created_at: NOW,
+        }),
+      ],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [
+        exceptionRow({
+          id: exMoved,
+          task_id: taskDup,
+          caldav_href: longBase,
+          created_at: NOW,
+        }),
+      ],
+      settings: {},
+      activity: [],
+    };
+    const { document } = createBackupDocument(data, { exportedAt: NOW });
+    const target = open();
+    try {
+      restoreIntoDb(target.sqlite as unknown as BackupDb, document);
+      const row = target.sqlite
+        .prepare(
+          "SELECT caldav_href FROM task_recurrence_exceptions WHERE id = ?",
+        )
+        .get(exMoved) as { caldav_href: string };
+      expect(row.caldav_href.length).toBeLessThanOrEqual(128);
+      expect(row.caldav_href).toContain(exMoved);
+      expect(row.caldav_href).not.toBe(longBase);
     } finally {
       target.close();
     }

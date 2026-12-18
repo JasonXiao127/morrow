@@ -519,10 +519,6 @@ function ensureBackupUsers(
       }
     }
   }
-  if (ids.size === 0) return [];
-  const settingsTz = data.settings["timezone"];
-  const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
-  const now = new Date().toISOString();
   // On a fresh-database restore there is no live owner to remap to. Prefer
   // the export's signed primaryOwnerId; legacy backups fall back to the
   // inferred Inbox owner rather than whichever UUID happens to sort first.
@@ -531,17 +527,6 @@ function ensureBackupUsers(
     options.primaryOwnerId.length > 0
       ? options.primaryOwnerId
       : null;
-  const preferredOwnerId =
-    explicitOwnerId && ids.has(explicitOwnerId)
-      ? explicitOwnerId
-      : inferBackupPrimaryOwnerId(data);
-  const preferred =
-    preferredOwnerId && ids.has(preferredOwnerId) ? preferredOwnerId : null;
-  const orderedIds = [...ids].sort((a, b) => {
-    if (a === preferred) return -1;
-    if (b === preferred) return 1;
-    return a.localeCompare(b);
-  });
   const ownerRoleTaken = Boolean(
     db
       .prepare(
@@ -549,20 +534,54 @@ function ensureBackupUsers(
       )
       .get(),
   );
+  // Signed metadata is authoritative on a fresh restore even when the source
+  // owner has no exported rows: add that id so it becomes the owner stub and
+  // member rows are never promoted to workspace owner. A live restore already
+  // has its owner (and remapped rows), so it must not invent a source-owner
+  // stub when none of the remapped rows reference that id.
+  if (explicitOwnerId && !ownerRoleTaken) ids.add(explicitOwnerId);
+  if (ids.size === 0) return [];
+  const settingsTz = data.settings["timezone"];
+  const timezone = typeof settingsTz === "string" ? settingsTz : "UTC";
+  const now = new Date().toISOString();
+  const preferredOwnerId = explicitOwnerId
+    ? ids.has(explicitOwnerId)
+      ? explicitOwnerId
+      : null
+    : inferBackupPrimaryOwnerId(data);
+  const preferred =
+    preferredOwnerId && ids.has(preferredOwnerId) ? preferredOwnerId : null;
+  const orderedIds = [...ids].sort((a, b) => {
+    if (a === preferred) return -1;
+    if (b === preferred) return 1;
+    return a.localeCompare(b);
+  });
   let ownerAssigned = ownerRoleTaken;
   const stubbedUsers: string[] = [];
   for (const id of orderedIds) {
+    const shouldOwn = !ownerAssigned && (preferred ? id === preferred : true);
     const existing = db
-      .prepare("SELECT id, deleted_at FROM users WHERE id = ?")
-      .get(id) as { id: string; deleted_at: string | null } | undefined;
-    if (existing && !existing.deleted_at) continue;
+      .prepare("SELECT id, role, deleted_at FROM users WHERE id = ?")
+      .get(id) as
+      | { id: string; role: string; deleted_at: string | null }
+      | undefined;
+    if (existing && !existing.deleted_at) {
+      if (shouldOwn) {
+        ownerAssigned = true;
+        if (existing.role !== "owner") {
+          db.prepare(
+            "UPDATE users SET role = 'owner', updated_at = ?, rev = rev + 1 WHERE id = ?",
+          ).run(now, id);
+        }
+      }
+      continue;
+    }
     // An existing-but-soft-deleted user is treated as absent: the rows she
     // owned would otherwise stay attached to an invisible account. She is
     // revived through the same stub path below (UPDATE instead of INSERT,
     // since the primary key already exists), becoming a `restored-…`
     // member with an unusable password that `stubbedUsers` reports.
     const reviving = Boolean(existing);
-    const shouldOwn = !ownerAssigned && (preferred ? id === preferred : true);
     if (shouldOwn) ownerAssigned = true;
     const usernameTaken = (name: string): boolean =>
       Boolean(
@@ -764,6 +783,144 @@ function reparentInboxTasksWithIdentityRepair(
   return nextTasks;
 }
 
+function uniqueInboxExceptionHref(
+  base: string,
+  exceptionId: string,
+  used: ReadonlySet<string>,
+): string {
+  const safeId =
+    exceptionId.replace(/[^A-Za-z0-9._~-]/g, "_") || "exception";
+  const parts = base.split("/");
+  const prefix = parts.slice(0, -1);
+  const leaf = parts[parts.length - 1] ?? "";
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    let suffix = attempt === 0 ? `~${safeId}` : `~${safeId}-${attempt}`;
+    if (suffix.length > 127) suffix = suffix.slice(-127);
+    let filename = `${leaf}${suffix}`;
+    if (filename.length > 128) {
+      filename = `${leaf.slice(0, Math.max(0, 128 - suffix.length))}${suffix}`;
+    }
+    if (filename === "") filename = suffix;
+    let candidate = [...prefix, filename].join("/");
+    if (candidate.length > 512) {
+      const excess = candidate.length - 512;
+      if (filename.length - excess >= 1) {
+        filename = filename.slice(0, filename.length - excess);
+        candidate = [...prefix, filename].join("/");
+      }
+    }
+    if (
+      candidate !== base &&
+      candidate.length <= 512 &&
+      !used.has(candidate)
+    ) {
+      return candidate;
+    }
+  }
+  throw new Error("could not allocate a unique recurrence exception href");
+}
+
+/**
+ * After duplicate Inboxes are merged, recurrence exceptions whose tasks moved
+ * into the keeper collection share the keeper's exception namespace (the DB
+ * unique index only scopes hrefs per task). Rename colliding moved exceptions
+ * deterministically against keeper tasks/exceptions and each other so CalDAV
+ * href resolution is never ambiguous. Existing keeper rows keep their hrefs.
+ */
+function repairInboxExceptionsWithHrefRepair(
+  exceptions: BackupRow[],
+  originalTasks: BackupRow[],
+  nextTasks: BackupRow[],
+  remap: ReadonlyMap<string, string>,
+  keeperOwners: ReadonlyMap<string, string>,
+): BackupRow[] {
+  if (exceptions.length === 0 || remap.size === 0) return exceptions;
+  const originalTaskById = new Map<string, BackupRow>();
+  for (const row of originalTasks) {
+    const id = row["id"];
+    if (typeof id === "string" && id !== "") originalTaskById.set(id, row);
+  }
+  const nextTaskById = new Map<string, BackupRow>();
+  for (const row of nextTasks) {
+    const id = row["id"];
+    if (typeof id === "string" && id !== "") nextTaskById.set(id, row);
+  }
+  const isMovedTask = (taskId: string): boolean => {
+    const original = originalTaskById.get(taskId);
+    const next = nextTaskById.get(taskId);
+    if (!original || !next || next["deleted_at"] != null) return false;
+    const originalListId =
+      typeof original["list_id"] === "string" ? original["list_id"] : null;
+    return Boolean(originalListId && remap.has(originalListId));
+  };
+  const nextExceptions = exceptions.map((row) => ({ ...row }));
+  const keeperIds = new Set(remap.values());
+  for (const keeperId of keeperIds) {
+    const ownerId = keeperOwners.get(keeperId);
+    const used = new Set<string>();
+    const taskIdsInScope = new Set<string>();
+    for (const task of nextTasks) {
+      if (task["deleted_at"] != null) continue;
+      const listId =
+        typeof task["list_id"] === "string" ? task["list_id"] : null;
+      const inScope =
+        listId === keeperId ||
+        (listId === null && Boolean(ownerId) && task["user_id"] === ownerId);
+      if (!inScope) continue;
+      const taskId = task["id"];
+      if (typeof taskId === "string" && taskId !== "") {
+        taskIdsInScope.add(taskId);
+      }
+      const href = task["caldav_href"];
+      if (typeof href === "string" && href !== "") {
+        used.add(href);
+      } else if (typeof taskId === "string" && taskId !== "") {
+        used.add(`${taskId}.ics`);
+      }
+    }
+    const keeperExceptions: number[] = [];
+    const movedExceptions: number[] = [];
+    for (let index = 0; index < nextExceptions.length; index += 1) {
+      const row = nextExceptions[index];
+      if (!row || row["deleted_at"] != null) continue;
+      const taskId = row["task_id"];
+      if (typeof taskId !== "string" || !taskIdsInScope.has(taskId)) continue;
+      if (isMovedTask(taskId)) movedExceptions.push(index);
+      else keeperExceptions.push(index);
+    }
+    for (const index of keeperExceptions) {
+      const row = nextExceptions[index];
+      const href = row?.["caldav_href"];
+      if (typeof href === "string" && href !== "") used.add(href);
+    }
+    movedExceptions.sort((left, right) => {
+      const a = nextExceptions[left];
+      const b = nextExceptions[right];
+      const created = String(a?.["created_at"] ?? "").localeCompare(
+        String(b?.["created_at"] ?? ""),
+      );
+      return created !== 0
+        ? created
+        : String(a?.["id"] ?? "").localeCompare(String(b?.["id"] ?? ""));
+    });
+    for (const index of movedExceptions) {
+      const row = nextExceptions[index];
+      if (!row) continue;
+      const href = row["caldav_href"];
+      if (typeof href !== "string" || href === "") continue;
+      if (!used.has(href)) {
+        used.add(href);
+        continue;
+      }
+      const id = typeof row["id"] === "string" ? row["id"] : "";
+      const replacement = uniqueInboxExceptionHref(href, id, used);
+      used.add(replacement);
+      row["caldav_href"] = replacement;
+    }
+  }
+  return nextExceptions;
+}
+
 export function dedupeInboxLists(
   data: BackupData,
   deletedAt = new Date().toISOString(),
@@ -798,7 +955,25 @@ export function dedupeInboxLists(
   }
   if (remap.size === 0) return data;
 
+  const keeperIds = new Set(remap.values());
   const tasks = reparentInboxTasksWithIdentityRepair(data.tasks, remap);
+  let taskRecurrenceExceptions = data.taskRecurrenceExceptions;
+  if (taskRecurrenceExceptions) {
+    const keeperOwners = new Map<string, string>();
+    for (const row of data.lists) {
+      const id = typeof row["id"] === "string" ? row["id"] : "";
+      if (!keeperIds.has(id)) continue;
+      const userId = typeof row["user_id"] === "string" ? row["user_id"] : "";
+      if (userId !== "") keeperOwners.set(id, userId);
+    }
+    taskRecurrenceExceptions = repairInboxExceptionsWithHrefRepair(
+      taskRecurrenceExceptions,
+      data.tasks,
+      tasks,
+      remap,
+      keeperOwners,
+    );
+  }
   let listMembers = data.listMembers;
   if (listMembers) {
     const seen = new Set<string>();
@@ -824,7 +999,15 @@ export function dedupeInboxLists(
       ...(typeof rev === "number" ? { rev: rev + 1 } : {}),
     };
   });
-  return { ...data, lists, tasks, listMembers };
+  return {
+    ...data,
+    lists,
+    tasks,
+    listMembers,
+    ...(data.taskRecurrenceExceptions !== undefined
+      ? { taskRecurrenceExceptions }
+      : {}),
+  };
 }
 
 /**
