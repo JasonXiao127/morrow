@@ -4,9 +4,9 @@
  * task rows so serializers and collection queries handle both uniformly.
  */
 import { getDb } from "@morrow/db";
-import { newId, uuidSchema } from "@morrow/shared";
+import { newId, tagNameSchema, uuidSchema } from "@morrow/shared";
 import { TASK_ACCESS_SQL } from "./access.js";
-import type { CalDavTag } from "./caldavVtodo.js";
+import { CalDavIcsError, type CalDavTag } from "./caldavVtodo.js";
 import type {
   CalDavCollection,
   CalDavExceptionRow,
@@ -186,8 +186,9 @@ function virtualExceptionTask(
     base.all_day === 1 ||
     base.all_day === true ||
     (base.due_date !== null && base.due_at === null);
+  const dtstartPatched = "dtstartLocal" in patch;
   const timingPatched =
-    "dtstartLocal" in patch ||
+    dtstartPatched ||
     (patch["dueAt"] !== undefined && patch["dueAt"] !== base.due_at) ||
     (patch["dueDate"] !== undefined && patch["dueDate"] !== base.due_date) ||
     ("allDay" in patch && Boolean(patch["allDay"]) !== baseAllDay);
@@ -224,6 +225,7 @@ function virtualExceptionTask(
     recurrence_id: exception.recurrence_id,
     recurrence_range: null,
     recurrence_timing_patched: timingPatched,
+    recurrence_dtstart_patched: dtstartPatched,
     recurrence_base_all_day: baseAllDay,
     recurrence_base_timezone: base.timezone,
     rrule: null,
@@ -398,10 +400,18 @@ export function applyCategories(
   for (const rawName of names) {
     const name = rawName.trim();
     if (name === "") continue;
-    const key = name.toLocaleLowerCase("en-US");
+    const validated = tagNameSchema.safeParse(name);
+    if (!validated.success) {
+      throw new CalDavIcsError(
+        "invalid_calendar_data",
+        `CATEGORIES contains an invalid tag name: ${validated.error.issues[0]?.message ?? "invalid tag name"}.`,
+      );
+    }
+    const cleanName = validated.data;
+    const key = cleanName.toLocaleLowerCase("en-US");
     if (seen.has(key)) continue;
     seen.add(key);
-    unique.push(name);
+    unique.push(cleanName);
   }
   const ids: string[] = [];
   for (const name of unique.slice(0, 20)) {

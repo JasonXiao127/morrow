@@ -560,4 +560,162 @@ describe("POST /api/import/ics", () => {
     );
     expect(missing.statusCode).toBe(404);
   });
+
+  it("is idempotent for multi-VALARM VTODOs regardless of alarm order or kind", async () => {
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Multi VALARM import" },
+    });
+    const listId = (list.json() as { id: string }).id;
+    const relativeCalendar = ics(
+      vtodo([
+        "UID:multi-alarm-relative@test",
+        "SUMMARY:Multi relative alarms",
+        "DUE:20261110T100000Z",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "DESCRIPTION:Five minutes before",
+        "TRIGGER:-PT5M",
+        "END:VALARM",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "DESCRIPTION:Ten minutes before",
+        "TRIGGER:-PT10M",
+        "END:VALARM",
+      ]),
+    );
+    const firstRelative = await importRaw(relativeCalendar, listId);
+    expect(firstRelative.statusCode).toBe(200);
+    const firstRelativeJson = firstRelative.json() as {
+      totals: { imported: number; conflict: number };
+    };
+    expect(firstRelativeJson.totals.imported).toBe(1);
+    expect(firstRelativeJson.totals.conflict).toBe(0);
+    expect(taskByUid("multi-alarm-relative@test", listId)?.[
+      "remind_offset_minutes"
+    ]).toBe(-10);
+    const secondRelative = await importRaw(relativeCalendar, listId);
+    const secondRelativeJson = secondRelative.json() as {
+      ok: boolean;
+      totals: { unchanged: number; conflict: number };
+    };
+    expect(secondRelativeJson.ok).toBe(true);
+    expect(secondRelativeJson.totals.unchanged).toBe(1);
+    expect(secondRelativeJson.totals.conflict).toBe(0);
+
+    const mixedCalendar = ics(
+      vtodo([
+        "UID:multi-alarm-mixed@test",
+        "SUMMARY:Multi mixed alarms",
+        "DUE:20261110T100000Z",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "DESCRIPTION:Thirty minutes before",
+        "TRIGGER:-PT30M",
+        "END:VALARM",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "DESCRIPTION:Absolute nine",
+        "TRIGGER;VALUE=DATE-TIME:20261110T090000Z",
+        "END:VALARM",
+      ]),
+    );
+    const firstMixed = await importRaw(mixedCalendar, listId);
+    expect(firstMixed.statusCode).toBe(200);
+    expect(
+      (firstMixed.json() as { totals: { imported: number } }).totals.imported,
+    ).toBe(1);
+    const mixedRow = taskByUid("multi-alarm-mixed@test", listId);
+    expect(mixedRow?.["remind_offset_minutes"]).toBeNull();
+    const mixedRemindAt = (
+      getDb()
+        .prepare(
+          "SELECT remind_at FROM tasks WHERE ical_uid = ? AND deleted_at IS NULL",
+        )
+        .get("multi-alarm-mixed@test") as { remind_at: string | null }
+    ).remind_at;
+    expect(mixedRemindAt).toBe("2026-11-10T09:00:00.000Z");
+    const secondMixed = await importRaw(mixedCalendar, listId);
+    const secondMixedJson = secondMixed.json() as {
+      ok: boolean;
+      totals: { unchanged: number; conflict: number };
+    };
+    expect(secondMixedJson.ok).toBe(true);
+    expect(secondMixedJson.totals.unchanged).toBe(1);
+    expect(secondMixedJson.totals.conflict).toBe(0);
+  });
+
+  it("rejects mixed date types, DURATION without DTSTART, and inverted VEVENT dates", async () => {
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Date validation import" },
+    });
+    const listId = (list.json() as { id: string }).id;
+    const res = await importRaw(
+      ics(
+        vtodo([
+          "UID:import-mixed-a@test",
+          "SUMMARY:Mixed A",
+          "DTSTART:20260115T090000Z",
+          "DUE;VALUE=DATE:20260120",
+        ]),
+        vtodo([
+          "UID:import-mixed-b@test",
+          "SUMMARY:Mixed B",
+          "DTSTART;VALUE=DATE:20260115",
+          "DUE:20260120T090000Z",
+        ]),
+        vtodo([
+          "UID:import-duration-no-start@test",
+          "SUMMARY:Duration only",
+          "DURATION:PT1H",
+        ]),
+        vtodo([
+          "UID:import-due-before-start@test",
+          "SUMMARY:Due before start",
+          "DTSTART:20260115T100000Z",
+          "DUE:20260115T090000Z",
+        ]),
+        [
+          "BEGIN:VEVENT",
+          "UID:import-event-mixed@test",
+          "SUMMARY:Event mixed types",
+          "DTSTART;VALUE=DATE:20260115",
+          "DTEND:20260116T000000Z",
+          "END:VEVENT",
+        ].join("\r\n"),
+        [
+          "BEGIN:VEVENT",
+          "UID:import-event-inverted@test",
+          "SUMMARY:Event inverted",
+          "DTSTART:20260115T100000Z",
+          "DTEND:20260115T090000Z",
+          "END:VEVENT",
+        ].join("\r\n"),
+        [
+          "BEGIN:VEVENT",
+          "UID:import-event-allday-inverted@test",
+          "SUMMARY:Event all-day inverted",
+          "DTSTART;VALUE=DATE:20260115",
+          "DTEND;VALUE=DATE:20260115",
+          "END:VEVENT",
+        ].join("\r\n"),
+      ),
+      listId,
+    );
+    expect(res.statusCode).toBe(200);
+    const json = res.json() as {
+      totals: { imported: number; failed: number };
+      failures: Array<{ code: string }>;
+    };
+    expect(json.totals.imported).toBe(0);
+    expect(json.totals.failed).toBe(7);
+    expect(json.failures.map((failure) => failure.code)).toEqual([
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+    ]);
+  });
 });

@@ -22,8 +22,11 @@ import {
   CalDavIcsError,
   MAX_ICAL_SEQUENCE,
   applyIcsDuration,
+  assertValidIcsNotes,
   parseIcsDurationParts,
   priorityFromIcal,
+  type ParsedAlarm,
+  type ParsedDateValue,
   type ParsedVtodo,
 } from "./caldavVtodo.js";
 import {
@@ -92,6 +95,88 @@ export function completedOccurrenceKey(
     existing.next_occurrence_at ??
     existing.due_at
   );
+}
+
+/** Anchor instant used to order relative/absolute VALARM triggers. */
+export function alarmAnchorMs(
+  dueAt: string | null,
+  dueDate: string | null,
+  dtstart: ParsedDateValue | null,
+): number | null {
+  if (dueAt) {
+    const ms = Date.parse(dueAt);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (dueDate) {
+    const ms = Date.parse(`${dueDate}T00:00:00.000Z`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (dtstart?.instant) {
+    const ms = Date.parse(dtstart.instant);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (dtstart?.date) {
+    const ms = Date.parse(`${dtstart.date}T00:00:00.000Z`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  return null;
+}
+
+export interface SelectedAlarm {
+  alarm: ParsedAlarm;
+  instant: number | null;
+}
+
+/**
+ * Deterministic VALARM selection shared by VTODO writes and ICS import
+ * fingerprinting: the earliest trigger instant wins (relative offsets compare
+ * against the due/DTSTART anchor; without an anchor the smallest relative
+ * offset wins). Mixed known/unknown instants keep the first alarm.
+ */
+export function selectEarliestAlarm(
+  alarms: readonly ParsedAlarm[],
+  alarmBaseMs: number | null,
+): SelectedAlarm | null {
+  const alarmInstant = (alarm: ParsedAlarm): number | null => {
+    if (alarm.triggerAt !== null) {
+      const ms = Date.parse(alarm.triggerAt);
+      return Number.isNaN(ms) ? null : ms;
+    }
+    if (alarm.triggerMinutes !== null && alarmBaseMs !== null) {
+      return alarmBaseMs + alarm.triggerMinutes * 60_000;
+    }
+    return null;
+  };
+  let chosenAlarm: ParsedAlarm | null = null;
+  let chosenInstant: number | null = null;
+  for (const alarm of alarms) {
+    if (alarm.triggerMinutes === null && alarm.triggerAt === null) continue;
+    const instant = alarmInstant(alarm);
+    if (!chosenAlarm) {
+      chosenAlarm = alarm;
+      chosenInstant = instant;
+      continue;
+    }
+    if (instant !== null && chosenInstant !== null) {
+      if (instant < chosenInstant) {
+        chosenAlarm = alarm;
+        chosenInstant = instant;
+      }
+    } else if (instant === null && chosenInstant === null) {
+      const candidate = alarm.triggerMinutes;
+      const current = chosenAlarm.triggerMinutes;
+      if (
+        candidate !== null &&
+        (current === null || candidate < current)
+      ) {
+        chosenAlarm = alarm;
+        chosenInstant = instant;
+      }
+    }
+    // Mixed known/unknown instants (a relative trigger with no due anchor vs
+    // an absolute one) cannot be ordered; keep the first alarm.
+  }
+  return chosenAlarm ? { alarm: chosenAlarm, instant: chosenInstant } : null;
 }
 
 export function upsertTask(
@@ -254,58 +339,9 @@ export function upsertTask(
   // client cannot leave a later alarm shadowing an earlier one (or vice
   // versa) merely by reordering VALARM blocks. The other alarms are dropped:
   // Morrow stores one reminder per task.
-  const alarmBaseMs = dueAt
-    ? Date.parse(dueAt)
-    : dueDate
-      ? Date.parse(`${dueDate}T00:00:00.000Z`)
-      : parsed.dtstart?.instant
-        ? Date.parse(parsed.dtstart.instant)
-        : parsed.dtstart?.date
-          ? Date.parse(`${parsed.dtstart.date}T00:00:00.000Z`)
-          : null;
-  const alarmInstant = (
-    alarm: ParsedVtodo["alarms"][number],
-  ): number | null => {
-    if (alarm.triggerAt !== null) {
-      const ms = Date.parse(alarm.triggerAt);
-      return Number.isNaN(ms) ? null : ms;
-    }
-    if (alarm.triggerMinutes !== null && alarmBaseMs !== null) {
-      return alarmBaseMs + alarm.triggerMinutes * 60_000;
-    }
-    return null;
-  };
-  let chosenAlarm: ParsedVtodo["alarms"][number] | null = null;
-  let chosenInstant: number | null = null;
-  for (const alarm of parsed.alarms) {
-    if (alarm.triggerMinutes === null && alarm.triggerAt === null) continue;
-    const instant = alarmInstant(alarm);
-    if (!chosenAlarm) {
-      chosenAlarm = alarm;
-      chosenInstant = instant;
-      continue;
-    }
-    if (instant !== null && chosenInstant !== null) {
-      if (instant < chosenInstant) {
-        chosenAlarm = alarm;
-        chosenInstant = instant;
-      }
-    } else if (instant === null && chosenInstant === null) {
-      // No due/dtstart anchor to compare instants: relative offsets compare
-      // directly (the smallest, i.e. earliest, offset wins).
-      const candidate = alarm.triggerMinutes;
-      const current = chosenAlarm.triggerMinutes;
-      if (
-        candidate !== null &&
-        (current === null || candidate < current)
-      ) {
-        chosenAlarm = alarm;
-        chosenInstant = instant;
-      }
-    }
-    // Mixed known/unknown instants (a relative trigger with no due anchor vs
-    // an absolute one) cannot be ordered; keep the first alarm.
-  }
+  const alarmBaseMs = alarmAnchorMs(dueAt, dueDate, parsed.dtstart);
+  const chosenAlarm =
+    selectEarliestAlarm(parsed.alarms, alarmBaseMs)?.alarm ?? null;
   const absoluteAlarm =
     chosenAlarm && chosenAlarm.triggerAt !== null ? chosenAlarm : null;
   const relativeAlarm =
@@ -586,6 +622,7 @@ export function upsertTask(
       `SUMMARY is not a valid task title: ${validatedTitle.error.issues[0]?.message ?? "invalid title"}.`,
     );
   }
+  assertValidIcsNotes(parsed.description);
   const values = {
     id,
     user_id: existing?.user_id ?? user.id,
@@ -701,19 +738,29 @@ export function upsertTask(
     // stores the inverse in the activity `after.__txWork` sidecar, so undoing
     // this PUT reverts category/EXDATE changes alongside the task row.
     txWork: () => {
-      if (reconcileExdates) {
-        syncExdates(
-          collection,
-          {
-            id,
-            user_id: after.user_id,
-            all_day: after.all_day,
-            timezone: after.timezone,
-          },
-          parsed.exdates,
-          href,
-        );
-      }
+      // Always reconcile exception validity against the new series shape
+      // (even when this write does not manage EXDATEs, e.g. ICS import), so
+      // removing/changing a rule never leaves orphan RECURRENCE-ID rows.
+      syncExdates(
+        collection,
+        {
+          id,
+          user_id: after.user_id,
+          all_day: after.all_day,
+          timezone: after.timezone,
+          rrule: after.rrule,
+          dtstart_local: after.dtstart_local,
+          recurrence_count: after.recurrence_count,
+          recurrence_until_utc: after.recurrence_until_utc,
+          recurrence_until_date: after.recurrence_until_date,
+          wkst: after.wkst,
+          clamp_policy: after.clamp_policy,
+          reminder_time_local: after.reminder_time_local,
+        },
+        parsed.exdates,
+        href,
+        { reconcile: reconcileExdates },
+      );
       // Full replacement: apply even when CATEGORIES is absent (null) so the
       // stored set is cleared rather than retained. Only the authenticated
       // user's own tag links are replaced (see applyCategories).

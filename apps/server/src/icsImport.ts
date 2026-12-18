@@ -15,6 +15,8 @@ import {
   CalDavIcsError,
   MAX_ICAL_SEQUENCE,
   applyIcsDuration,
+  assertValidIcsCategories,
+  assertValidIcsNotes,
   parseCalDavIcs,
   parseDateValue,
   parseDurationValue,
@@ -28,7 +30,11 @@ import {
   type ParsedDateValue,
 } from "./caldavVtodo.js";
 import { isValidTimeZone, taskTitleSchema } from "@morrow/shared";
-import { normalizeCalDavRrule } from "./caldavTaskWrites.js";
+import {
+  alarmAnchorMs,
+  normalizeCalDavRrule,
+  selectEarliestAlarm,
+} from "./caldavTaskWrites.js";
 
 export const MAX_ICS_BYTES = 1024 * 1024;
 export const MAX_ICS_COMPONENTS = 1000;
@@ -408,6 +414,33 @@ function parseEventComponent(lines: string[]): ImportedIcsObject {
       "DTEND and DURATION are mutually exclusive on a VEVENT.",
     );
   }
+  if (dtend) {
+    const startIsDate = dtstart.date !== null;
+    const endIsDate = dtend.date !== null;
+    if (startIsDate !== endIsDate) {
+      throw new CalDavIcsError(
+        "invalid_calendar_data",
+        "DTSTART and DTEND must use the same value type (DATE or DATE-TIME).",
+      );
+    }
+    if (startIsDate) {
+      if ((dtend.date as string) <= (dtstart.date as string)) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "DTEND must be later than DTSTART for an all-day event.",
+        );
+      }
+    } else {
+      const startMs = Date.parse(dtstart.instant as string);
+      const endMs = Date.parse(dtend.instant as string);
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs <= startMs) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "DTEND must be later than DTSTART.",
+        );
+      }
+    }
+  }
 
   const allDay = dtstart.date !== null;
   const durationZone = dtstart.tzid ?? "UTC";
@@ -616,6 +649,8 @@ export function parseIcsFile(text: string): ParsedIcsFile {
           );
         }
       }
+      assertValidIcsNotes(parsed.description);
+      assertValidIcsCategories(parsed.categories);
       objects.push({ ...parsed, index: index + 1 });
     } catch (err) {
       const known = err instanceof CalDavIcsError;
@@ -723,10 +758,19 @@ export function canonicalFingerprintRrule(
 
 /** Normalized fields used for equal-sequence conflict/idempotency checks. */
 export function importFingerprint(object: ImportedIcsObject): string {
-  const relative = object.alarms.find(
-    (alarm) => alarm.triggerMinutes !== null,
+  const anchor = alarmAnchorMs(
+    object.due?.instant ?? null,
+    object.due?.date ?? null,
+    object.dtstart,
   );
-  const absolute = object.alarms.find((alarm) => alarm.triggerAt !== null);
+  const chosenAlarm = selectEarliestAlarm(object.alarms, anchor)?.alarm ?? null;
+  const relative =
+    chosenAlarm && chosenAlarm.triggerMinutes !== null ? chosenAlarm : null;
+  const absolute =
+    chosenAlarm && chosenAlarm.triggerMinutes === null &&
+    chosenAlarm.triggerAt !== null
+      ? chosenAlarm
+      : null;
   return fingerprintParts({
     summary: object.summary,
     description: object.description,

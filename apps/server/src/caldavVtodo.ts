@@ -17,6 +17,8 @@ import {
   addWallDays,
   isValidTimeZone,
   resolveWallTime,
+  tagNameSchema,
+  taskNotesSchema,
   wallDateTimeInZone,
 } from "@morrow/shared";
 import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
@@ -72,6 +74,13 @@ export interface CalDavTask {
    * virtual-exception construction in caldav.ts, where base and patch meet.
    */
   recurrence_timing_patched?: boolean;
+  /**
+   * Internal only: true when the exception patch supplied its own DTSTART.
+   * A DUE-only override inherits the base DTSTART for round-trip
+   * serialization, but its report interval must start at the RECURRENCE-ID
+   * slot instead of the series anchor.
+   */
+  recurrence_dtstart_patched?: boolean;
   /**
    * Internal only: the base series' all-day/timezone. An override may move
    * to a different date type/timezone, but its stored RECURRENCE-ID key is
@@ -262,6 +271,19 @@ function timezoneWindowForTask(
   addYear(task.dtstart_local);
   addYear(task.due_date);
   addYear(task.recurrence_until_date);
+  addYear(task.recurrence_id ?? null);
+  if (task.recurrence_id && /Z$/i.test(task.recurrence_id)) {
+    // A timed RECURRENCE-ID is serialized with TZID on the override; its
+    // wall-clock year in the output zone must be inside the VTIMEZONE window
+    // even when the occurrence is far beyond the base anchor/horizon.
+    try {
+      addYear(
+        wallDateTimeInZone(new Date(task.recurrence_id), timezone),
+      );
+    } catch {
+      // ignore malformed recurrence-id values
+    }
+  }
   for (const instant of [
     task.due_at,
     task.next_occurrence_at,
@@ -673,6 +695,41 @@ export class CalDavIcsError extends Error {
     this.status = status;
     this.code = code;
     this.precondition = precondition;
+  }
+}
+
+/**
+ * Validate iCalendar DESCRIPTION against the REST task-notes schema before
+ * any CalDAV/ICS write can store oversized, NUL, or malformed-Unicode notes.
+ */
+export function assertValidIcsNotes(value: string | null): void {
+  if (value === null) return;
+  const validated = taskNotesSchema.safeParse(value);
+  if (!validated.success) {
+    throw new CalDavIcsError(
+      "invalid_calendar_data",
+      `DESCRIPTION is not valid task notes: ${validated.error.issues[0]?.message ?? "invalid notes"}.`,
+    );
+  }
+}
+
+/**
+ * Validate CATEGORIES names against the shared REST tag-name schema so
+ * CalDAV/ICS writes cannot create tag rows outside the documented bounds.
+ */
+export function assertValidIcsCategories(
+  names: readonly string[] | null,
+): void {
+  if (!names) return;
+  for (const name of names) {
+    if (name.trim() === "") continue;
+    const validated = tagNameSchema.safeParse(name);
+    if (!validated.success) {
+      throw new CalDavIcsError(
+        "invalid_calendar_data",
+        `CATEGORIES contains an invalid tag name: ${validated.error.issues[0]?.message ?? "invalid tag name"}.`,
+      );
+    }
   }
 }
 
@@ -1376,6 +1433,45 @@ export function parseCalDavIcs(text: string): ParsedVtodo {
       "DUE and DURATION are mutually exclusive on a VTODO.",
     );
   }
+  if (parsed.duration && !parsed.dtstart) {
+    throw new CalDavIcsError(
+      "invalid_calendar_data",
+      "DURATION requires DTSTART on a VTODO.",
+    );
+  }
+  if (parsed.dtstart && parsed.due) {
+    const startIsDate = parsed.dtstart.date !== null;
+    const dueIsDate = parsed.due.date !== null;
+    if (startIsDate !== dueIsDate) {
+      throw new CalDavIcsError(
+        "invalid_calendar_data",
+        "DTSTART and DUE must use the same value type (DATE or DATE-TIME).",
+      );
+    }
+    if (startIsDate) {
+      if ((parsed.due.date as string) < (parsed.dtstart.date as string)) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "DUE must not be earlier than DTSTART.",
+        );
+      }
+    } else {
+      const startMs = Date.parse(parsed.dtstart.instant as string);
+      const dueMs = Date.parse(parsed.due.instant as string);
+      if (
+        Number.isFinite(startMs) &&
+        Number.isFinite(dueMs) &&
+        dueMs < startMs
+      ) {
+        throw new CalDavIcsError(
+          "invalid_calendar_data",
+          "DUE must not be earlier than DTSTART.",
+        );
+      }
+    }
+  }
+  assertValidIcsNotes(parsed.description);
+  assertValidIcsCategories(parsed.categories);
   return parsed;
 }
 
