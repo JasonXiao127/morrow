@@ -1306,11 +1306,14 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     // All-day tasks resolve their reminder clock against the account/fallback
     // timezone. Converting a timed task to all-day without an explicit timezone
-    // clears any legacy pinned zone; omitted patches otherwise retain fields.
+    // clears any legacy pinned zone; an already all-day task keeps its pinned
+    // zone unless the patch supplies one (echoing `allDay: true` alone is not
+    // a timed→all-day conversion).
+    const convertingToAllDay = !isAllDay(existing) && patch.allDay === true;
     const nextTimezone =
       patch.timezone !== undefined
         ? patch.timezone
-        : patch.allDay === true
+        : convertingToAllDay
           ? null
           : existing.timezone;
 

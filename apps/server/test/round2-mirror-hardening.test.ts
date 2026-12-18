@@ -159,4 +159,39 @@ describe("PATCH all-day conversion clears legacy task timezone", () => {
     expect(body.all_day).toBe(1);
     expect(body.timezone).toBe("America/New_York");
   });
+
+  it("preserves an existing all-day task's pinned timezone when a PATCH echoes allDay without timezone", async () => {
+    const id = newId();
+    const date = "2027-06-17";
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Pinned all-day reminder",
+        allDay: true,
+        dueDate: date,
+        timezone: "America/New_York",
+        reminderTimeLocal: "09:00:00",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const createdBody = created.json() as {
+      rev: number;
+      timezone: string;
+      remind_at: string;
+    };
+    expect(createdBody.timezone).toBe("America/New_York");
+    expect(createdBody.remind_at).toBe(`${date}T13:00:00.000Z`);
+
+    const patched = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { allDay: true, title: "Pinned all-day reminder renamed" },
+      headers: { "if-match": `"rev-${createdBody.rev}"` },
+    });
+    expect(patched.statusCode).toBe(200);
+    const body = patched.json() as {
+      timezone: string | null;
+      remind_at: string | null;
+    };
+    expect(body.timezone).toBe("America/New_York");
+    expect(body.remind_at).toBe(`${date}T13:00:00.000Z`);
+  });
 });
