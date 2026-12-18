@@ -40,12 +40,14 @@ const savedEnv: Record<string, string | undefined> = {};
 
 interface Stream {
   text: () => string;
+  headers: () => http.IncomingHttpHeaders;
   waitFor: (needle: string, timeoutMs?: number) => Promise<string>;
   destroy: () => void;
 }
 
 function openStream(lastEventId?: string): Stream {
   let buffer = "";
+  let responseHeaders: http.IncomingHttpHeaders = {};
   const waiters = new Set<() => void>();
   const notify = () => {
     for (const waiter of [...waiters]) waiter();
@@ -59,6 +61,7 @@ function openStream(lastEventId?: string): Stream {
     `${baseUrl}/api/events`,
     { headers },
     (response) => {
+      responseHeaders = response.headers;
       response.setEncoding("utf8");
       response.on("data", (chunk: string) => {
         buffer += chunk;
@@ -93,6 +96,7 @@ function openStream(lastEventId?: string): Stream {
   };
   return {
     text: () => buffer,
+    headers: () => responseHeaders,
     waitFor,
     destroy: () => request.destroy(),
   };
@@ -327,6 +331,49 @@ describe("SSE replay pruning and byte budget", () => {
       });
       expect(created.statusCode).toBe(201);
       await stream.waitFor(id);
+    } finally {
+      stream.destroy();
+    }
+    await settle();
+  });
+
+  it("re-issues the rolling session cookie on a hijacked SSE connect", async () => {
+    const db = getDb();
+    const session = db
+      .prepare("SELECT id FROM sessions ORDER BY created_at ASC LIMIT 1")
+      .get() as { id: string };
+    const now = Date.now();
+    const nearExpiry = new Date(now + 60_000).toISOString();
+    const absolute = new Date(now + 30 * 24 * 3600 * 1000).toISOString();
+    db.prepare(
+      "UPDATE sessions SET last_seen_at = ?, expires_at = ?, absolute_expires_at = ? WHERE id = ?",
+    ).run(
+      new Date(now - 30_000).toISOString(),
+      nearExpiry,
+      absolute,
+      session.id,
+    );
+
+    const stream = openStream();
+    try {
+      const text = await stream.waitFor("event: hello");
+      expect(text).toContain("event: hello");
+      const raw = stream.headers()["set-cookie"];
+      const first = Array.isArray(raw) ? raw[0] : raw;
+      expect(first).toBeTruthy();
+      const setCookie = String(first);
+      expect(setCookie).toContain("reminders_session=");
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Strict");
+      const maxAge = /Max-Age=(\d+)/i.exec(setCookie);
+      expect(maxAge).toBeTruthy();
+      expect(Number(maxAge![1])).toBeGreaterThan(6 * 24 * 3600);
+      const row = db
+        .prepare("SELECT expires_at FROM sessions WHERE id = ?")
+        .get(session.id) as { expires_at: string };
+      expect(Date.parse(row.expires_at)).toBeGreaterThan(
+        Date.parse(nearExpiry) + 24 * 3600 * 1000,
+      );
     } finally {
       stream.destroy();
     }

@@ -607,8 +607,8 @@ export async function buildApp() {
     // re-issue Set-Cookie — otherwise the browser hard-expires at the old
     // login Max-Age despite the extended DB row. Skipped when a Set-Cookie
     // header already exists (explicit reply path, login/setup rotation) or
-    // the reply was hijacked (SSE: onSend does not run for hijacked replies,
-    // and the next ordinary request re-issues instead).
+    // the reply was hijacked (SSE: onSend does not run for hijacked replies;
+    // sseHandler emits the rolling cookie directly on the raw response).
     // Fastify v5 types expose `hijack()` but not the runtime `hijacked`
     // boolean; narrow structural read instead of `any`.
     const replyHijacked = (reply as unknown as { hijacked?: boolean }).hijacked;

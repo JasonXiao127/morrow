@@ -41,6 +41,7 @@ import { getDb } from "@morrow/db";
 import { nowIso } from "@morrow/shared";
 import { sendProblem } from "./errors.js";
 import { TASK_ACCESS_SQL } from "./access.js";
+import type { RequestWithSessionCookieStash } from "./auth.js";
 
 const HEARTBEAT_MS = 20_000;
 const REPLAY_BATCH = 200;
@@ -795,6 +796,43 @@ function maxActivitySeq(): number {
 }
 
 /**
+ * Collect Set-Cookie headers Fastify would have emitted on a normal reply.
+ * `@fastify/cookie` queues `reply.setCookie` values and only serializes them
+ * in its `onSend` hook, which never runs after `reply.hijack()`. A rolling
+ * session slide stashes the cookie on the request, so serialize that stash
+ * explicitly for the raw SSE response (preferring any header already set).
+ */
+function rawSetCookieHeaders(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): string[] | undefined {
+  const headers: string[] = [];
+  const existing = reply.getHeader("set-cookie");
+  if (Array.isArray(existing)) {
+    for (const value of existing) headers.push(String(value));
+  } else if (existing !== undefined) {
+    headers.push(String(existing));
+  }
+  const stash = (req as unknown as RequestWithSessionCookieStash)
+    .sessionCookieToSet;
+  if (stash) {
+    try {
+      const serialized = reply.server.serializeCookie(
+        stash.name,
+        stash.value,
+        stash.options,
+      );
+      if (!headers.some((value) => value.startsWith(`${stash.name}=`))) {
+        headers.push(serialized);
+      }
+    } catch {
+      // Best-effort: the DB session slide still stands.
+    }
+  }
+  return headers.length > 0 ? headers : undefined;
+}
+
+/**
  * First retained activity seq strictly after `cursor`, or null when no row
  * remains after it. Retention preserves trashed `list.delete` rows at low
  * seq values, so comparing the client cursor against the global MIN(seq)
@@ -834,13 +872,14 @@ export async function sseHandler(
     });
     return;
   }
+  const setCookieHeaders = rawSetCookieHeaders(req, reply);
   reply.hijack();
   const res = reply.raw;
 
   // A throw between acquiring the slot and registering the close handler used
   // to leak the slot for the life of the process.
   try {
-    res.writeHead(200, {
+    const responseHeaders: Record<string, string | string[]> = {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
@@ -848,7 +887,9 @@ export async function sseHandler(
       // Caddy/compression must not buffer this stream. `identity` is a harmless
       // belt-and-braces hint if an upstream proxy honours it.
       "content-encoding": "identity",
-    });
+    };
+    if (setCookieHeaders) responseHeaders["set-cookie"] = setCookieHeaders;
+    res.writeHead(200, responseHeaders);
     try {
       res.flushHeaders?.();
     } catch {
