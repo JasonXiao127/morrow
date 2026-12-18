@@ -42,10 +42,13 @@ import {
   taskForCollectionHref,
 } from "./caldavStore.js";
 import { normalizeHref } from "./caldavHref.js";
-import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
+import {
+  canonicalStoredRecurrenceKey,
+  effectiveSeriesTimezone,
+} from "./recurrenceKeys.js";
 import { utcTimezone } from "./vtimezone.js";
 
-export { canonicalStoredRecurrenceKey };
+export { canonicalStoredRecurrenceKey, effectiveSeriesTimezone };
 
 export interface RecurrenceSeriesBase {
   rrule: string | null;
@@ -59,31 +62,6 @@ export interface RecurrenceSeriesBase {
   wkst?: string | null;
   clamp_policy?: string | null;
   reminder_time_local?: string | null;
-}
-
-/**
- * Task-level timezone with the same owner-account fallback the scheduler and
- * deriveReminder use. A NULL task timezone inherits `users.timezone`; only a
- * missing/invalid account zone falls back to UTC.
- */
-export function effectiveSeriesTimezone(
-  timezone: string | null | undefined,
-  userId?: string | null,
-): string {
-  if (timezone && isValidTimeZone(timezone)) return timezone;
-  if (userId) {
-    try {
-      const row = getDb()
-        .prepare(
-          "SELECT timezone FROM users WHERE id = ? AND deleted_at IS NULL",
-        )
-        .get(userId) as { timezone?: string | null } | undefined;
-      if (row?.timezone && isValidTimeZone(row.timezone)) return row.timezone;
-    } catch {
-      // Missing/deleted owner or DB unavailable: fall through to UTC.
-    }
-  }
-  return "UTC";
 }
 
 /**

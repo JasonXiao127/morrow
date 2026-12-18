@@ -2554,4 +2554,139 @@ describe("Round-3 final review CalDAV regressions", () => {
     expect(patched.body).toContain(tag(overrideHref));
     expect(patched.body).not.toContain(tag(baseHref));
   });
+
+  it("spans a full day for an all-day DUE-only override moved earlier than its slot", async () => {
+    const uid = "audit-final-allday-dueonly-earlier@example.test";
+    const baseHref = "audit-final-allday-dueonly-earlier-series.ics";
+    const overrideHref = "audit-final-allday-dueonly-earlier-override.ics";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${baseHref}`, {
+          body: vtodo(uid, "All-day weekly series", [
+            "DTSTART;VALUE=DATE:20260115",
+            "RRULE:FREQ=WEEKLY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const override = await dav(
+      "PUT",
+      `/calendars/inbox/${overrideHref}`,
+      {
+        body: vtodo(uid, "All-day moved earlier", [
+          "RECURRENCE-ID;VALUE=DATE:20260122",
+          "DUE;VALUE=DATE:20260121",
+        ]),
+      },
+    );
+    expect(override.statusCode, override.body).toBe(201);
+
+    const tag = (href: string) =>
+      `<d:href>/caldav/calendars/inbox/${href}</d:href>`;
+    // The date-only base has no distinct DUE (zero nominal duration). DUE is
+    // the exclusive end boundary, so the moved-earlier override spans Jan 20
+    // in full rather than collapsing to a point at Jan 21 midnight: a midday
+    // query on Jan 20 matches, and Jan 21 does not.
+    const midday = await reportQuery(
+      'start="20260120T120000Z" end="20260120T130000Z"',
+    );
+    expect(midday.statusCode).toBe(207);
+    expect(midday.body).toContain(tag(overrideHref));
+    expect(midday.body).not.toContain(tag(baseHref));
+    const fullDay = await reportQuery(
+      'start="20260120T000000Z" end="20260121T000000Z"',
+    );
+    expect(fullDay.statusCode).toBe(207);
+    expect(fullDay.body).toContain(tag(overrideHref));
+    expect(fullDay.body).not.toContain(tag(baseHref));
+    const nextDay = await reportQuery(
+      'start="20260121T000000Z" end="20260122T000000Z"',
+    );
+    expect(nextDay.statusCode).toBe(207);
+    expect(nextDay.body).not.toContain(tag(overrideHref));
+  });
+
+  it("canonicalizes legacy NULL-timezone all-day keys in the account timezone", async () => {
+    const reset = await api("PATCH", "/api/me", {
+      payload: { timezone: "Asia/Tokyo" },
+    });
+    expect(reset.statusCode).toBe(200);
+    try {
+      const owner = getDb()
+        .prepare("SELECT id FROM users WHERE username = 'owner'")
+        .get() as { id: string };
+      const now = new Date().toISOString();
+      const taskId = newId();
+      const uid = "audit-final-null-tz-legacy@example.test";
+      const baseHref = "audit-final-null-tz-legacy-base.ics";
+      const overrideHref = "audit-final-null-tz-legacy-override.ics";
+      getDb()
+        .prepare(
+          `INSERT INTO tasks
+             (id, user_id, title, status, priority, all_day, timezone,
+              due_date, dtstart_local, next_occurrence_at,
+              next_occurrence_local, occurrence_seq, rrule, recurrence_count,
+              recurrence_mode, clamp_policy, missed_count, sort_key, ical_uid,
+              caldav_href, created_by, updated_by, rev, created_at, updated_at)
+           VALUES (?, ?, 'NULL-tz legacy all-day', 'open', 0, 1, NULL, ?,
+                   ?, ?, ?, 0, 'FREQ=DAILY', 3, 'schedule', 'skip', 0,
+                   'V00000000000000', ?, ?, 'user', 'user', 1, ?, ?)`,
+        )
+        .run(
+          taskId,
+          owner.id,
+          "2026-01-15",
+          "2026-01-15",
+          "2026-01-15T00:00:00.000Z",
+          "2026-01-15T09:00:00",
+          uid,
+          baseHref,
+          now,
+          now,
+        );
+      const insertException = getDb().prepare(
+        `INSERT INTO task_recurrence_exceptions
+           (id, task_id, user_id, recurrence_id, caldav_href, ical_sequence,
+            patch_json, status, completed_at, ical_extra_json, rev, created_at,
+            updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, 1, ?, ?, NULL)`,
+      );
+      // UTC instant 15:00Z is 2026-01-16 00:00 in Asia/Tokyo: the legacy key
+      // must serialize as Jan 16 under the account timezone, not Jan 15 UTC.
+      insertException.run(
+        newId(),
+        taskId,
+        owner.id,
+        "2026-01-15T15:00:00.000Z",
+        "audit-final-null-tz-legacy-exdate.ics",
+        "{}",
+        "cancelled",
+        now,
+        now,
+      );
+      insertException.run(
+        newId(),
+        taskId,
+        owner.id,
+        "2026-01-15T15:30:00.000Z",
+        overrideHref,
+        JSON.stringify({ title: "Account-zone legacy override" }),
+        "open",
+        now,
+        now,
+      );
+
+      const base = await dav("GET", `/calendars/inbox/${baseHref}`);
+      expect(base.statusCode).toBe(200);
+      expect(base.body).toContain("EXDATE;VALUE=DATE:20260116");
+      expect(base.body).not.toContain("EXDATE;VALUE=DATE:20260115");
+
+      const override = await dav("GET", `/calendars/inbox/${overrideHref}`);
+      expect(override.statusCode).toBe(200);
+      expect(override.body).toContain("RECURRENCE-ID;VALUE=DATE:20260116");
+      expect(override.body).not.toContain("RECURRENCE-ID;VALUE=DATE:20260115");
+    } finally {
+      await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    }
+  });
 });

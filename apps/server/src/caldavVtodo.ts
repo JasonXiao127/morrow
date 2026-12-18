@@ -21,7 +21,10 @@ import {
   taskNotesSchema,
   wallDateTimeInZone,
 } from "@morrow/shared";
-import { canonicalStoredRecurrenceKey } from "./recurrenceKeys.js";
+import {
+  canonicalStoredRecurrenceKey,
+  effectiveSeriesTimezone,
+} from "./recurrenceKeys.js";
 import { buildVtimezone, utcTimezone } from "./vtimezone.js";
 
 export const CALDAV_PRODID = "-//Morrow//Reminders//EN";
@@ -31,6 +34,8 @@ export const MAX_ICAL_SEQUENCE = 2_147_483_647;
 
 export interface CalDavTask {
   id: string;
+  /** Owner account id; resolves NULL task timezones to the account zone. */
+  user_id?: string | null;
   ical_uid: string | null;
   caldav_href: string | null;
   ical_sequence: number;
@@ -388,7 +393,7 @@ function exdateLines(task: CalDavTask): string[] {
     if (!Array.isArray(parsed)) return [];
     const keyOptions = {
       allDay: isAllDay(task),
-      timezone: task.timezone,
+      timezone: effectiveSeriesTimezone(task.timezone, task.user_id),
     };
     const values = [...new Set(
       parsed
@@ -406,7 +411,10 @@ function recurrenceIdLine(task: CalDavTask): string {
   // and format it with the base all-day/timezone even when the override moved
   // its own DTSTART/DUE to another date type or zone.
   const allDay = recurrenceBaseAllDay(task);
-  const keyTimezone = recurrenceBaseTimezone(task);
+  const keyTimezone = effectiveSeriesTimezone(
+    recurrenceBaseTimezone(task),
+    task.user_id,
+  );
   const canonical = canonicalStoredRecurrenceKey(
     task.recurrence_id as string,
     { allDay, timezone: keyTimezone },

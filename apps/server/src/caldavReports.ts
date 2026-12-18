@@ -569,11 +569,15 @@ function timingPatchedOverrideInterval(
     // A DUE-only override can move the occurrence earlier than its original
     // RECURRENCE-ID slot (the serialized inherited DTSTART still precedes the
     // patched DUE). Match around the patched DUE instead of collapsing to a
-    // point at the future slot.
-    const baseDurationMs = baseInterval
+    // point at the future slot. A date-only series with no distinct DUE has a
+    // zero-width base interval; like the sibling all-day helpers, give the
+    // moved occurrence a full day instead of a midnight point.
+    const nominalDurationMs = baseInterval
       ? Math.max(0, baseInterval.endMs - baseInterval.startMs)
       : 0;
-    return { startMs: dueEndMs - baseDurationMs, endMs: dueEndMs };
+    const durationMs =
+      baseAllDay && nominalDurationMs === 0 ? 86_400_000 : nominalDurationMs;
+    return { startMs: dueEndMs - durationMs, endMs: dueEndMs };
   }
   return { startMs: slotStartMs, endMs: Math.max(slotStartMs, dueEndMs) };
 }
