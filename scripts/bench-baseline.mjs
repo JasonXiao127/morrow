@@ -38,6 +38,8 @@ const DB_ENTRY = path.join(ROOT, "packages", "db", "dist", "index.js");
 const PASSWORD = "morrow-bench-password-1234";
 const SESSION_COOKIE = "reminders_session";
 const MIB = 1024 * 1024;
+const activeServers = new Set();
+const activeTempDirs = new Set();
 
 const DEFAULTS = {
   samples: 30,
@@ -177,6 +179,21 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function waitForExit(exitPromise, timeoutMs) {
+  let timer = null;
+  try {
+    await Promise.race([
+      exitPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function childBaseEnv() {
   // Explicit allowlist: never inherit ambient app/data/provider secrets or
   // paths from the developer shell into the throwaway benchmark server.
@@ -231,6 +248,8 @@ class Server {
     this.jar = new CookieJar();
     this.stderr = "";
     this.stdout = "";
+    this.stopPromise = null;
+    activeServers.add(this);
   }
 
   async start() {
@@ -301,28 +320,40 @@ class Server {
   }
 
   async stop(exited = null) {
-    if (
-      !this.proc ||
-      this.proc.exitCode !== null ||
-      this.proc.signalCode !== null
-    ) {
-      return;
-    }
-    const done =
-      exited ?? new Promise((resolve) => this.proc.once("exit", resolve));
-    this.proc.kill("SIGTERM");
-    const timer = setTimeout(() => {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = (async () => {
       try {
-        this.proc.kill("SIGKILL");
-      } catch {
-        // already gone
+        if (
+          !this.proc ||
+          this.proc.exitCode !== null ||
+          this.proc.signalCode !== null
+        ) {
+          return;
+        }
+        const done =
+          exited ?? new Promise((resolve) => this.proc.once("exit", resolve));
+        this.proc.kill("SIGTERM");
+        const timer = setTimeout(() => {
+          try {
+            this.proc.kill("SIGKILL");
+          } catch {
+            // already gone
+          }
+        }, 10_000);
+        timer.unref?.();
+        try {
+          // A signal death leaves exitCode null, and an already-fired exit
+          // event never resolves a late listener; bound the wait after
+          // SIGKILL too, and clear the timeout timer once the child exits.
+          await waitForExit(done, 12_000);
+        } finally {
+          clearTimeout(timer);
+        }
+      } finally {
+        activeServers.delete(this);
       }
-    }, 10_000);
-    timer.unref?.();
-    // A signal death leaves exitCode null, and an already-fired exit event
-    // never resolves a late listener; bound the wait after SIGKILL too.
-    await Promise.race([done, sleep(12_000)]);
-    clearTimeout(timer);
+    })();
+    return this.stopPromise;
   }
 
   rss() {
@@ -549,10 +580,12 @@ async function measureSequential(
 
 function makeTempDir(label) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `morrow-bench-${label}-`));
+  activeTempDirs.add(dir);
   return dir;
 }
 
 function cleanupDir(dir, keep) {
+  activeTempDirs.delete(dir);
   if (keep) {
     log(`kept ${dir}`);
     return;
@@ -972,7 +1005,7 @@ async function runSseScenario({ clients, samples, keep }) {
   } finally {
     for (const stream of streams) stream.close();
     await server.stop();
-    if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+    cleanupDir(dir, keep);
   }
 }
 
@@ -1105,6 +1138,33 @@ async function main() {
     log(`wrote ${outPath}`);
   }
   process.stdout.write(payload);
+}
+
+let shuttingDown = false;
+async function shutdown(exitCode) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  await Promise.allSettled(
+    [...activeServers].map((server) => server.stop()),
+  );
+  for (const dir of [...activeTempDirs]) {
+    activeTempDirs.delete(dir);
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort temp cleanup on signal
+    }
+  }
+  process.exit(exitCode);
+}
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+]) {
+  process.on(signal, () => {
+    void shutdown(code);
+  });
 }
 
 main().catch((err) => {

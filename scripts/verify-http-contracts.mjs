@@ -142,9 +142,13 @@ async function shutdown(exitCode) {
   await cleanup(KEEP);
   process.exit(exitCode);
 }
-for (const sig of ["SIGINT", "SIGTERM"]) {
+for (const [sig, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+]) {
   process.on(sig, () => {
-    void shutdown(130);
+    void shutdown(code);
   });
 }
 
