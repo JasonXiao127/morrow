@@ -1360,8 +1360,21 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     // PATCH clients commonly echo unchanged schedule fields (`allDay`,
     // `dueDate`, `rrule`, ...); treating those as rewrites re-anchors the
     // series back at DTSTART, rewinds occurrence_seq, and retires completion
-    // history. Only an actual schedule-defining change may re-anchor.
+    // history. Only an actual schedule-defining change may re-anchor, except
+    // for the legacy explicit reset request that sends just the timed anchor
+    // pair (`dueAt` + `dtstartLocal`) to restart a series at DTSTART.
+    const explicitScheduleReset =
+      patch.dueAt !== undefined &&
+      patch.dtstartLocal !== undefined &&
+      Object.entries(patch).every(
+        ([key, value]) =>
+          value === undefined ||
+          key === "baseRev" ||
+          key === "dueAt" ||
+          key === "dtstartLocal",
+      );
     const scheduleAnchorChanged =
+      explicitScheduleReset ||
       (merged.due_at ?? null) !== (existing.due_at ?? null) ||
       (merged.due_date ?? null) !== (existing.due_date ?? null) ||
       merged.all_day !== isAllDay(existing) ||

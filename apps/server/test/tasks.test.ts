@@ -915,11 +915,28 @@ describe("complete / snooze / skip", () => {
       next_occurrence_at: string | null;
       next_occurrence_local: string | null;
       occurrence_seq: number;
+      rev: number;
     };
     expect(body.title).toBe("Echoed all-day series renamed");
     expect(body.next_occurrence_at).toBe(advanced.next_occurrence_at);
     expect(body.next_occurrence_local).toBe(advanced.next_occurrence_local);
     expect(body.occurrence_seq).toBe(advanced.occurrence_seq);
+
+    // The minimal trigger — echoing only `allDay: true` beside a title edit —
+    // must not re-anchor either.
+    const echoed = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { allDay: true, title: "Echoed all-day series renamed twice" },
+      headers: { "if-match": `"rev-${body.rev}"` },
+    });
+    expect(echoed.statusCode).toBe(200);
+    const echoedBody = echoed.json() as {
+      next_occurrence_at: string | null;
+      next_occurrence_local: string | null;
+      occurrence_seq: number;
+    };
+    expect(echoedBody.next_occurrence_at).toBe(advanced.next_occurrence_at);
+    expect(echoedBody.next_occurrence_local).toBe(advanced.next_occurrence_local);
+    expect(echoedBody.occurrence_seq).toBe(advanced.occurrence_seq);
 
     const completion = getDb()
       .prepare(
