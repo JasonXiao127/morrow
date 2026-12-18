@@ -12,6 +12,7 @@ import {
   etagForRev,
   newId,
   nowIso,
+  tagNameSchema,
   uuidSchema,
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL, canAccessTask } from "./access.js";
@@ -35,30 +36,13 @@ const MAX_TAGS_PER_TASK = 20;
 
 const tagCreateSchema = z.object({
   id: uuidSchema.optional(),
-  name: z
-    .string()
-    .trim()
-    .min(1)
-    .max(80)
-    .refine(
-      (value) => !/[\u007f-\u009f]/.test(value),
-      "tag name must not contain DEL or C1 control characters",
-    ),
+  name: tagNameSchema,
   color: z.string().trim().max(32).nullable().optional(),
 });
 
 const tagPatchSchema = z
   .object({
-    name: z
-      .string()
-      .trim()
-      .min(1)
-      .max(80)
-      .refine(
-        (value) => !/[\u007f-\u009f]/.test(value),
-        "tag name must not contain DEL or C1 control characters",
-      )
-      .optional(),
+    name: tagNameSchema.optional(),
     color: z.string().trim().max(32).nullable().optional(),
   })
   .refine((value) => value.name !== undefined || value.color !== undefined, {

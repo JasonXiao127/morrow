@@ -380,6 +380,21 @@ export const taskNotesSchema = z
     "notes must be well-formed Unicode (no lone surrogates)",
   );
 
+/**
+ * Tag name: trimmed, non-empty, at most 80 characters, no DEL/C1 controls.
+ * Shared by REST tag routes and CalDAV CATEGORIES / ICS imports so all
+ * write paths enforce the same bounds.
+ */
+export const tagNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .refine(
+    (value) => !/[\u007f-\u009f]/.test(value),
+    "tag name must not contain DEL or C1 control characters",
+  );
+
 const taskWritableFields = {
   title: taskTitleSchema,
   notes: taskNotesSchema.nullable().optional(),
