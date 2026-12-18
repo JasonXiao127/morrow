@@ -122,4 +122,35 @@ describe("BACKUP_MAX_MB", () => {
       true,
     );
   });
+
+  it("rejects oversized non-multipart bodies before auth without buffering BACKUP_MAX_MB", async () => {
+    // Regression: the route used to raise bodyLimit to BACKUP_MAX_MB + 1 MiB
+    // for every content type, so an unauthenticated JSON/text POST was fully
+    // buffered/parsed (~129 MiB default) before the handler returned 401/415.
+    // Non-multipart bodies must stay under Fastify's 1 MiB parser cap.
+    for (const contentType of ["application/json", "text/plain"]) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/backup/import",
+        headers: { "content-type": contentType },
+        payload: "x".repeat(2 * MIB),
+      });
+      expect(res.statusCode, contentType).toBe(413);
+      expect(String(res.headers["content-type"] ?? "")).toContain(
+        "application/problem+json",
+      );
+      expect((res.json() as { code?: string }).code).toContain(
+        "FST_ERR_CTP_BODY_TOO_LARGE",
+      );
+      expect(res.headers["cache-control"]).toBe("no-store");
+    }
+    // A small unauthenticated request still reaches the auth gate as 401.
+    const unauthenticated = await app.inject({
+      method: "POST",
+      url: "/api/backup/import",
+      headers: { "content-type": "application/json" },
+      payload: { confirm: "RESTORE" },
+    });
+    expect(unauthenticated.statusCode).toBe(401);
+  });
 });

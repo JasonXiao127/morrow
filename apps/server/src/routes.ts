@@ -1556,10 +1556,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   );
 
   // ---- POST /api/backup/import?dryRun=1 (multipart, step-up, typed confirm) ---
+  // Do NOT raise the route bodyLimit here: it applies to every content type
+  // and would let an unauthenticated JSON/text request buffer up to
+  // BACKUP_MAX_MB before the handler's auth check. Multipart is streamed by
+  // @fastify/multipart, which enforces resolveBackupMaxBytes() itself (see
+  // index.ts); non-multipart bodies keep Fastify's 1 MiB framework cap (and
+  // scoped parser caps) and are rejected before auth on overflow.
   app.post(
     "/api/backup/import",
     {
-      bodyLimit: resolveBackupMaxBytes() + 1024 * 1024,
       config: { rateLimit: { max: 10, timeWindow: "5 minutes" } },
     },
     async (req, reply) => {
