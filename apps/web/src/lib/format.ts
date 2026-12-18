@@ -201,6 +201,16 @@ export function isCompletedRecurringOccurrence(
 }
 
 /**
+ * Open tasks as shown in open views and counts: status-open tasks minus a
+ * recurring task whose current occurrence was already completed locally
+ * (offline pending advance / optimistic completion). Use this (with the
+ * account timezone) everywhere a view or badge counts/renders "open" work.
+ */
+export function isOpenTaskForDisplay(task: Task, timeZone?: string): boolean {
+  return isOpenTask(task) && !isCompletedRecurringOccurrence(task, timeZone);
+}
+
+/**
  * Tasks that belong in Today's Completed group: one-off done tasks and
  * recurring routines whose latest occurrence was completed today in the
  * account timezone. Newest completion first.

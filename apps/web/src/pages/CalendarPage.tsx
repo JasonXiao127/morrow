@@ -5,6 +5,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { useShell } from "@/components/shell-context";
 import type { Task, TaskList } from "@/api";
 import {
+  isCompletedRecurringOccurrence,
   isDoneTask,
   listColorSlug,
   parseDateKey,
@@ -124,13 +125,16 @@ function CalendarTask({
   task,
   lists,
   onOpen,
+  timeZone,
 }: {
   task: Task;
   lists: TaskList[];
   onOpen: () => void;
+  timeZone?: string;
 }) {
   const list = taskList(task, lists);
-  const done = isDoneTask(task);
+  const done =
+    isDoneTask(task) || isCompletedRecurringOccurrence(task, timeZone);
   const { complete, reopen } = useTaskActions();
   return (
     <div
@@ -226,8 +230,10 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
     }
     for (const bucket of map.values()) {
       bucket.sort((a, b) => {
-        const aDone = isDoneTask(a) ? 1 : 0;
-        const bDone = isDoneTask(b) ? 1 : 0;
+        const aDone =
+          isDoneTask(a) || isCompletedRecurringOccurrence(a, zone) ? 1 : 0;
+        const bDone =
+          isDoneTask(b) || isCompletedRecurringOccurrence(b, zone) ? 1 : 0;
         if (aDone !== bDone) return aDone - bDone;
         return a.title.localeCompare(b.title);
       });
@@ -405,6 +411,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
                       key={task.id}
                       task={task}
                       lists={lists}
+                      timeZone={zone}
                       onOpen={() =>
                         navigate({
                           to: "/tasks/$taskId",

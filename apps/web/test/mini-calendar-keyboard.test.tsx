@@ -18,6 +18,7 @@ vi.mock("@/lib/queries", () => ({
 }));
 
 import { MiniCalendar } from "@/components/MiniCalendar";
+import { makeTask } from "./helpers.js";
 import { strictDayRouteDate } from "@/components/CalendarPanel";
 
 afterEach(() => {
@@ -218,5 +219,27 @@ describe("strictDayRouteDate", () => {
     expect(strictDayRouteDate("/day/2026-01-05/")).toBeNull();
     expect(strictDayRouteDate("/today")).toBeNull();
     expect(strictDayRouteDate("/day/")).toBeNull();
+  });
+
+  it("does not mark a day scheduled for a pending-completed recurring occurrence", () => {
+    const today = todayKeyInZone("UTC");
+    render(
+      <MiniCalendar
+        tasks={[
+          makeTask({
+            id: "routine",
+            title: "Routine",
+            allDay: true,
+            dueDate: today,
+            nextOccurrenceLocal: today,
+            rrule: "FREQ=DAILY",
+            completedAt: new Date().toISOString(),
+            completedOccurrenceKey: today,
+          }),
+        ]}
+        onSelectDate={vi.fn()}
+      />,
+    );
+    expect(dayButton(today).getAttribute("aria-label")).toBe(today);
   });
 });

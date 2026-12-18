@@ -23,7 +23,7 @@ import { usePushStatus } from "@/lib/push";
 import { toast } from "sonner";
 import { apiErrorMessage, type TaskList } from "@/api";
 import {
-  isOpenTask,
+  isOpenTaskForDisplay,
   listColorSlug,
   listDisplayName,
   taskDayKey,
@@ -179,9 +179,9 @@ export function Sidebar({
   const [renameError, setRenameError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TaskList | null>(null);
 
-  const openTasks = tasks.filter(isOpenTask);
   // Count in the account timezone, matching the server's view=today/upcoming.
   const zone = user?.timezone ?? undefined;
+  const openTasks = tasks.filter((task) => isOpenTaskForDisplay(task, zone));
   const today = todayKeyInZone(zone);
   const todayCount = openTasks.filter((task) => {
     const key = taskDayKey(task, zone);

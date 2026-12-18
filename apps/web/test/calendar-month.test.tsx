@@ -190,6 +190,32 @@ describe("MonthView at phone widths", () => {
     expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
+  it("renders a pending-completed recurring occurrence as done, not open", () => {
+    const day = currentMonthDay(3);
+    mocks.tasks = [
+      makeTask({
+        id: "routine",
+        title: "Routine",
+        allDay: true,
+        dueDate: day,
+        nextOccurrenceLocal: day,
+        rrule: "FREQ=DAILY",
+        completedAt: new Date().toISOString(),
+        completedOccurrenceKey: day,
+        pendingSync: true,
+      }),
+    ];
+    render(<MonthView embedded />);
+
+    const toggle = screen.getByRole("button", {
+      name: "Mark incomplete: Routine",
+    });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      screen.queryByRole("button", { name: "Complete: Routine" }),
+    ).toBeNull();
+  });
+
   it("initializes the anchor from the stored session month", () => {
     window.sessionStorage.setItem("morrow.month-anchor", "2031-07");
     render(<MonthView embedded />);

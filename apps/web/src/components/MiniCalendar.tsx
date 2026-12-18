@@ -10,6 +10,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Task } from "@/api";
 import {
   dateKey,
+  isOpenTaskForDisplay,
   parseDateKey,
   taskDayKey,
   todayKeyInZone,
@@ -105,7 +106,7 @@ export function MiniCalendar({
   const scheduled = useMemo(() => {
     const map = new Map<string, number>();
     for (const task of tasks) {
-      if ((task.status ?? "open") !== "open") continue;
+      if (!isOpenTaskForDisplay(task, zone)) continue;
       const key = taskDayKey(task, zone);
       if (!key) continue;
       map.set(key, (map.get(key) ?? 0) + 1);

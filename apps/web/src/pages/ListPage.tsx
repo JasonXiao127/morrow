@@ -26,8 +26,10 @@ import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
 import { useShell } from "@/components/shell-context";
 import {
+  isCompletedOccurrenceToday,
+  isCompletedRecurringOccurrence,
   isDoneTask,
-  isOpenTask,
+  isOpenTaskForDisplay,
   listColorSlug,
   listDisplayName,
   plural,
@@ -45,7 +47,8 @@ import {
 export function ListPage() {
   const { listId } = useParams({ from: "/_app/lists/$listId" });
   const navigate = useNavigate();
-  const { lists, tasks: bootstrapTasks, query: bootstrapQuery } = useAppData();
+  const { lists, tasks: bootstrapTasks, user, query: bootstrapQuery } =
+    useAppData();
   const view = useTaskListData({ listId, includeDone: true });
   const { openCapture, selectTask } = useShell();
   const updateList = useUpdateList();
@@ -184,12 +187,29 @@ export function ListPage() {
     );
   }
 
-  const open = view.tasks.filter(isOpenTask).sort(sortTasks);
+  const zone = user?.timezone ?? undefined;
+  const open = view.tasks
+    .filter((task) => isOpenTaskForDisplay(task, zone))
+    .sort(sortTasks);
   const done = new Map<string, (typeof bootstrapTasks)[number]>();
-  for (const task of view.tasks.filter(isDoneTask)) done.set(task.id, task);
-  for (const task of bootstrapTasks.filter(
-    (candidate) => candidate.listId === list.id && isDoneTask(candidate),
-  )) {
+  const isCompletedRoutine = (
+    task: (typeof bootstrapTasks)[number],
+  ): boolean =>
+    Boolean(task.rrule) &&
+    (isCompletedOccurrenceToday(task, zone) ||
+      isCompletedRecurringOccurrence(task, zone));
+  for (const task of view.tasks) {
+    if (isDoneTask(task) || isCompletedRoutine(task)) {
+      done.set(task.id, task);
+    }
+  }
+  for (const task of bootstrapTasks) {
+    if (
+      task.listId !== list.id ||
+      (!isDoneTask(task) && !isCompletedRoutine(task))
+    ) {
+      continue;
+    }
     done.set(task.id, task);
   }
   const completed = Array.from(done.values()).sort((a, b) =>

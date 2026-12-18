@@ -19,6 +19,9 @@ const mocks = vi.hoisted(() => ({
     allDay?: boolean;
     nextOccurrenceAt?: string | null;
     nextOccurrenceLocal?: string | null;
+    rrule?: string | null;
+    completedAt?: string | null;
+    completedOccurrenceKey?: string | null;
   }>,
 }));
 
@@ -136,6 +139,7 @@ Object.defineProperty(Element.prototype, "scrollIntoView", {
 });
 
 import { Sidebar } from "@/components/Sidebar";
+import { todayKeyInZone } from "@/lib/format";
 
 afterEach(() => {
   cleanup();
@@ -272,5 +276,29 @@ describe("Sidebar Inbox count predicate", () => {
     ];
     render(<Sidebar collapsed={false} onToggle={() => undefined} />);
     expect(inboxLinkText()).toBe("Inbox");
+  });
+
+  it("does not count a pending-completed recurring task in Today or list counts", () => {
+    const today = todayKeyInZone("UTC");
+    mocks.tasks = [
+      {
+        id: "t-routine",
+        listId: "list-1",
+        status: "open",
+        dueDate: today,
+        dueAt: null,
+        allDay: true,
+        rrule: "FREQ=DAILY",
+        nextOccurrenceLocal: today,
+        completedAt: new Date().toISOString(),
+        completedOccurrenceKey: today,
+      },
+    ];
+    render(<Sidebar collapsed={false} onToggle={() => undefined} />);
+    const sidebar = screen.getByLabelText("Primary");
+    const todayLink = within(sidebar).getByText("Today").closest("a");
+    expect(todayLink?.textContent?.replace(/\s+/g, " ").trim()).toBe("Today");
+    const listLink = within(sidebar).getByText("Work").closest("a");
+    expect(listLink?.textContent ?? "").not.toMatch(/\d/);
   });
 });

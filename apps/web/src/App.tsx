@@ -59,7 +59,7 @@ import {
   connectActivityStream,
   isRelevantActivityEvent,
 } from "@/lib/events";
-import { isCompletedOccurrenceToday, isDoneTask, isOpenTask, sortTasks } from "@/lib/format";
+import { isCompletedOccurrenceToday, isDoneTask, isOpenTaskForDisplay, sortTasks } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useHermesSettings } from "@/lib/hermes";
 import { useMediaQuery } from "@/lib/hooks";
@@ -510,7 +510,9 @@ export function App() {
 
   const tasks = data?.tasks ?? [];
   const lists = data?.lists ?? [];
-  const openTasks = tasks.filter(isOpenTask).sort(sortTasks);
+  const openTasks = tasks
+    .filter((task) => isOpenTaskForDisplay(task, data?.user?.timezone ?? undefined))
+    .sort(sortTasks);
 
   useEffect(() => {
     if (data) {

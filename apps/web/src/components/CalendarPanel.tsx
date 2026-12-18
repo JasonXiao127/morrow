@@ -5,7 +5,7 @@ import type { Task } from "@/api";
 import {
   dateKey,
   formatGroupDate,
-  isOpenTask,
+  isOpenTaskForDisplay,
   parseDateKey,
   sortTasks,
   taskDayKey,
@@ -54,7 +54,8 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
       tasks
         .filter(
           (task) =>
-            isOpenTask(task) && taskDayKey(task, zone) === selectedDate,
+            isOpenTaskForDisplay(task, zone) &&
+            taskDayKey(task, zone) === selectedDate,
         )
         .sort(sortTasks),
     [selectedDate, tasks, zone],

@@ -5,15 +5,17 @@ import { PageHeader } from "@/components/PageHeader";
 import { TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
 import { useShell } from "@/components/shell-context";
-import { isOpenTask, plural, sortTasks } from "@/lib/format";
+import { isOpenTaskForDisplay, plural, sortTasks } from "@/lib/format";
 import { useAppData, useTaskListData } from "@/lib/queries";
 
 export function TagPage({ tagId }: { tagId: string }) {
-  const { tags, lists, query: bootstrapQuery } = useAppData();
+  const { tags, lists, user, query: bootstrapQuery } = useAppData();
   const { openCapture } = useShell();
   const tag = tags.find((entry) => entry.id === tagId);
   const view = useTaskListData({ tagId });
-  const open = view.tasks.filter(isOpenTask).sort(sortTasks);
+  const open = view.tasks
+    .filter((task) => isOpenTaskForDisplay(task, user?.timezone ?? undefined))
+    .sort(sortTasks);
 
   if (!tag) {
     if (bootstrapQuery.isPending) {

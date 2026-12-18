@@ -1,6 +1,6 @@
 import type { Task } from "@/api";
 import {
-  isOpenTask,
+  isOpenTaskForDisplay,
   isTaskSnoozed,
   taskDayKey,
   todayKeyInZone,
@@ -24,7 +24,9 @@ export function dueBadgeCount(
 ): number {
   const today = todayKeyInZone(timeZone, now);
   return tasks.filter((task) => {
-    if (!isOpenTask(task) || isTaskSnoozed(task, now.getTime())) return false;
+    if (!isOpenTaskForDisplay(task, timeZone) || isTaskSnoozed(task, now.getTime())) {
+      return false;
+    }
     const day = taskDayKey(task, timeZone);
     return Boolean(day && day <= today);
   }).length;

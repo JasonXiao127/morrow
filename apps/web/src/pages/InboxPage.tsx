@@ -5,7 +5,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
 import { useShell } from "@/components/shell-context";
-import { isOpenTask, plural, sortTasks, taskDayKey } from "@/lib/format";
+import { isOpenTaskForDisplay, plural, sortTasks, taskDayKey } from "@/lib/format";
 import { useAppData, useTaskListData } from "@/lib/queries";
 
 export function InboxPage() {
@@ -16,7 +16,7 @@ export function InboxPage() {
   const unscheduled = view.tasks
     .filter(
       (task) =>
-        isOpenTask(task) &&
+        isOpenTaskForDisplay(task, user?.timezone ?? undefined) &&
         !task.listId &&
         !taskDayKey(task, user?.timezone ?? undefined),
     )

@@ -8,7 +8,7 @@ import { TaskListSkeleton } from "@/components/TaskListStates";
 import { useShell } from "@/components/shell-context";
 import type { TaskList } from "@/api";
 import {
-  isOpenTask,
+  isOpenTaskForDisplay,
   listColorSlug,
   listDisplayName,
   plural,
@@ -20,13 +20,17 @@ import { cn } from "@/lib/utils";
 function ListCard({
   list,
   tasks,
+  zone,
 }: {
   list: TaskList;
   tasks: ReturnType<typeof useAppData>["tasks"];
+  zone?: string;
 }) {
   const updateList = useUpdateList();
   const open = tasks
-    .filter((task) => task.listId === list.id && isOpenTask(task))
+    .filter(
+      (task) => task.listId === list.id && isOpenTaskForDisplay(task, zone),
+    )
     .sort(sortTasks);
   const preview = open.slice(0, 3);
   const checklist = list.mode === "checklist";
@@ -107,7 +111,7 @@ function ListCard({
 }
 
 export function ListsPage() {
-  const { lists, tasks, query } = useAppData();
+  const { lists, tasks, user, query } = useAppData();
   const { openCapture } = useShell();
   const [newListOpen, setNewListOpen] = useState(false);
 
@@ -166,7 +170,12 @@ export function ListsPage() {
           )}
         >
           {lists.map((list) => (
-            <ListCard key={list.id} list={list} tasks={tasks} />
+            <ListCard
+              key={list.id}
+              list={list}
+              tasks={tasks}
+              zone={user?.timezone ?? undefined}
+            />
           ))}
         </div>
       )}

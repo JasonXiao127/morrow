@@ -48,4 +48,19 @@ describe("app badge count", () => {
       ),
     ).toBe(1);
   });
+
+  it("excludes a pending-completed recurring occurrence from the badge count", () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const routine = makeTask({
+      id: "routine",
+      title: "Water plants",
+      rrule: "FREQ=DAILY",
+      allDay: true,
+      dueDate: "2026-12-15",
+      nextOccurrenceLocal: "2026-12-15",
+      completedAt: "2026-12-15T11:00:00.000Z",
+      completedOccurrenceKey: "2026-12-15",
+    });
+    expect(dueBadgeCount([routine], now, "UTC")).toBe(0);
+  });
 });

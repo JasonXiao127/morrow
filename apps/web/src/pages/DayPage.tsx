@@ -10,8 +10,9 @@ import {
   dateKey,
   dateKeyInZone,
   formatGroupDate,
+  isCompletedRecurringOccurrence,
   isDoneTask,
-  isOpenTask,
+  isOpenTaskForDisplay,
   parseDateKey,
   plural,
   sortTasks,
@@ -50,15 +51,31 @@ export function DayPage() {
 
   const open = tasks
     .filter(
-      (task) => isOpenTask(task) && taskDayKey(task, zone) === date,
+      (task) =>
+        isOpenTaskForDisplay(task, zone) && taskDayKey(task, zone) === date,
     )
     .sort(sortTasks);
+  const completedOnDate = (task: (typeof tasks)[number]): boolean => {
+    if (!task.completedAt) return false;
+    const completed = new Date(task.completedAt);
+    return (
+      !Number.isNaN(completed.getTime()) &&
+      dateKeyInZone(completed, zone) === date
+    );
+  };
   const completed = tasks
     .filter((task) => {
-      if (!isDoneTask(task)) return false;
-      if (taskDayKey(task, zone) === date) return true;
-      return Boolean(
-        task.completedAt && dateKeyInZone(new Date(task.completedAt), zone) === date,
+      if (isDoneTask(task)) {
+        return taskDayKey(task, zone) === date || completedOnDate(task);
+      }
+      if (!task.rrule || !task.completedAt) return false;
+      // A recurring task completed for its current occurrence stays
+      // status-open until the outbox advances it; surface it in Completed on
+      // its completion day / occurrence day, matching Today's behavior.
+      return (
+        completedOnDate(task) ||
+        (isCompletedRecurringOccurrence(task, zone) &&
+          taskDayKey(task, zone) === date)
       );
     })
     .sort((left, right) =>

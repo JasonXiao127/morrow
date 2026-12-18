@@ -27,7 +27,7 @@ import {
   formatTaskDate,
   isCompletedOccurrenceToday,
   isDoneTask,
-  isOpenTask,
+  isOpenTaskForDisplay,
   listColorSlug,
   listDisplayName,
   taskList,
@@ -128,13 +128,13 @@ export function CommandPalette({
     return tasks
       .filter(
         (task) =>
-          isOpenTask(task) &&
+          isOpenTaskForDisplay(task, user?.timezone ?? undefined) &&
           (task.title.toLowerCase().includes(needle) ||
             (task.notes ?? "").toLowerCase().includes(needle) ||
             (taskList(task, lists)?.name ?? "").toLowerCase().includes(needle)),
       )
       .slice(0, 10);
-  }, [debounced, lists, tasks]);
+  }, [debounced, lists, tasks, user?.timezone]);
 
   const resultTasks = useMemo(() => {
     const seen = new Set<string>();
@@ -151,8 +151,11 @@ export function CommandPalette({
   }, [localMatches, searchQuery.data]);
 
   const recentTasks = useMemo(
-    () => tasks.filter(isOpenTask).slice(0, 8),
-    [tasks],
+    () =>
+      tasks
+        .filter((task) => isOpenTaskForDisplay(task, user?.timezone ?? undefined))
+        .slice(0, 8),
+    [tasks, user?.timezone],
   );
 
   const listMatches = useMemo(() => {

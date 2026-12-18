@@ -11,7 +11,7 @@ import {
   formatGroupDate,
   formatMonthYear,
   groupTasksByDay,
-  isOpenTask,
+  isOpenTaskForDisplay,
   plural,
   sortTasks,
   taskDayKey,
@@ -100,14 +100,18 @@ export function UpcomingPage() {
   const dateFilter = params.get("date");
   const now = new Date();
   const zone = user?.timezone ?? undefined;
-  const upcoming = view.tasks.filter(isOpenTask).sort(sortTasks);
+  const upcoming = view.tasks
+    .filter((task) => isOpenTaskForDisplay(task, zone))
+    .sort(sortTasks);
   // A date filter may point at the past (the utility calendar shows dots for
   // those days), so read the full bootstrap set rather than the future-only
   // Upcoming page during a filter.
   const visible = dateFilter
     ? tasks
         .filter(
-          (task) => isOpenTask(task) && taskDayKey(task, zone) === dateFilter,
+          (task) =>
+            isOpenTaskForDisplay(task, zone) &&
+            taskDayKey(task, zone) === dateFilter,
         )
         .sort(sortTasks)
     : upcoming;
