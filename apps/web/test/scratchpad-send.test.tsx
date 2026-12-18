@@ -37,6 +37,7 @@ vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
 }));
 
+import { ApiError } from "@/api";
 import { useSendTaskToScratchpad } from "@/lib/queries";
 import { queryKeys } from "@/lib/query";
 import { clearUndo } from "@/lib/undo";
@@ -52,6 +53,7 @@ beforeEach(() => {
   localStorage.clear();
   clearUndo();
   mocks.save.mockReset();
+  mocks.get.mockReset();
   mocks.remove.mockReset();
   mocks.request.mockClear();
   vi.stubGlobal("navigator", {
@@ -153,5 +155,64 @@ describe("useSendTaskToScratchpad concurrency", () => {
       undefined,
       3,
     ]);
+  });
+
+  it("refreshes the note and retries once when a stale 412 rejects the save", async () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.bootstrap, {
+      user: { id: "u1", timezone: "UTC" },
+      lists: [],
+      tasks: [makeTask({ id: "t1", title: "Buy milk" })],
+      dailyNotes: [{ date: "2026-12-06", content: "hello", rev: 2 }],
+    });
+    mocks.save
+      .mockRejectedValueOnce(
+        new ApiError(
+          412,
+          { code: "stale_revision", detail: "Stale revision." },
+          "stale",
+        ),
+      )
+      .mockResolvedValueOnce({
+        date: "2026-12-06",
+        content: "fresh from other tab\n- Buy milk",
+        rev: 6,
+        updatedAt: null,
+      });
+    mocks.get.mockResolvedValue({
+      date: "2026-12-06",
+      content: "fresh from other tab",
+      rev: 5,
+      updatedAt: null,
+    });
+    mocks.remove.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSendTaskToScratchpad(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({
+        task: makeTask({ id: "t1", title: "Buy milk" }),
+        date: "2026-12-06",
+        existing: "hello",
+      });
+    });
+
+    expect(mocks.save).toHaveBeenNthCalledWith(
+      1,
+      "2026-12-06",
+      "hello\n- Buy milk",
+      undefined,
+      2,
+    );
+    expect(mocks.get).toHaveBeenCalledWith("2026-12-06");
+    expect(mocks.save).toHaveBeenNthCalledWith(
+      2,
+      "2026-12-06",
+      "fresh from other tab\n- Buy milk",
+      undefined,
+      5,
+    );
+    expect(mocks.remove).toHaveBeenCalledTimes(1);
   });
 });

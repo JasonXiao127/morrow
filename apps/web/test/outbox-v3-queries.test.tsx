@@ -101,6 +101,7 @@ import {
   useSubtaskMutations,
   useUpdateTag,
 } from "@/lib/product";
+import { ApiError } from "@/api";
 import {
   invalidateTaskQueries,
   queryClient as singletonClient,
@@ -815,6 +816,52 @@ describe("outbox v3 mutation hooks (offline)", () => {
         dailyNotes?: Array<{ rev: number; content: string }>;
       }>(queryKeys.bootstrap)?.dailyNotes?.[0],
     ).toMatchObject({ content: "new daily", rev: 2 });
+  });
+
+  it("routes an online stale daily-note 412 into the outbox conflict flow", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    const client = new QueryClient();
+    seedBootstrap(client);
+    mocks.dailySave.mockRejectedValueOnce(
+      new ApiError(
+        412,
+        { code: "stale_revision", detail: "Stale revision." },
+        "stale",
+      ),
+    );
+    const { result } = renderHook(() => useSaveDailyNote(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({
+        date: "2026-07-15",
+        content: "new daily",
+      });
+    });
+
+    expect(mocks.dailySave).toHaveBeenCalledWith(
+      "2026-07-15",
+      "new daily",
+      undefined,
+      1,
+    );
+    expect(enqueueCall()).toMatchObject({
+      kind: "daily-note.put",
+      entityId: "2026-07-15",
+      payload: {
+        date: "2026-07-15",
+        content: "new daily",
+        beforeContent: "old daily",
+        rev: 1,
+      },
+    });
+    expect(mocks.replayOutbox).toHaveBeenCalled();
+    expect(
+      client.getQueryData<{
+        dailyNotes?: Array<{ rev: number; content: string }>;
+      }>(queryKeys.bootstrap)?.dailyNotes?.[0],
+    ).toMatchObject({ content: "new daily", rev: 1 });
   });
 });
 

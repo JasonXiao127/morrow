@@ -14,6 +14,7 @@ import {
   dailyNotesApi,
   isApiError,
   isConcurrencyError,
+  isConflict,
   isMissingRoute,
   listApi,
   taskApi,
@@ -22,6 +23,7 @@ import {
   type BootstrapData,
   type CreateListInput,
   type CreateTaskInput,
+  type DailyNote,
   type Task,
   type TaskList,
   type TaskPage,
@@ -431,9 +433,10 @@ function normalizeUpdatePatch(patch: UpdateTaskInput): UpdateTaskInput {
 }
 
 /**
- * An online mutation that fell back to the outbox after a network TypeError
- * must kick a replay right away (the browser never fires `online` when
- * navigator.onLine stayed true and no backoff timer exists yet).
+ * An online mutation that fell back to the outbox (after a network TypeError,
+ * or a stale daily-note conflict) must kick a replay right away (the browser
+ * never fires `online` when navigator.onLine stayed true and no backoff timer
+ * exists yet).
  */
 async function queueAfterNetworkFallback<T>(
   queued: Promise<T>,
@@ -1718,6 +1721,11 @@ export function useSaveDailyNote() {
         return await dailyNotesApi.save(date, content, undefined, expectedRev);
       } catch (error) {
         if (error instanceof TypeError) return queueAfterNetworkFallback(queue());
+        // A stale If-Match (another tab/device advanced this date) must not
+        // wedge autosave on the cached rev or discard the draft: park the
+        // local text in the outbox conflict flow so the user can Keep mine
+        // or Discard it, instead of retrying the same stale rev forever.
+        if (isConflict(error)) return queueAfterNetworkFallback(queue());
         throw error;
       }
     },
@@ -1785,8 +1793,8 @@ export function useSendTaskToScratchpad() {
         const cachedNote = (bootstrap?.dailyNotes ?? []).find(
           (candidate) => candidate.date === date,
         );
-        const baseExisting = cachedNote?.content ?? existing;
-        const baseRev = cachedNote?.rev;
+        let baseExisting = cachedNote?.content ?? existing;
+        let baseRev = cachedNote?.rev;
         const noteLines = (task.notes ?? "")
           .trim()
           .split("\n")
@@ -1794,15 +1802,35 @@ export function useSendTaskToScratchpad() {
           .map((line) => `  ${line}`)
           .join("\n");
         const bullet = `- ${task.title}${noteLines ? `\n${noteLines}` : ""}`;
-        const content = baseExisting.trim()
-          ? `${baseExisting.trimEnd()}\n${bullet}`
-          : bullet;
-        const saved = await dailyNotesApi.save(
-          date,
-          content,
-          undefined,
-          baseRev,
-        );
+        const compose = () =>
+          baseExisting.trim()
+            ? `${baseExisting.trimEnd()}\n${bullet}`
+            : bullet;
+        const content = compose();
+        let saved: DailyNote;
+        try {
+          saved = await dailyNotesApi.save(
+            date,
+            content,
+            undefined,
+            baseRev,
+          );
+        } catch (error) {
+          if (!isConflict(error)) throw error;
+          // Another tab/device advanced this date: refresh the latest text
+          // and append the bullet against the current revision instead of
+          // retrying the same stale If-Match forever.
+          const latest = await dailyNotesApi.get(date);
+          baseExisting = latest.content;
+          baseRev = latest.rev;
+          setDailyNoteInCaches(queryClient, date, latest.content, latest.rev);
+          saved = await dailyNotesApi.save(
+            date,
+            compose(),
+            undefined,
+            baseRev,
+          );
+        }
         try {
           await taskApi.remove(task);
         } catch (error) {
