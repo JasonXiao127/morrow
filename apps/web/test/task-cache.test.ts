@@ -637,6 +637,57 @@ describe("outbox-v3 queued-op cache apply and rollback", () => {
     expect(bootstrapOf(client).user?.timezone).toBe("Europe/Paris");
   });
 
+  it("hides a queued future recurring completion from open views and restores it on rollback", () => {
+    const client = new QueryClient();
+    const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const task = makeTask({
+      id: "future-complete",
+      title: "Future occurrence",
+      rrule: "FREQ=DAILY",
+      dueAt: future,
+      nextOccurrenceAt: future,
+      completedAt: null,
+    });
+    const upcomingKey = queryKeys.taskList({ view: "upcoming" });
+    client.setQueryData(queryKeys.bootstrap, {
+      ...bootstrap([task]),
+      user: { id: "u1", timezone: "UTC" },
+    } as BootstrapData);
+    client.setQueryData(upcomingKey, {
+      pages: [makePage([task])],
+      pageParams: [null],
+    });
+
+    const record = {
+      kind: "complete",
+      entityId: "future-complete",
+      payload: {
+        occurrenceKey: future,
+        before: { status: "open", completedAt: null },
+      },
+    };
+    applyQueuedOp(client, record);
+    expect(pages(client, upcomingKey)[0]?.tasks).toEqual([]);
+    expect(getCachedTask(client, "future-complete")?.completedOccurrenceKey).toBe(
+      future,
+    );
+    expect(
+      taskMatchesListKey(
+        getCachedTask(client, "future-complete")!,
+        { view: "upcoming" },
+        "UTC",
+      ),
+    ).toBe(false);
+
+    rollbackQueuedOp(client, record);
+    const restored = getCachedTask(client, "future-complete");
+    expect(restored?.completedOccurrenceKey).toBeNull();
+    expect(restored?.completedAt).toBeNull();
+    expect(pages(client, upcomingKey)[0]?.tasks.map((entry) => entry.id)).toEqual(
+      ["future-complete"],
+    );
+  });
+
   it("rolls back queued complete and snooze snapshots", () => {
     const client = new QueryClient();
     const task = makeTask({

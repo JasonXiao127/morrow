@@ -11,6 +11,7 @@ import {
   isCompletedRecurringOccurrence,
   isOpenTask,
   taskDayKey,
+  taskOccurrenceKey,
   todayKeyInZone,
 } from "./format";
 import { queryKeys, type TaskListKey } from "./query";
@@ -882,7 +883,11 @@ export function optimisticTaskPatch(
     "allDay" in patch;
   if (!touchesSchedule) return {};
   if ("nextOccurrenceAt" in patch || "nextOccurrenceLocal" in patch) return {};
-  return { nextOccurrenceAt: null, nextOccurrenceLocal: null };
+  return {
+    nextOccurrenceAt: null,
+    nextOccurrenceLocal: null,
+    completedOccurrenceKey: null,
+  };
 }
 
 /**
@@ -909,15 +914,23 @@ export function applyQueuedOp(client: QueryClient, record: QueuedOpLike): void {
       );
       return;
     }
-    case "complete":
-      mapTaskInCaches(client, record.entityId, (task) =>
-        pending({
+    case "complete": {
+      mapTaskInCaches(client, record.entityId, (task) => {
+        const occurrenceKey =
+          typeof payload["occurrenceKey"] === "string"
+            ? payload["occurrenceKey"]
+            : taskOccurrenceKey(task);
+        return pending({
           ...task,
           status: task.rrule ? task.status : "done",
           completedAt: new Date().toISOString(),
-        }) as Task,
-      );
+          ...(task.rrule
+            ? { completedOccurrenceKey: occurrenceKey ?? null }
+            : {}),
+        }) as Task;
+      });
       return;
+    }
     case "snooze":
       mapTaskInCaches(client, record.entityId, (task) =>
         pending({ ...task, snoozedUntil: payload["until"] as string }) as Task,
@@ -1074,6 +1087,7 @@ export function rollbackQueuedOp(client: QueryClient, record: QueuedOpLike): voi
         unpending({
           ...task,
           ...(before ?? { status: task.status, completedAt: task.completedAt }),
+          completedOccurrenceKey: null,
         }) as Task,
       );
       return;

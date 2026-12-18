@@ -16,6 +16,7 @@ import {
   groupTasksByDay,
   isCancelledTask,
   isCompletedOccurrenceToday,
+  isCompletedRecurringOccurrence,
   isDateOnlyTask,
   isDoneTask,
   isHighPriority,
@@ -376,6 +377,54 @@ describe("task day selection", () => {
       now,
     );
     expect(group.map((task) => task.id)).toEqual(["routine", "done-today"]);
+  });
+
+  it("keeps a later same-day recurring occurrence open and hides marked future completions", () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const laterToday = makeTask({
+      id: "multi-occurrence",
+      status: "open",
+      rrule: "RRULE:FREQ=DAILY;BYHOUR=9,17",
+      dueAt: "2026-12-15T17:00:00.000Z",
+      nextOccurrenceAt: "2026-12-15T17:00:00.000Z",
+      completedAt: "2026-12-15T09:00:00.000Z",
+    });
+    expect(isCompletedRecurringOccurrence(laterToday, "UTC")).toBe(false);
+    expect(isCompletedOccurrenceToday(laterToday, "UTC", now)).toBe(true);
+
+    const futureOptimistic = makeTask({
+      id: "future-optimistic",
+      status: "open",
+      rrule: "RRULE:FREQ=DAILY",
+      dueAt: "2026-12-16T17:00:00.000Z",
+      nextOccurrenceAt: "2026-12-16T17:00:00.000Z",
+      completedAt: "2026-12-15T12:00:00.000Z",
+      completedOccurrenceKey: "2026-12-16T17:00:00.000Z",
+      pendingSync: true,
+    });
+    expect(isCompletedRecurringOccurrence(futureOptimistic, "UTC")).toBe(true);
+
+    const futureAllDay = makeTask({
+      id: "future-all-day",
+      allDay: true,
+      dueDate: "2026-12-16",
+      nextOccurrenceLocal: "2026-12-16",
+      rrule: "RRULE:FREQ=DAILY",
+      completedAt: "2026-12-15T12:00:00.000Z",
+      completedOccurrenceKey: "2026-12-16",
+      pendingSync: true,
+    });
+    expect(isCompletedRecurringOccurrence(futureAllDay, "UTC")).toBe(true);
+
+    expect(
+      isCompletedRecurringOccurrence(
+        {
+          ...futureOptimistic,
+          nextOccurrenceAt: "2026-12-17T17:00:00.000Z",
+        },
+        "UTC",
+      ),
+    ).toBe(false);
   });
 });
 

@@ -697,12 +697,13 @@ export function useCompleteTask() {
       occurrenceKey?: string;
     }) => {
       const queue = async (): Promise<Task> => {
+        const occurrence = occurrenceKey ?? taskOccurrenceKey(task);
         const record = await enqueueOutbox({
           kind: "complete",
           entityId: task.id,
           payload: {
             rev: task.rev,
-            occurrenceKey: occurrenceKey ?? taskOccurrenceKey(task),
+            occurrenceKey: occurrence,
             taskTitle: task.title,
             before: {
               status: task.status ?? "open",
@@ -714,6 +715,9 @@ export function useCompleteTask() {
           ...task,
           status: task.rrule ? task.status : "done",
           completedAt: new Date().toISOString(),
+          ...(task.rrule
+            ? { completedOccurrenceKey: occurrence ?? null }
+            : {}),
           pendingSync: true,
           pendingOpId: record?.opId,
         } as Task;
@@ -728,13 +732,18 @@ export function useCompleteTask() {
         return queue();
       }
     },
-    onMutate: async ({ task }) => {
+    onMutate: async ({ task, occurrenceKey }) => {
       await queryClient.cancelQueries({ queryKey: queryKeys.tasks });
       const snapshot = snapshotTaskCaches(queryClient);
+      const occurrence = occurrenceKey ?? taskOccurrenceKey(task);
+      const completedAt = new Date().toISOString();
       mapTaskInCaches(queryClient, task.id, (current) => ({
         ...current,
         status: current.rrule ? current.status : "done",
-        completedAt: new Date().toISOString(),
+        completedAt,
+        ...(current.rrule
+          ? { completedOccurrenceKey: occurrence ?? null }
+          : {}),
       }));
       return { snapshot };
     },
@@ -855,6 +864,7 @@ export function useReopenTask() {
           ...task,
           status: "open",
           completedAt: null,
+          completedOccurrenceKey: null,
           updatedAt: new Date().toISOString(),
           pendingSync: true,
           pendingOpId: record?.opId,
@@ -878,6 +888,7 @@ export function useReopenTask() {
         ...current,
         status: "open",
         completedAt: null,
+        completedOccurrenceKey: null,
         updatedAt: new Date().toISOString(),
         ...(typeof navigator !== "undefined" && !navigator.onLine
           ? { pendingSync: true }

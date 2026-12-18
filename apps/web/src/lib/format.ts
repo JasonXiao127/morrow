@@ -181,6 +181,17 @@ export function isCompletedRecurringOccurrence(
   if (!task.rrule || !task.completedAt) return false;
   const completed = new Date(task.completedAt);
   if (Number.isNaN(completed.getTime())) return false;
+  // A local optimistic completion records the exact occurrence it covered;
+  // this hides future-scheduled occurrences too, before the outbox replays
+  // and the server advances nextOccurrenceAt/nextOccurrenceLocal.
+  if (
+    typeof task.completedOccurrenceKey === "string" &&
+    task.completedOccurrenceKey !== ""
+  ) {
+    const currentKey = taskOccurrenceKey(task);
+    if (currentKey === task.completedOccurrenceKey) return true;
+    if (currentKey !== undefined) return false;
+  }
   if (isDateOnlyTask(task)) {
     const day = taskDayKey(task, timeZone);
     return Boolean(day && day <= dateKeyInZone(completed, timeZone));

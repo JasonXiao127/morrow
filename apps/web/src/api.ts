@@ -151,6 +151,11 @@ export interface Task {
   seriesEndedAt?: string | null;
   missedCount?: number | null;
   completedAt?: string | null;
+  /**
+   * Client-only optimistic marker: the occurrence key completed locally while
+   * the outbox has not yet advanced the server series. Never sent by the API.
+   */
+  completedOccurrenceKey?: string | null;
   sortKey?: string;
   createdBy?: string;
   updatedBy?: string;

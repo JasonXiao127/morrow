@@ -9,7 +9,7 @@ import { useShell } from "@/components/shell-context";
 import {
   completedTodayTasks,
   formatLongDate,
-  isCompletedOccurrenceToday,
+  isCompletedRecurringOccurrence,
   isOpenTask,
   isTaskBeforeToday,
   isTaskDueToday,
@@ -42,8 +42,7 @@ export function TodayPage() {
 
   const open = view.tasks
     .filter(
-      (task) =>
-        isOpenTask(task) && !isCompletedOccurrenceToday(task, zone, now),
+      (task) => isOpenTask(task) && !isCompletedRecurringOccurrence(task, zone),
     )
     .sort(sortTasks);
   const overdue = open.filter((task) => isTaskBeforeToday(task, now, zone));

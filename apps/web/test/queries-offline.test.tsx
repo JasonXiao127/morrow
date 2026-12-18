@@ -172,6 +172,46 @@ describe("offline mutation fast path", () => {
     ]);
   });
 
+  it("hides a future recurring occurrence from open caches after offline completion", async () => {
+    const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const task = makeTask({
+      id: "task-recurring-future",
+      title: "Tomorrow review",
+      rrule: "FREQ=DAILY",
+      dueAt: futureIso,
+      nextOccurrenceAt: futureIso,
+      completedAt: null,
+    });
+    const client = new QueryClient();
+    const upcomingKey = queryKeys.taskList({ view: "upcoming" });
+    client.setQueryData(queryKeys.bootstrap, {
+      lists: [],
+      tasks: [task],
+      user: { id: "u1", timezone: "UTC" },
+      cursor: 1,
+    });
+    client.setQueryData(upcomingKey, {
+      pages: [makePage([task])],
+      pageParams: [null],
+    });
+    const { result } = renderHook(() => useCompleteTask(), {
+      wrapper: makeWrapper(client),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({ task });
+    });
+
+    const page = client.getQueryData<{
+      pages: Array<{ tasks: Array<{ id: string }> }>;
+    }>(upcomingKey);
+    expect(page?.pages[0]?.tasks).toEqual([]);
+    const bootstrap = client.getQueryData<{
+      tasks: Array<{ id: string; completedOccurrenceKey?: string | null }>;
+    }>(queryKeys.bootstrap);
+    expect(bootstrap?.tasks[0]?.completedOccurrenceKey).toBe(futureIso);
+  });
+
   it("clears stale next-occurrence fields on an offline recurring reschedule", async () => {
     const today = todayKeyInZone("UTC");
     const tomorrow = addDaysToDateKey(today, 1);
