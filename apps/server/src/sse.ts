@@ -794,12 +794,17 @@ function maxActivitySeq(): number {
   }
 }
 
-/** Oldest retained activity seq, or null when the table is empty. */
-function minActivitySeq(): number | null {
+/**
+ * First retained activity seq strictly after `cursor`, or null when no row
+ * remains after it. Retention preserves trashed `list.delete` rows at low
+ * seq values, so comparing the client cursor against the global MIN(seq)
+ * would mask a pruned gap immediately after the cursor.
+ */
+function firstActivitySeqAfter(cursor: number): number | null {
   try {
     const row = getDb()
-      .prepare("SELECT MIN(seq) AS m FROM activity")
-      .get() as { m: number | null };
+      .prepare("SELECT MIN(seq) AS m FROM activity WHERE seq > ?")
+      .get(cursor) as { m: number | null };
     return typeof row?.m === "number" ? row.m : null;
   } catch {
     return null;
@@ -929,9 +934,12 @@ export async function sseHandler(
   let resyncReason = resolved.resync;
   let replay = resolved.replay;
   if (replay) {
-    const oldestSeq = minActivitySeq();
-    if (oldestSeq !== null && oldestSeq > lastSeq + 1) {
-      // Retention/cleanup deleted the rows immediately after the client's
+    const oldestSeqAfterCursor = firstActivitySeqAfter(lastSeq);
+    if (
+      oldestSeqAfterCursor !== null &&
+      oldestSeqAfterCursor > lastSeq + 1
+    ) {
+      // Retention/cleanup deleted rows immediately after the client's
       // cursor: replaying only the retained tail would silently skip the
       // pruned gap, so resync and let bootstrap refetch the current state.
       resyncReason = "cursor_expired";

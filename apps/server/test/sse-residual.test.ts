@@ -17,6 +17,11 @@ import { newId } from "@morrow/shared";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
 import {
+  pruneActivity,
+  recordActivity,
+  type ActivityDb,
+} from "../src/activity.js";
+import {
   connectedSseClients,
   REPLAY_MAX_BYTES,
   resolveSseCursor,
@@ -214,6 +219,73 @@ describe("SSE replay pruning and byte budget", () => {
       await stream.waitFor(id);
     } finally {
       stream.destroy();
+    }
+    await settle();
+  });
+
+  it("emits cursor_expired when a preserved old list.delete row hides a pruned gap", async () => {
+    clearActivity();
+    const db = getDb() as unknown as ActivityDb;
+    const listId = newId();
+    const old = "2024-01-01T00:00:00.000Z";
+    const cutoff = "2025-01-01T00:00:00.000Z";
+    const recent = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO lists
+         (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at, deleted_at)
+       VALUES (?, ?, 'Trashed', 'V00000000000000', 0, 2, ?, ?, ?)`,
+    ).run(listId, ownerId, old, old, old);
+    const preservedSeq = recordActivity(db, {
+      actor: "owner",
+      actorId: ownerId,
+      userId: ownerId,
+      action: "list.delete",
+      entityType: "list",
+      entityId: listId,
+      before: { id: listId, memberTaskIds: [] },
+      createdAt: old,
+    });
+    const prunedSeqs: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      prunedSeqs.push(
+        recordActivity(db, {
+          actor: "owner",
+          actorId: ownerId,
+          userId: ownerId,
+          action: "task.update",
+          entityType: "task",
+          entityId: `pruned-${i}`,
+          before: { id: `pruned-${i}`, rev: 1 },
+          after: { id: `pruned-${i}`, rev: 2 },
+          createdAt: old,
+        }),
+      );
+    }
+    const newerSeq = recordActivity(db, {
+      actor: "owner",
+      actorId: ownerId,
+      userId: ownerId,
+      action: "task.update",
+      entityType: "task",
+      entityId: "newer",
+      before: { id: "newer", rev: 1 },
+      after: { id: "newer", rev: 2 },
+      createdAt: recent,
+    });
+    expect(pruneActivity(db, { before: cutoff })).toBe(prunedSeqs.length);
+    const cursor = prunedSeqs[0]!;
+    expect(preservedSeq).toBeLessThanOrEqual(cursor);
+    expect(newerSeq).toBeGreaterThan(cursor + 1);
+
+    const stream = openStream(String(cursor));
+    try {
+      const text = await stream.waitFor("event: resync");
+      expect(text).toContain('"reason":"cursor_expired"');
+      expect(text).toContain(`"cursor":${newerSeq}`);
+      expect(activitySeqs(text)).toEqual([]);
+    } finally {
+      stream.destroy();
+      db.prepare("DELETE FROM lists WHERE id = ?").run(listId);
     }
     await settle();
   });
