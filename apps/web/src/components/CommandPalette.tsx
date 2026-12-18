@@ -137,22 +137,27 @@ export function CommandPalette({
   }, [debounced, lists, tasks, user?.timezone]);
 
   const resultTasks = useMemo(() => {
+    const localById = new Map(tasks.map((task) => [task.id, task]));
     const seen = new Set<string>();
     const out = [];
     for (const task of [
       ...(searchQuery.data?.tasks ?? []),
       ...localMatches,
     ]) {
-      // Remote/offline-fallback search results carry status-open recurring
-      // rows whose current occurrence was completed locally but not yet
-      // replayed; keep the same open-display filter as localMatches.
-      if (!isOpenTaskForDisplay(task, user?.timezone ?? undefined)) continue;
+      // Remote search rows carry the raw server shape (`status: "open"`,
+      // `completedAt: null`), so a locally pending recurring completion is
+      // only visible on the bootstrap task. Filter against that local entry
+      // when present, matching localMatches.
+      const displayTask = localById.get(task.id) ?? task;
+      if (!isOpenTaskForDisplay(displayTask, user?.timezone ?? undefined)) {
+        continue;
+      }
       if (seen.has(task.id)) continue;
       seen.add(task.id);
       out.push(task);
     }
     return out.slice(0, 30);
-  }, [localMatches, searchQuery.data, user?.timezone]);
+  }, [localMatches, searchQuery.data, tasks, user?.timezone]);
 
   const recentTasks = useMemo(
     () =>

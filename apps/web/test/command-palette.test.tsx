@@ -38,6 +38,7 @@ const state = vi.hoisted(() => ({
     rrule: null,
   },
   remoteTasks: [] as Array<Record<string, unknown>>,
+  localTasks: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -49,7 +50,7 @@ vi.mock("@/lib/queries", () => ({
     lists: [
       { id: "list-work", name: "Work", headerNote: "Quarterly plan" },
     ],
-    tasks: [state.task],
+    tasks: [state.task, ...state.localTasks],
     dailyNotes: [
       { date: "2026-12-01", content: "Call the dentist about the crown" },
     ],
@@ -106,6 +107,7 @@ afterEach(() => {
   state.role = "owner";
   state.mcpTenancy = "owner";
   state.remoteTasks = [];
+  state.localTasks = [];
 });
 
 describe("command palette proposal tenancy", () => {
@@ -197,8 +199,10 @@ describe("command palette undo ranking", () => {
     });
   });
 
-  it("filters pending recurring completions out of remote search results", async () => {
-    state.remoteTasks = [
+  it("filters pending recurring completions using the local task over the raw server row", async () => {
+    // The local bootstrap row has the optimistic completion; GET /api/search
+    // returns the raw server row (status open, completedAt null).
+    state.localTasks = [
       {
         ...state.task,
         id: "task-pending-remote",
@@ -210,6 +214,19 @@ describe("command palette undo ranking", () => {
         completedAt: "2026-12-01T11:00:00.000Z",
         completedOccurrenceKey: "2026-12-01",
         pendingSync: true,
+      },
+    ];
+    state.remoteTasks = [
+      {
+        ...state.task,
+        id: "task-pending-remote",
+        title: "PaletteEcho pending",
+        allDay: true,
+        dueDate: "2026-12-01",
+        nextOccurrenceLocal: "2026-12-01",
+        rrule: "FREQ=DAILY",
+        status: "open",
+        completedAt: null,
       },
       {
         ...state.task,
