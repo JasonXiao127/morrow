@@ -103,6 +103,36 @@ function embeddedIpv4FromIpv6(ip: string): string | null {
   return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
+/**
+ * IANA special-purpose, documentation, transition, and tunnelling IPv6
+ * prefixes that must never be treated as public fetch targets. Using
+ * `BlockList` keeps the prefix math correct for compressed/expanded forms.
+ */
+const RESERVED_IPV6_SUBNETS: ReadonlyArray<readonly [string, number]> = [
+  ["64:ff9b::", 96], // NAT64
+  ["64:ff9b:1::", 48], // local-use NAT64
+  ["100::", 64], // discard-only
+  ["2001::", 32], // Teredo
+  ["2001:1::1", 128], // PCP anycast
+  ["2001:1::2", 128], // TURN anycast
+  ["2001:1::3", 128], // DNS-SD anycast
+  ["2001:2::", 48], // benchmarking
+  ["2001:3::", 32], // AMT
+  ["2001:4:112::", 48], // AS112-v6
+  ["2001:10::", 28], // ORCHID
+  ["2001:20::", 28], // ORCHIDv2
+  ["2001:30::", 28], // DETs prefix
+  ["2001:db8::", 32], // documentation
+  ["2002::", 16], // 6to4
+  ["2620:4f:8000::", 48], // Direct Delegation AS112 Service
+  ["3fff::", 20], // documentation
+  ["5f00::", 16], // SRv6 SIDs
+];
+const RESERVED_IPV6 = new net.BlockList();
+for (const [address, prefix] of RESERVED_IPV6_SUBNETS) {
+  RESERVED_IPV6.addSubnet(address, prefix, "ipv6");
+}
+
 function ipv6Class(raw: string): HostClass {
   const ip = raw.split("%")[0]!.toLowerCase();
   if (ip === "::1") return "loopback";
@@ -110,16 +140,7 @@ function ipv6Class(raw: string): HostClass {
   if (ip === "fd00:ec2::254") return "metadata";
   const embedded = embeddedIpv4FromIpv6(ip);
   if (embedded) return ipv4Class(embedded);
-  // IPv4 transition and tunnelling ranges can encode an internal target.
-  if (
-    ip.startsWith("64:ff9b:") || // NAT64
-    ip.startsWith("2002:") || // 6to4
-    ip.startsWith("2001:0:") || // Teredo
-    ip.startsWith("2001::") || // Teredo, compressed
-    ip.startsWith("2001:db8:") // documentation
-  ) {
-    return "reserved";
-  }
+  if (RESERVED_IPV6.check(ip, "ipv6")) return "reserved";
   if (ip.startsWith("fc") || ip.startsWith("fd")) return "private";
   if (/^fe[c-f]/.test(ip)) return "reserved"; // deprecated site-local fec0::/10
   if (/^fe[89ab]/.test(ip)) return "link_local";
