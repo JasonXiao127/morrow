@@ -1,6 +1,18 @@
 import crypto from "node:crypto";
 import type { TaskView } from "./types.js";
 
+/** Shared note cap across task notes, daily notes, and list header notes. */
+export const MAX_NOTE_CHARS = 100_000;
+
+/** Append with a single newline; blank existing notes are treated as empty. */
+export function joinNotes(
+  existing: string | null | undefined,
+  addition: string,
+): string {
+  if (!existing || !existing.trim()) return addition;
+  return `${existing}\n${addition}`;
+}
+
 /**
  * Activity snapshot for a task write.
  *

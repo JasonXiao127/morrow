@@ -57,6 +57,7 @@ import {
 } from "./types.js";
 import {
   hashPayload,
+  MAX_NOTE_CHARS,
   toTaskView,
 } from "./util.js";
 
@@ -244,6 +245,17 @@ function normalizeReminderTime(
     return normalizeWallTime(value);
   } catch {
     return value;
+  }
+}
+
+function assertTaskNotesCap(notes: unknown): void {
+  if (notes === undefined || notes === null) return;
+  if (typeof notes !== "string" || notes.length > MAX_NOTE_CHARS) {
+    throw new AgentError(
+      "invalid_note",
+      `Task notes must be a string of at most ${MAX_NOTE_CHARS} characters.`,
+      400,
+    );
   }
 }
 
@@ -1143,6 +1155,7 @@ export class TaskStore {
   }
 
   createTask(input: TaskCreateInput): TaskView {
+    assertTaskNotesCap(input.notes);
     const userId = this.getUser().id;
     const id = input.id ?? newId();
     if (this.taskIdExists(id)) {
@@ -1275,6 +1288,7 @@ export class TaskStore {
         412,
       );
     }
+    assertTaskNotesCap(patch.notes);
     const targetListId =
       patch.listId !== undefined
         ? this.canonicalListId(patch.listId)

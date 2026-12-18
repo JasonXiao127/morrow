@@ -21,6 +21,7 @@ import {
   type TaskView,
 } from "./types.js";
 import type { TaskStore } from "./store.js";
+import { joinNotes, MAX_NOTE_CHARS } from "./util.js";
 
 export const ITEM_OPERATION_KINDS = [
   "create_item",
@@ -409,7 +410,7 @@ function resolveListId(
 }
 
 
-const NOTE_MAX_CHARS = 100_000;
+const NOTE_MAX_CHARS = MAX_NOTE_CHARS;
 
 function noteMode(
   op: Record<string, unknown>,
@@ -461,6 +462,20 @@ function assertAppendContent(
   }
 }
 
+function assertAppendFits(
+  existing: string | null | undefined,
+  content: string,
+  operationId: string,
+): void {
+  if (joinNotes(existing, content).length > NOTE_MAX_CHARS) {
+    throw new AgentError(
+      "invalid_note",
+      `Operation ${operationId} note would exceed ${NOTE_MAX_CHARS} characters after append.`,
+      400,
+    );
+  }
+}
+
 /**
  * Normalize a model/LLM operation list into domain proposal operations.
  *
@@ -498,6 +513,7 @@ export function normalizeItemOperations(
     options.localDate ?? wallDateInZone(new Date(), timezone);
   const pendingLists = new Map<string, string>();
   const pendingListIds = new Set<string>();
+  const pendingListNames = new Map<string, string>();
   const usedIds = new Set<string>();
   const normalized: ProposalOperation[] = [];
 
@@ -588,6 +604,7 @@ export function normalizeItemOperations(
       }
       pendingListIds.add(listId);
       pendingLists.set(name.toLocaleLowerCase(), listId);
+      pendingListNames.set(listId, name);
       normalized.push({
         kind: "create_list",
         operationId,
@@ -650,7 +667,15 @@ export function normalizeItemOperations(
       }
       const content = noteContent(op, operationId, ["content", "note"]);
       const mode = noteMode(op, operationId);
-      if (mode === "append") assertAppendContent(content, operationId);
+      if (mode === "append") {
+        assertAppendContent(content, operationId);
+        const existingRow = store.getDailyNoteRow(date);
+        const existing =
+          typeof existingRow?.["content"] === "string"
+            ? String(existingRow["content"])
+            : "";
+        assertAppendFits(existing, content, operationId);
+      }
       // No expectedRev here: it is server-stamped in createProposal, and any
       // client/LLM-supplied value in `op` is dropped by this allowlist shape.
       normalized.push({
@@ -669,6 +694,7 @@ export function normalizeItemOperations(
       if (mode === "append") assertAppendContent(content, operationId);
       let listId: string;
       let listTitle: string;
+      let existingHeaderNote: string | null | undefined;
       const rawListId = op["listId"];
       if (rawListId !== undefined && rawListId !== null) {
         if (typeof rawListId !== "string" || !rawListId.trim()) {
@@ -678,23 +704,36 @@ export function normalizeItemOperations(
             400,
           );
         }
-        const list = store.getList(rawListId);
-        if (!list) {
-          throw new AgentError(
-            "not_found",
-            `List ${rawListId} was not found.`,
-            404,
-          );
+        const candidate = rawListId.trim();
+        if (pendingListIds.has(candidate)) {
+          // A list created earlier in this same batch is not in the store yet;
+          // resolve it to the pending id/name so update_list_note works.
+          listId = candidate;
+          listTitle = pendingListNames.get(candidate) ?? candidate;
+          existingHeaderNote = null;
+        } else {
+          const list = store.getList(candidate);
+          if (!list) {
+            throw new AgentError(
+              "not_found",
+              `List ${candidate} was not found.`,
+              404,
+            );
+          }
+          if (list["is_inbox"] === 1 || list["is_inbox"] === true) {
+            throw new AgentError(
+              "protected_list",
+              "The Inbox is virtual and has no list note.",
+              409,
+            );
+          }
+          listId = String(list["id"]);
+          listTitle = String(list["name"]);
+          existingHeaderNote =
+            typeof list["header_note"] === "string"
+              ? String(list["header_note"])
+              : null;
         }
-        if (list["is_inbox"] === 1 || list["is_inbox"] === true) {
-          throw new AgentError(
-            "protected_list",
-            "The Inbox is virtual and has no list note.",
-            409,
-          );
-        }
-        listId = String(list["id"]);
-        listTitle = String(list["name"]);
       } else {
         const listName = text(op["listName"]);
         if (!listName) {
@@ -704,23 +743,38 @@ export function normalizeItemOperations(
             400,
           );
         }
-        const list = store.findListByName(listName);
-        if (!list) {
-          throw new AgentError(
-            "invalid_list_name",
-            `No list named “${listName}”. Use listId or create the list first.`,
-            400,
-          );
+        const pending = pendingLists.get(listName.toLocaleLowerCase());
+        if (pending) {
+          listId = pending;
+          listTitle = pendingListNames.get(pending) ?? listName;
+          existingHeaderNote = null;
+        } else {
+          const list = store.findListByName(listName);
+          if (!list) {
+            throw new AgentError(
+              "invalid_list_name",
+              `No list named “${listName}”. Use listId or create the list first.`,
+              400,
+            );
+          }
+          if (list.isInbox) {
+            throw new AgentError(
+              "protected_list",
+              "The Inbox is virtual and has no list note.",
+              409,
+            );
+          }
+          listId = list.id;
+          listTitle = list.name;
+          const rawList = store.getList(list.id);
+          existingHeaderNote =
+            typeof rawList?.["header_note"] === "string"
+              ? String(rawList["header_note"])
+              : null;
         }
-        if (list.isInbox) {
-          throw new AgentError(
-            "protected_list",
-            "The Inbox is virtual and has no list note.",
-            409,
-          );
-        }
-        listId = list.id;
-        listTitle = list.name;
+      }
+      if (mode === "append") {
+        assertAppendFits(existingHeaderNote, content, operationId);
       }
       // expectedRev is server-stamped in createProposal (see daily note).
       normalized.push({
@@ -900,7 +954,10 @@ export function normalizeItemOperations(
     if (kind === "update_task_note") {
       const note = noteContent(op, operationId, ["note", "content"]);
       const mode = noteMode(op, operationId);
-      if (mode === "append") assertAppendContent(note, operationId);
+      if (mode === "append") {
+        assertAppendContent(note, operationId);
+        assertAppendFits(existing.notes, note, operationId);
+      }
       normalized.push({
         kind: "update_task_note",
         operationId,

@@ -32,7 +32,12 @@ import {
   validateOperations,
 } from "./policy.js";
 import { parseOperations, TaskStore } from "./store.js";
-import { activitySnapshot, hashPayload } from "./util.js";
+import {
+  activitySnapshot,
+  hashPayload,
+  joinNotes,
+  MAX_NOTE_CHARS,
+} from "./util.js";
 
 interface ActivityEnvelope {
   task: Record<string, unknown> | null;
@@ -101,6 +106,117 @@ function patchWithoutInternalFields(
   return out as TaskUpdateInput;
 }
 
+function assertNoteWithinCap(value: string, label: string): void {
+  if (value.length > MAX_NOTE_CHARS) {
+    throw new AgentError(
+      "invalid_note",
+      `${label} must be at most ${MAX_NOTE_CHARS} characters.`,
+      400,
+    );
+  }
+}
+
+/**
+ * Reject append proposals whose joined note would already exceed the cap
+ * against current storage (including earlier note writes in the same batch),
+ * so an over-cap append fails proposal creation instead of being persisted as
+ * a permanently unapplicable pending proposal. Apply re-checks against live
+ * content because another writer may grow the note after creation.
+ */
+function validateAppendNoteCaps(
+  store: TaskStore,
+  operations: ProposalOperation[],
+): void {
+  const taskNotes = new Map<string, string | null>();
+  const dailyNotes = new Map<string, string>();
+  const listNotes = new Map<string, string | null>();
+  for (const operation of operations) {
+    if (operation.kind === "create_task") {
+      if (operation.input.id) {
+        taskNotes.set(operation.input.id, operation.input.notes ?? null);
+      }
+      continue;
+    }
+    if (operation.kind === "create_list") {
+      if (operation.listId) listNotes.set(operation.listId, null);
+      continue;
+    }
+    if (operation.kind === "update_task") {
+      if (operation.patch.notes !== undefined) {
+        taskNotes.set(operation.taskId, operation.patch.notes ?? null);
+      }
+      continue;
+    }
+    if (operation.kind === "update_task_note") {
+      const current = taskNotes.has(operation.taskId)
+        ? (taskNotes.get(operation.taskId) ?? null)
+        : (store.getTask(operation.taskId)?.notes ?? null);
+      if (operation.mode === "append") {
+        const joined = joinNotes(current, operation.note);
+        if (joined.length > MAX_NOTE_CHARS) {
+          throw new AgentError(
+            "invalid_note",
+            `Operation ${operation.operationId} note would exceed ${MAX_NOTE_CHARS} characters after append.`,
+            400,
+          );
+        }
+        taskNotes.set(operation.taskId, joined);
+      } else {
+        taskNotes.set(operation.taskId, operation.note);
+      }
+      continue;
+    }
+    if (operation.kind === "update_daily_note") {
+      let current: string;
+      if (dailyNotes.has(operation.date)) {
+        current = dailyNotes.get(operation.date) ?? "";
+      } else {
+        const row = store.getDailyNoteRow(operation.date);
+        current = typeof row?.["content"] === "string" ? String(row["content"]) : "";
+      }
+      if (operation.mode === "append") {
+        const joined = joinNotes(current, operation.content);
+        if (joined.length > MAX_NOTE_CHARS) {
+          throw new AgentError(
+            "invalid_note",
+            `Operation ${operation.operationId} note would exceed ${MAX_NOTE_CHARS} characters after append.`,
+            400,
+          );
+        }
+        dailyNotes.set(operation.date, joined);
+      } else {
+        dailyNotes.set(operation.date, operation.content);
+      }
+      continue;
+    }
+    if (operation.kind === "update_list_note") {
+      let current: string | null;
+      if (listNotes.has(operation.listId)) {
+        current = listNotes.get(operation.listId) ?? null;
+      } else {
+        const list = store.getList(operation.listId);
+        current =
+          typeof list?.["header_note"] === "string"
+            ? String(list["header_note"])
+            : null;
+      }
+      if (operation.mode === "append") {
+        const joined = joinNotes(current, operation.content);
+        if (joined.length > MAX_NOTE_CHARS) {
+          throw new AgentError(
+            "invalid_note",
+            `Operation ${operation.operationId} note would exceed ${MAX_NOTE_CHARS} characters after append.`,
+            400,
+          );
+        }
+        listNotes.set(operation.listId, joined);
+      } else {
+        listNotes.set(operation.listId, operation.content);
+      }
+    }
+  }
+}
+
 export interface ProposalOverride {
   listId?: string | null;
   dueDate?: string | null;
@@ -127,15 +243,6 @@ export interface ApplyProposalResult {
 
 function proposalExpiry(): string {
   return new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-}
-
-/** Append with a single newline; blank existing notes are treated as empty. */
-function joinNotes(
-  existing: string | null | undefined,
-  addition: string,
-): string {
-  if (!existing || !existing.trim()) return addition;
-  return `${existing}\n${addition}`;
 }
 
 /**
@@ -250,6 +357,7 @@ export function createProposal(
   },
 ): ProposalRecord {
   validateOperations(input.operations);
+  validateAppendNoteCaps(store, input.operations);
   // Snapshot each existing task's revision at proposal time. Without this a
   // later edit is silently overwritten because store methods skip the
   // optimistic check when baseRev is absent.
@@ -1037,6 +1145,7 @@ function applyProposalOnce(
           operation.mode === "append"
             ? joinNotes(current, operation.content)
             : operation.content;
+        assertNoteWithinCap(next, `Daily note ${operation.date}`);
         touchedNoteTargets.add(`daily:${operation.date}`);
         const written = store.writeDailyNote(operation.date, next);
         const seq = store.insertActivity({
@@ -1093,6 +1202,7 @@ function applyProposalOnce(
           operation.mode === "append"
             ? joinNotes(current, operation.content)
             : operation.content;
+        assertNoteWithinCap(joined, `List ${operation.listId} note`);
         const written = store.writeListHeaderNote(
           operation.listId,
           joined.trim() ? joined : null,
@@ -1248,6 +1358,7 @@ function applyProposalOnce(
           operation.mode === "append"
             ? joinNotes(existingTask.notes, operation.note)
             : operation.note;
+        assertNoteWithinCap(nextNotes, `Task ${taskId} note`);
         store.updateTask(
           taskId,
           { notes: nextNotes || null },
