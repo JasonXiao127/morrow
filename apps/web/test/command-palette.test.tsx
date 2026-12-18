@@ -37,6 +37,7 @@ const state = vi.hoisted(() => ({
     nextOccurrenceLocal: null,
     rrule: null,
   },
+  remoteTasks: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -59,7 +60,7 @@ vi.mock("@/lib/queries", () => ({
     },
   }),
   useSearchTasks: () => ({
-    data: { tasks: [state.task] },
+    data: { tasks: [state.task, ...state.remoteTasks] },
     isFetching: false,
     isError: false,
   }),
@@ -104,6 +105,7 @@ afterEach(() => {
   state.navigate.mockClear();
   state.role = "owner";
   state.mcpTenancy = "owner";
+  state.remoteTasks = [];
 });
 
 describe("command palette proposal tenancy", () => {
@@ -193,5 +195,34 @@ describe("command palette undo ranking", () => {
     await waitFor(() => {
       expect(screen.getByText(/Undo/)).toBeTruthy();
     });
+  });
+
+  it("filters pending recurring completions out of remote search results", async () => {
+    state.remoteTasks = [
+      {
+        ...state.task,
+        id: "task-pending-remote",
+        title: "PaletteEcho pending",
+        allDay: true,
+        dueDate: "2026-12-01",
+        nextOccurrenceLocal: "2026-12-01",
+        rrule: "FREQ=DAILY",
+        completedAt: "2026-12-01T11:00:00.000Z",
+        completedOccurrenceKey: "2026-12-01",
+        pendingSync: true,
+      },
+      {
+        ...state.task,
+        id: "task-open-remote",
+        title: "PaletteEcho visible",
+      },
+    ];
+    render(<CommandPalette open onOpenChange={vi.fn()} />);
+    const input = screen.getByLabelText("Search tasks or commands");
+
+    fireEvent.change(input, { target: { value: "PaletteEcho" } });
+
+    expect(await screen.findByText("PaletteEcho visible")).toBeTruthy();
+    expect(screen.queryByText("PaletteEcho pending")).toBeNull();
   });
 });
