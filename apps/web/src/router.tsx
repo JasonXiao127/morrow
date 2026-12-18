@@ -31,7 +31,7 @@ import {
 import { replayOutboxBeforeBootstrap } from "@/lib/outbox";
 import { waitForQueryCacheRestore } from "@/lib/query-persistence";
 import { applyServiceWorkerUpdate, onServiceWorkerUpdate } from "@/lib/pwa";
-import { endSession } from "@/lib/session";
+import { endSession, hasExplicitSignOut } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
 import {
   DIALOG_TOAST_TOP_VAR,
@@ -232,6 +232,15 @@ const appRoute = createRoute({
   component: App,
   pendingComponent: ShellSkeleton,
   beforeLoad: async ({ context }) => {
+    // An explicit sign-out on this browser (including one performed offline
+    // whose server logout could not complete) must stay signed out until a
+    // fresh successful login replaces the cookie and clears this marker.
+    if (
+      typeof hasExplicitSignOut === "function" &&
+      hasExplicitSignOut()
+    ) {
+      throw redirect({ to: "/login", replace: true });
+    }
     // Persisted bootstrap lives in IndexedDB and is restored by a provider
     // effect. Wait for that restore before `ensureQueryData` can decide the
     // query is empty and fetch (which is guaranteed to fail on a cold offline

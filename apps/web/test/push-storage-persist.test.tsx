@@ -33,6 +33,7 @@ vi.mock("@/lib/storage", async (importOriginal) => {
   };
 });
 
+import { ApiError } from "@/api";
 import { resyncPushSubscription, subscribeToPush } from "@/lib/push";
 
 function makeSubscription() {
@@ -122,5 +123,50 @@ describe("subscribeToPush storage persistence retry", () => {
     mocks.subscribe.mockRejectedValueOnce(new Error("503"));
     await expect(subscribeToPush()).rejects.toThrow("503");
     expect(mocks.requestPersistentStorage).not.toHaveBeenCalled();
+  });
+
+  it("replaces a stale local subscription owned by another account (409 subscription_owned)", async () => {
+    const stale = makeSubscription();
+    const fresh = {
+      ...makeSubscription(),
+      endpoint: "https://push.example/sub-fresh",
+      toJSON: () => ({
+        endpoint: "https://push.example/sub-fresh",
+        keys: { p256dh: "fresh-p256dh", auth: "fresh-auth" },
+      }),
+    };
+    const pushManager = {
+      getSubscription: vi.fn(async () => stale),
+      subscribe: vi.fn(async () => fresh),
+    };
+    Object.defineProperty(window.navigator, "serviceWorker", {
+      configurable: true,
+      writable: true,
+      value: {
+        getRegistration: vi.fn(async () => ({ active: {}, pushManager })),
+        ready: Promise.resolve({ active: {}, pushManager }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+    mocks.vapidPublicKey.mockResolvedValue({ publicKey: "BKey" });
+    mocks.subscribe.mockRejectedValueOnce(
+      new ApiError(
+        409,
+        { code: "subscription_owned", detail: "Owned by another account." },
+        "Conflict",
+      ),
+    );
+
+    const result = await subscribeToPush();
+
+    expect(stale.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(pushManager.subscribe).toHaveBeenCalledTimes(1);
+    expect(mocks.subscribe).toHaveBeenCalledTimes(2);
+    expect(mocks.subscribe.mock.calls[1]?.[0]).toMatchObject({
+      endpoint: "https://push.example/sub-fresh",
+    });
+    expect(result).toBe(fresh);
+    expect(mocks.requestPersistentStorage).toHaveBeenCalledTimes(1);
   });
 });

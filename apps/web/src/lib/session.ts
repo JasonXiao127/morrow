@@ -12,6 +12,48 @@ import { registerServiceWorker } from "./pwa";
 import { purgeLocalData } from "./storage";
 import { clearUndo } from "./undo";
 
+/** Local marker: an explicit sign-out on this browser must not auto-sign back
+ * in from a still-valid HttpOnly server cookie when connectivity returns. */
+export const EXPLICIT_SIGNOUT_KEY = "morrow.signedOut";
+
+export function hasExplicitSignOut(): boolean {
+  try {
+    return localStorage.getItem(EXPLICIT_SIGNOUT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markExplicitSignOut(): void {
+  try {
+    localStorage.setItem(EXPLICIT_SIGNOUT_KEY, "1");
+  } catch {
+    // Storage can be unavailable; the in-memory/navigation path still applies.
+  }
+}
+
+export function clearExplicitSignOut(): void {
+  try {
+    localStorage.removeItem(EXPLICIT_SIGNOUT_KEY);
+  } catch {
+    // Ignore disabled storage.
+  }
+}
+
+/**
+ * Drop the browser push subscription before an account switch/login. When an
+ * existing session cookie is present this also unlinks this account's server
+ * row; when it is absent (or the request fails) the local unsubscribe still
+ * runs so the previous account's device binding is never reused.
+ */
+export async function releasePriorPushSubscription(): Promise<void> {
+  try {
+    await withTimeout(unsubscribeFromPush(), 2_000);
+  } catch {
+    // Best effort: never block sign-in on push cleanup.
+  }
+}
+
 /**
  * End the current session and remove all local app state.
  * Never let a failed logout request keep task data in the browser.
@@ -54,6 +96,10 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
   // a blocked IDB open can no longer pend this await — and with it the
   // login/session-expired redirect — forever.
   await purgeLocalData();
+  // Record the explicit sign-out after the purge (which clears morrow.* keys,
+  // including any stale marker) so a still-valid HttpOnly cookie from an
+  // offline logout cannot silently sign this browser back in on reconnect.
+  if (!options.expired) markExplicitSignOut();
   queryClient.clear();
 }
 
@@ -68,8 +114,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 /** Clear any pre-session cache after a successful setup/login. */
 export async function prepareFreshSession(): Promise<void> {
   setQueryPersistenceEnabled(false);
+  // Backstop for any login/setup path that replaced the cookie before this
+  // ran: never carry a previous account's browser push subscription forward.
+  await releasePriorPushSubscription();
   resetLaunchOutboxState();
   resetPushLaunchState();
+  clearExplicitSignOut();
   const cleanup = (async () => {
     // One overall deadline shared by both steps (the outer withTimeout
     // below remains as a backstop): a blocked IDB open times out here

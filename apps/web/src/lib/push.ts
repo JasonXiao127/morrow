@@ -132,6 +132,15 @@ export function isPushNotConfiguredError(error: unknown): boolean {
   );
 }
 
+/** Typed server conflict (routesPush): 409 `subscription_owned`. */
+export function isPushSubscriptionOwnedError(error: unknown): boolean {
+  return (
+    isApiError(error) &&
+    error.status === 409 &&
+    error.code === "subscription_owned"
+  );
+}
+
 function pushErrorMessage(error: unknown, fallback: string): string {
   // The generic 5xx mask in apiErrorMessage would hide this; the detail is
   // operator-actionable and safe to show (it names no secret).
@@ -175,17 +184,44 @@ export async function subscribeToPush(): Promise<PushSubscription | null> {
   const registration = await activeRegistration();
   if (!registration) return null;
 
-  let subscription = await registration.pushManager.getSubscription();
-  if (!subscription) {
-    const key = await fetchVapidKey();
+  let vapidKey: string | null | undefined;
+  const resolveVapidKey = async (): Promise<string | null> => {
+    if (vapidKey === undefined) vapidKey = await fetchVapidKey();
+    return vapidKey;
+  };
+  const createSubscription = async (): Promise<PushSubscription | null> => {
+    const key = await resolveVapidKey();
     if (!key) return null;
-    subscription = await registration.pushManager.subscribe({
+    return registration.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(key) as unknown as BufferSource,
     });
+  };
+
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await createSubscription();
+    if (!subscription) return null;
   }
 
-  await pushApi.subscribe(subscription.toJSON());
+  try {
+    await pushApi.subscribe(subscription.toJSON());
+  } catch (error) {
+    if (!isPushSubscriptionOwnedError(error)) throw error;
+    // A local PushSubscription from a previous account on this browser is
+    // still owned by that account's server row (409 subscription_owned).
+    // Drop it locally and create a fresh endpoint so the new account gets its
+    // own registration instead of appearing subscribed to the old account.
+    try {
+      await subscription.unsubscribe();
+    } catch {
+      // Continue: pushManager.subscribe below is the real recovery attempt.
+    }
+    const fresh = await createSubscription();
+    if (!fresh) return null;
+    await pushApi.subscribe(fresh.toJSON());
+    subscription = fresh;
+  }
   // A successful subscribe is an engagement signal browsers weight for
   // storage persistence; retry silently (persist() never prompts) so the
   // offline outbox/bootstrap are protected. Fire-and-forget: a denied

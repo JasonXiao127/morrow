@@ -5,7 +5,10 @@ import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiErrorMessage, isApiError } from "@/api";
 import { setupStatusQueryOptions } from "@/lib/query";
-import { prepareFreshSession } from "@/lib/session";
+import {
+  prepareFreshSession,
+  releasePriorPushSubscription,
+} from "@/lib/session";
 import { AuthLayout } from "./AuthLayout";
 
 function nextPathFromLocation(): string {
@@ -42,6 +45,13 @@ export function LoginPage() {
 
     setSubmitting(true);
     try {
+      // A direct /login sign-in while another account is authenticated (or
+      // after an offline sign-out) must release that account's browser push
+      // subscription before the cookie is replaced, otherwise the new
+      // account reuses the old endpoint and the server rejects it 409.
+      if (typeof releasePriorPushSubscription === "function") {
+        await releasePriorPushSubscription();
+      }
       await api.login({
         username: username.trim() || "owner",
         password,
