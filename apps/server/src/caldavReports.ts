@@ -46,7 +46,11 @@ import type {
 } from "./caldavCore.js";
 import { etagFor } from "./caldavEtag.js";
 import { canonicalStoredRecurrenceKey } from "./caldavExceptions.js";
-import { resourceHref, resourceHrefFor } from "./caldavCollections.js";
+import {
+  collectionPathAliases,
+  resourceHref,
+  resourceHrefFor,
+} from "./caldavCollections.js";
 import {
   exceptionResourceForId,
   resourceForCollectionHref,
@@ -463,10 +467,7 @@ function recurringTaskMatchesTimeRange(
  * way. Wall datetimes resolve in the task timezone like task DTSTARTs.
  * Returns null when the recurrence-id cannot be parsed at all.
  */
-function recurrenceIdTimeRangeInterval(
-  task: CalTask,
-  baseInterval: { startMs: number; endMs: number } | null,
-): { startMs: number; endMs: number } | null {
+function recurrenceIdSlotStartMs(task: CalTask): number | null {
   // The RECURRENCE-ID slot belongs to the base series, not the override's
   // patched date type/timezone.
   const allDay = recurrenceBaseAllDay(task);
@@ -504,12 +505,57 @@ function recurrenceIdTimeRangeInterval(
     startMs = recurrenceWallTimeMs(timezone, wall, false);
   }
   if (startMs === null || Number.isNaN(startMs)) return null;
+  return startMs;
+}
+
+function recurrenceIdTimeRangeInterval(
+  task: CalTask,
+  baseInterval: { startMs: number; endMs: number } | null,
+): { startMs: number; endMs: number } | null {
+  const startMs = recurrenceIdSlotStartMs(task);
+  if (startMs === null) return null;
+  const allDay = recurrenceBaseAllDay(task);
   const nominalDurationMs = baseInterval
     ? Math.max(0, baseInterval.endMs - baseInterval.startMs)
     : 0;
   const durationMs =
     allDay && nominalDurationMs === 0 ? 86_400_000 : nominalDurationMs;
   return { startMs, endMs: startMs + durationMs };
+}
+
+/**
+ * Interval for a timing-patched override. An explicit DTSTART anchors its own
+ * [DTSTART, DUE) interval. A DUE-only override inherits the base anchor
+ * DTSTART only for round-trip serialization; matching it from that anchor
+ * would span from the first occurrence to the patched DUE and cause
+ * false positives in every window in between. For same-type DUE-only edits
+ * use [RECURRENCE-ID, patched DUE) instead; a date-type-changing override
+ * carries its own DUE-only interval (the inherited DTSTART is cleared).
+ */
+function timingPatchedOverrideInterval(
+  task: CalTask,
+  interval: { startMs: number; endMs: number } | null,
+): { startMs: number; endMs: number } | null {
+  if (!interval) return null;
+  if (task.recurrence_dtstart_patched) return interval;
+  const baseAllDay = recurrenceBaseAllDay(task);
+  const currentAllDay =
+    task.all_day === 1 ||
+    task.all_day === true ||
+    (task.due_date !== null && task.due_at === null);
+  if (baseAllDay !== currentAllDay) return interval;
+  const slotStartMs = recurrenceIdSlotStartMs(task);
+  if (slotStartMs === null) return interval;
+  let dueEndMs: number | null = null;
+  if (!currentAllDay && task.due_at) {
+    const ms = Date.parse(task.due_at);
+    dueEndMs = Number.isNaN(ms) ? null : ms;
+  } else if (task.due_date) {
+    const ms = Date.parse(`${task.due_date.slice(0, 10)}T00:00:00.000Z`);
+    dueEndMs = Number.isNaN(ms) ? null : ms;
+  }
+  if (dueEndMs === null) return interval;
+  return { startMs: slotStartMs, endMs: Math.max(slotStartMs, dueEndMs) };
 }
 
 /** Resolve a RECURRENCE-ID wall datetime (or a `Z`-suffixed compact one). */
@@ -539,21 +585,30 @@ function taskMatchesTimeRange(
   overrideKeys?: ReadonlySet<string>,
 ): boolean {
   const interval = taskTimeRangeInterval(task);
-  // A RECURRENCE-ID exception whose DTSTART/DUE are merely base-inherited
-  // (not timing-patched at virtual construction) must match by its
-  // RECURRENCE-ID occurrence slot, not the base series interval — otherwise
-  // it shadows the base instance in the base window and broad windows.
-  // Timing-patched overrides keep matching on their own DTSTART/DUE below.
-  if (task.recurrence_id && !task.recurrence_timing_patched) {
-    const recurrenceInterval = recurrenceIdTimeRangeInterval(task, interval);
-    if (recurrenceInterval) {
-      return intervalOverlapsTimeRange(
-        recurrenceInterval.startMs,
-        recurrenceInterval.endMs,
-        range,
-      );
+  if (task.recurrence_id) {
+    if (!task.recurrence_timing_patched) {
+      // Base-inherited timing matches by the RECURRENCE-ID occurrence slot,
+      // not the base series interval — otherwise it shadows the base
+      // instance in the base window and broad windows.
+      const recurrenceInterval = recurrenceIdTimeRangeInterval(task, interval);
+      if (recurrenceInterval) {
+        return intervalOverlapsTimeRange(
+          recurrenceInterval.startMs,
+          recurrenceInterval.endMs,
+          range,
+        );
+      }
+      // Unparseable recurrence-id: fall through to the DTSTART/DUE interval.
+    } else {
+      const overrideInterval = timingPatchedOverrideInterval(task, interval);
+      if (overrideInterval) {
+        return intervalOverlapsTimeRange(
+          overrideInterval.startMs,
+          overrideInterval.endMs,
+          range,
+        );
+      }
     }
-    // Unparseable recurrence-id: fall through to the DTSTART/DUE interval.
   }
   if (!interval) return false;
   // Non-recurring resources — including timing-patched RECURRENCE-ID
@@ -658,8 +713,11 @@ export function handleReport(
     for (const rawHref of requestedHrefs) {
       const path = hrefPath(rawHref);
       const requestedHref = path || rawHref;
-      const href = path.startsWith(collection.path)
-        ? normalizeHref(path.slice(collection.path.length))
+      const alias = collectionPathAliases(collection).find((prefix) =>
+        path.startsWith(prefix),
+      );
+      const href = alias
+        ? normalizeHref(path.slice(alias.length))
         : null;
       const resource = href ? resourceForCollectionHref(collection, href) : null;
       const task = resource?.task ?? null;

@@ -12,6 +12,7 @@ import { findInboxIdentityConflicts } from "./lists.js";
 import { taskMutationService } from "./taskWrites.js";
 import {
   isWellFormedXml,
+  scanXmlTags,
   xmlEscape,
   xmlTextProperty,
 } from "./caldavXml.js";
@@ -110,7 +111,12 @@ export function handleProppatch(
     return reply.code(400).send();
   }
   const name = xmlTextProperty(body, "displayname");
-  const colorPresent = /<(?:[A-Za-z0-9_-]+:)?calendar-color\b/i.test(body);
+  // Use the sanitizing scanner rather than the raw body: an XML comment (or
+  // CDATA) mentioning calendar-color must not count as a present property and
+  // clear the stored list color.
+  const colorPresent = scanXmlTags(body).tags.some(
+    (tag) => !tag.closing && tag.local === "calendar-color",
+  );
   if (name === null && !colorPresent) {
     return davError(
       reply,

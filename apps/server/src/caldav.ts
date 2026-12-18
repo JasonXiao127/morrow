@@ -50,6 +50,7 @@ import {
   type ParsedVtodo,
 } from "./caldavVtodo.js";
 import { parseDavPath } from "./caldavHref.js";
+import { hasDecodedSegments, isCalDavPath } from "./requestPath.js";
 import { badRequest, notFound, sendProblem } from "./errors.js";
 import {
   CALDAV_CALENDARS,
@@ -86,6 +87,7 @@ import {
 import {
   canonicalRecurrenceId,
   isExdateException,
+  isRecurrenceOccurrence,
   liveExceptionByRecurrence,
   touchBaseForExdateChange,
   upsertException,
@@ -116,6 +118,52 @@ import { handleReport } from "./caldavReports.js";
 export { caldavEnvFallbackUser } from "./caldavAuth.js";
 export { clearCalDavEtagCache } from "./caldavEtag.js";
 export { normalizeCalDavRrule } from "./caldavTaskWrites.js";
+
+/**
+ * `/api/tasks.ics` concatenates every accessible collection, where CalDAV
+ * UID uniqueness is only per collection. The same client-chosen UID may live
+ * in Inbox and a list (or two shared lists); emitting both verbatim violates
+ * iCalendar UID identity and collapses one task in subscribers. Disambiguate
+ * colliding series deterministically while keeping a base and its own
+ * RECURRENCE-ID exceptions (same task id) on the same UID.
+ */
+function disambiguateAggregateFeedUids(resources: CalTask[]): CalTask[] {
+  const rawByTaskId = new Map<string, string>();
+  for (const task of resources) {
+    if (!rawByTaskId.has(task.id)) {
+      rawByTaskId.set(task.id, icalUidFor(task));
+    }
+  }
+  const idsByRaw = new Map<string, string[]>();
+  for (const [taskId, raw] of rawByTaskId) {
+    const ids = idsByRaw.get(raw) ?? [];
+    ids.push(taskId);
+    idsByRaw.set(raw, ids);
+  }
+  const assigned = new Map<string, string>();
+  const used = new Set<string>();
+  const rawKeys = [...idsByRaw.keys()].sort();
+  for (const raw of rawKeys) {
+    const ids = [...(idsByRaw.get(raw) ?? [])].sort();
+    for (let index = 0; index < ids.length; index += 1) {
+      const taskId = ids[index] as string;
+      let candidate = index === 0 ? raw : `${raw}~${taskId}`;
+      let suffix = 1;
+      while (used.has(candidate)) {
+        candidate = `${raw}~${taskId}~${suffix}`;
+        suffix += 1;
+      }
+      assigned.set(taskId, candidate);
+      used.add(candidate);
+    }
+  }
+  return resources.map((task) => {
+    const uid = assigned.get(task.id);
+    return uid !== undefined && uid !== icalUidFor(task)
+      ? { ...task, ical_uid: uid }
+      : task;
+  });
+}
 
 export async function registerCalendarRoutes(app: FastifyInstance): Promise<void> {
   // WebDAV methods outside Node's built-in list.
@@ -161,11 +209,14 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
     done: (error: Error | null, body?: string) => void,
   ) => void = (req, body, done) => {
     const rawUrl = String(req.url ?? "");
-    const pathEnd = rawUrl.search(/[?#]/);
-    const urlPath = pathEnd === -1 ? rawUrl : rawUrl.slice(0, pathEnd);
-    const isCalDavPath =
-      urlPath === "/caldav" || urlPath.startsWith("/caldav/");
-    if (isCalDavPath || urlPath === "/api/import/ics") {
+    const isCalendarContext = isCalDavPath(rawUrl);
+    const isIcsImport = hasDecodedSegments(rawUrl, [
+      "",
+      "api",
+      "import",
+      "ics",
+    ]);
+    if (isCalendarContext || isIcsImport) {
       done(null, body);
       return;
     }
@@ -380,10 +431,10 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
     const user = requireUser(req, reply, query?.token);
     if (!user) return reply;
     const tags = tagsForUserTasks(user.id);
-    const resources = [
+    const resources = disambiguateAggregateFeedUids([
       ...tasksOwnedByUser(user.id, true),
       ...exceptionsAccessibleByUser(user.id, true),
-    ];
+    ]);
     const body = vtodoFeed(
       resources.map((task) => ({
         task,
@@ -750,6 +801,22 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
               400,
               "valid-calendar-data",
               "RECURRENCE-ID is not a valid date or date-time.",
+            );
+          }
+          if (!base.rrule) {
+            return caldavError(
+              reply,
+              400,
+              "valid-calendar-data",
+              "RECURRENCE-ID requires a recurring series with an RRULE.",
+            );
+          }
+          if (!isRecurrenceOccurrence(base, recurrenceId)) {
+            return caldavError(
+              reply,
+              400,
+              "valid-calendar-data",
+              "RECURRENCE-ID does not name an occurrence of the recurring series.",
             );
           }
           if (!uid) uid = icalUidFor(base);

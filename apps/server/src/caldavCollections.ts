@@ -9,6 +9,7 @@ import { caldavHrefFor } from "./caldavVtodo.js";
 import { INBOX_COLLECTION, LEGACY_COLLECTION } from "./caldavSync.js";
 import { writeActivityTx } from "./httpSupport.js";
 import {
+  CALDAV_CALENDARS,
   collectionPath,
   type CalDavCollection,
   type CalTask,
@@ -138,6 +139,20 @@ export function collectionByKey(
     shared: row.shared === 1,
     viewerId: userId,
   };
+}
+
+/**
+ * Accepted URL prefixes for a collection. Own lists with a slug are also
+ * addressable by their stable UUID id (collectionByKey accepts both); REPORT
+ * consumers (calendar-multiget) must recognize hrefs in either form.
+ */
+export function collectionPathAliases(collection: CalDavCollection): string[] {
+  const aliases = [collection.path];
+  if (collection.kind === "list" && collection.listId) {
+    const uuidPath = `${CALDAV_CALENDARS}${collection.listId}/`;
+    if (!aliases.includes(uuidPath)) aliases.push(uuidPath);
+  }
+  return aliases;
 }
 
 export function resourceHref(collection: CalDavCollection, task: Pick<CalTask, "id" | "caldav_href">): string {

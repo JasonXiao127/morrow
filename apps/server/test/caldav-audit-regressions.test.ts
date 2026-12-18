@@ -123,6 +123,17 @@ function taskIdForUid(uid: string): string {
   return row.id;
 }
 
+function liveExceptionRows(taskId: string): Array<Record<string, unknown>> {
+  return getDb()
+    .prepare(
+      `SELECT id, recurrence_id, caldav_href, patch_json, status
+         FROM task_recurrence_exceptions
+        WHERE task_id = ? AND deleted_at IS NULL
+        ORDER BY recurrence_id ASC, id ASC`,
+    )
+    .all(taskId) as Array<Record<string, unknown>>;
+}
+
 async function reauth(
   password = PASSWORD,
   sessionCookie = cookie,
@@ -1584,5 +1595,759 @@ describe("CalDAV audit regressions", () => {
     } finally {
       request.destroy();
     }
+  });
+});
+
+describe("CalDAV round 3 audit regressions", () => {
+  it("rejects RECURRENCE-ID and EXDATE keys outside the generated base series", async () => {
+    const uid = "audit-r3-recur-validate@example.test";
+    const baseHref = "/calendars/inbox/audit-r3-recur-validate-base.ics";
+    expect(
+      (
+        await dav("PUT", baseHref, {
+          body: vtodo(uid, "Recurrence validation", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const taskId = taskIdForUid(uid);
+
+    for (const [href, recurrenceId] of [
+      ["audit-r3-recur-wrong-time.ics", "20260116T100000Z"],
+      ["audit-r3-recur-outside-count.ics", "20260120T090000Z"],
+    ] as const) {
+      const bad = await dav("PUT", `/calendars/inbox/${href}`, {
+        body: vtodo(uid, "Phantom occurrence", [
+          `RECURRENCE-ID:${recurrenceId}`,
+          "DUE:20260116T113000Z",
+        ]),
+      });
+      expect(bad.statusCode).toBe(400);
+      expect(bad.body).toContain("valid-calendar-data");
+    }
+    expect(liveExceptionRows(taskId)).toHaveLength(0);
+
+    // A real occurrence key is still accepted and converted to an override.
+    const valid = await dav("PUT", "/calendars/inbox/audit-r3-recur-valid.ics", {
+      body: vtodo(uid, "Real occurrence", [
+        "RECURRENCE-ID:20260116T090000Z",
+        "DUE:20260116T113000Z",
+      ]),
+    });
+    expect(valid.statusCode).toBe(201);
+    expect(liveExceptionRows(taskId)).toHaveLength(1);
+
+    const oneOffUid = "audit-r3-recur-oneoff@example.test";
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/audit-r3-recur-oneoff.ics", {
+          body: vtodo(oneOffUid, "One-off base", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const oneOffException = await dav(
+      "PUT",
+      "/calendars/inbox/audit-r3-recur-oneoff-ex.ics",
+      {
+        body: vtodo(oneOffUid, "One-off exception", [
+          "RECURRENCE-ID:20260115T090000Z",
+          "DUE:20260115T113000Z",
+        ]),
+      },
+    );
+    expect(oneOffException.statusCode).toBe(400);
+    expect(liveExceptionRows(taskIdForUid(oneOffUid))).toHaveLength(0);
+
+    const noRuleUid = "audit-r3-exdate-norule@example.test";
+    const noRulePut = await dav(
+      "PUT",
+      "/calendars/inbox/audit-r3-exdate-norule.ics",
+      {
+        body: vtodo(noRuleUid, "EXDATE without rule", [
+          "DTSTART:20260115T090000Z",
+          "DUE:20260115T093000Z",
+          "EXDATE:20260116T090000Z",
+        ]),
+      },
+    );
+    expect(noRulePut.statusCode).toBe(400);
+    expect(noRulePut.body).toContain("valid-calendar-data");
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+        .get(noRuleUid),
+    ).toBeUndefined();
+
+    for (const [uidOut, exdate] of [
+      ["audit-r3-exdate-outside@example.test", "20260120T090000Z"],
+      ["audit-r3-exdate-wrong-time@example.test", "20260116T100000Z"],
+    ] as const) {
+      const bad = await dav(
+        "PUT",
+        `/calendars/inbox/${uidOut}.ics`,
+        {
+          body: vtodo(uidOut, "EXDATE outside series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+            `EXDATE:${exdate}`,
+          ]),
+        },
+      );
+      expect(bad.statusCode).toBe(400);
+      expect(bad.body).toContain("valid-calendar-data");
+      expect(
+        getDb()
+          .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+          .get(uidOut),
+      ).toBeUndefined();
+    }
+  });
+
+  it("removes orphan exceptions when the master RRULE is removed or invalidated, with tombstones and undo", async () => {
+    const uid = "audit-r3-orphan@example.test";
+    const seriesHref = "/calendars/inbox/audit-r3-orphan-series.ics";
+    const overrideHref = "audit-r3-orphan-override.ics";
+    const baseLines = [
+      "DTSTART:20260115T090000Z",
+      "DUE:20260115T093000Z",
+      "RRULE:FREQ=DAILY;COUNT=3",
+    ];
+    expect(
+      (
+        await dav("PUT", seriesHref, {
+          body: vtodo(uid, "Orphan series", baseLines),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${overrideHref}`, {
+          body: vtodo(uid, "Orphan override", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "DUE:20260116T113000Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", seriesHref, {
+          body: vtodo(uid, "Orphan series", [
+            ...baseLines,
+            "EXDATE:20260117T090000Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const taskId = taskIdForUid(uid);
+    const rowsBefore = liveExceptionRows(taskId);
+    expect(rowsBefore).toHaveLength(2);
+    const exdateHref = rowsBefore.find(
+      (row) => row["recurrence_id"] === "2026-01-17T09:00:00.000Z",
+    )?.["caldav_href"] as string;
+    expect(exdateHref).toBeTruthy();
+    const token = syncTokenOf(
+      (
+        await dav("REPORT", "/calendars/inbox/", { body: syncBody("") })
+      ).body,
+    );
+
+    const removed = await dav("PUT", seriesHref, {
+      body: vtodo(uid, "Orphan series", [
+        "DTSTART:20260115T090000Z",
+        "DUE:20260115T093000Z",
+      ]),
+    });
+    expect(removed.statusCode).toBe(204);
+    expect(
+      (
+        getDb()
+          .prepare("SELECT rrule FROM tasks WHERE id = ?")
+          .get(taskId) as { rrule: string | null }
+      ).rrule,
+    ).toBeNull();
+    expect(liveExceptionRows(taskId)).toHaveLength(0);
+    expect(
+      (await dav("GET", `/calendars/inbox/${overrideHref}`)).statusCode,
+    ).toBe(404);
+    expect(
+      (await dav("GET", `/calendars/inbox/${exdateHref}`)).statusCode,
+    ).toBe(404);
+    const delta = await dav("REPORT", "/calendars/inbox/", {
+      body: syncBody(token),
+    });
+    expect(delta.body).toContain(`/caldav/calendars/inbox/${overrideHref}`);
+    expect(delta.body).toContain(`/caldav/calendars/inbox/${exdateHref}`);
+    expect(delta.body).toContain("HTTP/1.1 404 Not Found");
+
+    // The base PUT's activity sidecar carries full removed exception rows so
+    // undo restores the series and both exception resources.
+    const seq = (
+      getDb()
+        .prepare(
+          `SELECT seq FROM activity
+            WHERE action = 'task.update' AND entity_id = ?
+            ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(taskId) as { seq: number }
+    ).seq;
+    const undone = await api("POST", `/api/activity/${seq}/undo`);
+    expect(undone.statusCode, undone.body).toBe(200);
+    expect(liveExceptionRows(taskId)).toHaveLength(2);
+    expect(
+      (await dav("GET", `/calendars/inbox/${overrideHref}`)).statusCode,
+    ).toBe(200);
+    expect(
+      (await dav("GET", `/calendars/inbox/${exdateHref}`)).statusCode,
+    ).toBe(200);
+
+    // Rewriting the rule so an override's key is no longer generated also
+    // removes that orphan resource while keeping the base series.
+    const rewriteUid = "audit-r3-orphan-rewrite@example.test";
+    const rewriteSeriesHref = "/calendars/inbox/audit-r3-orphan-rewrite.ics";
+    const rewriteOverrideHref = "/calendars/inbox/audit-r3-orphan-rewrite-ex.ics";
+    expect(
+      (
+        await dav("PUT", rewriteSeriesHref, {
+          body: vtodo(rewriteUid, "Rewrite series", baseLines),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", rewriteOverrideHref, {
+          body: vtodo(rewriteUid, "Rewrite override", [
+            "RECURRENCE-ID:20260117T090000Z",
+            "DUE:20260117T113000Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", rewriteSeriesHref, {
+          body: vtodo(rewriteUid, "Rewrite series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=1",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(liveExceptionRows(taskIdForUid(rewriteUid))).toHaveLength(0);
+    expect(
+      (await dav("GET", rewriteOverrideHref)).statusCode,
+    ).toBe(404);
+    expect((await dav("GET", rewriteSeriesHref)).statusCode).toBe(200);
+  });
+
+  it("anchors DUE-only overrides at the RECURRENCE-ID slot for time-range queries", async () => {
+    const uid = "audit-r3-dueonly@example.test";
+    const baseHref = "audit-r3-dueonly-series.ics";
+    const overrideHref = "audit-r3-dueonly-override.ics";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${baseHref}`, {
+          body: vtodo(uid, "Due-only series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${overrideHref}`, {
+          body: vtodo(uid, "Due-only moved", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "DUE:20260116T113000Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    // Serialization still inherits the base anchor DTSTART (locked contract).
+    const got = await dav("GET", `/calendars/inbox/${overrideHref}`);
+    expect(got.statusCode).toBe(200);
+    expect(got.body).toContain("DTSTART:20260115T090000Z");
+    expect(got.body).toContain("DUE:20260116T113000Z");
+
+    const tag = (href: string) =>
+      `<d:href>/caldav/calendars/inbox/${href}</d:href>`;
+    // After the Jan 15 occurrence and before Jan 16: no override match.
+    const between = await reportQuery(
+      'start="20260115T120000Z" end="20260115T130000Z"',
+    );
+    expect(between.statusCode).toBe(207);
+    expect(between.body).not.toContain(tag(overrideHref));
+    expect(between.body).not.toContain(tag(baseHref));
+    // Before the Jan 16 slot on the same day: no override match.
+    const beforeSlot = await reportQuery(
+      'start="20260116T000000Z" end="20260116T090000Z"',
+    );
+    expect(beforeSlot.body).not.toContain(tag(overrideHref));
+    expect(beforeSlot.body).not.toContain(tag(baseHref));
+    // The override's effective slot through its patched DUE matches.
+    const effective = await reportQuery(
+      'start="20260116T090000Z" end="20260116T100000Z"',
+    );
+    expect(effective.body).toContain(tag(overrideHref));
+    expect(effective.body).not.toContain(tag(baseHref));
+    const late = await reportQuery(
+      'start="20260116T110000Z" end="20260116T120000Z"',
+    );
+    expect(late.body).toContain(tag(overrideHref));
+  });
+
+  it("covers a far-future RECURRENCE-ID year in the override VTIMEZONE", async () => {
+    const uid = "audit-r3-vtimezone@example.test";
+    const baseHref = "audit-r3-vtimezone-series.ics";
+    const overrideHref = "audit-r3-vtimezone-override.ics";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${baseHref}`, {
+          body: vtodo(uid, "Far horizon series", [
+            "DTSTART;TZID=America/New_York:20260715T090000",
+            "DUE;TZID=America/New_York:20260715T093000",
+            "RRULE:FREQ=YEARLY;COUNT=1000",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const created = await dav(
+      "PUT",
+      `/calendars/inbox/${overrideHref}`,
+      {
+        body: vtodo(uid, "Far future override", [
+          "RECURRENCE-ID:21260715T130000Z",
+        ]),
+      },
+    );
+    expect(created.statusCode, created.body).toBe(201);
+    const got = await dav("GET", `/calendars/inbox/${overrideHref}`);
+    expect(got.statusCode).toBe(200);
+    expect(got.body).toContain(
+      "RECURRENCE-ID;TZID=America/New_York:21260715T090000",
+    );
+    const vtimezone = /BEGIN:VTIMEZONE[\s\S]*?END:VTIMEZONE/.exec(got.body)?.[0];
+    expect(vtimezone).toBeTruthy();
+    expect(vtimezone).toContain("TZID:America/New_York");
+    expect(vtimezone).toMatch(/DTSTART:2126\d{4}T/);
+  });
+
+  it("keeps deeply nested EXDATE exception hrefs within the addressable path cap", async () => {
+    const uid = "audit-r3-deep-exdate@example.test";
+    const baseHref = `${["a", "b", "c", "d"]
+      .map((char) => char.repeat(125))
+      .join("/")}/x.ics`;
+    expect(baseHref.length).toBe(509);
+    const put = await dav("PUT", `/calendars/inbox/${baseHref}`, {
+      body: vtodo(uid, "Deep EXDATE", [
+        "DTSTART:20260115T090000Z",
+        "DUE:20260115T093000Z",
+        "RRULE:FREQ=DAILY;COUNT=3",
+        "EXDATE:20260116T090000Z",
+      ]),
+    });
+    expect(put.statusCode, put.body).toBe(201);
+    const exceptionHref = liveExceptionRows(taskIdForUid(uid))[0]?.[
+      "caldav_href"
+    ] as string;
+    expect(exceptionHref).toBeTruthy();
+    expect(exceptionHref.length).toBeLessThanOrEqual(512);
+    for (const segment of exceptionHref.split("/")) {
+      expect(segment.length).toBeGreaterThan(0);
+      expect(segment.length).toBeLessThanOrEqual(128);
+    }
+    const got = await dav("GET", `/calendars/inbox/${exceptionHref}`);
+    expect(got.statusCode, got.body).toBe(200);
+    expect(got.body).toContain("RECURRENCE-ID:20260116T090000Z");
+    const deleted = await dav("DELETE", `/calendars/inbox/${exceptionHref}`);
+    expect(deleted.statusCode).toBe(204);
+    expect(
+      (await dav("GET", `/calendars/inbox/${exceptionHref}`)).statusCode,
+    ).toBe(404);
+  });
+
+  it("enforces task notes and tag-name schemas on CalDAV and ICS writes", async () => {
+    const longNotesUid = "audit-r3-notes-long@example.test";
+    const longNotes = await dav(
+      "PUT",
+      "/calendars/inbox/audit-r3-notes-long.ics",
+      {
+        body: vtodo(longNotesUid, "Long notes", [
+          `DESCRIPTION:${"n".repeat(150_000)}`,
+        ]),
+      },
+    );
+    expect(longNotes.statusCode).toBe(400);
+    expect(longNotes.body).toContain("valid-calendar-data");
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+        .get(longNotesUid),
+    ).toBeUndefined();
+
+    const nulNotesUid = "audit-r3-notes-nul@example.test";
+    const nulNotes = await dav(
+      "PUT",
+      "/calendars/inbox/audit-r3-notes-nul.ics",
+      {
+        body: vtodo(nulNotesUid, "NUL notes", [
+          "DESCRIPTION:before\u0000after",
+        ]),
+      },
+    );
+    expect(nulNotes.statusCode).toBe(400);
+    expect(nulNotes.body).toContain("valid-calendar-data");
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+        .get(nulNotesUid),
+    ).toBeUndefined();
+
+    const badTagsUid = "audit-r3-tags-bad@example.test";
+    const badTags = await dav(
+      "PUT",
+      "/calendars/inbox/audit-r3-tags-bad.ics",
+      {
+        body: vtodo(badTagsUid, "Bad tags", [
+          `CATEGORIES:${"t".repeat(200)},Bad\u007fTag`,
+        ]),
+      },
+    );
+    expect(badTags.statusCode).toBe(400);
+    expect(badTags.body).toContain("valid-calendar-data");
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+        .get(badTagsUid),
+    ).toBeUndefined();
+    expect(
+      getDb()
+        .prepare(
+          `SELECT COUNT(*) AS n FROM tags
+            WHERE length(name) > 80 OR instr(name, char(127)) > 0`,
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+
+    const baseUid = "audit-r3-ex-notes-base@example.test";
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/audit-r3-ex-notes-base.ics", {
+          body: vtodo(baseUid, "Exception notes base", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const badException = await dav(
+      "PUT",
+      "/calendars/inbox/audit-r3-ex-notes-override.ics",
+      {
+        body: vtodo(baseUid, "Bad exception notes", [
+          "RECURRENCE-ID:20260116T090000Z",
+          "DESCRIPTION:bad\u0000exception",
+          "DUE:20260116T113000Z",
+        ]),
+      },
+    );
+    expect(badException.statusCode).toBe(400);
+    expect(badException.body).toContain("valid-calendar-data");
+    expect(liveExceptionRows(taskIdForUid(baseUid))).toHaveLength(0);
+
+    const importCalendar = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Round3 validation//EN",
+      "BEGIN:VTODO",
+      "UID:audit-r3-import-notes@example.test",
+      "SUMMARY:Import NUL notes",
+      "DESCRIPTION:bad\u0000import",
+      "END:VTODO",
+      "BEGIN:VTODO",
+      "UID:audit-r3-import-tags@example.test",
+      "SUMMARY:Import bad tags",
+      `CATEGORIES:${"t".repeat(100)}`,
+      "END:VTODO",
+      "BEGIN:VEVENT",
+      "UID:audit-r3-import-event-notes@example.test",
+      "SUMMARY:Import event NUL notes",
+      "DTSTART:20261110T090000Z",
+      "DTEND:20261110T100000Z",
+      "DESCRIPTION:event\u0000notes",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    const imported = await app.inject({
+      method: "POST",
+      url: "/api/import/ics",
+      headers: {
+        cookie,
+        "content-type": "text/calendar; charset=utf-8",
+      },
+      payload: importCalendar,
+    });
+    expect(imported.statusCode).toBe(200);
+    const importJson = imported.json() as {
+      totals: { imported: number; failed: number };
+      failures: Array<{ code: string }>;
+    };
+    expect(importJson.totals.imported).toBe(0);
+    expect(importJson.totals.failed).toBe(3);
+    expect(importJson.failures.map((failure) => failure.code)).toEqual([
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+      "invalid_calendar_data",
+    ]);
+    expect(
+      getDb()
+        .prepare(
+          `SELECT COUNT(*) AS n FROM tasks
+            WHERE ical_uid LIKE 'audit-r3-import-%' AND deleted_at IS NULL`,
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+  });
+
+  it("emits unique UIDs in /api/tasks.ics across colliding collections while preserving series links", async () => {
+    const uid = "audit-r3-feed-dup@example.test";
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/audit-r3-feed-dup-series.ics", {
+          body: vtodo(uid, "Feed dup inbox series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=DAILY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await dav("PUT", "/calendars/inbox/audit-r3-feed-dup-override.ics", {
+          body: vtodo(uid, "Feed dup inbox override", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "DUE:20260116T113000Z",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const list = await api("POST", "/api/lists", {
+      payload: { id: newId(), name: "Feed dup list" },
+    });
+    expect(list.statusCode).toBe(201);
+    const listId = (list.json() as { id: string }).id;
+    expect(
+      (
+        await dav("PUT", `/calendars/${listId}/audit-r3-feed-dup-list.ics`, {
+          body: vtodo(uid, "Feed dup list task"),
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const fetchFeed = async () =>
+      app.inject({
+        method: "GET",
+        url: `/api/tasks.ics?token=${encodeURIComponent(caldavToken)}`,
+      });
+    const feed = await fetchFeed();
+    expect(feed.statusCode).toBe(200);
+    const blocks = feed.body
+      .split("BEGIN:VTODO")
+      .slice(1)
+      .map((part) => part.split("END:VTODO")[0] ?? "");
+    const blockFor = (summary: string): string => {
+      const block = blocks.find((candidate) =>
+        candidate.includes(`SUMMARY:${summary}`),
+      );
+      if (!block) throw new Error(`no VTODO block for ${summary}`);
+      return block;
+    };
+    const uidOf = (block: string): string =>
+      /^UID:(.+)$/m.exec(block)?.[1]?.trim() ?? "";
+    const inboxUid = uidOf(blockFor("Feed dup inbox series"));
+    const overrideUid = uidOf(blockFor("Feed dup inbox override"));
+    const listUid = uidOf(blockFor("Feed dup list task"));
+    expect(inboxUid).toBe(overrideUid);
+    expect(listUid).not.toBe(inboxUid);
+
+    const second = await fetchFeed();
+    expect(second.statusCode).toBe(200);
+    const secondBlocks = second.body
+      .split("BEGIN:VTODO")
+      .slice(1)
+      .map((part) => part.split("END:VTODO")[0] ?? "");
+    const secondBlockFor = (summary: string) =>
+      secondBlocks.find((block) => block.includes(`SUMMARY:${summary}`)) ?? "";
+    expect(uidOf(secondBlockFor("Feed dup inbox series"))).toBe(inboxUid);
+    expect(uidOf(secondBlockFor("Feed dup inbox override"))).toBe(
+      overrideUid,
+    );
+    expect(uidOf(secondBlockFor("Feed dup list task"))).toBe(listUid);
+  });
+
+  it("resolves calendar-multiget hrefs addressed through a list's UUID path", async () => {
+    const slug = "audit-r3-multiget-slug";
+    const created = await dav("MKCALENDAR", `/calendars/${slug}/`, {
+      body: [
+        '<d:mkcalendar xmlns:d="DAV:">',
+        "<d:set><d:prop><d:displayname>Multiget slug</d:displayname></d:prop></d:set>",
+        "</d:mkcalendar>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(created.statusCode).toBe(201);
+    const listId = (
+      getDb()
+        .prepare(
+          "SELECT id FROM lists WHERE caldav_slug = ? AND deleted_at IS NULL",
+        )
+        .get(slug) as { id: string }
+    ).id;
+    expect(
+      (
+        await dav("PUT", `/calendars/${slug}/t1.ics`, {
+          body: vtodo("audit-r3-multiget@example.test", "UUID multiget"),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const multiget = await dav("REPORT", `/calendars/${listId}/`, {
+      body: [
+        '<?xml version="1.0"?>',
+        '<cal:calendar-multiget xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">',
+        "<d:prop><d:getetag/><cal:calendar-data/></d:prop>",
+        `<d:href>/caldav/calendars/${listId}/t1.ics</d:href>`,
+        "</cal:calendar-multiget>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(multiget.statusCode).toBe(207);
+    expect(multiget.body).toContain("SUMMARY:UUID multiget");
+    expect(multiget.body).toContain("<cal:calendar-data>");
+    expect(multiget.body).not.toContain("HTTP/1.1 404 Not Found");
+    const canonical = await dav("REPORT", `/calendars/${slug}/`, {
+      body: [
+        '<?xml version="1.0"?>',
+        '<cal:calendar-multiget xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">',
+        "<d:prop><d:getetag/><cal:calendar-data/></d:prop>",
+        `<d:href>/caldav/calendars/${slug}/t1.ics</d:href>`,
+        "</cal:calendar-multiget>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(canonical.statusCode).toBe(207);
+    expect(canonical.body).toContain("SUMMARY:UUID multiget");
+  });
+
+  it("rejects mixed VTODO date types, DURATION without DTSTART, and inverted DUE dates", async () => {
+    const cases: Array<[string, string[]]> = [
+      [
+        "audit-r3-mix-a",
+        [
+          "DTSTART:20260115T090000Z",
+          "DUE;VALUE=DATE:20260120",
+        ],
+      ],
+      [
+        "audit-r3-mix-b",
+        [
+          "DTSTART;VALUE=DATE:20260115",
+          "DUE:20260120T090000Z",
+        ],
+      ],
+      [
+        "audit-r3-duration-no-start",
+        ["DURATION:PT1H"],
+      ],
+      [
+        "audit-r3-due-before-start",
+        [
+          "DTSTART:20260115T100000Z",
+          "DUE:20260115T090000Z",
+        ],
+      ],
+    ];
+    for (const [slug, extra] of cases) {
+      const uid = `${slug}@example.test`;
+      const res = await dav("PUT", `/calendars/inbox/${slug}.ics`, {
+        body: vtodo(uid, slug, extra),
+      });
+      expect(res.statusCode, `${slug}: ${res.body}`).toBe(400);
+      expect(res.body).toContain("valid-calendar-data");
+      expect(
+        getDb()
+          .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid = ?")
+          .get(uid),
+      ).toBeUndefined();
+    }
+  });
+
+  it("does not clear list color when calendar-color appears only in an XML comment", async () => {
+    const slug = "audit-r3-proppatch-comment";
+    const created = await dav("MKCALENDAR", `/calendars/${slug}/`, {
+      body: [
+        '<d:mkcalendar xmlns:d="DAV:" xmlns:ical="http://apple.com/ns/ical/">',
+        "<d:set><d:prop><d:displayname>Comment color</d:displayname>",
+        "<ical:calendar-color>#ff0000</ical:calendar-color>",
+        "</d:prop></d:set></d:mkcalendar>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(created.statusCode).toBe(201);
+    const listId = (
+      getDb()
+        .prepare(
+          "SELECT id FROM lists WHERE caldav_slug = ? AND deleted_at IS NULL",
+        )
+        .get(slug) as { id: string }
+    ).id;
+    const colorOf = () =>
+      (getDb()
+        .prepare("SELECT color FROM lists WHERE id = ?")
+        .get(listId) as { color: string | null }).color;
+    expect(colorOf()).toBe("#ff0000");
+
+    const commentOnly = await dav("PROPPATCH", `/calendars/${slug}/`, {
+      body: [
+        '<d:propertyupdate xmlns:d="DAV:" xmlns:ical="http://apple.com/ns/ical/">',
+        "<d:set><d:prop><!-- <ical:calendar-color>#00ff00</ical:calendar-color> --></d:prop></d:set>",
+        "</d:propertyupdate>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(commentOnly.statusCode).toBe(403);
+    expect(colorOf()).toBe("#ff0000");
+
+    const renamed = await dav("PROPPATCH", `/calendars/${slug}/`, {
+      body: [
+        '<d:propertyupdate xmlns:d="DAV:" xmlns:ical="http://apple.com/ns/ical/">',
+        "<d:set><d:prop><d:displayname>Comment color renamed</d:displayname>",
+        "<!-- <ical:calendar-color>#00ff00</ical:calendar-color> -->",
+        "</d:prop></d:set></d:propertyupdate>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(renamed.statusCode).toBe(207);
+    expect(colorOf()).toBe("#ff0000");
+    expect(
+      (
+        getDb()
+          .prepare("SELECT name FROM lists WHERE id = ?")
+          .get(listId) as { name: string }
+      ).name,
+    ).toBe("Comment color renamed");
   });
 });

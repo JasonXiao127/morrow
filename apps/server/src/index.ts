@@ -79,6 +79,7 @@ import { startScheduler, stopScheduler } from "./scheduler.js";
 import {
   hasDecodedSegments,
   isApiPath,
+  isCalDavPath,
   stripQueryAndFragment,
 } from "./requestPath.js";
 
@@ -503,9 +504,9 @@ export async function buildApp() {
   // their own and restore closes them explicitly before the swap.
   const trackedWrites = new WeakSet<object>();
   app.addHook("onRequest", async (req, reply) => {
-    // Raw path for health probes and CalDAV: neither is ever decoded here.
-    // Only the /api checks below use the canonical decoded classifier, so an
-    // encoded /%61pi/... request is tracked like the /api route it hits.
+    // Raw path for health probes; API and CalDAV database-backed requests
+    // use the canonical decoded classifiers so an encoded /%61pi/... or
+    // /%63aldav/... request is tracked like the route it hits.
     const path = stripQueryAndFragment(req.url);
     const healthProbe = path === "/healthz" || path === "/readyz";
     if (isMaintenanceActive() && !healthProbe) {
@@ -523,7 +524,7 @@ export async function buildApp() {
     const longLived = hasDecodedSegments(req.url, ["", "api", "events"]);
     const dbBacked =
       isApiPath(req.url) ||
-      path.startsWith("/caldav/") ||
+      isCalDavPath(req.url) ||
       path === "/api/calendar.ics" ||
       path === "/api/tasks.ics";
     // Track short-lived reads as well as writes so the swap cannot close the
