@@ -42,24 +42,27 @@ declare -A SECRETS=(
 )
 
 get_val() {
-  local key="$1" line value quote out ch i closed
+  local key="$1" line raw trimmed value quote out ch i closed
   line="$(grep -E "^${key}=" "$ENV_FILE" | tail -n1 || true)"
-  value="${line#*=}"
-  value="${value%$'\r'}"
-  value="${value#"${value%%[![:space:]]*}"}"
+  raw="${line#*=}"
+  raw="${raw%$'\r'}"
+  trimmed="$raw"
+  trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
   # Match Compose dotenv syntax: unquoted values end at a whitespace-preceded
-  # inline `#` comment; quoted values (single or double) end at the matching
-  # closing quote, with a trailing inline comment ignored and escaped quotes
-  # unescaped. Trim outer whitespace after parsing. Quoted empty strings count
-  # as unset so init-env generates the secret and paths map correctly.
-  if [[ ${#value} -ge 1 && ( "${value:0:1}" == '"' || "${value:0:1}" == "'" ) ]]; then
-    quote="${value:0:1}"
+  # inline `#` comment — including one that starts after leading whitespace
+  # (`KEY= # note` is empty). Quoted values (single or double) end at the
+  # matching closing quote with a trailing inline comment ignored;
+  # double-quoted values unescape backslash escapes while single-quoted values
+  # are literal. Trim outer whitespace after parsing. Quoted empty strings
+  # count as unset so init-env generates the secret and paths map correctly.
+  if [[ ${#trimmed} -ge 1 && ( "${trimmed:0:1}" == '"' || "${trimmed:0:1}" == "'" ) ]]; then
+    quote="${trimmed:0:1}"
     out=""
     closed=0
-    for (( i = 1; i < ${#value}; i += 1 )); do
-      ch="${value:i:1}"
-      if [[ "$ch" == "\\" && $((i + 1)) -lt ${#value} ]]; then
-        out+="${value:i+1:1}"
+    for (( i = 1; i < ${#trimmed}; i += 1 )); do
+      ch="${trimmed:i:1}"
+      if [[ "$quote" == '"' && "$ch" == "\\" && $((i + 1)) -lt ${#trimmed} ]]; then
+        out+="${trimmed:i+1:1}"
         i=$((i + 1))
         continue
       fi
@@ -76,8 +79,12 @@ get_val() {
       value="$quote$out"
     fi
   else
-    if [[ "$value" =~ [[:space:]]# ]]; then
-      value="${value%%[[:space:]]#*}"
+    # Strip comments from the pre-trim value so leading whitespace before `#`
+    # is still recognized as the comment introducer.
+    if [[ "$raw" =~ [[:space:]]# ]]; then
+      value="${raw%%[[:space:]]#*}"
+    else
+      value="$raw"
     fi
   fi
   value="${value#"${value%%[![:space:]]*}"}"

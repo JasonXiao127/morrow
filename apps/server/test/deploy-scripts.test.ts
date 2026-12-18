@@ -388,6 +388,89 @@ describe("deploy/init-env.sh", () => {
     expect(readdirSync(dataRoot).sort()).toEqual(["backups", "secrets"]);
   });
 
+  it("treats leading-space inline comments as empty secrets and paths", () => {
+    const root = sandbox();
+    const envPath = path.join(root, ".env");
+    const dataRoot = path.join(root, "data");
+    writeFileSync(
+      envPath,
+      [
+        "SESSION_SECRET= # set by ops",
+        "SETUP_TOKEN=\t# generated later",
+        "REMINDERS_MCP_TOKEN= # generated later",
+        "READYZ_TOKEN= # generated later",
+        'VAPID_PUBLIC_KEY=""',
+        "VAPID_PRIVATE_KEY=''",
+        "VAPID_SUBJECT= # contact",
+        "BACKUP_DIR= # host mirror",
+        "SECRETS_DIR= # host mirror",
+        "DATABASE_PATH= # sqlite file",
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+
+    const result = runInitEnv({ ENV_FILE: envPath, MORROW_DATA_DIR: dataRoot });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Generated SETUP_TOKEN");
+    expect(result.stdout).toContain("Generated VAPID_PUBLIC_KEY");
+
+    const envText = readFileSync(envPath, "utf8");
+    for (const key of [
+      "SESSION_SECRET",
+      "SETUP_TOKEN",
+      "REMINDERS_MCP_TOKEN",
+      "READYZ_TOKEN",
+    ]) {
+      expect(envText).toMatch(new RegExp(`^${key}=[0-9a-f]{64}$`, "m"));
+    }
+    expect(envText).toMatch(/^VAPID_PUBLIC_KEY=[A-Za-z0-9_-]{80,}$/m);
+    expect(envText).toMatch(/^VAPID_PRIVATE_KEY=[A-Za-z0-9_-]{40,}$/m);
+    expect(envText).toMatch(/^VAPID_SUBJECT=mailto:admin@example\.com$/m);
+
+    const backups = path.join(dataRoot, "backups");
+    const secrets = path.join(dataRoot, "secrets");
+    expect(existsSync(backups)).toBe(true);
+    expect(existsSync(secrets)).toBe(true);
+    expect(readdirSync(dataRoot).sort()).toEqual(["backups", "secrets"]);
+    expect(readdirSync(root).some((name) => name.includes("#"))).toBe(false);
+  });
+
+  it("keeps single-quoted values literal without backslash unescaping", () => {
+    const root = sandbox();
+    const envPath = path.join(root, ".env");
+    const dataRoot = path.join(root, "data");
+    const literalSecretDir = `${root}/sec\\slash`;
+    const literalBackupDir = `${root}/back\\`;
+    writeFileSync(
+      envPath,
+      [
+        'SESSION_SECRET=""',
+        'SETUP_TOKEN=""',
+        'REMINDERS_MCP_TOKEN=""',
+        'READYZ_TOKEN=""',
+        'VAPID_PUBLIC_KEY=""',
+        "VAPID_PRIVATE_KEY=''",
+        `SECRETS_DIR='${literalSecretDir}'`,
+        `BACKUP_DIR='${literalBackupDir}'`,
+        'DATABASE_PATH="/data/morrow.db"',
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+
+    const result = runInitEnv({ ENV_FILE: envPath, MORROW_DATA_DIR: dataRoot });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(literalSecretDir)).toBe(true);
+    expect(existsSync(literalBackupDir)).toBe(true);
+    expect(statSync(literalSecretDir).mode & 0o777).toBe(0o700);
+    expect(statSync(literalBackupDir).mode & 0o777).toBe(0o700);
+    expect(existsSync(`${root}/secslash`)).toBe(false);
+    expect(existsSync(`${root}/back`)).toBe(false);
+  });
+
   it("fails non-zero on a partial VAPID key pair without overwriting it", () => {
     const root = sandbox();
     const envPath = path.join(root, ".env");
