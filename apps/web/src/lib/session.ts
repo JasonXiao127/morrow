@@ -41,20 +41,6 @@ export function clearExplicitSignOut(): void {
 }
 
 /**
- * Drop the browser push subscription before an account switch/login. When an
- * existing session cookie is present this also unlinks this account's server
- * row; when it is absent (or the request fails) the local unsubscribe still
- * runs so the previous account's device binding is never reused.
- */
-export async function releasePriorPushSubscription(): Promise<void> {
-  try {
-    await withTimeout(unsubscribeFromPush(), 2_000);
-  } catch {
-    // Best effort: never block sign-in on push cleanup.
-  }
-}
-
-/**
  * End the current session and remove all local app state.
  * Never let a failed logout request keep task data in the browser.
  */
@@ -114,9 +100,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 /** Clear any pre-session cache after a successful setup/login. */
 export async function prepareFreshSession(): Promise<void> {
   setQueryPersistenceEnabled(false);
-  // Backstop for any login/setup path that replaced the cookie before this
-  // ran: never carry a previous account's browser push subscription forward.
-  await releasePriorPushSubscription();
+  // Do not unsubscribe the browser's push subscription here: this runs under
+  // the new session cookie, so an account switch would drop the old binding
+  // while a same-account sign-in would silently kill an active subscription.
+  // Cross-account endpoints recover via 409 `subscription_owned` in
+  // subscribeToPush; explicit sign-out already releases push in endSession.
   resetLaunchOutboxState();
   resetPushLaunchState();
   clearExplicitSignOut();

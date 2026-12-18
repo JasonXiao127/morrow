@@ -3,8 +3,8 @@
  * Explicit sign-out must stay signed out on this browser even when the
  * logout POST could not reach the server (offline): a still-valid HttpOnly
  * cookie must not silently sign the user back in on reconnect until a fresh
- * successful login clears the local marker. Also verifies the account-switch
- * push release + outbox metadata cleanup run during prepareFreshSession.
+ * successful login clears the local marker. Also verifies prepareFreshSession
+ * does not unsubscribe an existing push binding under the new session cookie.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -126,7 +126,9 @@ describe("explicit sign-out marker", () => {
     await prepareFreshSession();
 
     expect(hasExplicitSignOut()).toBe(false);
-    expect(mocks.unsubscribeFromPush).toHaveBeenCalled();
+    // A login/setup under a replaced cookie must not unsubscribe the active
+    // account's push subscription; explicit sign-out owns that cleanup.
+    expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
   });
 
   it("does not set the explicit marker for an expired session", async () => {

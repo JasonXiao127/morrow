@@ -5,10 +5,7 @@ import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiErrorMessage, isApiError } from "@/api";
 import { setupStatusQueryOptions } from "@/lib/query";
-import {
-  prepareFreshSession,
-  releasePriorPushSubscription,
-} from "@/lib/session";
+import { prepareFreshSession } from "@/lib/session";
 import { AuthLayout } from "./AuthLayout";
 
 function nextPathFromLocation(): string {
@@ -45,13 +42,10 @@ export function LoginPage() {
 
     setSubmitting(true);
     try {
-      // A direct /login sign-in while another account is authenticated (or
-      // after an offline sign-out) must release that account's browser push
-      // subscription before the cookie is replaced, otherwise the new
-      // account reuses the old endpoint and the server rejects it 409.
-      if (typeof releasePriorPushSubscription === "function") {
-        await releasePriorPushSubscription();
-      }
+      // Validate credentials before touching any existing session state: a
+      // failed /login attempt must not release the active account's push
+      // binding. Account switches recover from a cross-account endpoint via
+      // the 409 `subscription_owned` flow in subscribeToPush instead.
       await api.login({
         username: username.trim() || "owner",
         password,
