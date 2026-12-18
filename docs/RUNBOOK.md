@@ -24,11 +24,12 @@ sg docker -c 'docker compose up -d --build'
 ```
 
 `init-env.sh` is idempotent: it fills only empty values (quoted empty values
-count as empty), generates `SESSION_SECRET`, `SETUP_TOKEN`, `READYZ_TOKEN`,
-`REMINDERS_MCP_TOKEN`, and local P-256 VAPID keys, then `chmod 600 .env`. It
-never prints or overwrites a secret that is already set. If VAPID keys are
-empty and Node is unavailable, or only one VAPID key is set, it exits non-zero
-with a clear message instead of leaving push half-configured.
+and values followed by Compose-style inline comments count as empty), generates
+`SESSION_SECRET`, `SETUP_TOKEN`, `READYZ_TOKEN`, `REMINDERS_MCP_TOKEN`, and
+local P-256 VAPID keys, then `chmod 600 .env`. It never prints or overwrites a
+secret that is already set. If VAPID keys are empty and Node is unavailable, or
+only one VAPID key is set, it exits non-zero with a clear message instead of
+leaving push half-configured.
 `SETUP_TOKEN` is used when `SETUP_MODE=token` (the `.env.example` default);
 `SETUP_MODE=open` is an explicit LAN opt-in.
 `init-env.sh` honors `ENV_FILE` (default `.env`) and `MORROW_DATA_DIR` (default
@@ -348,17 +349,20 @@ printf '%s' "$PASS" | jq -Rs '{password:.}' |
    the same move). Attachment bytes are not in JSON backups, so keep the volume
    snapshot as well.
 
-5. **Reverse** the restore with the automatic pre-restore snapshot. Log in,
-   refresh step-up, find the newest `pre-restore` run, download it, dry-run,
-   then apply with `confirm=RESTORE`:
+5. **Reverse** the restore with the automatic pre-restore snapshot. Log in
+   again (the restore revoked the previous session), refresh step-up, find the
+   newest `pre-restore` run, download it, dry-run, then apply with
+   `confirm=RESTORE`:
 
    ```sh
+   printf '%s' "$PASS" | jq -Rs '{username:"owner", password:.}' |
+     curl -fsS -c "$JAR" -H 'content-type: application/json' --data @- "$BASE/api/login"
+   printf '%s' "$PASS" | jq -Rs '{password:.}' |
+     curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' --data @- "$BASE/api/auth/password"
    curl -fsS -b "$JAR" "$BASE/api/backup/runs" \
      | jq '.runs[] | select(.status == "pre-restore") | {id,name,createdAt,sha256}'
    ID=<id-from-above>
    curl -fsS -b "$JAR" -o "$DRILL/pre-restore.json" "$BASE/api/backup/download/$ID"
-   printf '%s' "$PASS" | jq -Rs '{password:.}' |
-     curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' --data @- "$BASE/api/auth/password"
    curl -fsS -b "$JAR" -F backup=@"$DRILL/pre-restore.json" \
      "$BASE/api/backup/import?dryRun=1" | jq '{counts, diff}'
    curl -fsS -b "$JAR" -F backup=@"$DRILL/pre-restore.json" -F confirm=RESTORE \
@@ -1377,7 +1381,8 @@ These are not app runtime settings and do not belong in `.env` unless noted:
   test-only keys, never ambient production keys); `RUN_RADICALE_INTEROP=1`,
   `QA_CHAOS=1`, `QA_CHAOS_RUNS`, `QA_SEED` (opt-in test suites);
   `QA_BASE`, `QA_STEPS`, `E2E_PASSWORD` (`scripts/qa-*.sh`/`.mjs` and
-  Playwright); `PORT`, `E2E_BASE`, `E2E_WORKERS`, `SETUP_TOKEN`,
-  `SKIP_FRESH_GATE=1`, `SKIP_BROWSER=1` (`e2e.sh`/Playwright);
-  `VITE_API_PROXY` (Vite dev-server API proxy). Never commit secrets or point
-  these tools at live production data.
+  Playwright; `QA_STEPS` must be a positive integer, is clamped to 30–40, and
+  falls back to 40 when unset or invalid); `PORT`, `E2E_BASE`, `E2E_WORKERS`,
+  `SETUP_TOKEN`, `SKIP_FRESH_GATE=1`, `SKIP_BROWSER=1`
+  (`e2e.sh`/Playwright); `VITE_API_PROXY` (Vite dev-server API proxy). Never
+  commit secrets or point these tools at live production data.

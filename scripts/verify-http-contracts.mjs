@@ -99,7 +99,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-let cleanedUp = false;
+let cleanupPromise = null;
 async function stopChild() {
   const proc = child;
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
@@ -119,28 +119,33 @@ async function stopChild() {
     await Promise.race([exited, sleep(2_000)]);
   }
 }
-async function cleanup(keepDir = KEEP) {
-  if (cleanedUp) return;
-  cleanedUp = true;
-  await stopChild();
-  if (!keepDir) {
-    if (dir) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch {
-        // best-effort temp cleanup
+function cleanup(keepDir = KEEP) {
+  if (cleanupPromise) return cleanupPromise;
+  cleanupPromise = (async () => {
+    await stopChild();
+    if (!keepDir) {
+      if (dir) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // best-effort temp cleanup
+        }
       }
+    } else if (dir) {
+      console.log(`artifacts kept at ${dir}`);
     }
-  } else if (dir) {
-    console.log(`artifacts kept at ${dir}`);
-  }
+  })();
+  return cleanupPromise;
 }
-let shuttingDown = false;
-async function shutdown(exitCode) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  await cleanup(KEEP);
-  process.exit(exitCode);
+let signalExitCode = null;
+let shutdownPromise = null;
+function shutdown(exitCode) {
+  if (signalExitCode !== null) return shutdownPromise;
+  signalExitCode = exitCode;
+  shutdownPromise = cleanup(KEEP)
+    .catch(() => {})
+    .finally(() => process.exit(exitCode));
+  return shutdownPromise;
 }
 for (const [sig, code] of [
   ["SIGINT", 130],
@@ -395,6 +400,7 @@ async function startServerWithRetry() {
     const attemptDir = fs.mkdtempSync(
       path.join(os.tmpdir(), "morrow-http-contracts-"),
     );
+    dir = attemptDir;
     const attemptSecrets = path.join(attemptDir, "secrets");
     const attemptBackups = path.join(attemptDir, "backups");
     const attemptAttachments = path.join(attemptDir, "attachments");
@@ -430,7 +436,6 @@ async function startServerWithRetry() {
     });
     proc.stdout.on("data", (chunk) => logs.push(String(chunk)));
     proc.stderr.on("data", (chunk) => logs.push(String(chunk)));
-    dir = attemptDir;
     child = proc;
     port = attemptPort;
     baseUrl = attemptBaseUrl;
@@ -1157,27 +1162,34 @@ try {
     `status ${vapid.status} code=${vapid.json?.code ?? "missing"}`,
   );
 } catch (error) {
-  check(
-    "HTTP contract run completed without an exception",
-    false,
-    String(error?.message ?? error).slice(0, 200),
-  );
-  if (startupFailures.length > 0) {
-    for (const failure of startupFailures) {
-      console.log(
-        `--- server startup attempt ${failure.attempt} log (${failure.message}) ---`,
-      );
-      if (failure.log) console.log(failure.log);
-    }
-  } else {
-    const logText = serverLog.join("").trimEnd();
-    if (logText) {
-      console.log("--- server log ---");
-      console.log(logText);
+  if (signalExitCode === null) {
+    check(
+      "HTTP contract run completed without an exception",
+      false,
+      String(error?.message ?? error).slice(0, 200),
+    );
+    if (startupFailures.length > 0) {
+      for (const failure of startupFailures) {
+        console.log(
+          `--- server startup attempt ${failure.attempt} log (${failure.message}) ---`,
+        );
+        if (failure.log) console.log(failure.log);
+      }
+    } else {
+      const logText = serverLog.join("").trimEnd();
+      if (logText) {
+        console.log("--- server log ---");
+        console.log(logText);
+      }
     }
   }
 } finally {
   await cleanup(KEEP).catch(() => {});
+}
+
+if (signalExitCode !== null) {
+  // Signal handler owns the exit code (130/143/129) once cleanup completes.
+  await shutdownPromise;
 }
 
 console.log(`SUMMARY pass=${pass} fail=${fail}`);

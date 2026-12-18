@@ -274,7 +274,7 @@ async function waitForHealth(baseUrl, server, timeoutMs = 20_000) {
 }
 
 const servers = new Set();
-let cleanedUp = false;
+let cleanupPromise = null;
 
 async function startServer(label) {
   for (let attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt += 1) {
@@ -381,29 +381,34 @@ async function stopServer(server) {
   }
 }
 
-async function cleanup(keepDir) {
-  if (cleanedUp) return;
-  cleanedUp = true;
-  for (const server of servers) {
-    await stopServer(server);
-  }
-  if (!keepDir) {
-    try {
-      fs.rmSync(baseDir, { recursive: true, force: true });
-    } catch {
-      // best-effort temp cleanup
+function cleanup(keepDir) {
+  if (cleanupPromise) return cleanupPromise;
+  cleanupPromise = (async () => {
+    for (const server of servers) {
+      await stopServer(server);
     }
-  } else {
-    console.log(`artifacts kept at ${baseDir}`);
-  }
+    if (!keepDir) {
+      try {
+        fs.rmSync(baseDir, { recursive: true, force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    } else {
+      console.log(`artifacts kept at ${baseDir}`);
+    }
+  })();
+  return cleanupPromise;
 }
 
-let shuttingDown = false;
-async function shutdown(exitCode) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  await cleanup(KEEP);
-  process.exit(exitCode);
+let signalExitCode = null;
+let shutdownPromise = null;
+function shutdown(exitCode) {
+  if (signalExitCode !== null) return shutdownPromise;
+  signalExitCode = exitCode;
+  shutdownPromise = cleanup(KEEP)
+    .catch(() => {})
+    .finally(() => process.exit(exitCode));
+  return shutdownPromise;
 }
 for (const [sig, code] of [
   ["SIGINT", 130],
@@ -1329,25 +1334,32 @@ try {
     check("parity comparison has both documents", false);
   }
 } catch (error) {
-  check(
-    "backup round-trip completed without an exception",
-    false,
-    String(error?.message ?? error).slice(0, 200),
-  );
-  for (const failure of startupFailures) {
-    console.log(
-      `--- ${failure.label} startup attempt ${failure.attempt} log (${failure.message}) ---`,
+  if (signalExitCode === null) {
+    check(
+      "backup round-trip completed without an exception",
+      false,
+      String(error?.message ?? error).slice(0, 200),
     );
-    if (failure.log) console.log(failure.log);
-  }
-  for (const server of servers) {
-    const logText = server.log.join("").trimEnd();
-    if (!logText) continue;
-    console.log(`--- ${server.label} server log ---`);
-    console.log(logText);
+    for (const failure of startupFailures) {
+      console.log(
+        `--- ${failure.label} startup attempt ${failure.attempt} log (${failure.message}) ---`,
+      );
+      if (failure.log) console.log(failure.log);
+    }
+    for (const server of servers) {
+      const logText = server.log.join("").trimEnd();
+      if (!logText) continue;
+      console.log(`--- ${server.label} server log ---`);
+      console.log(logText);
+    }
   }
 } finally {
   await cleanup(KEEP).catch(() => {});
+}
+
+if (signalExitCode !== null) {
+  // Signal handler owns the exit code (130/143/129) once cleanup completes.
+  await shutdownPromise;
 }
 
 console.log(`SUMMARY pass=${pass} fail=${fail}`);

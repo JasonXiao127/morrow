@@ -12,11 +12,12 @@
  *    dirty trees, verifies the deployed image revision, and rolls back failed
  *    cutovers.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -438,6 +439,20 @@ describe("release tooling", () => {
     const qaExplore = readText("scripts/qa-explore.mjs");
     expect(qaExplore).toContain("mkdtempSync");
     expect(qaExplore).not.toContain('path.join("/tmp/morrow-qa"');
+    const qaStepsFn =
+      /function positiveEnvInteger\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(qaExplore);
+    expect(qaStepsFn).not.toBeNull();
+    const parseQaSteps = new Function(
+      `${qaStepsFn![0]}\nreturn positiveEnvInteger;`,
+    )() as unknown as (raw: string | undefined, fallback: number) => number;
+    for (const invalid of ["abc", "", "   ", "0", "-5", "1.5", "NaN", "Infinity", "9007199254740993"]) {
+      expect(parseQaSteps(invalid, 40), `QA_STEPS=${invalid}`).toBe(40);
+    }
+    expect(parseQaSteps(" 34 ", 40)).toBe(34);
+    expect(qaExplore).toContain(
+      'positiveEnvInteger(process.env["QA_STEPS"], 40)',
+    );
+    expect(qaExplore).not.toContain('Number(process.env["QA_STEPS"]');
     const qaPersonas = readText("scripts/qa-personas.sh");
     expect(qaPersonas).toContain("set -euo pipefail");
     expect(qaPersonas).toContain('cd "${ROOT}"');
@@ -480,6 +495,36 @@ describe("release tooling", () => {
     expect(restoreSection).not.toContain("PASS='your-current-password'");
     expect(restoreSection).toContain("--data @-");
     expect(restoreSection).toContain('"$DRILL/morrow-export.json"');
+
+    const reverseSection = restoreSection.slice(
+      restoreSection.indexOf("5. **Reverse**"),
+      restoreSection.indexOf("Each apply writes another"),
+    );
+    expect(reverseSection).toContain("Log in");
+    assertOrder(
+      reverseSection,
+      '-c "$JAR" -H \'content-type: application/json\' --data @- "$BASE/api/login"',
+      "/api/auth/password",
+      "runbook reverse restore",
+    );
+    assertOrder(
+      reverseSection,
+      "/api/auth/password",
+      "/api/backup/runs",
+      "runbook reverse restore",
+    );
+    assertOrder(
+      reverseSection,
+      "/api/backup/runs",
+      "/api/backup/download/$ID",
+      "runbook reverse restore",
+    );
+    assertOrder(
+      reverseSection,
+      "/api/backup/download/$ID",
+      "/api/backup/import?dryRun=1",
+      "runbook reverse restore",
+    );
 
     const migrationSection = runbook.slice(
       runbook.indexOf("### Repairing a migration-history integrity failure"),
@@ -563,8 +608,75 @@ describe("release tooling", () => {
       expect(source).toContain('["SIGINT", 130]');
       expect(source).toContain('["SIGTERM", 143]');
       expect(source).toMatch(/void shutdown\(code\)/);
+      expect(source).toContain("let cleanupPromise = null");
+      expect(source).toContain("if (cleanupPromise) return cleanupPromise;");
+      expect(source).toContain("let signalExitCode = null");
+      expect(source).toContain("shutdownPromise = cleanup(KEEP)");
     }
   });
+
+  it(
+    "verify scripts clean up and exit 143 on SIGTERM without SUMMARY",
+    async () => {
+      for (const relPath of [
+        "scripts/verify-http-contracts.mjs",
+        "scripts/verify-backup-roundtrip.mjs",
+      ]) {
+        const root = mkdtempSync(path.join(tmpdir(), "morrow-signal-test-"));
+        const childTmp = path.join(root, "tmp");
+        mkdirSync(childTmp, { recursive: true });
+        let child: ReturnType<typeof spawn> | null = null;
+        try {
+          child = spawn(process.execPath, [path.join(REPO_ROOT, relPath)], {
+            cwd: REPO_ROOT,
+            env: { ...process.env, TMPDIR: childTmp },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          let signaled = false;
+          const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+            (resolve) => {
+              child!.once("exit", (code, signal) => resolve({ code, signal }));
+            },
+          );
+          child.stdout?.on("data", (chunk) => {
+            stdout += chunk.toString();
+            if (!signaled && /^PASS /m.test(stdout)) {
+              signaled = true;
+              child!.kill("SIGTERM");
+            }
+          });
+          child.stderr?.on("data", (chunk) => {
+            stderr += chunk.toString();
+          });
+          const timer = setTimeout(() => {
+            child?.kill("SIGKILL");
+          }, 25_000);
+          const result = await exited;
+          clearTimeout(timer);
+          expect(
+            signaled,
+            `${relPath} did not emit PASS output (timeout):\n${stdout}\n${stderr}`,
+          ).toBe(true);
+          expect(
+            result.code,
+            `${relPath} exit code (signal=${String(result.signal)}):\n${stdout}\n${stderr}`,
+          ).toBe(143);
+          expect(result.signal).toBeNull();
+          expect(stdout).not.toContain("SUMMARY");
+          expect(stdout).not.toContain("completed without an exception");
+          expect(readdirSync(childTmp)).toEqual([]);
+        } finally {
+          if (child && child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+          }
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+    },
+    60_000,
+  );
 
   it("labels app images with the source revision and verifies it on deploy", () => {
     const dockerfile = readText("Dockerfile.app");

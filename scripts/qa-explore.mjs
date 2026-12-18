@@ -39,7 +39,16 @@ if (!personas.includes(persona)) {
   console.error(`unknown persona: ${persona}`);
   process.exit(2);
 }
-const steps = Math.min(40, Math.max(30, Number(process.env["QA_STEPS"] ?? 40)));
+function positiveEnvInteger(raw, fallback) {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "") return fallback;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+const steps = Math.min(
+  40,
+  Math.max(30, positiveEnvInteger(process.env["QA_STEPS"], 40)),
+);
 const routes = [
   "/today",
   "/upcoming",
