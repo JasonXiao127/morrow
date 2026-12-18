@@ -53,8 +53,12 @@ test("product: tag, subtask, attachment, calendar, integrations", async ({ page 
   const todayCell = page.getByRole("button", { name: new RegExp(`^${todayKey},`) });
   // Wait for bootstrap/live tasks to populate the cell; clicking before the
   // task payload arrives would treat today as an empty day and open capture.
+  // This test creates via raw fetch (bypassing client invalidation), so a
+  // persisted bootstrap snapshot restored on reload can remain within its 15s
+  // staleTime before refetching; allow that designed window.
   await expect(todayCell).toHaveAccessibleName(
     new RegExp(`^${todayKey}, [1-9]\\d* task`),
+    { timeout: 25_000 },
   );
   await todayCell.click();
   await expect(page.getByText(title).first()).toBeVisible();
