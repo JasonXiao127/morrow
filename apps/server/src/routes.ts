@@ -86,6 +86,7 @@ import {
   setupRequestSchema,
   stepUpRequestSchema,
 } from "@morrow/shared";
+import { releasePushSubscriptionForUser } from "./push.js";
 import {
   SESSION_COOKIE,
   authenticateRequest,
@@ -860,6 +861,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   );
 
   // ---- POST /api/login ----------------------------------------------------
+  function isSessionUnexpired(session: {
+    expires_at: string;
+    absolute_expires_at: string;
+  }): boolean {
+    const now = Date.now();
+    return (
+      Date.parse(session.expires_at) > now &&
+      Date.parse(session.absolute_expires_at) > now
+    );
+  }
   // Route-level IP guard complements the per-IP+account bucket below.
   app.post(
     "/api/login",
@@ -911,6 +922,26 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       if (presenting) {
         try {
           const old = getSessionByToken(presenting);
+          // Cross-account login on a shared browser: the new session cookie
+          // cannot authenticate a DELETE for the previous owner's push row,
+          // so release that browser endpoint from the previous account while
+          // its session still authenticates this request and before the
+          // cookie rotates. Strictly scoped to the presenting session's user
+          // and the exact matching enabled endpoint; failed logins never
+          // reach this branch, and same-account logins keep their binding.
+          if (
+            old &&
+            old.user_id !== verified.id &&
+            parsed.data.releasePushEndpoint &&
+            isSessionUnexpired(old)
+          ) {
+            releasePushSubscriptionForUser(
+              getDb(),
+              old.user_id,
+              parsed.data.releasePushEndpoint,
+              nowIso(),
+            );
+          }
           if (old && old.user_id === verified.id) {
             revokeSession(old.id);
             closeSseClientsForSession(old.id);

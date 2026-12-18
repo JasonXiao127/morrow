@@ -594,6 +594,11 @@ export type SetupRequest = z.infer<typeof setupRequestSchema>;
 export const loginRequestSchema = z.object({
   username: z.string().min(1).max(64).optional(),
   password: z.string().min(1).max(256),
+  // Browser push endpoint to release from the presenting account when this
+  // login succeeds as a different account. The server only releases a row
+  // owned by the still-authenticated previous session and only after the new
+  // credentials verify; same-account login and failed login leave it alone.
+  releasePushEndpoint: z.string().min(1).max(4096).optional(),
 });
 
 export type LoginRequest = z.infer<typeof loginRequestSchema>;

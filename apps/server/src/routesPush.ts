@@ -18,6 +18,7 @@ import { authenticateRequest, sha256Hex } from "./auth.js";
 import { badRequest, conflict, notFound, sendProblem, unauthorized } from "./errors.js";
 import {
   PushNotConfiguredError,
+  cancelPendingDeliveriesForSubscription,
   isPushConfigured,
   loadPushConfig,
   sendTestPush,
@@ -78,24 +79,6 @@ function platformFromUserAgent(userAgent: string | undefined): string {
   if (/Windows/i.test(userAgent)) return "windows";
   if (/Linux/i.test(userAgent)) return "linux";
   return "unknown";
-}
-
-function cancelPendingDeliveries(
-  db: ReturnType<typeof getDb>,
-  subscriptionId: string,
-  now: string,
-): void {
-  try {
-    db.prepare(
-      `UPDATE deliveries
-       SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
-           lease_until = NULL, last_error = 'subscription removed',
-           updated_at = ?, rev = rev + 1
-       WHERE subscription_id = ? AND status IN ('pending', 'retry')`,
-    ).run(now, subscriptionId);
-  } catch {
-    // best effort
-  }
 }
 
 export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
@@ -222,7 +205,7 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
       if (existing && reclaimingOtherAccount) {
         // The previous account unsubscribed/disabled this browser endpoint;
         // cancel any leftovers before transferring it to the new owner.
-        cancelPendingDeliveries(db, existing.id, now);
+        cancelPendingDeliveriesForSubscription(db, existing.id, now);
       }
       db.prepare(
         `INSERT INTO push_subscriptions
@@ -301,7 +284,7 @@ export async function registerPushRoutes(app: FastifyInstance): Promise<void> {
        SET enabled = 0, deleted_at = ?, updated_at = ?, rev = rev + 1
        WHERE id = ? AND user_id = ?`,
     ).run(now, now, row.id, auth.user.id);
-    cancelPendingDeliveries(db, row.id, now);
+    cancelPendingDeliveriesForSubscription(db, row.id, now);
     return reply.send({ ok: true, id: row.id });
   });
 

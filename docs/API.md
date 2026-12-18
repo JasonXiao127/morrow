@@ -232,9 +232,15 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
 - `GET /api/setup/status` — public `{setupRequired,tokenRequired}`.
   `POST /api/setup {token?,password,timezone?}` creates the first owner
   (`201 {user}` + session; `409 setup_complete` once any user exists).
-- `POST /api/login {username?,password}` → `{user}` + session cookie (uniform
-  `401 invalid_credentials`). `POST /api/logout` revokes the current session
-  and returns `{ok:true}`.
+- `POST /api/login {username?,password,releasePushEndpoint?}` → `{user}` +
+  session cookie (uniform `401 invalid_credentials`). When a valid login
+  switches to a different account while the browser still presents the
+  previous account's unexpired session, `releasePushEndpoint` (the browser's
+  held push endpoint) disables the previous owner's matching active
+  subscription and cancels its pending deliveries before the cookie rotates.
+  Failed, same-account, and unauthenticated logins never release another
+  account's subscription. `POST /api/logout` revokes the current session and
+  returns `{ok:true}`.
 - `GET /api/auth/session` → `{authenticated:false}` when signed out, else
   `{authenticated:true,user,session:{id,createdAt,expiresAt,stepUpAt}}`.
   `POST /api/auth/password {password}` is the step-up endpoint itself →
@@ -408,7 +414,11 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   endpoint-shape validation runs first, so an invalid endpoint still
   returns `400` (`invalid_subscription`/`invalid_push_endpoint`) rather
   than `503`. `DELETE /api/push/subscriptions
-  {endpoint|id}` disables the subscription and cancels its pending deliveries.
+  {endpoint|id}` disables the caller's own subscription and cancels its pending
+  deliveries; a foreign or unknown endpoint is `404 subscription_not_found`.
+  On a cross-account login the client sends the held endpoint in `POST
+  /api/login`, which releases only the previous session owner's matching active
+  row before issuing the new cookie.
   `POST /api/push/test` sends an immediate test ping: `503
   push_not_configured` when unconfigured, `409 no_subscriptions` when the
   caller has no devices, else `{ok,sent,failed,disabled,errors?}`. The

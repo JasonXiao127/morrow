@@ -860,6 +860,72 @@ function updateDeliveryState(
   return info.changes === 1;
 }
 
+/** Cancel every pending/retry delivery bound to a subscription being removed. */
+export function cancelPendingDeliveriesForSubscription(
+  db: BetterDb,
+  subscriptionId: string,
+  now: string,
+): void {
+  if (!subscriptionId) return;
+  try {
+    db.prepare(
+      `UPDATE deliveries
+       SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
+           lease_until = NULL, last_error = 'subscription removed',
+           updated_at = ?, rev = rev + 1
+       WHERE subscription_id = ? AND status IN ('pending', 'retry')`,
+    ).run(now, subscriptionId);
+  } catch {
+    // best effort
+  }
+}
+
+/**
+ * Release a browser endpoint from one account's active server binding.
+ *
+ * Used by login when the browser switches accounts: the new session cannot
+ * authenticate a DELETE for the previous owner's row, so the previous
+ * session's account releases its own matching enabled endpoint before the
+ * cookie rotates. Returns the released subscription id, or null when no
+ * matching active row exists. Scoped strictly by `userId` so another account's
+ * endpoint can never be touched.
+ */
+export function releasePushSubscriptionForUser(
+  db: BetterDb,
+  userId: string,
+  endpoint: string,
+  now: string,
+): string | null {
+  if (!userId || !endpoint) return null;
+  try {
+    const endpointHash = crypto
+      .createHash("sha256")
+      .update(endpoint, "utf8")
+      .digest("hex");
+    const row = db
+      .prepare(
+        `SELECT id FROM push_subscriptions
+         WHERE user_id = ? AND endpoint_hash = ?
+           AND enabled = 1 AND deleted_at IS NULL`,
+      )
+      .get(userId, endpointHash) as { id: string } | undefined;
+    if (!row) return null;
+    const info = db
+      .prepare(
+        `UPDATE push_subscriptions
+         SET enabled = 0, deleted_at = ?, updated_at = ?, rev = rev + 1
+         WHERE id = ? AND user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
+      )
+      .run(now, now, row.id, userId);
+    if (Number(info.changes) === 0) return null;
+    cancelPendingDeliveriesForSubscription(db, row.id, now);
+    return row.id;
+  } catch {
+    // Push cleanup must never turn a verified login into an error.
+    return null;
+  }
+}
+
 export function disableSubscription(
   db: BetterDb,
   subscriptionId: string,
