@@ -28,6 +28,12 @@ interface NoteSaveState {
   seq: number;
   pumping: Promise<boolean> | null;
   detached: boolean;
+  /** Latest task snapshot returned by a successful note PATCH. */
+  lastSavedTask: Task | null;
+  /** Monotonic cancellation token: bumped by Cancel while a save may run. */
+  generation: number;
+  /** Generation that was explicitly cancelled; cleared by a new edit. */
+  cancelledGeneration: number | null;
 }
 
 export function useTaskNoteEditor({
@@ -59,6 +65,9 @@ export function useTaskNoteEditor({
     seq: 0,
     pumping: null,
     detached: false,
+    lastSavedTask: null,
+    generation: 0,
+    cancelledGeneration: null,
   });
   const updateTaskRef = useRef(updateTask);
   updateTaskRef.current = updateTask;
@@ -114,10 +123,27 @@ export function useTaskNoteEditor({
   // the state's latest draft after each PATCH settles. Resolves `false`
   // (with the error already surfaced, draft intact) when a PATCH fails.
   const pumpNoteState = (state: NoteSaveState): Promise<boolean> => {
-    if (state.pumping) return state.pumping;
+    if (state.pumping) {
+      const active = state.pumping;
+      const generation = state.generation;
+      return active.then((ok) => {
+        if (!ok || state.generation !== generation) return ok;
+        if (state.pumping) return state.pumping;
+        if (state.cancelledGeneration === state.generation) return ok;
+        const trimmed = state.draft.trim() ? state.draft : null;
+        if (trimmed === (state.saved || null)) return ok;
+        // A newer edit generation raced an older pump that just settled;
+        // start a fresh pump for the live draft.
+        return pumpNoteState(state);
+      });
+    }
+    const generation = state.generation;
     const run = async (): Promise<boolean> => {
       let ok = true;
       for (;;) {
+        // Cancel during an in-flight PATCH must stop any later draft from
+        // being persisted once that request settles.
+        if (state.generation !== generation) break;
         const content = state.draft;
         const trimmed = content.trim() ? content : null;
         if (trimmed === (state.saved || null)) break;
@@ -136,13 +162,19 @@ export function useTaskNoteEditor({
             state.saved = trimmed ?? "";
             const rev = (result as { rev?: unknown } | undefined)?.rev;
             if (typeof rev === "number") state.rev = rev;
+            if (result && typeof result === "object") {
+              state.lastSavedTask = result as Task;
+            }
             if (noteStateRef.current === state) {
               noteSavedRef.current = state.saved;
             }
           }
         } catch (err) {
           ok = false;
-          if (isCurrentNoteState(state)) {
+          if (
+            isCurrentNoteState(state) &&
+            state.generation === generation
+          ) {
             setNoteStatus("idle");
             setNoteError(
               err instanceof Error ? err.message : "Could not save the note.",
@@ -151,8 +183,18 @@ export function useTaskNoteEditor({
           break;
         }
       }
+      if (state.cancelledGeneration === state.generation) {
+        // Discard text typed after the in-flight save started; the cancelled
+        // editor must not leave a stale draft behind for a later flush.
+        state.draft = state.saved;
+        if (noteStateRef.current === state) {
+          noteSavedRef.current = state.saved;
+          setNoteDraft(state.draft);
+        }
+      }
       if (
         ok &&
+        state.cancelledGeneration !== state.generation &&
         isCurrentNoteState(state) &&
         (state.draft.trim() ? state.draft : null) === (state.saved || null)
       ) {
@@ -170,9 +212,10 @@ export function useTaskNoteEditor({
   // An in-flight pump is joined (it re-reads the latest draft), never
   // duplicated.
   const flushNoteState = (state: NoteSaveState): Promise<boolean> => {
-    if (state.pumping) return state.pumping;
-    const trimmed = state.draft.trim() ? state.draft : null;
-    if (trimmed === (state.saved || null)) return Promise.resolve(true);
+    if (!state.pumping) {
+      const trimmed = state.draft.trim() ? state.draft : null;
+      if (trimmed === (state.saved || null)) return Promise.resolve(true);
+    }
     return pumpNoteState(state);
   };
 
@@ -239,6 +282,9 @@ export function useTaskNoteEditor({
         seq: 0,
         pumping: null,
         detached: false,
+        lastSavedTask: null,
+        generation: 0,
+        cancelledGeneration: null,
       };
       noteSavedRef.current = task.notes ?? "";
       setNoteDraft(task.notes ?? "");
@@ -251,17 +297,32 @@ export function useTaskNoteEditor({
   }, [task.id]);
 
   // Leaving the inline note for the full form must not drop a pending
-  // debounced note save; fire it now (serialized with any in-flight save).
-  const leaveNoteForFullEdit = () => {
+  // debounced note save; return the flush promise (null when already clean)
+  // so beginEdit can wait and seed the form from the fresh revision.
+  const leaveNoteForFullEdit = (): Promise<{
+    ok: boolean;
+    task: Task;
+    notes: string;
+  }> | null => {
     clearNoteTimer();
     clearBlurSuppression();
-    void flushNoteState(noteStateRef.current);
     setNoteEditing(false);
+    const state = noteStateRef.current;
+    if (!state.pumping) {
+      const trimmed = state.draft.trim() ? state.draft : null;
+      if (trimmed === (state.saved || null)) return null;
+    }
+    return flushNoteState(state).then((ok) => ({
+      ok,
+      task: state.lastSavedTask ?? state.task,
+      notes: ok ? state.saved : state.draft,
+    }));
   };
 
   const beginNoteEdit = () => {
     clearBlurSuppression();
     const state = noteStateRef.current;
+    state.cancelledGeneration = null;
     state.task = task;
     state.draft = task.notes ?? "";
     state.saved = task.notes ?? "";
@@ -277,11 +338,18 @@ export function useTaskNoteEditor({
     clearNoteTimer();
     clearBlurSuppression();
     const state = noteStateRef.current;
-    // An in-flight pump owns the draft until it settles; resetting it here
-    // would make the pump's next iteration save the pre-edit text back.
+    // Cancel tokens the active generation so the pump stops after any
+    // already-sent PATCH settles instead of saving text typed later.
+    state.generation += 1;
+    state.cancelledGeneration = state.generation;
     if (!state.pumping) {
       state.draft = task.notes ?? "";
       setNoteDraft(task.notes ?? "");
+    } else {
+      // The in-flight save still owns `saved`; once it settles the pump
+      // resets draft to the acknowledged content.
+      state.draft = state.saved;
+      setNoteDraft(state.saved);
     }
     setNoteEditing(false);
     setNoteError(null);

@@ -290,6 +290,8 @@ export function TaskDetail({
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const noteEditor = useTaskNoteEditor({ task, updateTask, shell });
+  const taskRef = useRef(task);
+  taskRef.current = task;
 
   const titleRef = useRef<HTMLInputElement>(null);
   const dateRef = useRef<HTMLInputElement>(null);
@@ -451,28 +453,36 @@ export function TaskDetail({
       const detail = (event as CustomEvent<TaskFieldFocusDetail>).detail;
       if (!detail || detail.taskId !== task.id) return;
       editFieldRef.current = detail.field;
-      if (!editing) {
-        setEditingTask(task);
-        setEditing(true);
+      const focus = () => {
+        window.requestAnimationFrame(() => {
+          if (detail.field === "repeat") repeatRef.current?.focus();
+          else if (detail.field === "date") dateRef.current?.focus();
+          else titleRef.current?.focus();
+        });
+      };
+      const flushing = noteEditor.leaveNoteForFullEdit();
+      if (!flushing) {
+        if (!editing) {
+          setEditingTask(taskRef.current);
+          setEditing(true);
+        }
+        focus();
+        return;
       }
-      window.requestAnimationFrame(() => {
-        if (detail.field === "repeat") repeatRef.current?.focus();
-        else if (detail.field === "date") dateRef.current?.focus();
-        else titleRef.current?.focus();
+      const taskId = taskRef.current.id;
+      void flushing.then((result) => {
+        if (taskRef.current.id !== taskId) return;
+        setNotes(result.notes);
+        setEditingTask(result.task);
+        setEditing(true);
+        focus();
       });
     };
     window.addEventListener(TASK_FIELD_EVENT, onFocusField);
     return () => window.removeEventListener(TASK_FIELD_EVENT, onFocusField);
   }, [editing, task]);
 
-  const beginEdit = (field: TaskEditField = "title") => {
-    // Leaving the inline note for the full form must not drop a pending
-    // debounced note save; fire it now (serialized with any in-flight save).
-    noteEditor.leaveNoteForFullEdit();
-    if (!editing) setEditingTask(task);
-    setEditing(true);
-    setFormError(null);
-    editFieldRef.current = field;
+  const focusEditField = (field: TaskEditField) => {
     if (field === "list" || field === "priority" || field === "reminder") {
       // Summary-row entry points: focus the select in a microtask, which
       // runs after this click's discrete-event flush has committed the
@@ -493,6 +503,40 @@ export function TaskDetail({
       if (field === "repeat") repeatRef.current?.focus();
       else if (field === "date") dateRef.current?.focus();
       else titleRef.current?.focus();
+    });
+  };
+
+  const enterEdit = (
+    field: TaskEditField,
+    fresh?: { task: Task; notes: string },
+  ) => {
+    if (fresh) {
+      setNotes(fresh.notes);
+      setEditingTask(fresh.task);
+    } else if (!editing) {
+      setEditingTask(taskRef.current);
+    }
+    setEditing(true);
+    setFormError(null);
+    editFieldRef.current = field;
+    focusEditField(field);
+  };
+
+  const beginEdit = (field: TaskEditField = "title") => {
+    // Leaving the inline note for the full form must not drop a pending
+    // debounced note save — and the form must not open with the pre-save
+    // notes/revision while that save settles. Wait for the flush, then seed
+    // the form from the freshly acknowledged task so a later title-only save
+    // cannot write the old notes back or 412 on a stale rev.
+    const flushing = noteEditor.leaveNoteForFullEdit();
+    if (!flushing) {
+      enterEdit(field);
+      return;
+    }
+    const taskId = taskRef.current.id;
+    void flushing.then((result) => {
+      if (taskRef.current.id !== taskId) return;
+      enterEdit(field, { task: result.task, notes: result.notes });
     });
   };
 

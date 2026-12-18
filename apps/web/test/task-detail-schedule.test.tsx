@@ -1156,6 +1156,92 @@ describe("TaskDetail inline note autosave races", () => {
     expect(result.current.noteStatus).toBe("saved");
     unmount();
   });
+
+  it("flushes a pending inline note before opening Edit task and seeds the fresh note/rev", async () => {
+    const task = makeTask({
+      id: "task-1",
+      title: "Call Sam",
+      notes: "old note",
+      rev: 1,
+    });
+    const { server, gates } = gatedNoteServer(task);
+    const { input } = openPageNoteEditor(task);
+    fireEvent.change(input, { target: { value: "fresh note" } });
+
+    // Open the full form before the 500ms debounce fires.
+    fireEvent.click(screen.getByRole("button", { name: "Edit task" }));
+    // The pending note save is started immediately, and the form waits for it.
+    expect(noteCalls()).toHaveLength(1);
+    expect(noteCalls()[0]!.patch.notes).toBe("fresh note");
+    expect(document.getElementById("task-title")).toBeNull();
+
+    await act(async () => {
+      gates[0]!.resolve();
+    });
+    await act(async () => {});
+
+    const titleInput = document.getElementById("task-title") as HTMLInputElement;
+    const notesInput = document.getElementById(
+      "task-notes",
+    ) as HTMLTextAreaElement;
+    expect(titleInput).toBeTruthy();
+    expect(notesInput.value).toBe("fresh note");
+
+    fireEvent.change(titleInput, { target: { value: "Call Sam now" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(noteCalls()).toHaveLength(2);
+    expect(noteCalls()[1]!.task.rev).toBe(2);
+    expect(noteCalls()[1]!.patch).toMatchObject({
+      title: "Call Sam now",
+      notes: "fresh note",
+    });
+
+    await act(async () => {
+      gates[1]!.resolve();
+    });
+    expect(server.notes).toBe("fresh note");
+  });
+
+  it("stops the pump when Cancel is clicked during an in-flight note save", async () => {
+    const task = makeTask({
+      id: "task-1",
+      title: "Call Sam",
+      notes: "old note",
+      rev: 1,
+    });
+    const { server, gates } = gatedNoteServer(task);
+    const { input } = openPageNoteEditor(task);
+
+    fireEvent.change(input, { target: { value: "first draft" } });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(noteCalls()).toHaveLength(1);
+    expect(noteCalls()[0]!.patch.notes).toBe("first draft");
+
+    // Type more while the PATCH is in flight, then Cancel before its debounce.
+    fireEvent.change(input, {
+      target: { value: "first draft plus later text" },
+    });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    fireEvent.mouseDown(cancel);
+    fireEvent.blur(input, { relatedTarget: cancel });
+    fireEvent.click(cancel);
+    expect(screen.queryByLabelText("Note for Call Sam")).toBeNull();
+
+    await act(async () => {
+      gates[0]!.resolve();
+    });
+    await act(async () => {});
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+
+    // Only the already-sent PATCH landed; the later draft was discarded.
+    expect(noteCalls()).toHaveLength(1);
+    expect(server.notes).toBe("first draft");
+    expect(screen.queryByText("Saved")).toBeNull();
+  });
 });
 
 describe("TaskDetail summary rows, panel-footer save actions, and editor Escape", () => {
