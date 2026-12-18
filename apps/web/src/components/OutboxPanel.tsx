@@ -207,16 +207,14 @@ export function OutboxPanel({
                     ) : null}
                     {record.conflict || record.lastError ? (
                       <div className="mt-2.5 flex flex-wrap gap-2">
-                        {record.conflict ? (
-                          <button
-                            type="button"
-                            className="btn btn-secondary min-h-11 px-3 text-12"
-                            disabled={busy}
-                            onClick={() => void keepMine(record.opId)}
-                          >
-                            Keep mine
-                          </button>
-                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-secondary min-h-11 px-3 text-12"
+                          disabled={busy}
+                          onClick={() => void keepMine(record.opId)}
+                        >
+                          Keep mine
+                        </button>
                         <button
                           type="button"
                           className="btn btn-ghost min-h-11 px-3 text-12 text-danger"

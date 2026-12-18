@@ -3,6 +3,7 @@ import {
   api,
   apiErrorMessage,
   apiFetch,
+  dailyNotesApi,
   ifMatchHeaders,
   isApiError,
   isConflict,
@@ -54,8 +55,8 @@ import { evaluateWorkspaceStamp, readWorkspaceStamp } from "./workspace-state";
  * - `list.update` entity=listId `{patch, rev, before}` (parked rev; 412 stops)
  * - `list.delete` entity=listId `{rev, before}`
  * - `list.clear-checked` entity=listId `{rev}` (If-Match; no local rollback)
- * - `daily-note.put` entity=date `{date, content, beforeContent}` (coalesced:
- *   a re-enqueue for the same date replaces the queued op in place)
+ * - `daily-note.put` entity=date `{date, content, beforeContent, rev?}`
+ *   (coalesced: a re-enqueue for the same date replaces the queued op in place)
  * - `settings.patch` entity=`settings`|`me` `{target, patch, before}` —
  *   allowlist-only scalar prefs, enforced at enqueue AND at replay.
  */
@@ -161,6 +162,35 @@ const REV_OUTBOX_KINDS = new Set<string>([
   "list.delete",
   "list.clear-checked",
 ]);
+
+/**
+ * Delete-like kinds whose target being 404/410 on replay means the write
+ * already applied (or there is nothing left to delete). Treating those as
+ * success prevents a lost delete response from wedging the whole queue.
+ */
+const MISSING_OK_OUTBOX_KINDS = new Set<string>([
+  "delete",
+  "subtask.delete",
+  "tag.delete",
+  "list.delete",
+  "list.clear-checked",
+]);
+
+function isAlreadyGoneError(kind: string, error: unknown): boolean {
+  return (
+    MISSING_OK_OUTBOX_KINDS.has(kind) &&
+    isApiError(error) &&
+    (error.status === 404 || error.status === 410)
+  );
+}
+
+/** Network/5xx and explicit transient 4xx retry with backoff; other 4xx are
+ * permanent validation/policy failures that should stop for user action. */
+export function isRetryableOutboxError(error: unknown): boolean {
+  if (!isApiError(error)) return true;
+  if (error.status >= 500) return true;
+  return error.status === 408 || error.status === 429;
+}
 
 export type ReplayStop =
   | "disabled"
@@ -864,7 +894,10 @@ async function replayOne(record: OutboxRecord): Promise<number | undefined> {
                 ? record.payload["content"]
                 : "",
           },
-          headers,
+          headers: {
+            ...headers,
+            ...ifMatchHeaders(numericRev(record.payload["rev"])),
+          },
         },
       );
       return revFromResponse(saved);
@@ -991,8 +1024,16 @@ async function runReplay(): Promise<ReplayResult> {
         await propagateRevision(current.entityId, rev, operations, index);
       }
     } catch (error) {
+      if (isAlreadyGoneError(current.kind, error)) {
+        // The delete already landed server-side (response lost) or its target
+        // no longer exists: finish this idempotent op and keep draining.
+        await deleteOutbox(current.opId);
+        replayed += 1;
+        continue;
+      }
       const conflict = isConflict(error) || (isApiError(error) && error.status === 428);
       await markOutboxAttempt(operation.opId, apiErrorMessage(error), conflict);
+      lastStopRetryable = isRetryableOutboxError(error);
       if (replayed > 0) recordSyncedNow();
       return {
         replayed,
@@ -1024,6 +1065,7 @@ export const OUTBOX_BACKOFF_MAX_MS = 30_000;
 
 let backoffTimer: ReturnType<typeof setTimeout> | null = null;
 let backoffAttempt = 0;
+let lastStopRetryable = false;
 
 /** Exponential delay for `attempt` (1s, 2s, 4s, …) plus up to +25% jitter, capped at 30s. */
 export function outboxBackoffDelayMs(
@@ -1157,7 +1199,10 @@ export function replayOutbox(): Promise<ReplayResult> {
     // offline/error stops schedule the next retry; success/empty/conflict/
     // disabled clear any pending retry and reset the attempt counter.
     // Conflicts still stop for explicit user action in the outbox panel.
-    if (lastStoppedBy === "offline" || lastStoppedBy === "error") {
+    if (
+      lastStoppedBy === "offline" ||
+      (lastStoppedBy === "error" && lastStopRetryable)
+    ) {
       scheduleOutboxBackoffRetry();
     } else {
       stopOutboxBackoffRetry();
@@ -1229,9 +1274,11 @@ export async function retryOutboxRecord(opId: string): Promise<ReplayResult> {
           (fetchError.status === 404 || fetchError.status === 410));
       if (!missing) throw fetchError;
       const isDelete =
-        record.kind === "tag.delete" || record.kind === "list.delete";
+        record.kind === "tag.delete" ||
+        record.kind === "list.delete" ||
+        record.kind === "list.clear-checked";
       if (isDelete) {
-        // Nothing left to delete on the server; drop the queued op.
+        // Nothing left to delete/clear on the server; drop the queued op.
         await deleteOutbox(opId);
         return replayOutbox();
       }
@@ -1253,6 +1300,24 @@ export async function retryOutboxRecord(opId: string): Promise<ReplayResult> {
     await db.put("outbox", {
       ...record,
       payload: { ...record.payload, rev },
+      conflict: false,
+      lastError: undefined,
+    });
+    notifyOutboxChanged();
+    return replayOutbox();
+  }
+
+  if (record.kind === "daily-note.put") {
+    // "Keep mine" for a conflicted scratchpad save: pull the current rev so
+    // the queued whole-document write applies against the latest revision
+    // instead of replaying the same stale If-Match forever.
+    const date =
+      (record.payload["date"] as string | undefined) ?? record.entityId;
+    const current = await dailyNotesApi.get(date);
+    const db = await getDb();
+    await db.put("outbox", {
+      ...record,
+      payload: { ...record.payload, rev: current.rev },
       conflict: false,
       lastError: undefined,
     });
@@ -1327,6 +1392,13 @@ export function resetLaunchOutboxState(): void {
   launchWorkspaceCheck = null;
   launchReplayAborted = false;
   resetClearLocalTaskStateFailure();
+  // The last-synced stamp is account-scoped display metadata; a new account
+  // in this browser must not inherit the previous account's timestamp.
+  try {
+    localStorage.removeItem(LAST_SYNCED_KEY);
+  } catch {
+    // Storage unavailable; the event-driven UI still refreshes.
+  }
   // A pending retry belongs to the previous session's queue; drop it so a
   // sign-out/sign-in in this tab cannot replay against the new workspace.
   stopOutboxBackoffRetry();

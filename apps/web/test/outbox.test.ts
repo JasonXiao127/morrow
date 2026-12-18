@@ -955,6 +955,113 @@ describe("offline outbox", () => {
     }
   });
 
+  it.each([
+    {
+      label: "task delete 410",
+      record: {
+        kind: "delete" as const,
+        entityId: "task-gone",
+        payload: { rev: 2 },
+      },
+      status: 410,
+      firstPath: "/tasks/task-gone",
+    },
+    {
+      label: "subtask delete 404",
+      record: {
+        kind: "subtask.delete" as const,
+        entityId: "sub-gone",
+        payload: {
+          taskId: "task-1",
+          subtaskId: "sub-gone",
+          before: { id: "sub-gone", title: "Step" },
+        },
+      },
+      status: 404,
+      firstPath: "/subtasks/sub-gone",
+    },
+    {
+      label: "tag delete 404",
+      record: {
+        kind: "tag.delete" as const,
+        entityId: "tag-gone",
+        payload: { rev: 2, before: { id: "tag-gone", name: "Old" } },
+      },
+      status: 404,
+      firstPath: "/tags/tag-gone",
+    },
+    {
+      label: "list delete 404",
+      record: {
+        kind: "list.delete" as const,
+        entityId: "list-gone",
+        payload: { rev: 2, before: { id: "list-gone", name: "Old" } },
+      },
+      status: 404,
+      firstPath: "/lists/list-gone",
+    },
+    {
+      label: "list clear-checked 404",
+      record: {
+        kind: "list.clear-checked" as const,
+        entityId: "list-gone",
+        payload: { rev: 2 },
+      },
+      status: 404,
+      firstPath: "/lists/list-gone/clear-checked",
+    },
+  ])(
+    "treats an already-applied $label as success and continues the queue",
+    async ({ record, status, firstPath }) => {
+      await enqueueOutbox(record);
+      await enqueueOutbox({
+        kind: "complete",
+        entityId: "task-after",
+        payload: { rev: 1 },
+      });
+      apiMocks.apiFetch
+        .mockRejectedValueOnce(
+          new ApiError(
+            status,
+            { detail: `gone ${status}` },
+            status === 410 ? "Gone" : "Not Found",
+          ),
+        )
+        .mockResolvedValueOnce({});
+      apiMocks.get.mockResolvedValue(
+        makeTask({ id: "task-after", rev: 5 }),
+      );
+
+      const result = await replayOutbox();
+
+      expect(result).toMatchObject({
+        replayed: 2,
+        remaining: 0,
+        conflicts: 0,
+      });
+      expect(result.stoppedBy).toBeUndefined();
+      expect(db.records.size).toBe(0);
+      expect(apiMocks.apiFetch.mock.calls[0]?.[0]).toBe(firstPath);
+      expect(apiMocks.apiFetch.mock.calls[1]?.[0]).toBe(
+        "/tasks/task-after/complete",
+      );
+    },
+  );
+
+  it("clears the account-scoped lastSyncedAt stamp on reset", async () => {
+    apiMocks.apiFetch.mockResolvedValue({});
+    await enqueueOutbox({
+      kind: "complete",
+      entityId: "task-1",
+      payload: { rev: 1 },
+    });
+    await replayOutbox();
+    expect(lastSyncedAt()).toBeTruthy();
+
+    resetLaunchOutboxState();
+    expect(lastSyncedAt()).toBeNull();
+  });
+
   describe("backoff retry and background sync", () => {
     it("computes exponential backoff delays capped at 30s", () => {
       expect(outboxBackoffDelayMs(0, () => 0)).toBe(1_000);
@@ -1032,7 +1139,7 @@ describe("offline outbox", () => {
       }
     });
 
-    it("retries an error stop after backoff", async () => {
+    it("retries a transient 429 error stop after backoff", async () => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(0);
       try {
@@ -1043,7 +1150,7 @@ describe("offline outbox", () => {
         });
         apiMocks.apiFetch.mockResolvedValue({});
         apiMocks.apiFetch.mockRejectedValueOnce(
-          new ApiError(422, { detail: "bad payload" }, "failed"),
+          new ApiError(429, { detail: "slow down" }, "rate limited"),
         );
 
         const first = await replayOutbox();
@@ -1053,6 +1160,37 @@ describe("offline outbox", () => {
         await flushMicrotasks();
         expect(apiMocks.apiFetch).toHaveBeenCalledTimes(2);
         expect(db.records.size).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not auto-retry a permanent 4xx validation error", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      try {
+        await enqueueOutbox({
+          kind: "complete",
+          entityId: "task-1",
+          payload: { rev: 1 },
+        });
+        apiMocks.apiFetch.mockRejectedValue(
+          new ApiError(422, { detail: "bad payload" }, "failed"),
+        );
+
+        const first = await replayOutbox();
+        expect(first).toMatchObject({ stoppedBy: "error", remaining: 1 });
+        expect(outboxBackoffPending()).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(60_000);
+        await flushMicrotasks();
+        expect(apiMocks.apiFetch).toHaveBeenCalledTimes(1);
+        const [record] = await listOutbox();
+        expect(record).toMatchObject({
+          lastError: "bad payload",
+          attempts: 1,
+        });
+        expect(Boolean(record?.conflict)).toBe(false);
       } finally {
         vi.useRealTimers();
       }

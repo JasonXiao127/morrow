@@ -8,7 +8,7 @@
  */
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OutboxKind, OutboxRecord } from "@/lib/idb";
 
@@ -71,6 +71,7 @@ vi.mock("@/components/DialogFrame", () => ({
 }));
 
 import { KIND_LABEL, OutboxPanel } from "@/components/OutboxPanel";
+import { retryOutboxRecord } from "@/lib/outbox";
 
 beforeEach(() => {
   mocks.records = [];
@@ -78,6 +79,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
 });
 
 describe("OutboxPanel kind labels", () => {
@@ -121,5 +123,30 @@ describe("OutboxPanel kind labels", () => {
       );
       expect(text, `${kind} must not render the raw kind`).not.toContain(kind);
     });
+  });
+
+  it("offers Keep mine for a permanent non-conflict replay error too", () => {
+    mocks.records = [
+      {
+        opId: "op-error",
+        kind: "complete",
+        entityId: "task-1",
+        payload: { rev: 1 },
+        createdAt: "2026-07-15T10:00:00.000Z",
+        attempts: 1,
+        conflict: false,
+        lastError: "The server rejected this change.",
+      },
+    ];
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <OutboxPanel open onOpenChange={() => undefined} />
+      </QueryClientProvider>,
+    );
+
+    const keepMine = screen.getByRole("button", { name: "Keep mine" });
+    expect(screen.getByRole("button", { name: /Discard/ })).toBeTruthy();
+    fireEvent.click(keepMine);
+    expect(retryOutboxRecord).toHaveBeenCalledWith("op-error");
   });
 });
