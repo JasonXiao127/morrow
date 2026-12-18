@@ -58,8 +58,12 @@ export function normalizeHref(
       return null;
     }
   }
-  value = value.replace(/^\/+/, "").replace(/\/+$/, "");
+  // Reject leading/trailing slashes instead of trimming them: an encoded
+  // `%2Ffoo.ics` or `foo.ics%2F` must not alias `foo.ics` inside the
+  // collection. Callers pass a bare resource path after the collection
+  // separator; any extra slash is an empty segment/path ambiguity.
   if (!value || value.length > 512) return null;
+  if (value.startsWith("/") || value.endsWith("/")) return null;
   const segments = value.split("/");
   for (const segment of segments) {
     if (

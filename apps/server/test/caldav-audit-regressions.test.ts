@@ -1126,6 +1126,77 @@ describe("CalDAV audit regressions", () => {
     expect(multiget.body).toContain("SUMMARY:Double encoded href");
   });
 
+  it("rejects encoded leading/trailing slashes instead of aliasing CalDAV hrefs", async () => {
+    const baseHref = "/calendars/inbox/audit-alias-target.ics";
+    const uid = "audit-alias-target@example.test";
+    const created = await dav("PUT", baseHref, {
+      body: vtodo(uid, "Alias target"),
+    });
+    expect(created.statusCode).toBe(201);
+
+    const aliasHrefs = [
+      "/calendars/inbox/%2Faudit-alias-target.ics",
+      "/calendars/inbox/audit-alias-target.ics%2F",
+      "/calendars/inbox/%2F%2Faudit-alias-target.ics",
+    ];
+    for (const [index, href] of aliasHrefs.entries()) {
+      const get = await dav("GET", href);
+      expect(get.statusCode, `GET ${href}`).toBe(404);
+      const put = await dav("PUT", href, {
+        body: vtodo(`audit-alias-overwrite-${index}@example.test`, "Overwrite"),
+      });
+      expect(put.statusCode, `PUT ${href}`).toBe(404);
+      const del = await dav("DELETE", href);
+      expect(del.statusCode, `DELETE ${href}`).toBe(404);
+    }
+    const original = await dav("GET", baseHref);
+    expect(original.statusCode).toBe(200);
+    expect(original.body).toContain("SUMMARY:Alias target");
+    expect(
+      getDb()
+        .prepare("SELECT 1 AS found FROM tasks WHERE ical_uid LIKE ?")
+        .get("audit-alias-overwrite-%@example.test"),
+    ).toBeUndefined();
+
+    // MOVE source and Destination both reject encoded leading/trailing slashes.
+    for (const href of aliasHrefs) {
+      const sourceMove = await dav("MOVE", href, {
+        headers: { destination: "/caldav/calendars/inbox/audit-alias-moved.ics" },
+      });
+      expect(sourceMove.statusCode, `MOVE source ${href}`).toBe(404);
+    }
+    for (const destination of [
+      "/caldav/calendars/inbox/%2Faudit-alias-moved.ics",
+      "/caldav/calendars/inbox/audit-alias-moved.ics%2F",
+      "/caldav/calendars/inbox/%2F%2Faudit-alias-moved.ics",
+    ]) {
+      const move = await dav("MOVE", baseHref, {
+        headers: { destination },
+      });
+      expect(move.statusCode, `MOVE destination ${destination}`).toBe(400);
+    }
+    expect((await dav("GET", "/calendars/inbox/audit-alias-moved.ics")).statusCode).toBe(
+      404,
+    );
+    expect((await dav("GET", baseHref)).statusCode).toBe(200);
+
+    // Multiget hrefs with encoded leading/trailing slashes must not resolve.
+    const multiget = await dav("REPORT", "/calendars/inbox/", {
+      body: [
+        '<?xml version="1.0"?>',
+        '<cal:calendar-multiget xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">',
+        "<d:prop><d:getetag/><cal:calendar-data/></d:prop>",
+        "<d:href>/caldav/calendars/inbox/%2Faudit-alias-target.ics</d:href>",
+        "<d:href>/caldav/calendars/inbox/audit-alias-target.ics%2F</d:href>",
+        "<d:href>/caldav/calendars/inbox/%2F%2Faudit-alias-target.ics</d:href>",
+        "</cal:calendar-multiget>",
+      ].join(""),
+      headers: { "content-type": "application/xml" },
+    });
+    expect(multiget.statusCode).toBe(207);
+    expect(multiget.body).not.toContain("SUMMARY:Alias target");
+  });
+
   it("derives VTODO DURATION on ICS import and re-imports it idempotently", async () => {
     const uid = "audit-import-duration@example.test";
     const calendar = [
