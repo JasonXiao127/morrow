@@ -682,15 +682,38 @@ function uniqueInboxIdentity(
 }
 
 /**
+ * Effective CalDAV identity for a backup task row. A null/empty stored field
+ * resolves through the same implicit conventions as `caldavStore`'s collection
+ * queries (`${id}@morrow` for ical_uid, `${id}.ics` for caldav_href), so an
+ * explicit identity moved into a collection cannot collide with another
+ * task's implicit identity.
+ */
+function backupTaskIdentityValue(
+  row: BackupRow,
+  field: "ical_uid" | "caldav_href",
+): string | null {
+  const value = row[field];
+  if (typeof value === "string" && value !== "") return value;
+  const id = row["id"];
+  if (typeof id !== "string" || id === "") return null;
+  return field === "ical_uid" ? `${id}@morrow` : `${id}.ics`;
+}
+
+/**
  * Resolve live CalDAV identity collisions introduced by reparenting duplicate
  * Inboxes' tasks into one keeper collection. Collisions that already existed
  * inside the same original list are left alone (a malformed backup must still
  * be rejected by the unique index); only identities meeting across original
  * collections are renamed deterministically (`value~taskId`).
+ *
+ * The keeper collection's CalDAV scope includes both its explicit Inbox list
+ * and the owner's virtual Inbox (`list_id IS NULL`), so both sources seed the
+ * keeper's in-use identity map and implicit identities are tracked too.
  */
 function reparentInboxTasksWithIdentityRepair(
   tasks: BackupRow[],
   remap: ReadonlyMap<string, string>,
+  keeperOwners: ReadonlyMap<string, string>,
 ): BackupRow[] {
   const nextTasks = tasks.map((row) => {
     const listId = typeof row["list_id"] === "string" ? row["list_id"] : null;
@@ -698,6 +721,10 @@ function reparentInboxTasksWithIdentityRepair(
     return keeper ? { ...row, list_id: keeper } : row;
   });
   const keeperIds = new Set(remap.values());
+  const keeperByOwner = new Map<string, string>();
+  for (const [keeperId, ownerId] of keeperOwners) {
+    if (keeperId !== "" && ownerId !== "") keeperByOwner.set(ownerId, keeperId);
+  }
   const fields = ["ical_uid", "caldav_href"] as const;
   const globalUsed: Record<(typeof fields)[number], Set<string>> = {
     ical_uid: new Set(),
@@ -706,12 +733,15 @@ function reparentInboxTasksWithIdentityRepair(
   for (const row of nextTasks) {
     if (row["deleted_at"] != null) continue;
     for (const field of fields) {
-      const value = row[field];
-      if (typeof value === "string" && value !== "") globalUsed[field].add(value);
+      const value = backupTaskIdentityValue(row, field);
+      if (value !== null) globalUsed[field].add(value);
     }
   }
-  // For each keeper, map identity value -> original list id that contributed
-  // it. Only tasks moved from a different original list may be renamed.
+  // For each keeper, map identity value -> original collection that
+  // contributed it. Only tasks moved from a different original list may be
+  // renamed. Virtual Inbox tasks share a sentinel origin so collisions among
+  // them stay untouched; the sentinel never equals a real list id.
+  const VIRTUAL_INBOX_ORIGIN = "";
   const keeperIdentityOrigin = new Map<
     string,
     Record<(typeof fields)[number], Map<string, string>>
@@ -724,6 +754,19 @@ function reparentInboxTasksWithIdentityRepair(
     }
     return used;
   };
+  const seedUseds = (
+    keeperId: string,
+    row: BackupRow,
+    origin: string,
+  ): void => {
+    const used = usedFor(keeperId);
+    for (const field of fields) {
+      const value = backupTaskIdentityValue(row, field);
+      if (value !== null && !used[field].has(value)) {
+        used[field].set(value, origin);
+      }
+    }
+  };
   const moving: Array<{ row: BackupRow; originalListId: string; keeperId: string }> =
     [];
   for (let index = 0; index < tasks.length; index += 1) {
@@ -732,23 +775,23 @@ function reparentInboxTasksWithIdentityRepair(
     if (!original || !row) continue;
     if (row["deleted_at"] != null) continue;
     const originalListId =
-      typeof original["list_id"] === "string" ? original["list_id"] : null;
-    if (!originalListId) continue;
-    const keeperId = remap.get(originalListId);
-    if (keeperId) {
-      moving.push({ row, originalListId, keeperId });
+      typeof original["list_id"] === "string" && original["list_id"] !== ""
+        ? original["list_id"]
+        : null;
+    if (originalListId) {
+      const keeperId = remap.get(originalListId);
+      if (keeperId) {
+        moving.push({ row, originalListId, keeperId });
+        continue;
+      }
+      if (!keeperIds.has(originalListId)) continue;
+      seedUseds(originalListId, row, originalListId);
       continue;
     }
-    if (!keeperIds.has(originalListId)) continue;
-    const used = usedFor(originalListId);
-    for (const field of fields) {
-      const value = row[field];
-      if (typeof value === "string" && value !== "") {
-        if (!used[field].has(value)) {
-          used[field].set(value, originalListId);
-        }
-      }
-    }
+    const ownerId =
+      typeof row["user_id"] === "string" ? row["user_id"] : null;
+    const keeperId = ownerId ? keeperByOwner.get(ownerId) : undefined;
+    if (keeperId) seedUseds(keeperId, row, VIRTUAL_INBOX_ORIGIN);
   }
   moving.sort((left, right) => {
     const created = String(left.row["created_at"] ?? "").localeCompare(
@@ -763,8 +806,8 @@ function reparentInboxTasksWithIdentityRepair(
   for (const { row, originalListId, keeperId } of moving) {
     const used = usedFor(keeperId);
     for (const field of fields) {
-      const value = row[field];
-      if (typeof value !== "string" || value === "") continue;
+      const value = backupTaskIdentityValue(row, field);
+      if (value === null) continue;
       const existingOrigin = used[field].get(value);
       if (existingOrigin === undefined) {
         used[field].set(value, originalListId);
@@ -956,16 +999,20 @@ export function dedupeInboxLists(
   if (remap.size === 0) return data;
 
   const keeperIds = new Set(remap.values());
-  const tasks = reparentInboxTasksWithIdentityRepair(data.tasks, remap);
+  const keeperOwners = new Map<string, string>();
+  for (const row of data.lists) {
+    const id = typeof row["id"] === "string" ? row["id"] : "";
+    if (!keeperIds.has(id)) continue;
+    const userId = typeof row["user_id"] === "string" ? row["user_id"] : "";
+    if (userId !== "") keeperOwners.set(id, userId);
+  }
+  const tasks = reparentInboxTasksWithIdentityRepair(
+    data.tasks,
+    remap,
+    keeperOwners,
+  );
   let taskRecurrenceExceptions = data.taskRecurrenceExceptions;
   if (taskRecurrenceExceptions) {
-    const keeperOwners = new Map<string, string>();
-    for (const row of data.lists) {
-      const id = typeof row["id"] === "string" ? row["id"] : "";
-      if (!keeperIds.has(id)) continue;
-      const userId = typeof row["user_id"] === "string" ? row["user_id"] : "";
-      if (userId !== "") keeperOwners.set(id, userId);
-    }
     taskRecurrenceExceptions = repairInboxExceptionsWithHrefRepair(
       taskRecurrenceExceptions,
       data.tasks,

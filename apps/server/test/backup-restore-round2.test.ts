@@ -704,6 +704,178 @@ describe("dedupeInboxLists legacy identity collisions", () => {
       target.close();
     }
   });
+
+  it("renames moved tasks that collide with a virtual-Inbox task in the keeper", async () => {
+    const duplicate = "01900000-0000-7000-8000-0000000000f8";
+    const taskDup = "01900000-0000-7000-8000-0000000000fc";
+    const taskNull = "01900000-0000-7000-8000-0000000000fd";
+    const data: BackupData = {
+      lists: [
+        listRow({ id: LIST_A, created_at: OLD }),
+        listRow({ id: duplicate, created_at: NOW }),
+      ],
+      listMembers: [],
+      tags: [],
+      dailyNotes: [],
+      tasks: [
+        taskRow({
+          id: taskNull,
+          list_id: null,
+          title: "Virtual inbox task",
+          ical_uid: "same-uid",
+          caldav_href: "same.ics",
+          created_at: OLD,
+        }),
+        taskRow({
+          id: taskDup,
+          list_id: duplicate,
+          title: "Duplicate inbox task",
+          ical_uid: "same-uid",
+          caldav_href: "same.ics",
+          created_at: NOW,
+        }),
+      ],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [],
+      settings: {},
+      activity: [],
+    };
+    const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+    expect(verifyBackupBytes(bytes).ok).toBe(true);
+
+    const target = open();
+    try {
+      await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      const tNull = target.sqlite
+        .prepare("SELECT list_id, ical_uid, caldav_href FROM tasks WHERE id = ?")
+        .get(taskNull) as {
+        list_id: string | null;
+        ical_uid: string;
+        caldav_href: string;
+      };
+      const tDup = target.sqlite
+        .prepare("SELECT list_id, ical_uid, caldav_href FROM tasks WHERE id = ?")
+        .get(taskDup) as {
+        list_id: string;
+        ical_uid: string;
+        caldav_href: string;
+      };
+      expect(tNull).toEqual({
+        list_id: null,
+        ical_uid: "same-uid",
+        caldav_href: "same.ics",
+      });
+      expect(tDup.list_id).toBe(LIST_A);
+      expect(tDup.ical_uid).toBe(`same-uid~${taskDup}`);
+      expect(tDup.caldav_href).toBe(`same.ics~${taskDup}`);
+      const matches = target.sqlite
+        .prepare(
+          `SELECT id FROM tasks
+            WHERE user_id = ? AND deleted_at IS NULL
+              AND (list_id IS NULL OR list_id = ?)
+              AND (caldav_href = ? OR (caldav_href IS NULL AND id || '.ics' = ?))`,
+        )
+        .all(OWNER_A, LIST_A, "same.ics", "same.ics") as Array<{ id: string }>;
+      expect(matches).toEqual([{ id: taskNull }]);
+    } finally {
+      target.close();
+    }
+  });
+
+  it("tracks implicit keeper identities when repairing explicit and implicit moved identities", async () => {
+    const duplicate = "01900000-0000-7000-8000-0000000000f7";
+    const taskDupExplicit = "01900000-0000-7000-8000-0000000000fe";
+    const taskDupImplicit = "01900000-0000-7000-8000-0000000000ff";
+    const data: BackupData = {
+      lists: [
+        listRow({ id: LIST_A, created_at: OLD }),
+        listRow({ id: duplicate, created_at: NOW }),
+      ],
+      listMembers: [],
+      tags: [],
+      dailyNotes: [],
+      tasks: [
+        // Keeper task relies on implicit `${id}@morrow` / `${id}.ics`.
+        taskRow({ id: TASK_A, list_id: LIST_A, created_at: OLD }),
+        // Keeper task explicitly claims the identity the moved null row would
+        // implicitly resolve to.
+        taskRow({
+          id: TASK_B,
+          list_id: LIST_A,
+          ical_uid: `${taskDupImplicit}@morrow`,
+          caldav_href: `${taskDupImplicit}.ics`,
+          created_at: OLD,
+        }),
+        taskRow({
+          id: taskDupExplicit,
+          list_id: duplicate,
+          ical_uid: `${TASK_A}@morrow`,
+          caldav_href: `${TASK_A}.ics`,
+          created_at: NOW,
+        }),
+        taskRow({
+          id: taskDupImplicit,
+          list_id: duplicate,
+          ical_uid: null,
+          caldav_href: null,
+          created_at: NOW,
+        }),
+      ],
+      taskTags: [],
+      subtasks: [],
+      taskCompletions: [],
+      taskRecurrenceExceptions: [],
+      settings: {},
+      activity: [],
+    };
+    const { bytes } = createBackupDocument(data, { exportedAt: NOW });
+    expect(verifyBackupBytes(bytes).ok).toBe(true);
+
+    const target = open();
+    try {
+      await importBackup(bytes, {
+        db: target.sqlite as unknown as BackupDb,
+        dryRun: false,
+      });
+      const rows = target.sqlite
+        .prepare(
+          "SELECT id, ical_uid, caldav_href FROM tasks WHERE id IN (?, ?, ?, ?)",
+        )
+        .all(TASK_A, TASK_B, taskDupExplicit, taskDupImplicit) as Array<{
+        id: string;
+        ical_uid: string | null;
+        caldav_href: string | null;
+      }>;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      expect(byId.get(TASK_A)).toEqual({
+        id: TASK_A,
+        ical_uid: null,
+        caldav_href: null,
+      });
+      expect(byId.get(TASK_B)).toEqual({
+        id: TASK_B,
+        ical_uid: `${taskDupImplicit}@morrow`,
+        caldav_href: `${taskDupImplicit}.ics`,
+      });
+      expect(byId.get(taskDupExplicit)).toEqual({
+        id: taskDupExplicit,
+        ical_uid: `${TASK_A}@morrow~${taskDupExplicit}`,
+        caldav_href: `${TASK_A}.ics~${taskDupExplicit}`,
+      });
+      expect(byId.get(taskDupImplicit)).toEqual({
+        id: taskDupImplicit,
+        ical_uid: `${taskDupImplicit}@morrow~${taskDupImplicit}`,
+        caldav_href: `${taskDupImplicit}.ics~${taskDupImplicit}`,
+      });
+    } finally {
+      target.close();
+    }
+  });
 });
 
 describe("restore primary owner without exported rows", () => {
