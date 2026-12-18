@@ -696,7 +696,7 @@ export const api = {
     });
   },
 
-  login(input: LoginInput): Promise<unknown> {
+  login(input: LoginInput): Promise<{ user?: User | null }> {
     return apiFetch("/login", {
       method: "POST",
       body: input,

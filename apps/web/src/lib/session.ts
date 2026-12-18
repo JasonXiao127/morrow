@@ -1,16 +1,21 @@
-import { api } from "@/api";
+import { api, type BootstrapData } from "@/api";
 import { clearAppBadge } from "./badge";
 import { IDB_PURGE_TIMEOUT_MS, getDb, withIdbTimeout } from "./idb";
-import { queryClient } from "./query";
+import { queryClient, queryKeys } from "./query";
 import {
   queryPersister,
   setQueryPersistenceEnabled,
 } from "./query-persistence";
 import { resetLaunchOutboxState } from "./outbox";
-import { resetPushLaunchState, unsubscribeFromPush } from "./push";
+import {
+  resetPushLaunchState,
+  resyncPushSubscription,
+  unsubscribeFromPush,
+} from "./push";
 import { registerServiceWorker } from "./pwa";
 import { purgeLocalData } from "./storage";
 import { clearUndo } from "./undo";
+import { readWorkspaceStamp } from "./workspace-state";
 
 /** Local marker: an explicit sign-out on this browser must not auto-sign back
  * in from a still-valid HttpOnly server cookie when connectivity returns. */
@@ -97,14 +102,47 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   ]);
 }
 
-/** Clear any pre-session cache after a successful setup/login. */
-export async function prepareFreshSession(): Promise<void> {
+/** Account id still known locally before the fresh session clears caches. */
+function previousAccountId(): string | null {
+  try {
+    const cached = queryClient.getQueryData<BootstrapData>(
+      queryKeys.bootstrap,
+    );
+    if (typeof cached?.user?.id === "string" && cached.user.id !== "") {
+      return cached.user.id;
+    }
+  } catch {
+    // Cache unavailable: fall back to the persisted workspace stamp.
+  }
+  const stamp = readWorkspaceStamp();
+  return stamp?.userId ? stamp.userId : null;
+}
+
+/**
+ * Clear any pre-session cache after a successful setup/login.
+ *
+ * `nextUserId` is the account returned by a successful login. When it differs
+ * from the locally recorded previous account, release the old account's
+ * browser push subscription immediately and re-register under the new
+ * account; same-account sign-ins leave an active subscription untouched.
+ */
+export async function prepareFreshSession(options: {
+  nextUserId?: string | null;
+} = {}): Promise<void> {
+  const previousUserId = previousAccountId();
+  const releasePush =
+    typeof options.nextUserId === "string" &&
+    options.nextUserId !== "" &&
+    previousUserId !== null &&
+    previousUserId !== options.nextUserId;
   setQueryPersistenceEnabled(false);
-  // Do not unsubscribe the browser's push subscription here: this runs under
-  // the new session cookie, so an account switch would drop the old binding
-  // while a same-account sign-in would silently kill an active subscription.
-  // Cross-account endpoints recover via 409 `subscription_owned` in
-  // subscribeToPush; explicit sign-out already releases push in endSession.
+  if (releasePush) {
+    try {
+      await withTimeout(unsubscribeFromPush(), 2_000);
+    } catch {
+      // Push cleanup is best-effort; never strand the fresh session.
+    }
+  }
   resetLaunchOutboxState();
   resetPushLaunchState();
   clearExplicitSignOut();
@@ -143,4 +181,12 @@ export async function prepareFreshSession(): Promise<void> {
   // same-tab SPA sign-in leaves the app without a service worker (offline
   // shell + push repair) until a full reload.
   registerServiceWorker();
+  if (releasePush) {
+    try {
+      await withTimeout(resyncPushSubscription(), 2_000);
+    } catch {
+      // The launch resync will retry; dropping the old endpoint already stops
+      // the previous account's notifications on this device.
+    }
+  }
 }

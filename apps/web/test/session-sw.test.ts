@@ -22,6 +22,7 @@ vi.mock("@/lib/outbox", () => ({
 
 vi.mock("@/lib/push", () => ({
   resetPushLaunchState: vi.fn(),
+  resyncPushSubscription: vi.fn(async () => false),
   unsubscribeFromPush: vi.fn(async () => false),
 }));
 

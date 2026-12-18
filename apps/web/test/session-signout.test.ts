@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   logout: vi.fn(),
   resetLaunchOutboxState: vi.fn(),
   resetPushLaunchState: vi.fn(),
+  resyncPushSubscription: vi.fn(async () => false),
   unsubscribeFromPush: vi.fn(async () => false),
   registerServiceWorker: vi.fn(),
   removeClient: vi.fn(async () => undefined),
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   clearAppBadge: vi.fn(async () => undefined),
   purgeLocalData: vi.fn(async () => undefined),
   queryClear: vi.fn(),
+  queryGetData: vi.fn(),
 }));
 
 vi.mock("@/api", async (importOriginal) => {
@@ -35,6 +37,7 @@ vi.mock("@/lib/outbox", () => ({
 
 vi.mock("@/lib/push", () => ({
   resetPushLaunchState: mocks.resetPushLaunchState,
+  resyncPushSubscription: mocks.resyncPushSubscription,
   unsubscribeFromPush: mocks.unsubscribeFromPush,
 }));
 
@@ -48,7 +51,11 @@ vi.mock("@/lib/query-persistence", () => ({
 }));
 
 vi.mock("@/lib/query", () => ({
-  queryClient: { clear: mocks.queryClear },
+  queryKeys: { bootstrap: ["bootstrap"] },
+  queryClient: {
+    clear: mocks.queryClear,
+    getQueryData: mocks.queryGetData,
+  },
 }));
 
 vi.mock("@/lib/storage", () => ({
@@ -83,6 +90,8 @@ beforeEach(() => {
   localStorage.clear();
   mocks.logout.mockReset();
   mocks.unsubscribeFromPush.mockReset().mockResolvedValue(false);
+  mocks.resyncPushSubscription.mockReset().mockResolvedValue(false);
+  mocks.queryGetData.mockReset();
   mocks.purgeLocalData.mockClear();
   mocks.clearAppBadge.mockClear();
   mocks.queryClear.mockClear();
@@ -137,5 +146,33 @@ describe("explicit sign-out marker", () => {
     await endSession({ expired: true });
     expect(mocks.logout).not.toHaveBeenCalled();
     expect(hasExplicitSignOut()).toBe(false);
+  });
+
+  it("releases the previous account's push binding on an account switch", async () => {
+    mocks.queryGetData.mockReturnValue({ user: { id: "user-a" } });
+
+    await prepareFreshSession({ nextUserId: "user-b" });
+
+    expect(mocks.unsubscribeFromPush).toHaveBeenCalledTimes(1);
+    expect(mocks.resyncPushSubscription).toHaveBeenCalledTimes(1);
+  });
+
+  it("detects an account switch from the persisted workspace stamp", async () => {
+    localStorage.setItem("morrow.ownerId", "user-a");
+    localStorage.setItem("morrow.workspaceEpoch", "0");
+
+    await prepareFreshSession({ nextUserId: "user-b" });
+
+    expect(mocks.unsubscribeFromPush).toHaveBeenCalledTimes(1);
+    expect(mocks.resyncPushSubscription).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves push when the same account signs in again", async () => {
+    mocks.queryGetData.mockReturnValue({ user: { id: "user-a" } });
+
+    await prepareFreshSession({ nextUserId: "user-a" });
+
+    expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
+    expect(mocks.resyncPushSubscription).not.toHaveBeenCalled();
   });
 });

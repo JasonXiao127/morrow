@@ -127,4 +127,17 @@ describe("login push safety", () => {
     expect(order).toEqual(["login", "prepare"]);
     expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
   });
+
+  it("passes the successful login's account id to prepareFreshSession", async () => {
+    mocks.login.mockResolvedValueOnce({ user: { id: "user-b" } });
+
+    submitCredentials("right-password");
+
+    await waitFor(() => {
+      expect(mocks.prepareFreshSession).toHaveBeenCalledWith({
+        nextUserId: "user-b",
+      });
+    });
+    expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
+  });
 });

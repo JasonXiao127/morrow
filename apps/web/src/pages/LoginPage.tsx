@@ -44,13 +44,19 @@ export function LoginPage() {
     try {
       // Validate credentials before touching any existing session state: a
       // failed /login attempt must not release the active account's push
-      // binding. Account switches recover from a cross-account endpoint via
-      // the 409 `subscription_owned` flow in subscribeToPush instead.
-      await api.login({
+      // binding. A successful login passes the returned user id so
+      // prepareFreshSession can release the old binding only on account
+      // switch and preserve it for a same-account sign-in.
+      const loginResult = await api.login({
         username: username.trim() || "owner",
         password,
       });
-      await prepareFreshSession();
+      const nextUserId =
+        typeof loginResult?.user?.id === "string" &&
+        loginResult.user.id !== ""
+          ? loginResult.user.id
+          : null;
+      await prepareFreshSession({ nextUserId });
       toast.success("Signed in.");
       // Stay in the SPA; direct /today reloads still need the server's SPA
       // fallback (M0 infra) or an active service worker.
