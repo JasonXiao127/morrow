@@ -443,6 +443,37 @@ function overrideWallTime(value: unknown): string | null {
   return `${match[1]}:${match[2]}:${String(seconds).padStart(2, "0")}`;
 }
 
+function recordHasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function recordHasNewReminderIntent(
+  record: Record<string, unknown> | null,
+): boolean {
+  if (!record) return false;
+  if (recordHasOwn(record, "remindAt")) {
+    return typeof record["remindAt"] === "string" && record["remindAt"].length > 0;
+  }
+  if (recordHasOwn(record, "reminderTimeLocal")) {
+    return (
+      typeof record["reminderTimeLocal"] === "string" &&
+      overrideWallTime(record["reminderTimeLocal"]) !== null
+    );
+  }
+  return false;
+}
+
+function recordClearsReminder(
+  record: Record<string, unknown> | null,
+): boolean {
+  if (!record) return false;
+  return (
+    (recordHasOwn(record, "remindAt") && record["remindAt"] === null) ||
+    (recordHasOwn(record, "reminderTimeLocal") &&
+      record["reminderTimeLocal"] === null)
+  );
+}
+
 /**
  * Apply a reviewer's inline override to one operation. Overrides never change
  * the base payload hash: they are an explicit, per-apply correction.
@@ -474,6 +505,10 @@ function withOverride(
       : null;
   const taskId = operation.kind === "update_task" ? operation.taskId : null;
   const existing = taskId ? store.getTask(taskId) : null;
+  const existingRaw = taskId ? store.getTaskRow(taskId) : null;
+  const existingReminderDisabled = existingRaw
+    ? Number(existingRaw["reminder_disabled"] ?? 0) === 1
+    : false;
   const readSource = (key: string, fallback: unknown): unknown => {
     if (inputRecord) return inputRecord[key];
     if (
@@ -538,19 +573,22 @@ function withOverride(
       typeof rawOffset === "number" && Number.isFinite(rawOffset)
         ? rawOffset
         : null;
-    // A patch that explicitly clears remindAt (without supplying a new local
-    // clock) cancels the old reminder intent; a later date-only override
-    // must not silently re-arm it.
-    if (
-      patchRecord &&
-      Object.prototype.hasOwnProperty.call(patchRecord, "remindAt") &&
-      patchRecord["remindAt"] === null &&
-      typeof patchRecord["reminderTimeLocal"] !== "string"
-    ) {
-      reminderTime = null;
-    }
+    const newReminderIntent =
+      recordHasNewReminderIntent(patchRecord) ||
+      recordHasNewReminderIntent(inputRecord);
+    const clearsReminder =
+      recordClearsReminder(patchRecord) || recordClearsReminder(inputRecord);
+    // A reminder that is disabled on the stored row or explicitly cleared by
+    // this operation must stay off; a date-only override must not synthesize
+    // a new remindAt from leftover time/offset configuration columns.
+    const sourceReminderDisabled =
+      !newReminderIntent && (existingReminderDisabled || clearsReminder);
+    const preserveDisabledReminderConfig =
+      sourceReminderDisabled && !clearsReminder;
+    if (clearsReminder) reminderTime = null;
     const sourceHadReminder = Boolean(
-      reminderTime || sourceRemindAt || sourceOffset !== null,
+      !sourceReminderDisabled &&
+        (reminderTime || sourceRemindAt || sourceOffset !== null),
     );
     const hasExplicitReminderField = Boolean(
       (inputRecord || patchRecord) &&
@@ -726,7 +764,9 @@ function withOverride(
         }
       } else {
         schedule.remindAt = null;
-        schedule.reminderTimeLocal = null;
+        if (!preserveDisabledReminderConfig) {
+          schedule.reminderTimeLocal = null;
+        }
       }
     } else {
       schedule = {
@@ -761,7 +801,9 @@ function withOverride(
         // same default reminder it would without an override.
       } else {
         schedule.remindAt = null;
-        schedule.reminderTimeLocal = null;
+        if (!preserveDisabledReminderConfig) {
+          schedule.reminderTimeLocal = null;
+        }
       }
     }
 

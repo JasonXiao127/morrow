@@ -40,6 +40,9 @@ import {
   endOfWallDateExclusive,
   generateOccurrences,
   applyReminderOffset,
+  isUtcIso,
+  wallDateInZone,
+  wallTimeInZone,
   type RecurrenceInput,
   type ScheduleState,
 } from "@morrow/shared";
@@ -242,6 +245,26 @@ function normalizeReminderTime(
   } catch {
     return value;
   }
+}
+
+const REOPEN_SCHEDULE_FIELDS = [
+  "remind_at",
+  "next_occurrence_at",
+  "next_occurrence_local",
+  "occurrence_seq",
+  "series_ended_at",
+  "missed_count",
+  "snoozed_until",
+] as const;
+
+function snapshotTaskRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const nested = record["task"];
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    return nested as Record<string, unknown>;
+  }
+  return record;
 }
 
 /** Derived reminder instant for an existing row in its current timezone. */
@@ -1633,9 +1656,154 @@ export class TaskStore {
   }
 
   /**
+   * Restore the schedule fields a completion advanced from the matching
+   * completion/skip activity snapshot. The snapshot is only honored when its
+   * after-state `completed_at` still matches the live row, so a stale/older
+   * completion cannot rewind a newer one.
+   */
+  private reopenScheduleFromActivity(
+    id: string,
+    completedAt: string | null,
+    actions: readonly string[],
+  ): Record<string, unknown> | null {
+    if (!completedAt || actions.length === 0) return null;
+    const placeholders = actions.map(() => "?").join(", ");
+    const activity = this.db
+      .prepare(
+        `SELECT before_json, after_json FROM activity
+          WHERE entity_type = 'task' AND entity_id = ? AND user_id = ?
+            AND action IN (${placeholders})
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(id, this.getUser().id, ...actions) as
+      | { before_json: string | null; after_json: string | null }
+      | undefined;
+    if (!activity?.before_json || !activity.after_json) return null;
+    try {
+      const beforeRec = snapshotTaskRecord(JSON.parse(activity.before_json) as unknown);
+      const afterRec = snapshotTaskRecord(JSON.parse(activity.after_json) as unknown);
+      if (!beforeRec || !afterRec || afterRec["completed_at"] !== completedAt) {
+        return null;
+      }
+      const restored: Record<string, unknown> = {};
+      for (const key of REOPEN_SCHEDULE_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(beforeRec, key)) {
+          restored[key] = beforeRec[key] ?? null;
+        }
+      }
+      return restored;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Fallback schedule restoration for a recurring completion with no usable
+   * activity snapshot (legacy rows or direct store writes): the live
+   * completion row still names the occurrence that was completed.
+   */
+  private restoredOccurrenceFromCompletionKey(
+    row: TaskRow,
+    occurrenceKey: string,
+    timezone: string,
+  ): {
+    next_occurrence_at: string | null;
+    next_occurrence_local: string | null;
+    occurrence_seq: number;
+  } | null {
+    const allDay = row["all_day"] === 1 || row["all_day"] === true;
+    const currentSeq = Math.max(
+      0,
+      Math.floor(Number(row["occurrence_seq"] ?? 0)) || 0,
+    );
+    try {
+      const input = this.recurrenceInput(row, timezone);
+      if (input) {
+        const limit = Math.min(1000, Math.max(2, currentSeq + 2));
+        const match = generateOccurrences(input, { limit }).find(
+          (occurrence) => occurrence.occurrenceKey === occurrenceKey,
+        );
+        if (match) {
+          return {
+            next_occurrence_at: match.instantIso,
+            next_occurrence_local: match.allDay ? match.local : match.wall,
+            occurrence_seq: match.index,
+          };
+        }
+      }
+    } catch {
+      // Fall through to the direct occurrence-key interpretation.
+    }
+    try {
+      if (allDay) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(occurrenceKey)) return null;
+        const reminderTime = normalizeReminderTime(
+          (row["reminder_time_local"] as string | null) ?? null,
+        );
+        const time = typeof reminderTime === "string" ? reminderTime : "09:00:00";
+        return {
+          next_occurrence_at: resolveWallTime(
+            `${occurrenceKey}T${time}`,
+            timezone,
+          ).instantIso,
+          next_occurrence_local: occurrenceKey,
+          occurrence_seq:
+            row["status"] === "done" ? currentSeq : Math.max(0, currentSeq - 1),
+        };
+      }
+      if (!isUtcIso(occurrenceKey)) return null;
+      return {
+        next_occurrence_at: occurrenceKey,
+        next_occurrence_local: `${wallDateInZone(
+          occurrenceKey,
+          timezone,
+        )}T${wallTimeInZone(occurrenceKey, timezone)}`,
+        occurrence_seq:
+          row["status"] === "done" ? currentSeq : Math.max(0, currentSeq - 1),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private remindAtForRestoredOccurrence(
+    row: TaskRow,
+    nextAt: string | null,
+    nextLocal: string | null,
+    timezone: string,
+  ): string | null {
+    if (Number(row["reminder_disabled"] ?? 0) === 1) return null;
+    const offset = (row["remind_offset_minutes"] as number | null) ?? null;
+    if (row["all_day"] === 1 || row["all_day"] === true) {
+      const date =
+        typeof nextLocal === "string" && /^\d{4}-\d{2}-\d{2}/.test(nextLocal)
+          ? nextLocal.slice(0, 10)
+          : nextAt
+            ? wallDateInZone(nextAt, timezone)
+            : null;
+      if (!date) return null;
+      try {
+        const time = normalizeWallTime(
+          (row["reminder_time_local"] as string | null) ?? "09:00:00",
+        );
+        return applyReminderOffset(
+          resolveWallTime(`${date}T${time}`, timezone).instantIso,
+          offset,
+        );
+      } catch {
+        return null;
+      }
+    }
+    if (typeof nextAt === "string" && nextAt) {
+      return applyReminderOffset(nextAt, offset);
+    }
+    return null;
+  }
+
+  /**
    * Reverse a completion enough for `complete_item { completed: false }`:
-   * remove the live completion checkpoint(s) and reopen the row. Recurring
-   * series keep their advanced anchor; the user can edit the date if needed.
+   * remove the live completion checkpoint(s), reopen the row, and restore the
+   * occurrence schedule its completion advanced.
    */
   reopenTask(
     id: string,
@@ -1665,58 +1833,11 @@ export class TaskStore {
       // session state; reopening a done item must not leave it disarmed.
       // Prefer the completion's own before snapshot (when the completing row
       // is the live completion), otherwise re-derive from the due fields.
-      let restored: Record<string, unknown> | null = null;
-      const completedAt = row["completed_at"];
-      if (typeof completedAt === "string") {
-        const activity = this.db
-          .prepare(
-            `SELECT before_json, after_json FROM activity
-              WHERE entity_type = 'task' AND entity_id = ? AND user_id = ?
-                AND action = 'task.complete'
-              ORDER BY seq DESC LIMIT 1`,
-          )
-          .get(id, this.getUser().id) as
-          | { before_json: string | null; after_json: string | null }
-          | undefined;
-        if (activity?.before_json && activity.after_json) {
-          try {
-            const before = JSON.parse(activity.before_json) as unknown;
-            const afterRow = JSON.parse(activity.after_json) as unknown;
-            const beforeRec =
-              before && typeof before === "object" && !Array.isArray(before)
-                ? ((before as Record<string, unknown>)["task"] &&
-                  typeof (before as Record<string, unknown>)["task"] === "object"
-                    ? ((before as Record<string, unknown>)["task"] as Record<string, unknown>)
-                    : (before as Record<string, unknown>))
-                : null;
-            const afterRec =
-              afterRow && typeof afterRow === "object" && !Array.isArray(afterRow)
-                ? ((afterRow as Record<string, unknown>)["task"] &&
-                  typeof (afterRow as Record<string, unknown>)["task"] === "object"
-                    ? ((afterRow as Record<string, unknown>)["task"] as Record<string, unknown>)
-                    : (afterRow as Record<string, unknown>))
-                : null;
-            if (beforeRec && afterRec && afterRec["completed_at"] === completedAt) {
-              restored = {};
-              for (const key of [
-                "remind_at",
-                "next_occurrence_at",
-                "next_occurrence_local",
-                "occurrence_seq",
-                "series_ended_at",
-                "missed_count",
-                "snoozed_until",
-              ]) {
-                if (Object.prototype.hasOwnProperty.call(beforeRec, key)) {
-                  restored[key] = beforeRec[key] ?? null;
-                }
-              }
-            }
-          } catch {
-            restored = null;
-          }
-        }
-      }
+      let restored = this.reopenScheduleFromActivity(
+        id,
+        typeof row["completed_at"] === "string" ? row["completed_at"] : null,
+        ["task.complete"],
+      );
       if (!restored || !Object.prototype.hasOwnProperty.call(restored, "remind_at")) {
         const derived = deriveReminder({
           dueAt: (row["due_at"] as string | null) ?? null,
@@ -1746,14 +1867,16 @@ export class TaskStore {
       }
       this.updateTask(id, { status: "open", completedAt: null }, expectedRev);
       updateTaskRow(this.db, id, restored, { bumpRev: false });
-    } else {
-      if (row && row["rrule"]) {
+    } else if (row) {
+      const recurring = Boolean(row["rrule"]);
+      let chosen: Record<string, unknown> | undefined;
+      if (recurring) {
         // Reopening a completed recurring occurrence must only retire the
         // completion row for the current/default occurrence (falling back to
         // the newest live row after the series advanced), mirroring REST
         // retireCompletionForReopen. Older occurrence history stays intact.
         const occurrenceKey = defaultTaskOccurrenceKey(row, this.timezone());
-        const chosen =
+        chosen =
           completions.find(
             (completion) =>
               String(completion["occurrence_key"] ?? "") === occurrenceKey,
@@ -1779,11 +1902,75 @@ export class TaskStore {
           this.softDeleteCompletion(String(completion["id"]), id);
         }
       }
+      let restoreFields: Record<string, unknown> | null = null;
+      if (recurring) {
+        const timezone = this.timezone();
+        const chosenStatus = chosen ? String(chosen["status"] ?? "") : "";
+        const restored =
+          this.reopenScheduleFromActivity(
+            id,
+            typeof row["completed_at"] === "string"
+              ? row["completed_at"]
+              : null,
+            chosenStatus === "skipped" ? ["task.skip"] : ["task.complete"],
+          ) ?? {};
+        const chosenKey =
+          chosen && typeof chosen["occurrence_key"] === "string"
+            ? String(chosen["occurrence_key"])
+            : null;
+        const fallback = chosenKey
+          ? this.restoredOccurrenceFromCompletionKey(row, chosenKey, timezone)
+          : null;
+        const hasRestored = (key: string) =>
+          Object.prototype.hasOwnProperty.call(restored, key);
+        const restoredNextAt = hasRestored("next_occurrence_at")
+          ? (restored["next_occurrence_at"] ?? null)
+          : (fallback?.next_occurrence_at ?? null);
+        const restoredNextLocal = hasRestored("next_occurrence_local")
+          ? (restored["next_occurrence_local"] ?? null)
+          : (fallback?.next_occurrence_local ?? null);
+        const restoredSeq = hasRestored("occurrence_seq")
+          ? restored["occurrence_seq"]
+          : (fallback?.occurrence_seq ?? Number(row["occurrence_seq"] ?? 0));
+        const restoredRemindAt = hasRestored("remind_at")
+          ? (restored["remind_at"] ?? null)
+          : this.remindAtForRestoredOccurrence(
+              row,
+              typeof restoredNextAt === "string" ? restoredNextAt : null,
+              typeof restoredNextLocal === "string" ? restoredNextLocal : null,
+              timezone,
+            );
+        restoreFields = {
+          next_occurrence_at: restoredNextAt,
+          next_occurrence_local: restoredNextLocal,
+          occurrence_seq:
+            typeof restoredSeq === "number" && Number.isFinite(restoredSeq)
+              ? restoredSeq
+              : Number(row["occurrence_seq"] ?? 0),
+          remind_at: restoredRemindAt,
+          series_ended_at: hasRestored("series_ended_at")
+            ? (restored["series_ended_at"] ?? null)
+            : null,
+          missed_count: hasRestored("missed_count")
+            ? (restored["missed_count"] ?? row["missed_count"] ?? 0)
+            : (row["missed_count"] ?? 0),
+          snoozed_until: hasRestored("snoozed_until")
+            ? (restored["snoozed_until"] ?? null)
+            : (row["snoozed_until"] ?? null),
+        };
+      }
       this.updateTask(
         id,
         { status: "open", completedAt: null },
         expectedRev,
       );
+      if (restoreFields) {
+        updateTaskRow(this.db, id, restoreFields, {
+          bumpRev: false,
+          updatedAt: nowIso(),
+        });
+        this.cancelPendingDeliveries(id);
+      }
     }
     const after = this.getTaskRow(id);
     if (!after) {
