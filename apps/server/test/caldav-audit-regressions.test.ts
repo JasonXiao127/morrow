@@ -19,6 +19,8 @@ import {
   type CalDavTask,
 } from "../src/caldavVtodo.js";
 import { parseIcsFile } from "../src/icsImport.js";
+import { syncExdates } from "../src/caldavExceptions.js";
+import type { CalDavCollection } from "../src/caldavCore.js";
 
 const PASSWORD = "correct-horse-battery-staple-caldav-audit";
 const SETUP_TOKEN = "test-setup-token-caldav-audit-01";
@@ -2349,5 +2351,207 @@ describe("CalDAV round 3 audit regressions", () => {
           .get(listId) as { name: string }
       ).name,
     ).toBe("Comment color renamed");
+  });
+});
+
+describe("Round-3 final review CalDAV regressions", () => {
+  it("clears a timed task's pinned timezone when a DATE VTODO converts it to all-day", async () => {
+    const reset = await api("PATCH", "/api/me", {
+      payload: { timezone: "UTC" },
+    });
+    expect(reset.statusCode).toBe(200);
+    const uid = "audit-final-timed-to-date@example.test";
+    const href = "/calendars/inbox/audit-final-timed-to-date.ics";
+    try {
+      const timed = await dav("PUT", href, {
+        body: vtodo(uid, "Timed pinned", [
+          "DTSTART;TZID=America/New_York:20261110T090000",
+          "DUE;TZID=America/New_York:20261110T093000",
+          "BEGIN:VALARM",
+          "ACTION:DISPLAY",
+          "TRIGGER:-PT30M",
+          "END:VALARM",
+        ]),
+      });
+      expect(timed.statusCode, timed.body).toBe(201);
+      const taskId = taskIdForUid(uid);
+      type Row = {
+        timezone: string | null;
+        all_day: number;
+        due_date: string | null;
+        remind_at: string | null;
+      };
+      const read = () =>
+        getDb()
+          .prepare(
+            "SELECT timezone, all_day, due_date, remind_at FROM tasks WHERE id = ?",
+          )
+          .get(taskId) as Row;
+      expect(read()).toMatchObject({
+        timezone: "America/New_York",
+        all_day: 0,
+      });
+
+      const converted = await dav("PUT", href, {
+        body: vtodo(uid, "Timed pinned", [
+          "DTSTART;VALUE=DATE:20261110",
+          "DUE;VALUE=DATE:20261110",
+          "BEGIN:VALARM",
+          "ACTION:DISPLAY",
+          "TRIGGER:-PT30M",
+          "END:VALARM",
+        ]),
+      });
+      expect(converted.statusCode, converted.body).toBe(204);
+      expect(read()).toEqual({
+        timezone: null,
+        all_day: 1,
+        due_date: "2026-11-10",
+        remind_at: "2026-11-10T08:30:00.000Z",
+      });
+
+      const rebased = await api("PATCH", "/api/me", {
+        payload: { timezone: "Asia/Tokyo" },
+      });
+      expect(rebased.statusCode).toBe(200);
+      expect(read()).toEqual({
+        timezone: null,
+        all_day: 1,
+        due_date: "2026-11-10",
+        remind_at: "2026-11-09T23:30:00.000Z",
+      });
+    } finally {
+      await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    }
+  });
+
+  it("validates NULL-timezone recurrence keys in the account timezone and keeps valid exceptions", async () => {
+    const reset = await api("PATCH", "/api/me", {
+      payload: { timezone: "Asia/Tokyo" },
+    });
+    expect(reset.statusCode).toBe(200);
+    try {
+      const id = newId();
+      const created = await api("POST", "/api/tasks", {
+        payload: {
+          id,
+          title: "Account-zone series",
+          dueAt: "2026-01-15T00:00:00.000Z",
+          rrule: "FREQ=DAILY;COUNT=3",
+          dtstartLocal: "2026-01-15T09:00:00",
+        },
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      const row = getDb()
+        .prepare("SELECT user_id, timezone, ical_uid, caldav_href FROM tasks WHERE id = ?")
+        .get(id) as {
+        user_id: string;
+        timezone: string | null;
+        ical_uid: string;
+        caldav_href: string | null;
+      };
+      expect(row.timezone).toBeNull();
+      const uid = row.ical_uid;
+
+      // 09:00 UTC is not the 09:00 Asia/Tokyo series occurrence (00:00 UTC).
+      const phantom = await dav(
+        "PUT",
+        "/calendars/inbox/audit-final-account-zone-phantom.ics",
+        {
+          body: vtodo(uid, "Phantom", [
+            "RECURRENCE-ID:20260116T090000Z",
+            "DUE:20260116T103000Z",
+          ]),
+        },
+      );
+      expect(phantom.statusCode).toBe(400);
+      expect(phantom.body).toContain("valid-calendar-data");
+
+      const validHref = "/calendars/inbox/audit-final-account-zone-valid.ics";
+      const valid = await dav("PUT", validHref, {
+        body: vtodo(uid, "Valid override", [
+          "RECURRENCE-ID:20260116T000000Z",
+          "DUE:20260116T013000Z",
+        ]),
+      });
+      expect(valid.statusCode, valid.body).toBe(201);
+      expect(liveExceptionRows(id)).toHaveLength(1);
+
+      // An unrelated reconciliation with the NULL-timezone base series must
+      // not prune the account-zone exception as an orphan.
+      const collection: CalDavCollection = {
+        key: "inbox",
+        journalKey: "inbox",
+        path: "/calendars/inbox/",
+        name: "Inbox",
+        color: null,
+        kind: "inbox",
+        listId: null,
+        ownerId: row.user_id,
+        shared: false,
+        viewerId: row.user_id,
+      };
+      syncExdates(
+        collection,
+        {
+          id,
+          user_id: row.user_id,
+          all_day: 0,
+          timezone: null,
+          rrule: "FREQ=DAILY;COUNT=3",
+          dtstart_local: "2026-01-15T09:00:00",
+          recurrence_count: 3,
+          recurrence_until_utc: null,
+          recurrence_until_date: null,
+          wkst: null,
+          clamp_policy: "skip",
+          reminder_time_local: null,
+        },
+        [],
+        row.caldav_href ?? `${id}.ics`,
+        {},
+      );
+      expect(liveExceptionRows(id)).toHaveLength(1);
+    } finally {
+      await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    }
+  });
+
+  it("matches DUE-only overrides moved earlier than their RECURRENCE-ID slot in time-range reports", async () => {
+    const uid = "audit-final-dueonly-earlier@example.test";
+    const baseHref = "audit-final-dueonly-earlier-series.ics";
+    const overrideHref = "audit-final-dueonly-earlier-override.ics";
+    expect(
+      (
+        await dav("PUT", `/calendars/inbox/${baseHref}`, {
+          body: vtodo(uid, "Weekly series", [
+            "DTSTART:20260115T090000Z",
+            "DUE:20260115T093000Z",
+            "RRULE:FREQ=WEEKLY;COUNT=3",
+          ]),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const override = await dav(
+      "PUT",
+      `/calendars/inbox/${overrideHref}`,
+      {
+        body: vtodo(uid, "Moved earlier", [
+          "RECURRENCE-ID:20260122T090000Z",
+          "DUE:20260116T090000Z",
+        ]),
+      },
+    );
+    expect(override.statusCode, override.body).toBe(201);
+
+    const tag = (href: string) =>
+      `<d:href>/caldav/calendars/inbox/${href}</d:href>`;
+    // The patched DUE (Jan 16) is earlier than the original Jan 22 slot.
+    const patched = await reportQuery(
+      'start="20260116T080000Z" end="20260116T100000Z"',
+    );
+    expect(patched.statusCode).toBe(207);
+    expect(patched.body).toContain(tag(overrideHref));
+    expect(patched.body).not.toContain(tag(baseHref));
   });
 });

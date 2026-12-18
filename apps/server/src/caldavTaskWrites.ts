@@ -207,8 +207,16 @@ export function upsertTask(
     !hasTimedValue &&
     !timedZoneValue &&
     Boolean(parsed.due?.date || parsed.dtstart?.date);
+  const existingAllDay =
+    existing?.all_day === 1 || existing?.all_day === true;
+  // Converting a timed row to a DATE-valued VTODO without a client TZID
+  // clears any legacy pinned zone (matching REST PATCH): only an existing
+  // all-day row or a same-type timed replacement keeps its stored zone.
+  const convertingToDateOnly = !existingAllDay && dateOnlyAllDay;
   const storedExistingZone =
-    existing?.timezone && isValidTimeZone(existing.timezone)
+    !convertingToDateOnly &&
+    existing?.timezone &&
+    isValidTimeZone(existing.timezone)
       ? existing.timezone
       : null;
   const inheritedZone =

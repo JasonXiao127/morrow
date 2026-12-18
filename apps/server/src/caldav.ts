@@ -86,6 +86,7 @@ import {
 } from "./caldavPreconditions.js";
 import {
   canonicalRecurrenceId,
+  effectiveSeriesTimezone,
   isExdateException,
   isRecurrenceOccurrence,
   liveExceptionByRecurrence,
@@ -794,6 +795,7 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
           const recurrenceId = canonicalRecurrenceId(parsed.recurrenceId, {
             allDay: baseAllDay,
             timezone: base.timezone,
+            userId: base.user_id,
           });
           if (!recurrenceId) {
             return caldavError(
@@ -1048,7 +1050,10 @@ export async function registerCalendarRoutes(app: FastifyInstance): Promise<void
                 base.id,
                 canonicalStoredRecurrenceKey(exception.recurrence_id, {
                   allDay: recurrenceBaseAllDay(base),
-                  timezone: recurrenceBaseTimezone(base),
+                  timezone: effectiveSeriesTimezone(
+                    recurrenceBaseTimezone(base),
+                    base.user_id,
+                  ),
                 }),
                 new Date(now),
               );

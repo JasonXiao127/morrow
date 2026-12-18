@@ -45,7 +45,10 @@ import type {
   CalTask,
 } from "./caldavCore.js";
 import { etagFor } from "./caldavEtag.js";
-import { canonicalStoredRecurrenceKey } from "./caldavExceptions.js";
+import {
+  canonicalStoredRecurrenceKey,
+  effectiveSeriesTimezone,
+} from "./caldavExceptions.js";
 import {
   collectionPathAliases,
   resourceHref,
@@ -276,8 +279,7 @@ function taskTimeRangeInterval(
         task.dtstart_local.length === 16
           ? `${task.dtstart_local}:00`
           : task.dtstart_local;
-      const tz =
-        task.timezone && isValidTimeZone(task.timezone) ? task.timezone : "UTC";
+      const tz = effectiveSeriesTimezone(task.timezone, task.user_id);
       try {
         startMs = Date.parse(resolveWallTime(wall, tz).instantIso);
       } catch {
@@ -352,7 +354,10 @@ function excludedOccurrenceKeys(
     task.all_day === 1 ||
     task.all_day === true ||
     (task.due_date !== null && task.due_at === null);
-  const options = { allDay, timezone: task.timezone };
+  const options = {
+    allDay,
+    timezone: effectiveSeriesTimezone(task.timezone, task.user_id),
+  };
   const excluded = new Set<string>(
     [...(overrideKeys ?? [])].map((value) =>
       canonicalStoredRecurrenceKey(value, options),
@@ -396,8 +401,7 @@ function recurringTaskMatchesTimeRange(
   const durationMs =
     allDay && nominalDurationMs === 0 ? 86_400_000 : nominalDurationMs;
   const excluded = excludedOccurrenceKeys(task, overrideKeys);
-  const timezone =
-    task.timezone && isValidTimeZone(task.timezone) ? task.timezone : "UTC";
+  const timezone = effectiveSeriesTimezone(task.timezone, task.user_id);
   const storedStart = task.dtstart_local as string;
   const dtstartLocal = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(storedStart)
     ? `${storedStart}:00`
@@ -471,7 +475,10 @@ function recurrenceIdSlotStartMs(task: CalTask): number | null {
   // The RECURRENCE-ID slot belongs to the base series, not the override's
   // patched date type/timezone.
   const allDay = recurrenceBaseAllDay(task);
-  const timezone = recurrenceBaseTimezone(task);
+  const timezone = effectiveSeriesTimezone(
+    recurrenceBaseTimezone(task),
+    task.user_id,
+  );
   const rawCanonical = task.recurrence_id;
   if (!rawCanonical) return null;
   // Legacy all-day exceptions may store a UTC instant instead of a DATE key;
@@ -529,12 +536,15 @@ function recurrenceIdTimeRangeInterval(
  * DTSTART only for round-trip serialization; matching it from that anchor
  * would span from the first occurrence to the patched DUE and cause
  * false positives in every window in between. For same-type DUE-only edits
- * use [RECURRENCE-ID, patched DUE) instead; a date-type-changing override
- * carries its own DUE-only interval (the inherited DTSTART is cleared).
+ * use [RECURRENCE-ID, patched DUE), or [patched DUE - base duration, patched
+ * DUE) when the DUE moved earlier than its slot; a date-type-changing
+ * override carries its own DUE-only interval (the inherited DTSTART is
+ * cleared).
  */
 function timingPatchedOverrideInterval(
   task: CalTask,
   interval: { startMs: number; endMs: number } | null,
+  baseInterval: { startMs: number; endMs: number } | null,
 ): { startMs: number; endMs: number } | null {
   if (!interval) return null;
   if (task.recurrence_dtstart_patched) return interval;
@@ -555,6 +565,16 @@ function timingPatchedOverrideInterval(
     dueEndMs = Number.isNaN(ms) ? null : ms;
   }
   if (dueEndMs === null) return interval;
+  if (dueEndMs < slotStartMs) {
+    // A DUE-only override can move the occurrence earlier than its original
+    // RECURRENCE-ID slot (the serialized inherited DTSTART still precedes the
+    // patched DUE). Match around the patched DUE instead of collapsing to a
+    // point at the future slot.
+    const baseDurationMs = baseInterval
+      ? Math.max(0, baseInterval.endMs - baseInterval.startMs)
+      : 0;
+    return { startMs: dueEndMs - baseDurationMs, endMs: dueEndMs };
+  }
   return { startMs: slotStartMs, endMs: Math.max(slotStartMs, dueEndMs) };
 }
 
@@ -583,6 +603,7 @@ function taskMatchesTimeRange(
   task: CalTask,
   range: CalDavTimeRange,
   overrideKeys?: ReadonlySet<string>,
+  baseInterval: { startMs: number; endMs: number } | null = null,
 ): boolean {
   const interval = taskTimeRangeInterval(task);
   if (task.recurrence_id) {
@@ -600,7 +621,11 @@ function taskMatchesTimeRange(
       }
       // Unparseable recurrence-id: fall through to the DTSTART/DUE interval.
     } else {
-      const overrideInterval = timingPatchedOverrideInterval(task, interval);
+      const overrideInterval = timingPatchedOverrideInterval(
+        task,
+        interval,
+        baseInterval,
+      );
       if (overrideInterval) {
         return intervalOverlapsTimeRange(
           overrideInterval.startMs,
@@ -800,19 +825,35 @@ export function handleReport(
     // themselves match below on their patched DTSTART/DUE, or — when their
     // timing is base-inherited — on their RECURRENCE-ID occurrence slot.
     const overridesByTask = new Map<string, Set<string>>();
+    const baseIntervalsByTask = new Map<
+      string,
+      { startMs: number; endMs: number }
+    >();
     for (const task of tasks) {
-      if (!task.recurrence_id) continue;
+      if (!task.recurrence_id) {
+        const interval = taskTimeRangeInterval(task);
+        if (interval) baseIntervalsByTask.set(task.id, interval);
+        continue;
+      }
       const keys = overridesByTask.get(task.id) ?? new Set<string>();
       keys.add(
         canonicalStoredRecurrenceKey(task.recurrence_id, {
           allDay: recurrenceBaseAllDay(task),
-          timezone: recurrenceBaseTimezone(task),
+          timezone: effectiveSeriesTimezone(
+            recurrenceBaseTimezone(task),
+            task.user_id,
+          ),
         }),
       );
       overridesByTask.set(task.id, keys);
     }
     tasks = tasks.filter((task) =>
-      taskMatchesTimeRange(task, timeRange, overridesByTask.get(task.id)),
+      taskMatchesTimeRange(
+        task,
+        timeRange,
+        overridesByTask.get(task.id),
+        baseIntervalsByTask.get(task.id) ?? null,
+      ),
     );
   }
   const tags = tagsForUserTasks(user.id);

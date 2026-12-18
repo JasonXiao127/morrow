@@ -51,6 +51,7 @@ export interface RecurrenceSeriesBase {
   rrule: string | null;
   dtstart_local: string | null;
   timezone: string | null;
+  user_id?: string | null;
   all_day?: number | boolean | null;
   recurrence_count?: number | null;
   recurrence_until_utc?: string | null;
@@ -58,6 +59,31 @@ export interface RecurrenceSeriesBase {
   wkst?: string | null;
   clamp_policy?: string | null;
   reminder_time_local?: string | null;
+}
+
+/**
+ * Task-level timezone with the same owner-account fallback the scheduler and
+ * deriveReminder use. A NULL task timezone inherits `users.timezone`; only a
+ * missing/invalid account zone falls back to UTC.
+ */
+export function effectiveSeriesTimezone(
+  timezone: string | null | undefined,
+  userId?: string | null,
+): string {
+  if (timezone && isValidTimeZone(timezone)) return timezone;
+  if (userId) {
+    try {
+      const row = getDb()
+        .prepare(
+          "SELECT timezone FROM users WHERE id = ? AND deleted_at IS NULL",
+        )
+        .get(userId) as { timezone?: string | null } | undefined;
+      if (row?.timezone && isValidTimeZone(row.timezone)) return row.timezone;
+    } catch {
+      // Missing/deleted owner or DB unavailable: fall through to UTC.
+    }
+  }
+  return "UTC";
 }
 
 /**
@@ -74,10 +100,7 @@ export function isRecurrenceOccurrence(
   if (!series.rrule || !series.dtstart_local) return false;
   const allDay =
     series.all_day === 1 || series.all_day === true;
-  const timezone =
-    series.timezone && isValidTimeZone(series.timezone)
-      ? series.timezone
-      : "UTC";
+  const timezone = effectiveSeriesTimezone(series.timezone, series.user_id);
   const reminderTime =
     series.reminder_time_local ?? (allDay ? "09:00:00" : null);
   const dtstartLocal = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(
@@ -145,7 +168,11 @@ export function isRecurrenceOccurrence(
 
 export function canonicalRecurrenceId(
   value: ParsedDateValue | null,
-  options: { allDay?: boolean; timezone?: string | null } = {},
+  options: {
+    allDay?: boolean;
+    timezone?: string | null;
+    userId?: string | null;
+  } = {},
 ): string | null {
   if (!value) return null;
   if (value.date) {
@@ -159,9 +186,7 @@ export function canonicalRecurrenceId(
     // EXDATE/RECURRENCE-ID into the task's local date so it matches them.
     return wallFor(
       value.instant,
-      options.timezone && isValidTimeZone(options.timezone)
-        ? options.timezone
-        : "UTC",
+      effectiveSeriesTimezone(options.timezone, options.userId),
     ).slice(0, 10);
   }
   return value.instant;
@@ -425,6 +450,9 @@ export function syncExdates(
   const allDay =
     base.all_day === 1 || base.all_day === true;
   const hasRule = Boolean(base.rrule);
+  const timezone = effectiveSeriesTimezone(base.timezone, base.user_id);
+  const occurrenceBase =
+    base.timezone === timezone ? base : { ...base, timezone };
   const desired = new Map<string, ParsedDateValue>();
   if (reconcile) {
     if (exdates.length > 0 && !hasRule) {
@@ -442,7 +470,7 @@ export function syncExdates(
       }
       const recurrenceId = canonicalRecurrenceId(value, {
         allDay,
-        timezone: base.timezone,
+        timezone,
       });
       if (!recurrenceId) {
         throw new CalDavIcsError(
@@ -450,7 +478,7 @@ export function syncExdates(
           "EXDATE is not a valid occurrence key for this series.",
         );
       }
-      if (!hasRule || !isRecurrenceOccurrence(base, recurrenceId)) {
+      if (!hasRule || !isRecurrenceOccurrence(occurrenceBase, recurrenceId)) {
         throw new CalDavIcsError(
           "invalid_calendar_data",
           hasRule
@@ -473,7 +501,7 @@ export function syncExdates(
     existing.map((row) => [
       canonicalStoredRecurrenceKey(row.recurrence_id, {
         allDay,
-        timezone: base.timezone,
+        timezone,
       }),
       row,
     ]),
@@ -487,14 +515,15 @@ export function syncExdates(
   for (const row of existing) {
     const rowKey = canonicalStoredRecurrenceKey(row.recurrence_id, {
       allDay,
-      timezone: base.timezone,
+      timezone,
     });
     // Removing or rewriting the master RRULE/DTSTART/count can orphan live
     // exception resources. Soft-delete every row whose key no longer names
     // an occurrence (including all rows once the series is gone) so sync
     // clients receive tombstones and undo can restore the rows. Only an
     // explicit override whose key remains a valid occurrence survives.
-    const orphaned = !hasRule || !isRecurrenceOccurrence(base, rowKey);
+    const orphaned =
+      !hasRule || !isRecurrenceOccurrence(occurrenceBase, rowKey);
     const staleExdate =
       !orphaned &&
       reconcile &&
@@ -564,14 +593,15 @@ export function liveExceptionByRecurrence(
 ): CalDavExceptionRow | null {
   const db = getDb();
   const task = db
-    .prepare("SELECT all_day, timezone FROM tasks WHERE id = ?")
+    .prepare("SELECT all_day, timezone, user_id FROM tasks WHERE id = ?")
     .get(taskId) as
-    | { all_day: number; timezone: string | null }
+    | { all_day: number; timezone: string | null; user_id: string | null }
     | undefined;
   const allDay = task?.all_day === 1;
+  const timezone = effectiveSeriesTimezone(task?.timezone, task?.user_id);
   const canonicalInput = canonicalStoredRecurrenceKey(recurrenceId, {
     allDay,
-    timezone: task?.timezone,
+    timezone,
   });
   const rows = db
     .prepare(
@@ -584,7 +614,7 @@ export function liveExceptionByRecurrence(
     if (
       canonicalStoredRecurrenceKey(row.recurrence_id, {
         allDay,
-        timezone: task?.timezone,
+        timezone,
       }) === canonicalInput
     ) {
       return row;
@@ -701,7 +731,7 @@ export function upsertException(
     const priorRecurrenceId = existing
       ? canonicalStoredRecurrenceKey(existing.exception.recurrence_id, {
           allDay: base.all_day === 1 || base.all_day === true,
-          timezone: base.timezone,
+          timezone: effectiveSeriesTimezone(base.timezone, base.user_id),
         })
       : null;
     const priorTerminal =
