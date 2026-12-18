@@ -1356,6 +1356,33 @@ export class TaskStore {
           : ((row["dtstart_local"] as string | null) ?? null),
     };
     this.validateTaskFields(mergedSchedule);
+    const existingAllDay =
+      row["all_day"] === 1 || row["all_day"] === true;
+    const existingTimezone = (row["timezone"] as string | null) ?? null;
+    // Parity with PATCH /api/tasks/:id: converting a timed task to all-day
+    // without an explicit timezone clears a legacy pinned zone so the row
+    // inherits/flows with the account timezone. Echoing allDay on an already
+    // all-day row keeps its pinned zone.
+    const convertingToAllDay =
+      !existingAllDay && mergedSchedule.allDay === true;
+    const nextTimezone =
+      patch.timezone !== undefined
+        ? patch.timezone
+        : convertingToAllDay
+          ? null
+          : existingTimezone;
+    const mergedWkst =
+      patch.wkst !== undefined
+        ? patch.wkst
+        : ((row["wkst"] as string | null) ?? null);
+    const mergedRecurrenceMode =
+      patch.recurrenceMode !== undefined
+        ? patch.recurrenceMode
+        : ((row["recurrence_mode"] as string | null) ?? null);
+    const mergedClampPolicy =
+      patch.clampPolicy !== undefined
+        ? patch.clampPolicy
+        : ((row["clamp_policy"] as string | null) ?? null);
     // Parity with PATCH /api/tasks/:id: reject COUNT+UNTIL and invalid RRULEs
     // before the UPDATE instead of persisting a broken series or surfacing a
     // raw CHECK constraint as a 500.
@@ -1368,10 +1395,7 @@ export class TaskStore {
         ? normalizeReminderTime(patch.reminderTimeLocal)
         : undefined;
     if (mergedSchedule.rrule && mergedSchedule.dtstartLocal) {
-      const timezone =
-        (patch.timezone !== undefined
-          ? patch.timezone
-          : (row["timezone"] as string | null)) ?? this.timezone();
+      const timezone = nextTimezone ?? this.timezone();
       try {
         assertValidRecurrence({
           rrule: mergedSchedule.rrule,
@@ -1380,14 +1404,9 @@ export class TaskStore {
           count: mergedSchedule.recurrenceCount,
           untilUtc: mergedSchedule.recurrenceUntilUtc,
           untilDate: mergedSchedule.recurrenceUntilDate,
-          wkst:
-            patch.wkst !== undefined
-              ? patch.wkst
-              : ((row["wkst"] as string | null) ?? null),
+          wkst: mergedWkst,
           clampPolicy:
-            (patch.clampPolicy ?? row["clamp_policy"]) === "last-day"
-              ? "last-day"
-              : "skip",
+            mergedClampPolicy === "last-day" ? "last-day" : "skip",
           allDay: mergedSchedule.allDay,
           reminderTimeLocal:
             normalizedPatchReminderTimeLocal !== undefined
@@ -1423,6 +1442,9 @@ export class TaskStore {
             ? normalizedPatchReminderTimeLocal ?? null
             : value ?? null;
     }
+    if (patch.timezone === undefined && convertingToAllDay) {
+      fields["timezone"] = null;
+    }
     // Always bump rev even when only reminder fields change.
     const now = nowIso();
     updateTaskRow(this.db, id, fields, {
@@ -1435,22 +1457,43 @@ export class TaskStore {
     const reminderConfigEdited =
       patch.reminderTimeLocal !== undefined ||
       patch.remindOffsetMinutes !== undefined;
-    // Only a schedule-defining change may re-anchor a live series.
-    // deriveReminder deliberately returns the FIRST DTSTART occurrence, so
-    // without this guard a timezone- or offset-only edit rewinds the series
-    // to where it started.
+    // Compare merged schedule values instead of field presence, mirroring
+    // PATCH /api/tasks/:id: full-object updates commonly echo unchanged
+    // schedule keys (allDay/dueDate/rrule/...) and must not re-anchor a live
+    // series back to DTSTART/seq 0. Preserve the legacy explicit timed-anchor
+    // reset when only dueAt + dtstartLocal are sent.
+    const explicitScheduleReset =
+      patch.dueAt !== undefined &&
+      patch.dtstartLocal !== undefined &&
+      Object.entries(patch).every(
+        ([key, value]) =>
+          value === undefined ||
+          key === "baseRev" ||
+          key === "dueAt" ||
+          key === "dtstartLocal",
+      );
     const seriesAnchorChanged =
-      patch.dueAt !== undefined ||
-      patch.dueDate !== undefined ||
-      patch.allDay !== undefined ||
-      patch.rrule !== undefined ||
-      patch.dtstartLocal !== undefined ||
-      patch.recurrenceUntilUtc !== undefined ||
-      patch.recurrenceUntilDate !== undefined ||
-      patch.recurrenceCount !== undefined ||
-      patch.wkst !== undefined ||
-      patch.recurrenceMode !== undefined ||
-      patch.clampPolicy !== undefined;
+      explicitScheduleReset ||
+      (mergedSchedule.dueAt ?? null) !==
+        ((row["due_at"] as string | null) ?? null) ||
+      (mergedSchedule.dueDate ?? null) !==
+        ((row["due_date"] as string | null) ?? null) ||
+      mergedSchedule.allDay !== existingAllDay ||
+      (mergedSchedule.rrule ?? null) !==
+        ((row["rrule"] as string | null) ?? null) ||
+      (mergedSchedule.dtstartLocal ?? null) !==
+        ((row["dtstart_local"] as string | null) ?? null) ||
+      (mergedSchedule.recurrenceUntilUtc ?? null) !==
+        ((row["recurrence_until_utc"] as string | null) ?? null) ||
+      (mergedSchedule.recurrenceUntilDate ?? null) !==
+        ((row["recurrence_until_date"] as string | null) ?? null) ||
+      (mergedSchedule.recurrenceCount ?? null) !==
+        ((row["recurrence_count"] as number | null) ?? null) ||
+      mergedWkst !== ((row["wkst"] as string | null) ?? null) ||
+      mergedRecurrenceMode !==
+        ((row["recurrence_mode"] as string | null) ?? null) ||
+      mergedClampPolicy !==
+        ((row["clamp_policy"] as string | null) ?? null);
     const existingRemindExplicit =
       row["remind_at"] != null &&
       !sameReminderInstant(

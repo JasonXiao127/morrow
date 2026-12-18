@@ -367,6 +367,39 @@ describe("round-3 recurring reopen and reminder regressions", () => {
     }
   });
 
+  it("clears a timed task's pinned timezone when an override converts it to all-day", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite, USER_ID);
+      const task = store.createTask({
+        title: "Timed override",
+        dueAt: "2026-12-10T14:00:00.000Z",
+        allDay: false,
+        timezone: "America/New_York",
+      });
+      const ops = normalizeItemOperations(store, [
+        { kind: "update_item", itemId: task.id, title: "Timed override moved" },
+      ]);
+      const proposal = createProposal(store, {
+        conversationId: null,
+        summary: "convert timed task to all-day via override",
+        operations: ops,
+      });
+      applyStored(store, proposal.id, {
+        0: { dueDate: "2026-12-15", remindTime: null },
+      });
+      expect(taskRow(database, task.id)).toMatchObject({
+        all_day: 1,
+        due_date: "2026-12-15",
+        timezone: null,
+        remind_at: null,
+        reminder_disabled: 1,
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("preserves a disabled all-day reminder config across a proposal date override", () => {
     const database = seed();
     try {

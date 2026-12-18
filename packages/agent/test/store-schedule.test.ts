@@ -131,6 +131,95 @@ describe("agent store schedule handling", () => {
     expect(patched.after.nextOccurrenceAt).toBe("2026-12-01T09:00:00.000Z");
   });
 
+  it("does not re-anchor a live series when an update echoes unchanged schedule fields", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const created = store.createTask({
+        title: "Echo series",
+        listId: LIST_ID,
+        dueAt: "2026-11-01T09:00:00.000Z",
+        rrule: "FREQ=DAILY",
+        dtstartLocal: "2026-11-01T09:00:00",
+        timezone: "UTC",
+      });
+      const done = store.completeTask(
+        created.id,
+        created.nextOccurrenceAt as string,
+        created.rev,
+      );
+      expect(done.after.nextOccurrenceAt).toBe("2026-11-03T09:00:00.000Z");
+      const beforeRow = database.sqlite
+        .prepare("SELECT occurrence_seq FROM tasks WHERE id = ?")
+        .get(created.id) as { occurrence_seq: number };
+
+      const patched = store.updateTask(
+        created.id,
+        {
+          title: "Echo series renamed",
+          dueAt: "2026-11-01T09:00:00.000Z",
+          dueDate: null,
+          allDay: false,
+          timezone: "UTC",
+          rrule: "FREQ=DAILY",
+          dtstartLocal: "2026-11-01T09:00:00",
+        },
+        done.after.rev,
+      );
+
+      expect(patched.after.title).toBe("Echo series renamed");
+      expect(patched.after.nextOccurrenceAt).toBe(
+        "2026-11-03T09:00:00.000Z",
+      );
+      const row = database.sqlite
+        .prepare("SELECT occurrence_seq FROM tasks WHERE id = ?")
+        .get(created.id) as { occurrence_seq: number };
+      expect(row.occurrence_seq).toBe(beforeRow.occurrence_seq);
+      const completions = database.sqlite
+        .prepare(
+          "SELECT COUNT(*) AS n FROM task_completions WHERE task_id = ? AND deleted_at IS NULL",
+        )
+        .get(created.id) as { n: number };
+      expect(completions.n).toBe(1);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("clears a pinned timezone when converting a timed task to all-day", () => {
+    const database = seed();
+    try {
+      const store = new TaskStore(database.sqlite);
+      const created = store.createTask({
+        title: "Timed pinned",
+        listId: LIST_ID,
+        dueAt: "2026-11-03T14:00:00.000Z",
+        allDay: false,
+        timezone: "America/New_York",
+      });
+      expect(created.timezone).toBe("America/New_York");
+
+      const patched = store.updateTask(
+        created.id,
+        {
+          dueDate: "2026-11-05",
+          dueAt: null,
+          allDay: true,
+        },
+        created.rev,
+      );
+
+      expect(patched.after.allDay).toBe(true);
+      expect(patched.after.timezone).toBeNull();
+      expect(patched.after.dueDate).toBe("2026-11-05");
+      // The all-day reminder now resolves in the account timezone (UTC),
+      // not the old pinned America/New_York zone.
+      expect(patched.after.remindAt).toBe("2026-11-05T09:00:00.000Z");
+    } finally {
+      database.close();
+    }
+  });
+
   it("clears the armed columns when a one-off completes", () => {
     const database = seed();
     const store = new TaskStore(database.sqlite);
