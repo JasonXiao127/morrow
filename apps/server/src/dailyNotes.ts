@@ -17,7 +17,12 @@ import {
 } from "@morrow/shared";
 import { requireAuth } from "./authz.js";
 import { badRequest } from "./errors.js";
-import { checkIdempotencyKey } from "./httpSupport.js";
+import {
+  checkIdempotencyKey,
+  payloadHashFor,
+  replayOrConflict,
+  storeOperationTx,
+} from "./httpSupport.js";
 
 export const DAILY_NOTE_MAX_CHARS = 100_000;
 
@@ -149,11 +154,10 @@ export async function registerDailyNoteRoutes(
   app.put("/api/daily-notes/:date", async (req, reply) => {
     const auth = requireAuth(req, reply);
     if (!auth) return reply;
-    // Format gate only: the PUT is naturally idempotent by (user, date) —
-    // a retry rewrites the same content — so no key store/replay is needed,
-    // but a present-but-invalid key still fails closed with 400.
+    // A present-but-invalid key fails closed with 400 before any write.
     const checkedKey = checkIdempotencyKey(req, reply);
     if (!checkedKey.ok) return reply;
+    const key = checkedKey.key;
     const date = (req.params as { date?: string }).date ?? "";
     if (!isWallDate(date)) {
       return badRequest(req, reply, "date must be YYYY-MM-DD.");
@@ -175,13 +179,25 @@ export async function registerDailyNoteRoutes(
     }
 
     const db = getDb();
+    const opId = key ? `daily-note:put:${auth.user.id}:${date}:${key}` : null;
+    const payloadHash = key ? payloadHashFor({ date, content }) : null;
+    // Key-store replay must run before the If-Match check: a lost-response
+    // retry still carries the pre-write revision, which is stale after the
+    // first write advanced (or cleared) the note but must replay the stored
+    // result instead of returning 412.
+    const replay = replayOrConflict(req, reply, opId, payloadHash);
+    if (replay) return replay;
     const current = getDailyNote(auth.user.id, date);
     // Optional optimistic concurrency: clients that know the revision send
     // If-Match so a stale whole-document PUT cannot silently erase another
     // tab/device's text. Clients without the header keep the legacy upsert.
+    // RFC If-Match `*` requires an existing note (rev > 0), not creation.
     if (req.headers["if-match"] !== undefined) {
       const parsed = parseIfMatch(req.headers["if-match"]);
-      if (!ifMatchAllows(parsed, current.rev)) {
+      const allowed = parsed?.wildcard
+        ? current.rev > 0
+        : ifMatchAllows(parsed, current.rev);
+      if (!allowed) {
         const traceId = (req.id ?? "") as string;
         return reply
           .code(412)
@@ -199,34 +215,37 @@ export async function registerDailyNoteRoutes(
       }
     }
     const now = nowIso();
-    if (!isNonEmpty(content)) {
-      db.prepare("DELETE FROM daily_notes WHERE user_id = ? AND date = ?").run(
-        auth.user.id,
-        date,
-      );
-      return reply
-        .header("ETag", etagForRev(0))
-        .send({
-          date,
-          content: "",
-          rev: 0,
-          updatedAt: null,
-        } satisfies DailyNote);
-    }
-
+    let saved!: DailyNote;
     const tx = db.transaction(() => {
-      db.prepare(
-        `INSERT INTO daily_notes
-           (user_id, date, content, rev, created_at, updated_at)
-         VALUES (?, ?, ?, 1, ?, ?)
-         ON CONFLICT (user_id, date) DO UPDATE SET
-           content = excluded.content,
-           rev = daily_notes.rev + 1,
-           updated_at = excluded.updated_at`,
-      ).run(auth.user.id, date, content, now, now);
+      if (!isNonEmpty(content)) {
+        db.prepare(
+          "DELETE FROM daily_notes WHERE user_id = ? AND date = ?",
+        ).run(auth.user.id, date);
+        saved = { date, content: "", rev: 0, updatedAt: null };
+      } else {
+        db.prepare(
+          `INSERT INTO daily_notes
+             (user_id, date, content, rev, created_at, updated_at)
+           VALUES (?, ?, ?, 1, ?, ?)
+           ON CONFLICT (user_id, date) DO UPDATE SET
+             content = excluded.content,
+             rev = daily_notes.rev + 1,
+             updated_at = excluded.updated_at`,
+        ).run(auth.user.id, date, content, now, now);
+        saved = getDailyNote(auth.user.id, date);
+      }
+      if (opId && payloadHash) {
+        storeOperationTx({
+          opId,
+          kind: "daily-note.put",
+          entityId: date,
+          baseRev: current.rev,
+          payloadHash,
+          result: saved,
+        });
+      }
     });
     tx();
-    const saved = getDailyNote(auth.user.id, date);
     return reply.header("ETag", etagForRev(saved.rev)).send(saved);
   });
 }

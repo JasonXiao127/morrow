@@ -529,6 +529,78 @@ describe("Idempotency-Key replay and conflicts", () => {
     );
     expect(proposalCount()).toBe(before);
   });
+
+  it("daily notes: same key+payload replays before a stale If-Match; different payload 409s", async () => {
+    const date = "2026-06-02";
+    const base = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "v1" },
+    });
+    expect(base.statusCode).toBe(200);
+    expect(base.json()).toMatchObject({ content: "v1", rev: 1 });
+
+    const headers = {
+      "idempotency-key": "daily-note-key-1",
+      "if-match": '"rev-1"',
+    };
+    const first = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "v2" },
+      headers,
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ content: "v2", rev: 2 });
+    expect(first.headers.etag).toBe('"rev-2"');
+
+    // A lost-response retry still carries the original (now stale) rev-1
+    // If-Match; the key-store replay must win over the 412 precondition.
+    const retry = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "v2" },
+      headers,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.headers["idempotent-replayed"]).toBe("true");
+    expect(retry.headers.etag).toBe('"rev-2"');
+    expect(retry.json()).toMatchObject({ content: "v2", rev: 2 });
+
+    const conflict = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "different" },
+      headers,
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect((conflict.json() as { code?: string }).code).toBe(
+      "idempotency_conflict",
+    );
+    const after = await api("GET", `/api/daily-notes/${date}`);
+    expect(after.json()).toMatchObject({ content: "v2", rev: 2 });
+
+    const clearHeaders = {
+      "idempotency-key": "daily-note-key-delete-1",
+      "if-match": '"rev-2"',
+    };
+    const cleared = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "   " },
+      headers: clearHeaders,
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json()).toEqual({
+      date,
+      content: "",
+      rev: 0,
+      updatedAt: null,
+    });
+    const clearRetry = await api("PUT", `/api/daily-notes/${date}`, {
+      payload: { content: "   " },
+      headers: clearHeaders,
+    });
+    expect(clearRetry.statusCode).toBe(200);
+    expect(clearRetry.headers["idempotent-replayed"]).toBe("true");
+    expect(clearRetry.headers.etag).toBe('"rev-0"');
+    expect(clearRetry.json()).toEqual({
+      date,
+      content: "",
+      rev: 0,
+      updatedAt: null,
+    });
+  });
 });
 
 describe("RFC If-Match forms on REST", () => {

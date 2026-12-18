@@ -29,10 +29,12 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   The format gate also runs before any write on `POST /api/tags`, subtask
   creation (`POST /api/tasks/:id/subtasks`), attachment upload
   (`POST /api/tasks/:id/attachments`, before any bytes are stored), and
-  `POST /api/assistant/plan-my-day`. `PUT /api/daily-notes/:date` has the
-  format gate only (no key-store replay): the write is keyed by
-  `(user, date)` (rev advances on each write), so a retry rewrites the
-  same content.
+  `POST /api/assistant/plan-my-day`. `PUT /api/daily-notes/:date` validates
+  the key format first and stores/replays the result like other writes: a
+  retry with the same key + payload (including with a now-stale `If-Match`)
+  replays the stored note/delete result with `200` + `idempotent-replayed:
+  true` and the original `ETag`, while a different payload under the same
+  key returns `409 idempotency_conflict`.
 - On create with both a client-supplied UUID (`id`) and a key — tasks,
   lists, tags, and subtasks — the key-store check takes precedence over
   client-UUID replay: the same key with a different payload returns
@@ -205,8 +207,10 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   whitespace-only content deletes the row so empty scratchpads never appear in
   calendars, search, or backups. Content is capped at 100,000 characters. An
   optional `If-Match: "rev-N"` guards against stale whole-document overwrites
-  (`412 stale_revision` with the current note and ETag on mismatch); requests
-  without the header keep the legacy upsert.
+  (`412 stale_revision` with the current note and ETag on mismatch);
+  `If-Match: *` requires an existing note (`rev > 0`), and requests without
+  the header keep the legacy upsert. `Idempotency-Key` replays run before
+  the `If-Match` check.
 - `GET /api/bootstrap` includes the account's non-empty `dailyNotes`.
 - `POST /api/lists` and `PATCH /api/lists/:id` accept `pinnedOrder` (integer
   or null), `headerNote` (string or null, ≤100,000), and `headerNoteCollapsed`

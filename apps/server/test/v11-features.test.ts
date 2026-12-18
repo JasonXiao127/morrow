@@ -740,6 +740,36 @@ describe("v1.1 daily notes", () => {
     });
     expect(oversized.statusCode).toBe(400);
   });
+
+  it("treats If-Match wildcard as requiring an existing note", async () => {
+    const date = "2026-12-09";
+    const absent = await api(
+      "PUT",
+      `/api/daily-notes/${date}`,
+      { content: "should not create" },
+      { "if-match": "*" },
+    );
+    expect(absent.statusCode).toBe(412);
+    expect(absent.json()).toMatchObject({
+      code: "stale_revision",
+      current: { date, content: "", rev: 0 },
+    });
+    const stillAbsent = await api("GET", `/api/daily-notes/${date}`);
+    expect(stillAbsent.json()).toMatchObject({ content: "", rev: 0 });
+
+    const created = await api("PUT", `/api/daily-notes/${date}`, {
+      content: "v1",
+    });
+    expect(created.statusCode).toBe(200);
+    const wildcard = await api(
+      "PUT",
+      `/api/daily-notes/${date}`,
+      { content: "v2" },
+      { "if-match": "*" },
+    );
+    expect(wildcard.statusCode).toBe(200);
+    expect(wildcard.json()).toMatchObject({ content: "v2", rev: 2 });
+  });
 });
 
 describe("v1.1 inbox", () => {
