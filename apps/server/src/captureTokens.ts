@@ -57,11 +57,187 @@ const emailSchema = z.object({
   message_id: z.string().max(1000).optional(),
   "message-id": z.string().max(1000).optional(),
   "Message-ID": z.string().max(1000).optional(),
+  "Message-Id": z.string().max(1000).optional(),
   providerMessageId: z.string().max(1000).optional(),
   headers: z
     .union([z.string().max(100_000), z.record(z.string(), z.unknown())])
     .optional(),
 });
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  copy: "\u00a9",
+  reg: "\u00ae",
+  trade: "\u2122",
+  hellip: "\u2026",
+  ndash: "\u2013",
+  mdash: "\u2014",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  ldquo: "\u201c",
+  rdquo: "\u201d",
+  bull: "\u2022",
+  middot: "\u00b7",
+  times: "\u00d7",
+  divide: "\u00f7",
+  deg: "\u00b0",
+  euro: "\u20ac",
+  pound: "\u00a3",
+  yen: "\u00a5",
+  cent: "\u00a2",
+  sect: "\u00a7",
+  para: "\u00b6",
+};
+
+/**
+ * Decode common named and numeric HTML character references in one linear
+ * pass. Unknown or invalid references stay literal; decoding is not
+ * recursive (`&amp;lt;` -> `&lt;`).
+ */
+export function decodeHtmlEntities(input: string): string {
+  if (!input.includes("&")) return input;
+  return input.replace(
+    /&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]{1,31});/g,
+    (match, entity: string) => {
+      if (entity.startsWith("#")) {
+        const hex = entity[1] === "x" || entity[1] === "X";
+        const codePoint = Number.parseInt(
+          entity.slice(hex ? 2 : 1),
+          hex ? 16 : 10,
+        );
+        if (
+          !Number.isFinite(codePoint) ||
+          codePoint <= 0 ||
+          codePoint > 0x10ffff ||
+          (codePoint >= 0xd800 && codePoint <= 0xdfff)
+        ) {
+          return match;
+        }
+        // Invisible no-break space acts as a normal word separator in mail
+        // bodies and subjects; whitespace normalization collapses it either
+        // way, and converting here keeps subject text tidy too.
+        return String.fromCodePoint(codePoint === 0xa0 ? 0x20 : codePoint);
+      }
+      return NAMED_HTML_ENTITIES[entity.toLowerCase()] ?? match;
+    },
+  );
+}
+
+/** ASCII-only lowercase that preserves string length/index alignment. */
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
+/** Find the closing `>` of a tag while respecting quoted attribute values. */
+function findHtmlTagEnd(html: string, start: number): number {
+  let quote: string | null = null;
+  for (let index = start; index < html.length; index += 1) {
+    const ch = html[index];
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Linear HTML-to-text conversion for inbound mail bodies. A single forward
+ * scanner removes `<script>`/`<style>` blocks (including unclosed ones), tags
+ * and comments, decodes entities, then collapses whitespace. Unlike the old
+ * lazy-regex pass, repeated unclosed tags or `<` characters cannot cause
+ * quadratic backtracking on the 100k-character `html` field.
+ */
+export function htmlToText(html: string): string {
+  if (html === "") return "";
+  const lower = asciiLower(html);
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < html.length) {
+    const lt = html.indexOf("<", cursor);
+    if (lt === -1) {
+      parts.push(html.slice(cursor));
+      break;
+    }
+    if (lt > cursor) parts.push(html.slice(cursor, lt));
+    if (html.startsWith("<!--", lt)) {
+      const commentEnd = html.indexOf("-->", lt + 4);
+      cursor = commentEnd === -1 ? html.length : commentEnd + 3;
+      parts.push(" ");
+      continue;
+    }
+    const tagEnd = findHtmlTagEnd(html, lt + 1);
+    if (tagEnd === -1) {
+      // A bare '<' with no closing '>' is text, not a tag.
+      parts.push(html.slice(lt));
+      break;
+    }
+    let nameStart = lt + 1;
+    let closing = false;
+    if (html[nameStart] === "/") {
+      closing = true;
+      nameStart += 1;
+    }
+    let nameEnd = nameStart;
+    while (nameEnd < html.length) {
+      const code = html.charCodeAt(nameEnd);
+      const isNameChar =
+        (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) ||
+        (code >= 48 && code <= 57) ||
+        code === 58 ||
+        code === 45;
+      if (!isNameChar) break;
+      nameEnd += 1;
+    }
+    const tagName = lower.slice(nameStart, nameEnd);
+    const selfClosing = html[tagEnd - 1] === "/";
+    if (!closing && !selfClosing && (tagName === "script" || tagName === "style")) {
+      const closeNeedle = `</${tagName}`;
+      let closeStart = lower.indexOf(closeNeedle, tagEnd + 1);
+      while (closeStart !== -1) {
+        const after = lower[closeStart + closeNeedle.length];
+        if (
+          after === undefined ||
+          after === ">" ||
+          after === "/" ||
+          /\s/.test(after)
+        ) {
+          break;
+        }
+        closeStart = lower.indexOf(closeNeedle, closeStart + 1);
+      }
+      if (closeStart === -1) {
+        // Unclosed raw-text element: its content is not visible mail text.
+        cursor = html.length;
+        parts.push(" ");
+        break;
+      }
+      const closeEnd = findHtmlTagEnd(
+        html,
+        closeStart + closeNeedle.length,
+      );
+      cursor = closeEnd === -1 ? html.length : closeEnd + 1;
+      parts.push(" ");
+      continue;
+    }
+    cursor = tagEnd + 1;
+    parts.push(" ");
+  }
+  return decodeHtmlEntities(parts.join(""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 interface CaptureTokenRow {
   id: string;
@@ -703,16 +879,12 @@ export async function registerCaptureTokenRoutes(
           );
         }
       }
+      const subject = parsed.data.subject
+        ? decodeHtmlEntities(parsed.data.subject)
+        : undefined;
       const plain = parsed.data.text?.trim() ?? "";
-      const htmlText = parsed.data.html
-        ? parsed.data.html
-            .replace(/<style[\s\S]*?<\/style>/gi, " ")
-            .replace(/<script[\s\S]*?<\/script>/gi, " ")
-            .replace(/<[^>]+>/g, " ")
-            .replace(/\s+/g, " ")
-            .trim()
-        : "";
-      const body = [parsed.data.subject, plain || htmlText]
+      const htmlText = parsed.data.html ? htmlToText(parsed.data.html) : "";
+      const body = [subject, plain || htmlText]
         .filter((value) => value && value.trim() !== "")
         .join("\n")
         .slice(0, 2000);
