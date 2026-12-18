@@ -230,22 +230,48 @@ export async function subscribeToPush(): Promise<PushSubscription | null> {
   return subscription;
 }
 
+/**
+ * Read the current browser push endpoint without touching it. Used before a
+ * login rotates the session cookie so the server can release the previous
+ * account's matching binding while that session still authenticates the
+ * request.
+ */
+export async function currentPushSubscriptionEndpoint(): Promise<string | null> {
+  if (!pushSupported()) return null;
+  try {
+    const registration = await activeRegistration();
+    const subscription = await registration?.pushManager.getSubscription();
+    return subscription?.endpoint ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Remove the browser subscription first, then the server row. */
 export async function unsubscribeFromPush(): Promise<boolean> {
   if (!pushSupported()) return false;
   const registration = await activeRegistration();
   const subscription = await registration?.pushManager.getSubscription();
   if (!subscription) return false;
+  let serverError: unknown = null;
   try {
     await pushApi.unsubscribe(subscription.endpoint);
-  } catch {
-    // The server may already have pruned a 410; still drop the local sub.
+  } catch (error) {
+    // 404 is idempotent: the row may already have been pruned on a 410 or
+    // released by the login route on an account switch. Any other DELETE
+    // failure is a real server-binding leak risk and must not be swallowed.
+    if (!(isApiError(error) && error.status === 404)) {
+      serverError = error;
+    }
   }
+  let removed = false;
   try {
-    return await subscription.unsubscribe();
+    removed = await subscription.unsubscribe();
   } catch {
-    return false;
+    // Still attempt the server-error propagation below.
   }
+  if (serverError) throw serverError;
+  return removed;
 }
 
 export async function sendTestPush(): Promise<{

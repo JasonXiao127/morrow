@@ -122,9 +122,11 @@ function previousAccountId(): string | null {
  * Clear any pre-session cache after a successful setup/login.
  *
  * `nextUserId` is the account returned by a successful login. When it differs
- * from the locally recorded previous account, release the old account's
- * browser push subscription immediately and re-register under the new
- * account; same-account sign-ins leave an active subscription untouched.
+ * from the locally recorded previous account, drop the old local push endpoint
+ * and re-register under the new account; same-account sign-ins leave an active
+ * subscription untouched. The login route already released the previous
+ * account's matching server row before rotating the cookie, so this DELETE is
+ * idempotent (404) and the old row cannot remain enabled under the new owner.
  */
 export async function prepareFreshSession(options: {
   nextUserId?: string | null;

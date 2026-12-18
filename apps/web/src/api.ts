@@ -674,6 +674,9 @@ export interface SetupInput {
 export interface LoginInput {
   username?: string;
   password: string;
+  /** Browser push endpoint to release from the presenting account on an
+   *  account switch; ignored by the server for failed or same-account login. */
+  releasePushEndpoint?: string;
 }
 
 export const api = {

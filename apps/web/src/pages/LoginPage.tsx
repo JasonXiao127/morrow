@@ -4,6 +4,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiErrorMessage, isApiError } from "@/api";
+import { currentPushSubscriptionEndpoint } from "@/lib/push";
 import { setupStatusQueryOptions } from "@/lib/query";
 import { prepareFreshSession } from "@/lib/session";
 import { AuthLayout } from "./AuthLayout";
@@ -42,14 +43,18 @@ export function LoginPage() {
 
     setSubmitting(true);
     try {
-      // Validate credentials before touching any existing session state: a
-      // failed /login attempt must not release the active account's push
-      // binding. A successful login passes the returned user id so
-      // prepareFreshSession can release the old binding only on account
-      // switch and preserve it for a same-account sign-in.
+      // Read the browser push endpoint before /login rotates the cookie. The
+      // login route releases the previous account's matching server binding
+      // while its session still authenticates the request (only on a
+      // successful cross-account login; failed and same-account logins keep
+      // the active binding untouched). A successful login also passes the
+      // returned user id so prepareFreshSession can drop the old local
+      // endpoint and re-register under the new account.
+      const releasePushEndpoint = await currentPushSubscriptionEndpoint();
       const loginResult = await api.login({
         username: username.trim() || "owner",
         password,
+        ...(releasePushEndpoint ? { releasePushEndpoint } : {}),
       });
       const nextUserId =
         typeof loginResult?.user?.id === "string" &&

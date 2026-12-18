@@ -14,6 +14,9 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   prepareFreshSession: vi.fn(async () => undefined),
   unsubscribeFromPush: vi.fn(async () => false),
+  currentPushSubscriptionEndpoint: vi.fn(
+    async (): Promise<string | null> => null,
+  ),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -37,6 +40,7 @@ vi.mock("@/lib/session", () => ({
 
 vi.mock("@/lib/push", () => ({
   unsubscribeFromPush: mocks.unsubscribeFromPush,
+  currentPushSubscriptionEndpoint: mocks.currentPushSubscriptionEndpoint,
 }));
 
 vi.mock("@/api", async (importOriginal) => {
@@ -76,6 +80,7 @@ beforeEach(() => {
   mocks.navigate.mockReset();
   mocks.prepareFreshSession.mockClear();
   mocks.unsubscribeFromPush.mockClear();
+  mocks.currentPushSubscriptionEndpoint.mockReset().mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -139,5 +144,47 @@ describe("login push safety", () => {
       });
     });
     expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
+  });
+
+  it("sends the held browser push endpoint with login before the cookie rotates", async () => {
+    const order: string[] = [];
+    mocks.currentPushSubscriptionEndpoint.mockImplementationOnce(async () => {
+      order.push("endpoint");
+      return "https://fcm.googleapis.com/fcm/send/login-push-e1";
+    });
+    mocks.login.mockImplementationOnce(async () => {
+      order.push("login");
+      return { user: { id: "user-b" } };
+    });
+    mocks.prepareFreshSession.mockImplementationOnce(async () => {
+      order.push("prepare");
+    });
+
+    submitCredentials("right-password");
+
+    await waitFor(() => {
+      expect(mocks.prepareFreshSession).toHaveBeenCalledTimes(1);
+    });
+    expect(order).toEqual(["endpoint", "login", "prepare"]);
+    expect(mocks.login).toHaveBeenCalledWith({
+      username: "owner",
+      password: "right-password",
+      releasePushEndpoint: "https://fcm.googleapis.com/fcm/send/login-push-e1",
+    });
+    expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
+  });
+
+  it("omits the release endpoint when the browser holds no push subscription", async () => {
+    mocks.login.mockResolvedValueOnce({ user: { id: "user-b" } });
+
+    submitCredentials("right-password");
+
+    await waitFor(() => {
+      expect(mocks.prepareFreshSession).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.login).toHaveBeenCalledWith({
+      username: "owner",
+      password: "right-password",
+    });
   });
 });
