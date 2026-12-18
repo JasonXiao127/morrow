@@ -12,9 +12,16 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { closeDb, getDb } from "@morrow/db";
-import { newId } from "@morrow/shared";
+import { newId, resolveWallTime } from "@morrow/shared";
+import {
+  TaskStore,
+  applyProposal,
+  createProposal,
+  normalizeItemOperations,
+} from "@morrow/agent";
 import { resetConfigCache } from "../src/config.js";
 import { buildApp } from "../src/index.js";
+import { enqueueDueWork } from "../src/scheduler.js";
 import { parseCapture } from "../src/captureParse.js";
 import { validateSettingValue } from "../src/settingsGuards.js";
 import { parseIcsFile } from "../src/icsImport.js";
@@ -420,6 +427,159 @@ describe("account timezone rebase", () => {
     expect(body.next_occurrence_at).toBe(`${dueDate}T00:00:00.000Z`);
     expect(body.remind_at).toBe(`${dueDate}T00:00:00.000Z`);
     expect(body.reminder_time_local).toBe("09:00:00");
+  });
+
+  it("rebases an all-day task created by an agent create_item proposal", async () => {
+    const reset = await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    expect(reset.statusCode).toBe(200);
+    const user = getDb()
+      .prepare(
+        "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY created_at LIMIT 1",
+      )
+      .get() as { id: string };
+    const title = `Agent all-day ${newId()}`;
+    const dueDate = shiftDay(10);
+    const store = new TaskStore(getDb(), user.id);
+    const operations = normalizeItemOperations(store, [
+      { kind: "create_item", title, dueDate },
+    ]);
+    const proposal = createProposal(store, {
+      conversationId: null,
+      summary: "Create an all-day item through the agent",
+      operations,
+    });
+    applyProposal(store, proposal.id, {
+      actorId: user.id,
+      baseRev: proposal.baseRev ?? undefined,
+    });
+    const read = () =>
+      getDb()
+        .prepare("SELECT timezone, remind_at FROM tasks WHERE title = ?")
+        .get(title) as { timezone: string | null; remind_at: string | null };
+    expect(read()).toEqual({
+      timezone: null,
+      remind_at: `${dueDate}T09:00:00.000Z`,
+    });
+
+    const patched = await api("PATCH", "/api/me", {
+      payload: { timezone: "Asia/Tokyo" },
+    });
+    expect(patched.statusCode).toBe(200);
+    try {
+      expect(read()).toEqual({
+        timezone: null,
+        remind_at: resolveWallTime(
+          `${dueDate}T09:00:00`,
+          "Asia/Tokyo",
+        ).instantIso,
+      });
+    } finally {
+      const restore = await api("PATCH", "/api/me", {
+        payload: { timezone: "UTC" },
+      });
+      expect(restore.statusCode).toBe(200);
+    }
+  });
+
+  it("does not resurrect a disabled reminder on timezone rebase and snooze", async () => {
+    const reset = await api("PATCH", "/api/me", { payload: { timezone: "UTC" } });
+    expect(reset.statusCode).toBe(200);
+    const id = newId();
+    const dueDate = shiftDay(10);
+    const created = await api("POST", "/api/tasks", {
+      payload: {
+        id,
+        title: "Disabled all-day reminder",
+        allDay: true,
+        dueDate,
+        reminderTimeLocal: "10:00:00",
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const createdBody = created.json() as { rev: number };
+    const disabled = await api("PATCH", `/api/tasks/${id}`, {
+      payload: { remindAt: null },
+      headers: { "if-match": `"rev-${createdBody.rev}"` },
+    });
+    expect(disabled.statusCode, disabled.body).toBe(200);
+    type Row = {
+      timezone: string | null;
+      due_date: string;
+      reminder_time_local: string | null;
+      reminder_disabled: number;
+      remind_at: string | null;
+    };
+    const read = () =>
+      getDb()
+        .prepare(
+          `SELECT timezone, due_date, reminder_time_local, reminder_disabled, remind_at
+             FROM tasks WHERE id = ?`,
+        )
+        .get(id) as Row;
+    expect(read()).toMatchObject({
+      timezone: null,
+      due_date: dueDate,
+      reminder_time_local: "10:00:00",
+      reminder_disabled: 1,
+      remind_at: null,
+    });
+
+    const rebased = await api("PATCH", "/api/me", {
+      payload: { timezone: "America/New_York" },
+    });
+    expect(rebased.statusCode).toBe(200);
+    try {
+      expect(read()).toMatchObject({
+        reminder_disabled: 1,
+        remind_at: null,
+      });
+
+      const until = new Date(Date.now() + 24 * 60 * 60 * 1000)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, ".000Z");
+      const snoozed = await api("POST", `/api/tasks/${id}/snooze`, {
+        payload: { until },
+        headers: { "if-match": `"rev-${disabled.json().rev}"` },
+      });
+      expect(snoozed.statusCode, snoozed.body).toBe(200);
+      expect(read()).toMatchObject({
+        reminder_disabled: 0,
+        remind_at: null,
+      });
+
+      enqueueDueWork(getDb(), {
+        now: new Date(Date.parse(until) + 60_000),
+      });
+      expect(
+        getDb()
+          .prepare(
+            "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY occurrence_key",
+          )
+          .all(id),
+      ).toEqual([{ occurrence_key: `snooze:${until}` }]);
+
+      // The original due-date reminder clock in New York must stay silent:
+      // snoozing re-armed only the snooze instant, not the disabled reminder.
+      const originalReminder = resolveWallTime(
+        `${dueDate}T10:00:00`,
+        "America/New_York",
+      ).instantIso;
+      enqueueDueWork(getDb(), {
+        now: new Date(Date.parse(originalReminder) + 60_000),
+      });
+      expect(
+        getDb()
+          .prepare(
+            "SELECT occurrence_key FROM deliveries WHERE task_id = ? ORDER BY occurrence_key",
+          )
+          .all(id),
+      ).toEqual([{ occurrence_key: `snooze:${until}` }]);
+    } finally {
+      const restore = await api("PATCH", "/api/me", {
+        payload: { timezone: "UTC" },
+      });
+      expect(restore.statusCode).toBe(200);
+    }
   });
 });
 

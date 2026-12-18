@@ -33,6 +33,7 @@ interface RebaseRow {
   all_day: number | boolean;
   due_date: string | null;
   reminder_time_local: string | null;
+  reminder_disabled: number | boolean | null;
   remind_offset_minutes: number | null;
   remind_at: string | null;
   rrule: string | null;
@@ -75,8 +76,8 @@ export function applyUserTimezone(
     const rows = db
       .prepare(
         `SELECT t.id, t.all_day, t.due_date, t.reminder_time_local,
-                t.remind_offset_minutes, t.remind_at, t.rrule,
-                t.next_occurrence_at, t.next_occurrence_local, t.rev
+                t.reminder_disabled, t.remind_offset_minutes, t.remind_at,
+                t.rrule, t.next_occurrence_at, t.next_occurrence_local, t.rev
            FROM tasks t
           WHERE (${TASK_ACCESS_SQL})
             AND t.user_id = ? AND t.deleted_at IS NULL AND t.timezone IS NULL
@@ -91,10 +92,16 @@ export function applyUserTimezone(
     for (const row of rows) {
       let nextAt = row.next_occurrence_at;
       let remindAt = row.remind_at;
+      const reminderDisabled =
+        row.reminder_disabled === 1 || row.reminder_disabled === true;
+      // A "No reminder" row keeps its occurrence fields rebased, but must not
+      // have `remind_at` re-derived: re-arming it here would resurrect a
+      // disabled reminder (and a later snooze would produce an extra one).
       const hasReminderIntent =
-        row.remind_at !== null ||
-        row.remind_offset_minutes !== null ||
-        row.reminder_time_local !== null;
+        !reminderDisabled &&
+        (row.remind_at !== null ||
+          row.remind_offset_minutes !== null ||
+          row.reminder_time_local !== null);
       // Detect whether the stored reminder is the derived wall-clock instant
       // (safe to recompute in the new zone) or a client-supplied absolute
       // trigger (must survive the rebase verbatim). Compare against the
@@ -128,6 +135,7 @@ export function applyUserTimezone(
         }
       }
       const explicitRemindAt =
+        !reminderDisabled &&
         row.remind_at !== null &&
         !sameReminderInstant(row.remind_at, oldDerivedRemind);
       let changed = false;
