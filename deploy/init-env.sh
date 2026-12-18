@@ -42,18 +42,42 @@ declare -A SECRETS=(
 )
 
 get_val() {
-  local key="$1" line value quote
+  local key="$1" line value quote out ch i closed
   line="$(grep -E "^${key}=" "$ENV_FILE" | tail -n1 || true)"
   value="${line#*=}"
-  # Match dotenv-style values: trim surrounding whitespace/CR, then strip one
-  # matching pair of single or double quotes. Quoted empty strings count as
-  # unset so init-env generates the secret and paths map correctly.
+  value="${value%$'\r'}"
   value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
-  if [[ ${#value} -ge 2 ]]; then
+  # Match Compose dotenv syntax: unquoted values end at a whitespace-preceded
+  # inline `#` comment; quoted values (single or double) end at the matching
+  # closing quote, with a trailing inline comment ignored and escaped quotes
+  # unescaped. Trim outer whitespace after parsing. Quoted empty strings count
+  # as unset so init-env generates the secret and paths map correctly.
+  if [[ ${#value} -ge 1 && ( "${value:0:1}" == '"' || "${value:0:1}" == "'" ) ]]; then
     quote="${value:0:1}"
-    if [[ "$quote" == '"' || "$quote" == "'" ]] && [[ "${value: -1}" == "$quote" ]]; then
-      value="${value:1:${#value}-2}"
+    out=""
+    closed=0
+    for (( i = 1; i < ${#value}; i += 1 )); do
+      ch="${value:i:1}"
+      if [[ "$ch" == "\\" && $((i + 1)) -lt ${#value} ]]; then
+        out+="${value:i+1:1}"
+        i=$((i + 1))
+        continue
+      fi
+      if [[ "$ch" == "$quote" ]]; then
+        closed=1
+        break
+      fi
+      out+="$ch"
+    done
+    if [[ "$closed" == 1 ]]; then
+      value="$out"
+    else
+      # Leave an unterminated quote literal rather than silently blanking it.
+      value="$quote$out"
+    fi
+  else
+    if [[ "$value" =~ [[:space:]]# ]]; then
+      value="${value%%[[:space:]]#*}"
     fi
   fi
   value="${value#"${value%%[![:space:]]*}"}"
