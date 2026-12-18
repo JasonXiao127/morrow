@@ -406,6 +406,23 @@ export async function registerAttachmentRoutes(
             sha256: string;
           }
         | null = null;
+      // Single owned path for the bytes being collected/published: a
+      // `.upload-*` temp until the atomic rename, then the final path until
+      // the DB row commits, then null. Cleanup unlinks whichever path is still
+      // uncommitted, so every thrown/early-return path (files limit, premature
+      // close, field limit, later-part size error, replay, DB failure) drops
+      // the temp file instead of leaking it.
+      let pendingUnlinkPath: string | null = null;
+      const cleanupPending = (): void => {
+        const target = pendingUnlinkPath;
+        pendingUnlinkPath = null;
+        if (!target) return;
+        try {
+          fs.unlinkSync(target);
+        } catch {
+          // best-effort cleanup
+        }
+      };
       const dir = resolveAttachmentsDir();
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       // Enforce the attachment cap before buffering: the global multipart
@@ -431,6 +448,7 @@ export async function registerAttachmentRoutes(
           const hash = crypto.createHash("sha256");
           let bytes = 0;
           let tooLarge = false;
+          pendingUnlinkPath = tempPath;
           const meter = new Transform({
             transform(chunk: Buffer, _encoding, callback) {
               bytes += chunk.length;
@@ -454,11 +472,7 @@ export async function registerAttachmentRoutes(
               fs.createWriteStream(tempPath, { mode: 0o600 }),
             );
           } catch (error) {
-            try {
-              fs.unlinkSync(tempPath);
-            } catch {
-              // The stream may have failed before the file was created.
-            }
+            cleanupPending();
             if (
               tooLarge ||
               isFileTooLarge(error) ||
@@ -472,11 +486,7 @@ export async function registerAttachmentRoutes(
             throw error;
           }
           if (part.file.truncated || bytes > MAX_ATTACHMENT_BYTES) {
-            try {
-              fs.unlinkSync(tempPath);
-            } catch {
-              // best-effort cleanup
-            }
+            cleanupPending();
             return sendProblem(req, reply, 413, "Payload Too Large", {
               detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
               code: "attachment_too_large",
@@ -497,6 +507,7 @@ export async function registerAttachmentRoutes(
           };
         }
       } catch (error) {
+        cleanupPending();
         if (isFileTooLarge(error)) {
           return sendProblem(req, reply, 413, "Payload Too Large", {
             detail: `Attachments are limited to ${MAX_ATTACHMENT_BYTES} bytes.`,
@@ -506,6 +517,7 @@ export async function registerAttachmentRoutes(
         throw error;
       }
       if (!filePart) {
+        cleanupPending();
         return badRequest(req, reply, "No file was uploaded.", "missing_file");
       }
 
@@ -513,25 +525,29 @@ export async function registerAttachmentRoutes(
       // (SHA-256), the task, and the sanitized filename/mime. Same key +
       // same payload replays the stored public attachment; same key +
       // different payload is a 409. Either way the temp upload is dropped.
-      const opId = key
-        ? `attachment:create:${auth.user.id}:${taskId}:${key}`
-        : null;
-      const payloadHash = key
-        ? payloadHashFor({
-            taskId,
-            filename: filePart.filename,
-            mimeType: filePart.mimeType,
-            bytes: filePart.bytes,
-            sha256: filePart.sha256,
-          })
-        : null;
-      const replay = replayOrConflict(req, reply, opId, payloadHash);
+      let opId: string | null;
+      let payloadHash: string | null;
+      let replay: FastifyReply | null;
+      try {
+        opId = key
+          ? `attachment:create:${auth.user.id}:${taskId}:${key}`
+          : null;
+        payloadHash = key
+          ? payloadHashFor({
+              taskId,
+              filename: filePart.filename,
+              mimeType: filePart.mimeType,
+              bytes: filePart.bytes,
+              sha256: filePart.sha256,
+            })
+          : null;
+        replay = replayOrConflict(req, reply, opId, payloadHash);
+      } catch (error) {
+        cleanupPending();
+        throw error;
+      }
       if (replay) {
-        try {
-          fs.unlinkSync(filePart.tempPath);
-        } catch {
-          // best-effort cleanup
-        }
+        cleanupPending();
         return replay;
       }
 
@@ -539,12 +555,9 @@ export async function registerAttachmentRoutes(
       try {
         // Atomic publish: the final name never exists with partial bytes.
         fs.renameSync(filePart.tempPath, filePart.storagePath);
+        pendingUnlinkPath = filePart.storagePath;
       } catch (err) {
-        try {
-          fs.unlinkSync(filePart.tempPath);
-        } catch {
-          // best-effort cleanup
-        }
+        cleanupPending();
         throw err;
       }
       const now = nowIso();
@@ -604,19 +617,11 @@ export async function registerAttachmentRoutes(
         });
         tx();
       } catch (err) {
-        try {
-          fs.unlinkSync(filePart.storagePath);
-        } catch {
-          // best-effort cleanup
-        }
+        cleanupPending();
         throw err;
       }
       if (!inserted) {
-        try {
-          fs.unlinkSync(filePart.storagePath);
-        } catch {
-          // best-effort cleanup
-        }
+        cleanupPending();
         return badRequest(
           req,
           reply,
@@ -624,6 +629,9 @@ export async function registerAttachmentRoutes(
           "too_many_attachments",
         );
       }
+      // The row is committed: the bytes are now owned by it and must not be
+      // discarded on the response path.
+      pendingUnlinkPath = null;
       const row = getAttachment(auth.user.id, id) as AttachmentRow;
       audit(
         auth.user.id,
