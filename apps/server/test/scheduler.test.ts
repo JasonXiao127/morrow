@@ -4812,5 +4812,146 @@ describe("audit scheduler reminder-disabled, retention, recurring all-day", () =
       "2026-11-02T09:00:00.000Z",
     );
   });
+
+  it("does not mark or digest a timed recurring catch-up occurrence before its positive-offset remind_at", () => {
+    const database = setup();
+    insertSubscription(database);
+    const taskId = insertTask(database, {
+      title: "Positive offset catch-up",
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-02T09:00:00",
+      timezone: "UTC",
+      nextOccurrenceAt: "2026-11-02T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-02T09:00:00",
+      remindAt: "2026-11-02T09:10:00.000Z",
+      remindOffsetMinutes: 10,
+    });
+
+    // The stored boundary and remind_at belong to Nov 2; Nov 3's reminder
+    // instant is 09:10, so a tick at 09:05 must not include Nov 3.
+    const early = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:05:00.000Z"),
+    });
+    expect(early.digests).toBe(0);
+    expect(early.missedInserted).toBe(0);
+    expect(early.deliveriesInserted).toBe(1);
+    expect(
+      database.sqlite
+        .prepare(
+          "SELECT occurrence_key, kind FROM deliveries WHERE task_id = ? ORDER BY occurrence_key",
+        )
+        .all(taskId),
+    ).toEqual([
+      {
+        occurrence_key: "2026-11-02T09:00:00.000Z",
+        kind: "reminder",
+      },
+    ]);
+    expect(
+      count(
+        database,
+        "task_completions",
+        "WHERE task_id = ? AND status = 'missed'",
+        taskId,
+      ),
+    ).toBe(0);
+
+    const due = enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:10:00.000Z"),
+    });
+    expect(due.digests).toBe(1);
+    expect(due.missedInserted).toBe(2);
+    expect(
+      count(
+        database,
+        "deliveries",
+        "WHERE task_id = ? AND kind = 'digest' AND occurrence_key = '2026-11-03T09:00:00.000Z'",
+        taskId,
+      ),
+    ).toBe(1);
+  });
+
+  it("redistributes a derived recurring all-day reminder per recipient after a removed creator changes timezone", () => {
+    const database = setup();
+    const ownerId = "01900000-0000-7000-8000-000000000201";
+    const creatorId = "01900000-0000-7000-8000-000000000202";
+    const memberId = "01900000-0000-7000-8000-000000000203";
+    const ownerSubId = "01900000-0000-7000-8000-0000000002a1";
+    const memberSubId = "01900000-0000-7000-8000-0000000002a2";
+    const listId = "01900000-0000-7000-8000-0000000002b1";
+    const now = "2026-01-01T00:00:00.000Z";
+    const insertUser = database.sqlite.prepare(
+      `INSERT INTO users (id, username, password_hash, timezone, created_at, updated_at)
+       VALUES (?, ?, 'not-a-real-hash', ?, ?, ?)`,
+    );
+    insertUser.run(ownerId, "alice-owner", "America/Los_Angeles", now, now);
+    insertUser.run(creatorId, "bob-creator", "Asia/Tokyo", now, now);
+    insertUser.run(memberId, "carol-member", "UTC", now, now);
+    insertSubscription(database, {
+      id: ownerSubId,
+      userId: ownerId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/owner-la",
+    });
+    insertSubscription(database, {
+      id: memberSubId,
+      userId: memberId,
+      endpoint: "https://fcm.googleapis.com/fcm/send/member-utc",
+    });
+    database.sqlite
+      .prepare(
+        `INSERT INTO lists
+           (id, user_id, name, sort_key, is_inbox, rev, created_at, updated_at)
+         VALUES (?, ?, 'Shared recurring all-day', 'V00000000000000', 0, 1, ?, ?)`,
+      )
+      .run(listId, ownerId, now, now);
+    database.sqlite
+      .prepare(
+        `INSERT INTO list_members (list_id, user_id, role, created_at)
+         VALUES (?, ?, 'member', ?)`,
+      )
+      .run(listId, memberId, now);
+    // Bob created the task (09:00 UTC) before Alice removed him from the list
+    // and before Bob changed his account timezone to Asia/Tokyo. Rebase skips
+    // the task because Bob no longer has access.
+    const taskId = insertTask(database, {
+      userId: creatorId,
+      listId,
+      title: "Shared derived all-day series",
+      allDay: true,
+      timezone: null,
+      rrule: "FREQ=DAILY",
+      dtstartLocal: "2026-11-03",
+      nextOccurrenceAt: "2026-11-03T09:00:00.000Z",
+      nextOccurrenceLocal: "2026-11-03",
+      remindAt: "2026-11-03T09:00:00.000Z",
+      reminderTimeLocal: "09:00:00",
+    });
+
+    // 09:00 UTC is Carol's local 09:00, but only 01:00 for Alice in LA.
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T09:00:00.000Z"),
+    });
+    expect(
+      database.sqlite
+        .prepare(
+          "SELECT subscription_id FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+        )
+        .all(taskId)
+        .map((row) => (row as { subscription_id: string }).subscription_id),
+    ).toEqual([memberSubId]);
+
+    // Alice's own 09:00 PST is 17:00 UTC; she gets the occurrence then.
+    enqueueDueWork(database.sqlite, {
+      now: new Date("2026-11-03T17:00:00.000Z"),
+    });
+    expect(
+      database.sqlite
+        .prepare(
+          "SELECT subscription_id FROM deliveries WHERE task_id = ? ORDER BY subscription_id",
+        )
+        .all(taskId)
+        .map((row) => (row as { subscription_id: string }).subscription_id),
+    ).toEqual([ownerSubId, memberSubId].sort());
+  });
 });
 });

@@ -1,5 +1,6 @@
 import type { BetterDb } from "@morrow/db";
 import {
+  applyReminderOffset,
   hasReminderIntent,
   isValidTimeZone,
   isWallDate,
@@ -147,6 +148,22 @@ function advanceResolvedPrefix(
  */
 function hasExplicitAllDayReminder(task: TaskRow): boolean {
   if (task.remind_at === null) return false;
+  // For an all-day recurring row, `next_occurrence_at` was derived at creation
+  // or rebase time from the occurrence date + reminder clock in the timezone
+  // that applied then. Compare `remind_at` against that stored pair instead of
+  // re-resolving with the creator's *current* account timezone: a creator who
+  // lost list access is skipped by account-timezone rebase, so their account
+  // zone can drift away from the stored reminder instant and would falsely
+  // classify a derived wall-clock reminder as an explicit absolute trigger.
+  if (task.next_occurrence_at !== null) {
+    const storedDerived = applyReminderOffset(
+      task.next_occurrence_at,
+      task.remind_offset_minutes,
+    );
+    if (storedDerived !== null) {
+      return !sameReminderInstant(task.remind_at, storedDerived);
+    }
+  }
   const storedDate =
     task.next_occurrence_local?.slice(0, 10) ??
     task.due_date?.slice(0, 10) ??
@@ -286,6 +303,19 @@ export function processRecurringTask(
         local: task.next_occurrence_local ?? storedAt,
       },
     ];
+  }
+  // A timed series with a positive reminder offset arms each occurrence's
+  // reminder at occurrence + offset, not at the occurrence boundary itself.
+  // During catch-up, an occurrence whose reminder instant is still in the
+  // future must not enter the due list, digest, or missed rows yet.
+  if (task.all_day !== 1) {
+    rawDue = rawDue.filter((occurrence) => {
+      const reminderInstant =
+        applyReminderOffset(occurrence.instantIso, task.remind_offset_minutes) ??
+        occurrence.instantIso;
+      return reminderInstant <= ctx.nowIso;
+    });
+    if (rawDue.length === 0) return result;
   }
 
   // A completed or cancelled per-occurrence exception suppresses the base
