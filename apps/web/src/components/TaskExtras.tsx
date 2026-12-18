@@ -152,9 +152,17 @@ export function TaskTagsSection({ task }: { task: Task }) {
       {adding ? (
         <form
           className="mt-2 flex gap-2"
+          data-escape-handled="true"
           onSubmit={(event) => {
             event.preventDefault();
             void submitNew();
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            event.stopPropagation();
+            setNewTag("");
+            setAdding(false);
           }}
         >
           <input
@@ -162,6 +170,7 @@ export function TaskTagsSection({ task }: { task: Task }) {
             value={newTag}
             maxLength={80}
             placeholder="Tag name"
+            data-escape-handled="true"
             onChange={(event) => setNewTag(event.target.value)}
             autoFocus
           />

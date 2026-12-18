@@ -255,6 +255,32 @@ describe("useTaskTags live membership", () => {
     expect(result.current.map((tag) => tag.id)).toEqual([oldTag.id]);
   });
 
+  it("Escape in the New tag input closes only the tag form, not the inspector", async () => {
+    const client = makeClient();
+    render(<TaskTagsSection task={makeTask({ id: "task-1" })} />, {
+      wrapper: makeWrapper(client),
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Old" })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /New tag/ }));
+    const input = screen.getByPlaceholderText("Tag name");
+    expect(input.getAttribute("data-escape-handled")).toBe("true");
+    fireEvent.change(input, { target: { value: "urgent" } });
+
+    const onDocumentKeyDown = vi.fn();
+    document.addEventListener("keydown", onDocumentKeyDown);
+    try {
+      expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(false);
+    } finally {
+      document.removeEventListener("keydown", onDocumentKeyDown);
+    }
+
+    expect(onDocumentKeyDown).not.toHaveBeenCalled();
+    expect(screen.queryByPlaceholderText("Tag name")).toBeNull();
+    expect(screen.getByRole("button", { name: /New tag/ })).toBeTruthy();
+  });
+
   it("toggle PUT includes a tag assigned on another client after render", async () => {
     // Server membership starts as [Old] and this client caches it. Another
     // client then assigns the API-created tag; the cached/rendered selection

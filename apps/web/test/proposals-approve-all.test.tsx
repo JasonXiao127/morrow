@@ -36,7 +36,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { ApiError } from "@/api";
-import { useApproveAllProposals } from "@/lib/proposals";
+import { proposalKeys, useApproveAllProposals } from "@/lib/proposals";
 
 function makeProposal(id: string): Proposal {
   return {
@@ -72,9 +72,10 @@ function renderApproveAll() {
       queries: { retry: false },
     },
   });
-  return renderHook(() => useApproveAllProposals(), {
+  const hook = renderHook(() => useApproveAllProposals(), {
     wrapper: makeWrapper(client),
   });
+  return { ...hook, client };
 }
 
 describe("useApproveAllProposals failure continuation", () => {
@@ -159,5 +160,31 @@ describe("useApproveAllProposals failure continuation", () => {
     expect(outcome!.failed).toEqual([]);
     expect(mocks.toastSuccess).toHaveBeenCalled();
     expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("invalidates cached proposal detail queries for every applied proposal", async () => {
+    const [p1, p2] = [makeProposal("p1"), makeProposal("p2")];
+    mocks.apply.mockResolvedValue({ applied: 1 });
+    const { result, client } = renderApproveAll();
+    client.setQueryData(proposalKeys.detail("p1"), p1);
+    client.setQueryData(proposalKeys.detail("p2"), p2);
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+
+    await act(async () => {
+      await result.current.mutateAsync([p1!, p2!]);
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: proposalKeys.detail("p1"),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: proposalKeys.detail("p2"),
+    });
+    expect(client.getQueryState(proposalKeys.detail("p1"))?.isInvalidated).toBe(
+      true,
+    );
+    expect(client.getQueryState(proposalKeys.detail("p2"))?.isInvalidated).toBe(
+      true,
+    );
   });
 });

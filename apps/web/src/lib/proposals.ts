@@ -284,6 +284,11 @@ export function useApproveAllProposals() {
       await Promise.all([
         invalidateTaskQueries(queryClient),
         queryClient.invalidateQueries({ queryKey: proposalKeys.all }),
+        // Detail caches live under ["proposal", id], not ["proposals"]; an
+        // open review panel must refresh after its proposal was applied here.
+        ...result.appliedIds.map((id) =>
+          queryClient.invalidateQueries({ queryKey: proposalKeys.detail(id) }),
+        ),
       ]);
       if (result.appliedCount > 0) {
         toast.success(
