@@ -88,7 +88,9 @@ file, and never commit that file.
    - Real domain: `SITE_ADDRESS=morrow.example.com` and
      `APP_URL=https://morrow.example.com`.
 2. Run `./deploy/init-env.sh`. It creates secret keys and push keys in
-   `.env`, with strict file permissions. Never commit `.env` or `data/`.
+   `.env`, with strict file permissions (it needs Node 22 for local VAPID key
+   generation; if Node is unavailable, set the VAPID keys manually). Never
+   commit `.env` or `data/`.
 3. Start it: `docker compose up -d --build`
    This runs Caddy on ports 80 and 443 and the app on port 3000 inside
    Docker. The AI port (3001) stays on the private Docker network. The
@@ -203,14 +205,19 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
   inconsistencies. It is a bug finder, not a release gate on its own.
 - `./scripts/qa-personas.sh`: five scripted walks through the app as
   different kinds of users. Bug finder only.
-- `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs`: manual check of
-  the optional Hermes link.
+- `MORROW_MCP_TOKEN=... node scripts/hermes-smoke.mjs http://127.0.0.1:3001`:
+  manual check of the optional Hermes link. The default stack keeps port 3001
+  private; first enable the loopback overlay (`docker compose -f compose.yaml
+  -f compose.hermes.yaml up -d app`) or target a host-run server.
 - `MORROW_URL=... MORROW_CALDAV_TOKEN=... node scripts/caldav-smoke.mjs`:
   quick calendar check. It does not replace the real calendar app list in
   `docs/CALDAV-INTEROP.md`.
 - `docker compose config`: check the Docker setup files are valid.
-- `./deploy/healthcheck.sh`: check app liveness via `/healthz` (use `/readyz`
-  for DB/schema/scheduler readiness).
+- `./deploy/healthcheck.sh https://morrow.example.com` (or pass an exported
+  `"$APP_URL"`): host-side liveness probe for `/healthz`. The default stack
+  publishes only Caddy's 80/443, so the bare default `http://127.0.0.1:3000`
+  is not reachable from the host; use `/readyz` for DB/schema/scheduler
+  readiness.
 
 ## Limits, stated plainly
 

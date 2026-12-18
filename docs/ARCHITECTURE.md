@@ -161,5 +161,7 @@ TLS front door. `compose.dev.yaml` exposes :3100 by default
 deps, non-root, only `dist` + migrations + prompts + PWA + prod modules).
 `deploy/init-env.sh` generates 0600 secrets + VAPID + dirs + prod config.
 Fresh clone → `cp .env.example .env` → `./deploy/init-env.sh` →
-`docker compose up -d --build` → setup/login works. Pin all images by digest
-before calling it production.
+`docker compose up -d --build` → setup/login works. Caddy, Radicale, and the
+Node base image are digest-pinned; keep the app image tagged for
+`deploy/upgrade.sh` rollback, or pin a published app image by digest for
+manual deployment before calling it production.

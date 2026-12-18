@@ -5,7 +5,7 @@
 # ledger). Keep this script only as a secondary crash-consistency snapshot;
 # do not rely on it for restore drills (use JSON export → wipe → import).
 # Usage: BACKUP_DIR=/data/backups DATABASE_PATH=/data/morrow.db ./deploy/backup-cron.sh
-# Cron (optional secondary): 0 3 * * * /opt/morrow/deploy/backup-cron.sh >>/var/log/morrow-backup.log 2>&1
+# Cron (optional secondary): 0 3 * * * /opt/morrow/deploy/backup-cron.sh >>"$HOME/morrow-backup.log" 2>&1
 # The script does not source .env: export DATABASE_PATH (and BACKUP_DIR to
 # override) explicitly in the crontab.
 set -euo pipefail

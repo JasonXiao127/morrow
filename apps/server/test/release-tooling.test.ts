@@ -447,9 +447,123 @@ describe("release tooling", () => {
     expect(bench).toContain("ATTACHMENTS_DIR");
     expect(bench).toContain("signalCode !== null");
     const runbook = readText("docs/RUNBOOK.md");
-    expect(runbook).toContain("chown 10001:10001 /data/morrow.db");
+    const restoreSection = runbook.slice(
+      runbook.indexOf("## Restore drill"),
+      runbook.indexOf("## Upgrades"),
+    );
+    expect(restoreSection).toContain("--user 10001:10001");
+    expect(restoreSection).not.toContain("--user 0:0");
+    expect(restoreSection).not.toContain("chown 10001:10001 /data/morrow.db");
+    expect(restoreSection).toContain("morrow.db.restore");
+    expect(restoreSection).toContain(
+      "< /var/backups/morrow/morrow-<stamp>.db",
+    );
     expect(runbook).not.toContain("docker run --rm -v morrow_app-data:/data");
     expect(runbook).toContain("docker compose exec -T app node -e");
+  });
+
+  it("documents private restore-drill artifacts and container-only journal repair", () => {
+    const runbook = readText("docs/RUNBOOK.md");
+
+    const restoreSection = runbook.slice(
+      runbook.indexOf("## Restore drill"),
+      runbook.indexOf("## Upgrades"),
+    );
+    expect(restoreSection).toContain("umask 077");
+    expect(restoreSection).toContain("mktemp -d");
+    expect(restoreSection).toContain(`trap 'rm -rf "$DRILL"' EXIT`);
+    expect(restoreSection).toContain('JAR="$DRILL/cookies"');
+    expect(restoreSection).not.toContain("/tmp/morrow.cookies");
+    expect(restoreSection).not.toContain("/tmp/tamper-body");
+    expect(restoreSection).not.toContain("-o morrow-export.json");
+    expect(restoreSection).not.toContain("cp morrow-export.json");
+    expect(restoreSection).not.toContain("PASS='your-current-password'");
+    expect(restoreSection).toContain("--data @-");
+    expect(restoreSection).toContain('"$DRILL/morrow-export.json"');
+
+    const migrationSection = runbook.slice(
+      runbook.indexOf("### Repairing a migration-history integrity failure"),
+      runbook.indexOf("## TLS options"),
+    );
+    expect(migrationSection).toContain(
+      "docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -",
+    );
+    expect(migrationSection).toContain('require("better-sqlite3")');
+    expect(migrationSection).toContain("VACUUM INTO");
+    expect(migrationSection).not.toMatch(/sqlite3\s+"file:\/data\/morrow\.db/);
+    expect(migrationSection).not.toMatch(/sqlite3\s+\/data\/morrow\.db/);
+    expect(migrationSection).not.toContain(
+      'sqlite3 "file:/data/morrow.db?mode=ro"',
+    );
+  });
+
+  it("keeps pinning guidance consistent with upgrade.sh rollback rules", () => {
+    const runbook = readText("docs/RUNBOOK.md");
+    const pinning = runbook.replace(/\s+/g, " ");
+    expect(runbook).not.toContain(
+      "TODO comments in `compose.yaml` mark each service",
+    );
+    expect(pinning).toContain("already digest-pinned");
+    expect(pinning).toContain("tagged Compose-managed reference");
+    expect(pinning).toContain(
+      "refuses a digest-pinned `app` image reference",
+    );
+    expect(pinning).toContain("do not use a digest `app` reference");
+    expect(readText("deploy/upgrade.sh")).toContain(
+      "digest references cannot be retagged for rollback",
+    );
+  });
+
+  it("points backup cron logs at a user-writable path instead of /var/log", () => {
+    const runbook = readText("docs/RUNBOOK.md");
+    const cronScript = readText("deploy/backup-cron.sh");
+    expect(runbook).not.toContain("/var/log/morrow-backup.log");
+    expect(cronScript).not.toContain("/var/log/morrow-backup.log");
+    expect(
+      runbook.match(/>>"\$HOME\/morrow-backup\.log" 2>&1/g) ?? [],
+    ).toHaveLength(2);
+    expect(cronScript).toContain('>>"$HOME/morrow-backup.log" 2>&1');
+  });
+
+  it("matches README probe commands and healthcheck docs to the default stack", () => {
+    const readme = readText("README.md");
+    const healthcheck = readText("deploy/healthcheck.sh");
+    expect(readme).toContain(
+      "node scripts/hermes-smoke.mjs http://127.0.0.1:3001",
+    );
+    expect(readme).toContain("compose.hermes.yaml");
+    expect(readme).toContain(
+      "./deploy/healthcheck.sh https://morrow.example.com",
+    );
+    expect(readme).not.toContain("- `./deploy/healthcheck.sh`: check app liveness");
+    expect(healthcheck).not.toContain(
+      "Container HEALTHCHECK and host-side `docker compose exec app` both use this",
+    );
+    expect(healthcheck).toContain("Host-side liveness probe");
+    expect(healthcheck).toContain("this script is not copied into the image");
+    expect(healthcheck).toContain("default stack\n# publishes Caddy on 80/443");
+  });
+
+  it("bounds benchmark shutdown timers and maps verify-script signals correctly", () => {
+    const bench = readText("scripts/bench-baseline.mjs");
+    expect(bench).toContain("async function waitForExit");
+    expect(bench).not.toContain("Promise.race([done, sleep(12_000)])");
+    expect(bench).toContain("activeServers");
+    expect(bench).toContain("activeTempDirs");
+    expect(bench).toContain('["SIGINT", 130]');
+    expect(bench).toContain('["SIGTERM", 143]');
+    expect(bench).toContain("clearTimeout(timer)");
+
+    for (const relPath of [
+      "scripts/verify-http-contracts.mjs",
+      "scripts/verify-backup-roundtrip.mjs",
+    ]) {
+      const source = readText(relPath);
+      expect(source).not.toContain('for (const sig of ["SIGINT", "SIGTERM"])');
+      expect(source).toContain('["SIGINT", 130]');
+      expect(source).toContain('["SIGTERM", 143]');
+      expect(source).toMatch(/void shutdown\(code\)/);
+    }
   });
 
   it("labels app images with the source revision and verifies it on deploy", () => {

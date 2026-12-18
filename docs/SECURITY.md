@@ -503,7 +503,8 @@ Suspected compromise checklist: take the instance off the public edge or set
 rotate VAPID/HMAC/READYZ secrets and the age identity/provider keys if exposed;
 unset deprecated `CALDAV_TOKEN` in favor of per-user tokens; inspect `activity`
 and `backup_runs`; verify Compose publishes no `3001` and has no Docker socket
-mount; rebuild from pinned digests; then re-run the restore drill and
+mount; rebuild from the pinned base/Compose digests (or your pinned published
+app image digest); then re-run the restore drill and
 `apps/server/test/headers.test.ts` before re-exposing. Backup exports
 deliberately omit secrets, so never add them back to “make restore easier.”
 

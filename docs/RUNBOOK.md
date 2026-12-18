@@ -11,8 +11,10 @@ host just to run Morrow.
 
 ## Deploy (fresh host)
 
-Prerequisites: Docker Engine with Compose v2, ports 80/443 reachable (or the
-Tailscale path below), and enough disk for the SQLite file plus backups.
+Prerequisites: Docker Engine with Compose v2, Node 22 for local VAPID key
+generation in `deploy/init-env.sh` (or set the VAPID keys manually), ports
+80/443 reachable (or the Tailscale path below), and enough disk for the SQLite
+file plus backups.
 
 ```sh
 cd /opt/morrow
@@ -21,11 +23,14 @@ cp .env.example .env
 sg docker -c 'docker compose up -d --build'
 ```
 
-`init-env.sh` is idempotent: it fills only empty values, generates
-`SESSION_SECRET`, `SETUP_TOKEN`, `READYZ_TOKEN`, `REMINDERS_MCP_TOKEN`, and
-local P-256 VAPID keys, then `chmod 600 .env`. It never prints or overwrites a
-secret that is already set. `SETUP_TOKEN` is used when `SETUP_MODE=token` (the
-`.env.example` default); `SETUP_MODE=open` is an explicit LAN opt-in.
+`init-env.sh` is idempotent: it fills only empty values (quoted empty values
+count as empty), generates `SESSION_SECRET`, `SETUP_TOKEN`, `READYZ_TOKEN`,
+`REMINDERS_MCP_TOKEN`, and local P-256 VAPID keys, then `chmod 600 .env`. It
+never prints or overwrites a secret that is already set. If VAPID keys are
+empty and Node is unavailable, or only one VAPID key is set, it exits non-zero
+with a clear message instead of leaving push half-configured.
+`SETUP_TOKEN` is used when `SETUP_MODE=token` (the `.env.example` default);
+`SETUP_MODE=open` is an explicit LAN opt-in.
 `init-env.sh` honors `ENV_FILE` (default `.env`) and `MORROW_DATA_DIR` (default
 `./data`) for host-side paths; neither is read by the app at runtime.
 
@@ -167,7 +172,7 @@ invoke the same code inside the container:
 # Manual, from a logged-in browser/curl:
 #   POST https://morrow.example.com/api/backup/run
 # Nightly at 03:00, no cookie to expire:
-0 3 * * * cd /opt/morrow && sg docker -c 'docker compose exec -T app node --input-type=module -e "import { runBackupNow } from \"/app/apps/server/dist/backup.js\"; const out = await runBackupNow(); console.log(JSON.stringify({ run: out.run.name, pruned: out.pruned.length }));"' >>/var/log/morrow-backup.log 2>&1
+0 3 * * * cd /opt/morrow && umask 077 && sg docker -c 'docker compose exec -T app node --input-type=module -e "import { runBackupNow } from \"/app/apps/server/dist/backup.js\"; const out = await runBackupNow(); console.log(JSON.stringify({ run: out.run.name, pruned: out.pruned.length }));"' >>"$HOME/morrow-backup.log" 2>&1
 ```
 
 Retention is **14 daily + 8 weekly + 6 monthly**, newest per period; a
@@ -185,7 +190,8 @@ refused. `BACKUP_MAX_MB` and `BACKUP_MAX_NODES` cap uploads/restores
 Check the ledger from Settings → Backup or:
 
 ```sh
-curl -fsS -b /tmp/morrow.cookies https://morrow.example.com/api/backup/runs \
+# Use a 0600 cookie jar created with umask 077 (see Restore drill below).
+curl -fsS -b "$JAR" https://morrow.example.com/api/backup/runs \
   | jq '.runs | group_by(.status) | map({status: .[0].status, count: length})'
 ```
 
@@ -204,7 +210,7 @@ to a plain `cp`, which is not WAL-safe; `MORROW_SERVER_DIR` can override the
 `better-sqlite3` lookup for host runs. The script’s own cron contract:
 
 ```sh
-0 3 * * * cd /opt/morrow && sg docker -c 'docker compose exec -T app /app/deploy/backup-cron.sh' >>/var/log/morrow-backup.log 2>&1
+0 3 * * * cd /opt/morrow && umask 077 && sg docker -c 'docker compose exec -T app /app/deploy/backup-cron.sh' >>"$HOME/morrow-backup.log" 2>&1
 ```
 
 The `sqlite3` CLI is not in the base Node image, so the in-container path uses
@@ -246,27 +252,34 @@ restore, pre-restore snapshot, and session revocation. It needs `pnpm build`
 and never touches a real database. The curl drill below covers the plaintext
 and reverse-restore path against a deployed host.
 
-```sh
-BASE=https://morrow.example.com
-JAR=/tmp/morrow.cookies
-PASS='your-current-password'
+Run the commands in this section in one shell: the private drill directory and
+its cleanup trap live in shell variables. Exiting the shell removes the cookie
+jar and plaintext exports.
 
-curl -fsS -c "$JAR" -H 'content-type: application/json' \
-  -d "{\"username\":\"owner\",\"password\":\"$PASS\"}" "$BASE/api/login"
-curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
-  -d "{\"password\":\"$PASS\"}" "$BASE/api/auth/password"
+```sh
+umask 077
+DRILL="$(mktemp -d "${TMPDIR:-/tmp}/morrow-restore-drill.XXXXXX")"
+trap 'rm -rf "$DRILL"' EXIT
+BASE=https://morrow.example.com
+JAR="$DRILL/cookies"
+read -r -s -p 'Morrow password: ' PASS; echo
+
+printf '%s' "$PASS" | jq -Rs '{username:"owner", password:.}' |
+  curl -fsS -c "$JAR" -H 'content-type: application/json' --data @- "$BASE/api/login"
+printf '%s' "$PASS" | jq -Rs '{password:.}' |
+  curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' --data @- "$BASE/api/auth/password"
 ```
 
 1. **Export** a known-good copy (or use Settings → Backup → Download JSON):
 
    ```sh
-   curl -fsS -b "$JAR" "$BASE/api/backup/export" -o morrow-export.json
+   curl -fsS -b "$JAR" "$BASE/api/backup/export" -o "$DRILL/morrow-export.json"
    ```
 
 2. **Dry-run** and read the diff. It never touches the live DB:
 
    ```sh
-   curl -fsS -b "$JAR" -F backup=@morrow-export.json \
+   curl -fsS -b "$JAR" -F backup=@"$DRILL/morrow-export.json" \
      "$BASE/api/backup/import?dryRun=1" | jq '{counts, diff}'
    ```
 
@@ -278,15 +291,16 @@ curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
    reject it with `400 invalid_backup`, not import it.
 
    ```sh
-   cp morrow-export.json tampered.json
-   python3 - <<'PY'
-   p = "tampered.json"
+   cp "$DRILL/morrow-export.json" "$DRILL/tampered.json"
+   python3 - "$DRILL/tampered.json" <<'PY'
+   import sys
+   p = sys.argv[1]
    b = bytearray(open(p, "rb").read())
    b[200] ^= 0x01
    open(p, "wb").write(b)
    PY
-   curl -sS -o /tmp/tamper-body -w '%{http_code}\n' -b "$JAR" \
-     -F backup=@tampered.json "$BASE/api/backup/import?dryRun=1"
+   curl -sS -o "$DRILL/tamper-body" -w '%{http_code}\n' -b "$JAR" \
+     -F backup=@"$DRILL/tampered.json" "$BASE/api/backup/import?dryRun=1"
    # expect 400; body code is "invalid_backup" and mentions sha256/canonical
    ```
 
@@ -294,7 +308,7 @@ curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
    first; sessions are revoked:
 
    ```sh
-   curl -fsS -b "$JAR" -F backup=@morrow-export.json -F confirm=RESTORE \
+   curl -fsS -b "$JAR" -F backup=@"$DRILL/morrow-export.json" -F confirm=RESTORE \
      "$BASE/api/backup/import" | jq
    ```
 
@@ -342,27 +356,38 @@ curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
    curl -fsS -b "$JAR" "$BASE/api/backup/runs" \
      | jq '.runs[] | select(.status == "pre-restore") | {id,name,createdAt,sha256}'
    ID=<id-from-above>
-   curl -fsS -b "$JAR" -o pre-restore.json "$BASE/api/backup/download/$ID"
-   curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' \
-     -d "{\"password\":\"$PASS\"}" "$BASE/api/auth/password"
-   curl -fsS -b "$JAR" -F backup=@pre-restore.json \
+   curl -fsS -b "$JAR" -o "$DRILL/pre-restore.json" "$BASE/api/backup/download/$ID"
+   printf '%s' "$PASS" | jq -Rs '{password:.}' |
+     curl -fsS -b "$JAR" -X POST -H 'content-type: application/json' --data @- "$BASE/api/auth/password"
+   curl -fsS -b "$JAR" -F backup=@"$DRILL/pre-restore.json" \
      "$BASE/api/backup/import?dryRun=1" | jq '{counts, diff}'
-   curl -fsS -b "$JAR" -F backup=@pre-restore.json -F confirm=RESTORE \
+   curl -fsS -b "$JAR" -F backup=@"$DRILL/pre-restore.json" -F confirm=RESTORE \
      "$BASE/api/backup/import" | jq '{counts, preRestore}'
    ```
 
    Each apply writes another pre-restore snapshot, so the drill leaves two;
    retention protects them for 7 days. Verify the original task state and that
-   no queued outbox writes were applied twice (`docs/PWA.md`).
+   no queued outbox writes were applied twice (`docs/PWA.md`). Exit the shell
+   to remove `$DRILL` (cookie jar, plaintext exports, and tamper body) via the
+   cleanup trap.
 
 If the app will not start, restore the previous volume snapshot while the
-stack is stopped instead of using the API:
+stack is stopped instead of using the API. The one-off container runs as the
+app user (UID/GID 10001), so it works with the `app` service's `cap_drop: ALL`
+and `read_only: true` hardening without root or a dropped `chown` capability.
+Streaming the backup over stdin avoids mounting a host backup file into the
+container:
 
 ```sh
 sg docker -c 'docker compose down'
-sg docker -c 'docker compose run --rm --no-deps --user 0:0 --entrypoint sh -v /var/backups/morrow:/backup:ro app -c "set -e; rm -f /data/morrow.db-journal /data/morrow.db-wal /data/morrow.db-shm; cp /backup/morrow-<stamp>.db /data/morrow.db; chown 10001:10001 /data/morrow.db; chmod 600 /data/morrow.db"'
+sg docker -c 'docker compose run --rm -T --no-deps --user 10001:10001 --entrypoint sh app -c "set -e; cat > /data/morrow.db.restore; chmod 600 /data/morrow.db.restore; rm -f /data/morrow.db-journal /data/morrow.db-wal /data/morrow.db-shm; mv /data/morrow.db.restore /data/morrow.db"' < /var/backups/morrow/morrow-<stamp>.db
 sg docker -c 'docker compose up -d'
 ```
+
+If the backup is already inside the `app-data` volume (for example
+`/data/backups/morrow-<stamp>.db`), replace the `cat >` with
+`cp /data/backups/morrow-<stamp>.db /data/morrow.db.restore` and omit the host
+`< ...` redirection.
 
 That restores only the database volume. The app shell, secrets, backups, and
 attachments live in `app-data`; keep that volume with the database when you
@@ -379,9 +404,12 @@ need a full restore.
 > installs skip this step: the image and compose files already pin all
 > paths under `/data`.
 
-Images are tagged in `compose.yaml` for the scaffold; production should pin
-digests. TODO comments in `compose.yaml` mark each service. Before changing
-anything:
+The bundled Caddy image, the Radicale interop image, and the
+`node:22-bookworm-slim` base in `Dockerfile.app` are already digest-pinned
+(`./deploy/pin-images.sh --check` verifies them). The only `TODO(prod)` comment
+in `compose.yaml` marks the optional step of publishing the built app image.
+The `app` service builds locally from `Dockerfile.app` and intentionally has
+no compose `image:` reference. Before changing anything:
 
 ### Data-path defaults moved to `/data` (bare-metal upgrades)
 
@@ -448,13 +476,19 @@ restart.
    sg docker -c 'docker compose images'
    sg docker -c 'docker images --digests'
    ./deploy/pin-images.sh
-   ./deploy/pin-images.sh --check   # non-zero while any image is mutable
+   ./deploy/pin-images.sh --check   # verifies Caddy, base, and Radicale pins
    ```
 
-3. Replace each `image:` tag with `repository@sha256:<digest>` (Caddy and the
-   app), and publish/pin the app image digest if you build your own. The
-   app currently builds from `Dockerfile.app`; pin its base
-   `node:22-bookworm-slim` there when the image track does the same.
+3. Keep the existing Caddy, Radicale, and `Dockerfile.app` Node base digest
+   pins unless you deliberately bump them. For the locally built app image,
+   keep a tagged Compose-managed reference: `deploy/upgrade.sh` resolves that
+   tag and retags the previous image for automatic rollback, and refuses a
+   digest-pinned `app` image reference. If you publish the built app image for
+   distribution, pin the published reference by digest in your distribution or
+   deployment flow and deploy it manually; do not use a digest `app` reference
+   with `deploy/upgrade.sh` unless you update its rollback handling. The
+   `TODO(prod)` comment in `compose.yaml` shows the optional published-image
+   form.
 
 A database older than migration `0020_inbox_unique.sql` with duplicate active
 Inbox lists can abort that migration if a duplicate-inbox task's `ical_uid` or
@@ -539,7 +573,8 @@ volumes are preserved. If the `app` container is stopped, the pre-upgrade
 snapshot is skipped (the stopped container's image is still captured for
 rollback) and the upgrade continues without one.
 
-Apply manually when images are already pinned:
+Apply manually when deploying a published/pinned app image without the upgrade
+script:
 
 ```sh
 sg docker -c 'docker compose pull'
@@ -628,13 +663,13 @@ Rollback:
   pre-upgrade/volume snapshot below before starting the previous image. If the
   script reports `ROLLBACK FAILED`, it keeps the previous image's rollback tag
   for recovery; use the manual steps below.
-- Pin the previous image digests and keep the pre-upgrade JSON + volume
-  snapshot until the new version has run for a full backup cycle.
+- Preserve the previous image tag/digest and keep the pre-upgrade JSON +
+  volume snapshot until the new version has run for a full backup cycle.
 - If the new app still runs, restore the pre-upgrade JSON through the normal
-  dry-run → `confirm=RESTORE` flow, then roll the digests back.
+  dry-run → `confirm=RESTORE` flow, then roll the image reference back.
 - If the new app cannot start (or the migration is not backward compatible),
   stop the stack and restore the newest pre-migration `.bak` (or the volume
-  snapshot) as shown in the restore drill, then start the old digests.
+  snapshot) as shown in the restore drill, then start the old image.
   Remove `morrow.db-wal` / `morrow.db-shm` before replacing the DB file.
 - Migrations are forward-only; a downgrade without the pre-upgrade DB snapshot
   is not supported. The app refuses to open a database newer than its bundled
@@ -778,19 +813,56 @@ from a backup or restore the database before starting; refusing to start
 on an inconsistent migration history.` The watermark alone can still read
 "up to date", so check the full sequence, not just the latest value.
 
+The default Docker install keeps the database in the `app-data` named volume,
+not at a host `/data/morrow.db`, and the app image has no `sqlite3` CLI. Run
+these steps with a one-off container using the bundled `better-sqlite3` as the
+app user (no root, no host database path).
+
 1. Stop the app stack (`docker compose stop app`); do not start a newer
-   build against this database as a "fix". Take a file copy of the DB
-   first.
-2. Verify the file itself (host `sqlite3` must be ≥ 3.42 — see the volume
-   snapshot note above — or use the app container's `better-sqlite3`):
+   build against this database as a "fix". First take a consistent file copy
+   inside the `app-data` volume:
 
    ```sh
-   sqlite3 "file:/data/morrow.db?mode=ro" "PRAGMA integrity_check; PRAGMA foreign_key_check;"
-   sqlite3 "file:/data/morrow.db?mode=ro" "SELECT id, hash, created_at FROM __drizzle_migrations ORDER BY created_at;"
-   sqlite3 "file:/data/morrow.db?mode=ro" "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
+   sg docker -c 'docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -' <<'NODE'
+   const Database = require("better-sqlite3");
+   const fs = require("node:fs");
+   const databasePath = process.env.DATABASE_PATH || "/data/morrow.db";
+   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+   const target = databasePath + ".pre-journal-repair-" + stamp + ".bak";
+   const db = new Database(databasePath);
+   try {
+     db.pragma("busy_timeout = 5000");
+     db.exec("VACUUM INTO '" + target.replaceAll("'", "''") + "'");
+     fs.chmodSync(target, 0o600);
+   } finally {
+     db.close();
+   }
+   console.log(target);
+   NODE
    ```
 
-   `integrity_check` must return `ok` and `foreign_key_check` nothing.
+2. Verify the file itself read-only through the container:
+
+   ```sh
+   sg docker -c 'docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -' <<'NODE'
+   const Database = require("better-sqlite3");
+   const db = new Database(process.env.DATABASE_PATH || "/data/morrow.db", {
+     readonly: true,
+     fileMustExist: true,
+   });
+   try {
+     console.log("integrity_check:", JSON.stringify(db.pragma("integrity_check")));
+     console.log("foreign_key_check:", JSON.stringify(db.pragma("foreign_key_check")));
+     console.log("migrations:", JSON.stringify(db.prepare("SELECT id, hash, created_at FROM __drizzle_migrations ORDER BY created_at").all(), null, 2));
+     console.log("tables:", JSON.stringify(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all(), null, 2));
+   } finally {
+     db.close();
+   }
+   NODE
+   ```
+
+   `integrity_check` must return `[{"integrity_check":"ok"}]` and
+   `foreign_key_check` `[]`.
 3. Compare the rows with `packages/db/migrations/meta/_journal.json` in
    the running build: `created_at` values must be exactly the journal
    `when` values (count and order), and the schema tables each migration
@@ -800,34 +872,120 @@ on an inconsistent migration history.` The watermark alone can still read
    one wrong `created_at` means a row was replaced by a dummy timestamp.
    If the tables are also missing, or `integrity_check` fails, do not
    repair the journal — go to step 5.
-4. Repair only the journal, with the stack stopped:
+4. Repair only the journal, with the stack stopped. Each command runs a
+   transaction against the app-user-owned database and fails unless exactly
+   one row changes; substitute the journal values in the script.
    - Missing row whose schema is present: re-insert it. `created_at` is
      the journal entry's `when`, and `hash` is the SHA-256 hex of that
      migration file's exact bytes (`sha256sum
      packages/db/migrations/<tag>.sql`), as the Drizzle migrator records:
 
-     ```sql
-     INSERT INTO __drizzle_migrations (hash, created_at)
-     VALUES ('<sha256-of-<tag>.sql>', <when>);
+     ```sh
+     sg docker -c 'docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -' <<'NODE'
+     const Database = require("better-sqlite3");
+     const db = new Database(process.env.DATABASE_PATH || "/data/morrow.db");
+     db.pragma("busy_timeout = 5000");
+     try {
+       const insert = db.prepare("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)");
+       const apply = db.transaction(() => {
+         const result = insert.run("<sha256-of-<tag>.sql>", <when>);
+         if (result.changes !== 1) throw new Error("expected exactly one inserted row");
+       });
+       apply();
+       db.pragma("wal_checkpoint(TRUNCATE)");
+     } finally {
+       db.close();
+     }
+     NODE
      ```
 
-   - Extra row not in the journal: delete just that row
-     (`DELETE FROM __drizzle_migrations WHERE created_at = <value>;`),
-     after confirming no schema in the database depends on a migration
-     this build does not bundle. A database actually migrated by a newer
-     build is a different fault ("Database schema is newer than this app
-     build") — upgrade the app instead of deleting its journal rows.
+   - Extra row not in the journal: delete just that row, after confirming no
+     schema in the database depends on a migration this build does not
+     bundle. A database actually migrated by a newer build is a different
+     fault ("Database schema is newer than this app build") — upgrade the app
+     instead of deleting its journal rows.
+
+     ```sh
+     sg docker -c 'docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -' <<'NODE'
+     const Database = require("better-sqlite3");
+     const db = new Database(process.env.DATABASE_PATH || "/data/morrow.db");
+     db.pragma("busy_timeout = 5000");
+     try {
+       const remove = db.prepare("DELETE FROM __drizzle_migrations WHERE created_at = ?");
+       const apply = db.transaction(() => {
+         const result = remove.run(<value>);
+         if (result.changes !== 1) throw new Error("expected exactly one deleted row");
+       });
+       apply();
+       db.pragma("wal_checkpoint(TRUNCATE)");
+     } finally {
+       db.close();
+     }
+     NODE
+     ```
+
    - Row replaced by a dummy timestamp (right count, wrong `created_at`):
      delete that wrong row and re-insert the correct `(hash, created_at)`
      pair from the journal entry above, after confirming that migration's
      schema is present.
+
+     ```sh
+     sg docker -c 'docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -' <<'NODE'
+     const Database = require("better-sqlite3");
+     const db = new Database(process.env.DATABASE_PATH || "/data/morrow.db");
+     db.pragma("busy_timeout = 5000");
+     try {
+       const remove = db.prepare("DELETE FROM __drizzle_migrations WHERE created_at = ?");
+       const insert = db.prepare("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)");
+       const apply = db.transaction(() => {
+         const removed = remove.run(<wrong-value>);
+         if (removed.changes !== 1) throw new Error("expected exactly one deleted row");
+         const inserted = insert.run("<sha256-of-<tag>.sql>", <when>);
+         if (inserted.changes !== 1) throw new Error("expected exactly one inserted row");
+       });
+       apply();
+       db.pragma("wal_checkpoint(TRUNCATE)");
+     } finally {
+       db.close();
+     }
+     NODE
+     ```
 5. If the deficit is not a clean journal-only mismatch, restore instead:
-   stop the stack, replace the DB file (and remove `morrow.db-wal` /
-   `morrow.db-shm`) with the newest
-   `<db>.pre-migration-<timestamp>-<id>.bak` snapshot next to the live DB
-   (the app keeps the newest 3), or restore a JSON backup through the
-   normal dry-run → `confirm=RESTORE` flow once an older, consistent DB
-   is running.
+   stop the stack and inside the container replace the database with the newest
+   `<db>.pre-migration-<timestamp>-<id>.bak` snapshot next to it (the app keeps
+   the newest 3), or restore a JSON backup through the normal dry-run →
+   `confirm=RESTORE` flow once an older, consistent DB is running. The
+   container command copies the newest pre-migration snapshot atomically and
+   removes stale SQLite sidecars:
+
+   ```sh
+   sg docker -c 'docker compose run --rm -T --no-deps -w /app/packages/db --entrypoint node app --input-type=commonjs -' <<'NODE'
+   const fs = require("node:fs");
+   const path = require("node:path");
+   const databasePath = process.env.DATABASE_PATH || "/data/morrow.db";
+   const dir = path.dirname(databasePath);
+   const prefix = path.basename(databasePath) + ".pre-migration-";
+   const snapshots = fs
+     .readdirSync(dir)
+     .filter((name) => name.startsWith(prefix) && name.endsWith(".bak"))
+     .map((name) => {
+       const full = path.join(dir, name);
+       return { full, mtime: fs.statSync(full).mtimeMs };
+     })
+     .sort((left, right) => right.mtime - left.mtime);
+   if (snapshots.length === 0) throw new Error("no pre-migration snapshot found in " + dir);
+   const source = snapshots[0].full;
+   const temp = databasePath + ".restore";
+   fs.copyFileSync(source, temp);
+   fs.chmodSync(temp, 0o600);
+   for (const suffix of ["-journal", "-wal", "-shm"]) {
+     fs.rmSync(databasePath + suffix, { force: true });
+   }
+   fs.renameSync(temp, databasePath);
+   console.log("restored " + source + " -> " + databasePath);
+   NODE
+   ```
+
 6. Re-run the step-2 checks, confirm the `created_at` sequence now exactly
    matches the journal `when` sequence (entries in `idx` order) and the
    row count equals the journal entry count, then start the stack and
