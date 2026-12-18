@@ -190,8 +190,9 @@ describe("useSendTaskToScratchpad concurrency", () => {
       wrapper: makeWrapper(client),
     });
 
+    let outcome: { content: string } | undefined;
     await act(async () => {
-      await result.current.mutateAsync({
+      outcome = await result.current.mutateAsync({
         task: makeTask({ id: "t1", title: "Buy milk" }),
         date: "2026-12-06",
         existing: "hello",
@@ -213,6 +214,7 @@ describe("useSendTaskToScratchpad concurrency", () => {
       undefined,
       5,
     );
+    expect(outcome?.content).toBe("fresh from other tab\n- Buy milk");
     expect(mocks.remove).toHaveBeenCalledTimes(1);
   });
 });

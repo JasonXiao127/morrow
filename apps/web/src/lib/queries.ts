@@ -1806,7 +1806,7 @@ export function useSendTaskToScratchpad() {
           baseExisting.trim()
             ? `${baseExisting.trimEnd()}\n${bullet}`
             : bullet;
-        const content = compose();
+        let content = compose();
         let saved: DailyNote;
         try {
           saved = await dailyNotesApi.save(
@@ -1824,9 +1824,10 @@ export function useSendTaskToScratchpad() {
           baseExisting = latest.content;
           baseRev = latest.rev;
           setDailyNoteInCaches(queryClient, date, latest.content, latest.rev);
+          content = compose();
           saved = await dailyNotesApi.save(
             date,
-            compose(),
+            content,
             undefined,
             baseRev,
           );
