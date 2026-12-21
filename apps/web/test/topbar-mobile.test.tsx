@@ -118,14 +118,6 @@ vi.mock("@/components/ActivityPopover", () => ({
   ),
 }));
 
-vi.mock("@/components/ThemeToggle", () => ({
-  ThemeToggle: () => (
-    <button type="button" aria-label="Switch to dark theme">
-      Theme
-    </button>
-  ),
-}));
-
 vi.mock("@/components/BrandMark", () => ({
   BrandMark: () => <span aria-hidden="true">◆</span>,
 }));
@@ -247,7 +239,7 @@ describe("TopBar at phone widths", () => {
     ).toBe("true");
   });
 
-  it("keeps Settings and the theme toggle inline below md", () => {
+  it("keeps Settings inline below md and does not render a theme toggle", () => {
     render(<TopBar />);
 
     const settings = screen.getByRole("link", { name: "Settings" });
@@ -255,9 +247,10 @@ describe("TopBar at phone widths", () => {
     expect(classTokens(settings)).not.toContain("md:hidden");
     expect(settings.className).toContain("min-[1180px]:hidden");
 
+    // Theme switching lives in Settings -> Appearance, not the shell bar.
     expect(
-      screen.getByRole("button", { name: "Switch to dark theme" }),
-    ).toBeTruthy();
+      screen.queryByRole("button", { name: /Switch to (dark|light) theme/ }),
+    ).toBeNull();
   });
 
   it("collapses secondary actions below md and shows them at md+", () => {

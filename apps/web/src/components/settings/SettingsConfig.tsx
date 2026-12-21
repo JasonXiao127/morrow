@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import {
   Bell,
+  Clock,
   HardDrive,
   Info,
   KeyRound,
@@ -12,6 +13,7 @@ import {
 
 export type SettingsSection =
   | "account"
+  | "appearance"
   | "timezone"
   | "mcp"
   | "devices"
@@ -26,7 +28,8 @@ export const SECTIONS: Array<{
   icon: ReactNode;
 }> = [
   { id: "account", label: "Account", icon: <UserRound className="h-4 w-4" /> },
-  { id: "timezone", label: "Timezone", icon: <Palette className="h-4 w-4" /> },
+  { id: "appearance", label: "Appearance", icon: <Palette className="h-4 w-4" /> },
+  { id: "timezone", label: "Timezone", icon: <Clock className="h-4 w-4" /> },
   { id: "mcp", label: "Hermes / MCP", icon: <PlugZap className="h-4 w-4" /> },
   { id: "devices", label: "Devices & notifications", icon: <Bell className="h-4 w-4" /> },
   { id: "tags", label: "Tags", icon: <TagIcon className="h-4 w-4" /> },

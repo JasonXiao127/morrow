@@ -11,6 +11,7 @@ import { HermesMcpPanel } from "@/components/settings/HermesMcpPanel";
 import { OwnerOnlyNotice } from "@/components/settings/SettingsPrimitives";
 import { SettingsAboutSection } from "@/components/settings/SettingsAboutSection";
 import { SettingsAccountSection } from "@/components/settings/SettingsAccountSection";
+import { SettingsAppearanceSection } from "@/components/settings/SettingsAppearanceSection";
 import { SettingsBackupSection } from "@/components/settings/SettingsBackupSection";
 import { SettingsDevicesSection } from "@/components/settings/SettingsDevicesSection";
 import { SettingsTimezoneSection } from "@/components/settings/SettingsTimezoneSection";
@@ -139,6 +140,13 @@ export function SettingsPage() {
             />
           ) : null}
 
+          {section === "appearance" ? (
+            <SettingsAppearanceSection
+              preference={preference}
+              setPreference={setPreference}
+            />
+          ) : null}
+
           {isOwner && section === "timezone" ? (
             <SettingsTimezoneSection
               account={account}
@@ -203,11 +211,7 @@ export function SettingsPage() {
           ) : null}
 
           {section === "about" ? (
-            <SettingsAboutSection
-              preference={preference}
-              setPreference={setPreference}
-              standalone={push.standalone}
-            />
+            <SettingsAboutSection standalone={push.standalone} />
           ) : null}
         </div>
       </div>

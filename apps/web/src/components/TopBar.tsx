@@ -27,7 +27,6 @@ import { usePendingProposals } from "@/lib/proposals";
 import { cn } from "@/lib/utils";
 import { ActivityPopover } from "./ActivityPopover";
 import { BrandMark } from "./BrandMark";
-import { ThemeToggle } from "./ThemeToggle";
 import { useShell } from "./shell-context";
 
 function SyncStatus() {
@@ -153,9 +152,9 @@ export function TopBar() {
     !(push.permission === "granted" && push.subscribed);
 
   // Below md the secondary rail actions collapse into this overflow
-  // panel (see the cluster below) so Settings and the theme toggle stay
-  // reachable on a 320px viewport; at md+ the panel button is hidden and
-  // the inline actions render as before. A plain disclosure
+  // panel (see the cluster below) so Settings stays reachable on a 320px
+  // viewport; at md+ the panel button is hidden and the inline actions
+  // render as before. A plain disclosure
   // panel (not a Radix menu) hosts ActivityPopover, which owns its own
   // Radix dropdown and cannot be nested inside another menu.
   const [overflowOpen, setOverflowOpen] = useState(false);
@@ -594,7 +593,6 @@ export function TopBar() {
             />
           ) : null}
         </Link>
-        <ThemeToggle />
       </div>
     </header>
   );
