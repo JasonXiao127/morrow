@@ -627,7 +627,7 @@ describe("CSRF", () => {
 
   it("accepts LAN origin differing from APP_URL when SFS says same-origin", async () => {
     // The reported regression: APP_URL=http://127.0.0.1:4577 but the browser
-    // opened http://192.168.1.52:3300. Origin.host matches the Host header
+    // opened http://192.168.1.10:3300. Origin.host matches the Host header
     // the browser sent to that front door, so the request passes even
     // though the Origin differs from APP_URL (scheme is not compared).
     const { app } = await freshApp();
@@ -635,8 +635,8 @@ describe("CSRF", () => {
       method: "POST",
       url: "/api/setup",
       headers: {
-        host: "192.168.1.52:3300",
-        origin: "http://192.168.1.52:3300",
+        host: "192.168.1.10:3300",
+        origin: "http://192.168.1.10:3300",
         "sec-fetch-site": "same-origin",
       },
       payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
@@ -650,8 +650,8 @@ describe("CSRF", () => {
       method: "POST",
       url: "/api/setup",
       headers: {
-        host: "192.168.1.52:3300",
-        origin: "http://192.168.1.52:3300",
+        host: "192.168.1.10:3300",
+        origin: "http://192.168.1.10:3300",
       },
       payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
     });

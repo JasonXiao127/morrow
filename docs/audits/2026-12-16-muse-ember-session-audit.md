@@ -2,8 +2,8 @@
 
 Date: 2026-12-16
 
-Scope: the OpenChamber session "Muse Ember application audit"
-(`ses_da3985cd9ffemrpgPcMbqEq757`), its resulting local commits
+Scope: the OpenChamber session "Muse Ember application audit", its resulting
+local commits
 (`origin/main` `32e3f58` through `a9c3be5`), and the live `morrow-app-1`
 container observed at audit time (`da692318...`, healthy).
 
@@ -26,7 +26,7 @@ proofs lived in `/tmp` instead of the repository.
 | Verification rigor | C+ | Strong unit and ad-hoc probing, but two P1 regressions introduced by its own changes reached live before being caught. |
 | Release discipline | C | Repeated live redeploys of uncommitted or under-verified builds; no candidate-image smoke gate in the deploy script. |
 | Change hygiene | C | About 70k changed lines across 300 files in 17 oversized commits, including buried major dependency upgrades. |
-| Evidence durability | C | Many probes and deployed checks lived in `/tmp/opencode` and chat rather than committed scripts. |
+| Evidence durability | C | Many probes and deployed checks lived in a temporary directory and chat rather than committed scripts. |
 
 ## What held up
 
@@ -81,7 +81,7 @@ Evidence:
 - The first seven live redeploys were built from uncommitted working trees.
 - Deployment did not verify which source revision the running image came
   from, and a failed readiness check had no candidate pre-flight.
-- Ad-hoc pre-deploy backups were copied into `/tmp/opencode` during the
+- Ad-hoc pre-deploy backups were copied into a temporary directory during the
   session; those files contained live task data in plaintext and were later
   removed.
 
