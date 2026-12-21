@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   openCalendar: vi.fn(),
   openHermes: vi.fn(),
   openInspector: vi.fn(),
+  toggleRail: vi.fn(),
   toggleSidebar: vi.fn(),
   navigate: vi.fn(),
   state: {
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => ({
     hermesAvailable: true,
     pending: [] as Array<{ id: string; summary: string }>,
     selectedTaskId: null as string | null,
+    railVisible: false,
     sidebarOpen: false,
   },
 }));
@@ -99,9 +101,10 @@ vi.mock("@/components/shell-context", () => ({
     openHermes: mocks.openHermes,
     openInspector: mocks.openInspector,
     railTab: null,
-    railVisible: false,
+    railVisible: mocks.state.railVisible,
     sidebarCollapsed: false,
     sidebarOpen: mocks.state.sidebarOpen,
+    toggleRail: mocks.toggleRail,
     toggleSidebar: mocks.toggleSidebar,
     selectedTaskId: mocks.state.selectedTaskId,
   }),
@@ -203,6 +206,7 @@ describe("TopBar at phone widths", () => {
     mocks.state.hermesAvailable = true;
     mocks.state.pending = [];
     mocks.state.selectedTaskId = null;
+    mocks.state.railVisible = false;
     mocks.state.sidebarOpen = false;
     for (const fn of [
       mocks.openPalette,
@@ -211,6 +215,7 @@ describe("TopBar at phone widths", () => {
       mocks.openCalendar,
       mocks.openHermes,
       mocks.openInspector,
+      mocks.toggleRail,
       mocks.toggleSidebar,
       mocks.navigate,
     ]) {
@@ -258,16 +263,18 @@ describe("TopBar at phone widths", () => {
   it("collapses secondary actions below md and shows them at md+", () => {
     render(<TopBar />);
 
-    for (const name of [
-      "Calendar panel",
-      "Ask Hermes",
-      "Inspector: select a reminder",
-      "Open proposal inbox",
-    ]) {
+    for (const name of ["Contextual panel", "Open proposal inbox"]) {
       const trigger = screen.getByRole("button", { name });
       expect(classTokens(trigger)).toContain("hidden");
       expect(classTokens(trigger)).toContain("md:inline-flex");
     }
+
+    // One panel toggle replaces the old per-tab rail triggers.
+    expect(screen.queryByRole("button", { name: "Calendar panel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask Hermes" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Inspector: select a reminder" }),
+    ).toBeNull();
 
     const activity = screen.getByRole("button", {
       name: "Recent activity",
@@ -275,6 +282,22 @@ describe("TopBar at phone widths", () => {
     const wrapper = activity.parentElement as HTMLElement;
     expect(classTokens(wrapper)).toContain("hidden");
     expect(classTokens(wrapper)).toContain("md:inline-flex");
+  });
+
+  it("toggles the single contextual panel button and reflects rail visibility", () => {
+    const { rerender } = render(<TopBar />);
+    const toggle = screen.getByRole("button", { name: "Contextual panel" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("title")).toBe("Open contextual panel");
+
+    fireEvent.click(toggle);
+    expect(mocks.toggleRail).toHaveBeenCalledTimes(1);
+
+    mocks.state.railVisible = true;
+    rerender(<TopBar />);
+    const openToggle = screen.getByRole("button", { name: "Contextual panel" });
+    expect(openToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(openToggle.getAttribute("title")).toBe("Collapse contextual panel");
   });
 
   it("offers a md:hidden overflow button that is closed by default", () => {

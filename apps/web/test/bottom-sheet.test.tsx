@@ -288,3 +288,40 @@ describe("BottomSheet visualViewport keyboard handling", () => {
     expect(panel.style.transition).toBe("none");
   });
 });
+
+describe("BottomSheet header", () => {
+  it("shows the visible title row and close button by default", async () => {
+    render(
+      <BottomSheet open onOpenChange={() => undefined} title="Details">
+        {sheetBody()}
+      </BottomSheet>,
+    );
+    const panel = await screen.findByRole("dialog", { name: "Details" });
+    expect(panel).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close panel" })).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { name: "Details", hidden: true }),
+    ).toBeTruthy();
+  });
+
+  it("hideHeader omits the visible title/close row but keeps the dialog title", async () => {
+    render(
+      <BottomSheet
+        open
+        onOpenChange={() => undefined}
+        title="Details"
+        hideHeader
+      >
+        {sheetBody()}
+      </BottomSheet>,
+    );
+    const panel = await screen.findByRole("dialog", { name: "Details" });
+    expect(panel).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close panel" })).toBeNull();
+    // Only the visually-hidden dialog title remains; the visible heading
+    // (aria-hidden duplicate) is omitted along with the close button.
+    expect(
+      screen.getAllByRole("heading", { name: "Details", hidden: true }),
+    ).toHaveLength(1);
+  });
+});

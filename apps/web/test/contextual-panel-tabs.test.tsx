@@ -81,8 +81,15 @@ afterEach(() => {
   cleanup();
 });
 
-function renderHost() {
-  return render(<ContextualPanelHost tasks={[]} lists={[]} variant="rail" />);
+function renderHost(showClose?: boolean) {
+  return render(
+    <ContextualPanelHost
+      tasks={[]}
+      lists={[]}
+      variant="rail"
+      showClose={showClose}
+    />,
+  );
 }
 
 function tab(name: string): HTMLElement {
@@ -224,5 +231,33 @@ describe("ContextualPanelHost APG tabs (manual activation)", () => {
     fireEvent.keyDown(inspector, { key: "ArrowRight" });
     expect(document.activeElement).toBe(calendar);
     expect(state.shell.openHermes).not.toHaveBeenCalled();
+  });
+});
+
+describe("ContextualPanelHost header close control", () => {
+  it("shows the collapse button by default and closes the rail", () => {
+    renderHost();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Collapse right sidebar" }),
+    );
+    expect(state.shell.closeRail).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the collapse button when showClose is explicitly true", () => {
+    renderHost(true);
+    expect(
+      screen.getByRole("button", { name: "Collapse right sidebar" }),
+    ).toBeTruthy();
+  });
+
+  it("omits the collapse button when showClose is false (desktop inline rail)", () => {
+    renderHost(false);
+    expect(
+      screen.queryByRole("button", { name: "Collapse right sidebar" }),
+    ).toBeNull();
+    // The tab strip remains the single panel switcher.
+    expect(tab("Calendar")).toBeTruthy();
+    expect(tab("Hermes")).toBeTruthy();
+    expect(tab("Inspector")).toBeTruthy();
   });
 });

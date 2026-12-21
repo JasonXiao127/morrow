@@ -22,12 +22,14 @@ export function BottomSheet({
   open,
   onOpenChange,
   title,
+  hideHeader = false,
   children,
   className,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  hideHeader?: boolean;
   children: ReactNode;
   className?: string;
 }) {
@@ -157,21 +159,23 @@ export function BottomSheet({
               aria-hidden="true"
             />
           </div>
-          <div className="flex items-center justify-between gap-2 px-4 pb-2">
-            {/* The visually-hidden Dialog.Title above already names
-                this dialog; hide the visible duplicate from AT. */}
-            <h2 className="serif text-22 text-ink" aria-hidden="true">
-              {title}
-            </h2>
-            <button
-              type="button"
-              className="icon-btn -mr-2"
-              aria-label="Close panel"
-              onClick={() => onOpenChange(false)}
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
+          {hideHeader ? null : (
+            <div className="flex items-center justify-between gap-2 px-4 pb-2">
+              {/* The visually-hidden Dialog.Title above already names
+                  this dialog; hide the visible duplicate from AT. */}
+              <h2 className="serif text-22 text-ink" aria-hidden="true">
+                {title}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn -mr-2"
+                aria-label="Close panel"
+                onClick={() => onOpenChange(false)}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-5">
             {children}
           </div>

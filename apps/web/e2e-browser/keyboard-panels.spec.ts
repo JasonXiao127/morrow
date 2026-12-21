@@ -27,9 +27,11 @@ function monthEndKey(key: string): string {
 }
 
 async function openCalendarRail(page: import("@playwright/test").Page) {
-  // /today arrives with the rail collapsed on desktop; the TopBar rail
-  // trigger (aria-label "Calendar panel") opens it on the Calendar tab.
-  await page.getByRole("button", { name: "Calendar panel", exact: true }).click();
+  // /today arrives with the rail collapsed on desktop; the single TopBar
+  // panel toggle (aria-label "Contextual panel") opens it on the Calendar tab.
+  await page
+    .getByRole("button", { name: "Contextual panel", exact: true })
+    .click();
   await expect(page.locator("#rail-panel-calendar")).toBeVisible({
     timeout: 15_000,
   });

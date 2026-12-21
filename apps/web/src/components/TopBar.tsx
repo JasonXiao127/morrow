@@ -3,7 +3,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode,
 } from "react";
 import {
   CalendarDays,
@@ -25,7 +24,6 @@ import { replayOutbox } from "@/lib/outbox";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useBootstrapQuery } from "@/lib/queries";
 import { usePendingProposals } from "@/lib/proposals";
-import { useHermesSettings } from "@/lib/hermes";
 import { cn } from "@/lib/utils";
 import { ActivityPopover } from "./ActivityPopover";
 import { BrandMark } from "./BrandMark";
@@ -125,35 +123,6 @@ export function overflowMenuItemIndexForKey(
   }
 }
 
-function RailTrigger({
-  active,
-  label,
-  title,
-  onClick,
-  className,
-  children,
-}: {
-  active: boolean;
-  label: string;
-  title: string;
-  onClick: () => void;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      className={cn("icon-btn", active && "text-accent", className)}
-      aria-label={label}
-      aria-pressed={active}
-      title={title}
-      onClick={onClick}
-    >
-      {children}
-    </button>
-  );
-}
-
 export function TopBar() {
   const {
     openPalette,
@@ -166,12 +135,12 @@ export function TopBar() {
     railVisible,
     sidebarCollapsed,
     sidebarOpen,
+    toggleRail,
     toggleSidebar,
     selectedTaskId,
   } = useShell();
   const { data: bootstrap } = useBootstrapQuery();
   const canUseProposals = canUseMcpProposals(bootstrap);
-  const { data: hermesSettings } = useHermesSettings(canUseProposals);
   const pending = usePendingProposals(canUseProposals);
   const pendingCount = pending.data?.proposals.length ?? 0;
   const firstPending = pending.data?.proposals[0] ?? null;
@@ -182,12 +151,11 @@ export function TopBar() {
     push.supported &&
     push.secureContext &&
     !(push.permission === "granted" && push.subscribed);
-  const hermesAvailable = canUseProposals && hermesSettings?.available;
 
   // Below md the secondary rail actions collapse into this overflow
   // panel (see the cluster below) so Settings and the theme toggle stay
   // reachable on a 320px viewport; at md+ the panel button is hidden and
-  // the inline triggers render exactly as before. A plain disclosure
+  // the inline actions render as before. A plain disclosure
   // panel (not a Radix menu) hosts ActivityPopover, which owns its own
   // Radix dropdown and cannot be nested inside another menu.
   const [overflowOpen, setOverflowOpen] = useState(false);
@@ -457,39 +425,23 @@ export function TopBar() {
           </button>
         ) : null}
 
-        <RailTrigger
-          active={railVisible && railTab === "calendar"}
-          label="Calendar panel"
-          title="Calendar"
-          onClick={openCalendar}
-          className="hidden md:inline-flex"
-        >
-          <CalendarDays className="h-[18px] w-[18px]" aria-hidden="true" />
-        </RailTrigger>
-        {hermesAvailable ? (
-          <RailTrigger
-            active={railVisible && railTab === "hermes"}
-            label="Ask Hermes"
-            title="Ask Hermes (⌘J)"
-            onClick={openHermes}
-            className="hidden md:inline-flex"
-          >
-            <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />
-          </RailTrigger>
-        ) : null}
-        <RailTrigger
-          active={railVisible && railTab === "task" && Boolean(selectedTaskId)}
-          label={
-            selectedTaskId ? "Open inspector" : "Inspector: select a reminder"
-          }
+        <button
+          type="button"
+          className={cn(
+            "icon-btn hidden md:inline-flex",
+            railVisible && "text-accent",
+          )}
+          aria-label="Contextual panel"
+          aria-pressed={railVisible}
           title={
-            selectedTaskId ? "Inspector" : "Select a reminder to inspect it"
+            railVisible
+              ? "Collapse contextual panel"
+              : "Open contextual panel"
           }
-          onClick={openInspector}
-          className="hidden md:inline-flex"
+          onClick={toggleRail}
         >
           <PanelRight className="h-[18px] w-[18px]" aria-hidden="true" />
-        </RailTrigger>
+        </button>
 
         <span className="hidden md:inline-flex">
           <ActivityPopover />
@@ -576,10 +528,9 @@ export function TopBar() {
               />
               <span className="flex-1 truncate">Calendar</span>
             </button>
-            {/* Always listed (unlike the md+ rail trigger, which is
-                gated on availability): the Hermes panel tab on desktop
-                always opens the pocket, which itself shows the off
-                state, so mobile must not hide the only entry point. */}
+            {/* Always listed: the Hermes panel tab opens the pocket,
+                which itself shows the off state, so mobile must not hide
+                the only entry point. */}
             <button
               type="button"
               role="menuitem"

@@ -66,10 +66,14 @@ export function ContextualPanelHost({
   tasks,
   lists,
   variant = "rail",
+  showClose = true,
 }: {
   tasks: Task[];
   lists: TaskList[];
   variant?: "rail" | "sheet";
+  /** When false, the host header omits its collapse/close button (desktop
+   * inline rail, where the TopBar owns the single panel toggle). */
+  showClose?: boolean;
 }) {
   const shell = useShell();
   // Keying the pocket by account (below) remounts it on a user switch, so
@@ -181,15 +185,17 @@ export function ContextualPanelHost({
             );
           })}
         </div>
-        <button
-          type="button"
-          className="icon-btn touch-icon-44 h-9 w-9 shrink-0"
-          aria-label="Collapse right sidebar"
-          title="Collapse panel"
-          onClick={shell.closeRail}
-        >
-          <PanelRightClose className="h-4 w-4" aria-hidden="true" />
-        </button>
+        {showClose ? (
+          <button
+            type="button"
+            className="icon-btn touch-icon-44 h-9 w-9 shrink-0"
+            aria-label="Collapse right sidebar"
+            title="Collapse panel"
+            onClick={shell.closeRail}
+          >
+            <PanelRightClose className="h-4 w-4" aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">

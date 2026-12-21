@@ -1238,7 +1238,12 @@ export function App() {
                 className="flex w-[360px] shrink-0 flex-col overflow-hidden border-l border-hairline bg-surface"
                 aria-label="Contextual panel"
               >
-                {railContent}
+                <ContextualPanelHost
+                  tasks={tasks}
+                  lists={lists}
+                  variant="rail"
+                  showClose={false}
+                />
               </aside>
             ) : null}
           </div>
@@ -1272,6 +1277,7 @@ export function App() {
           }}
           title={panelTitle ?? "Overview"}
           side="right"
+          hideHeader
         >
           {railContent}
         </SlideOver>
@@ -1284,6 +1290,7 @@ export function App() {
             if (!open) closePanel();
           }}
           title={panelTitle ?? "Details"}
+          hideHeader
         >
           <ContextualPanelHost tasks={tasks} lists={lists} variant="sheet" />
         </BottomSheet>
