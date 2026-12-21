@@ -65,10 +65,22 @@ concurrent Argon2 operations and queues at most eight; overflow is a retryable
 
 Session cookies:
 
-| Context | Name | Flags |
+`COOKIE_SECURE` selects the cookie security mode: `auto` (default), `always`,
+or `never`; any other value is rejected at boot. With `auto`, secure cookies
+are used only when `APP_URL` starts with `https://` (decoupled from
+`NODE_ENV`, so the production Docker image on a plain-HTTP LAN issues usable
+cookies). `always` forces secure cookies and warns on a non-localhost `http://`
+`APP_URL`; `never` forces the non-secure cookie and warns on an `https://`
+`APP_URL`.
+
+| Mode / context | Name | Flags |
 |---|---|---|
-| HTTPS, or `NODE_ENV=production` | `__Host-reminders_session` | `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` |
-| Plain-http dev fallback | `reminders_session` | `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (no `Secure`) |
+| Secure (`auto` with `https://` `APP_URL`, or `always`) | `__Host-reminders_session` | `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` |
+| Non-secure (`auto` with `http://` `APP_URL`, or `never`) | `reminders_session` | `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (no `Secure`) |
+
+Plain HTTP is for trusted LAN, VPN, or Tailscale subnet-router deployments
+only, never the public internet: credentials and session cookies traverse the
+network in cleartext. Firewall the published port.
 
 `__Host-` requires `Secure`, `Path=/`, and no `Domain`; the app sets exactly
 that. The raw token is 32 random bytes base64url (256 bits); SQLite stores only
@@ -235,7 +247,8 @@ Only allowlisted columns leave the database:
   `hermesMode`, `hermesApprovalPolicy`, `hermesGatewayUrl`, `backup`,
   `agent`, `digest`, `theme`, `vapid_public_key`, `vapidPublicKey`.
 - Excluded: `users` (password hashes), `sessions` (token hashes),
-  `push_subscriptions` (endpoint/p256dh/auth), `capture_tokens`,
+  `push_subscriptions` (endpoint/p256dh/auth), `notification_targets` (target
+  configs and write-only `secret_value`), `capture_tokens`,
   `mcp_tokens` (bearer token hashes),
   `attachments` (bytes and metadata), `caldav_changes`, `deliveries`,
   `agent_messages`, `proposals`, `backup_runs`, `scheduler_state`,
@@ -396,6 +409,24 @@ resolution/pinning on the built-in allowlist path); custom-relay endpoints
 VAPID subject must be a real `mailto:` or `https:` contact; Apple rejects
 localhost (the unset fallback may be `mailto:morrow@localhost` in dev only).
 
+## External notification channels (ntfy / Webhook)
+
+- Targets live in the per-user `notification_targets` table. `secret_value`
+  (bearer token or HMAC secret) is write-only: stored in the database, never
+  returned by the API, never logged, and excluded from JSON backups alongside
+  `push_subscriptions`. The API exposes only `hasSecret`.
+- Outbound sends recheck the recipient's task access at send time, so moving a
+  task to another user's private list stops delivery to a former recipient's
+  topic or webhook.
+- URLs are validated with `urlGuard` on create/update and re-resolved and
+  DNS-pinned (`resolveGuardedUrl` + pinned lookup) at every send; redirects are
+  disabled. `NOTIFY_ALLOW_HTTP=1` and `NOTIFY_ALLOW_PRIVATE=1` are exact-value
+  opt-ins for LAN/Docker relays. Cloud metadata and reserved ranges remain
+  blocked even with `NOTIFY_ALLOW_PRIVATE=1`.
+- `Authorization`, signature, and token headers are redacted from logs and
+  errors. `privacy_mode` sends content-free payloads (fixed title/body with no
+  task titles or details) for public topics and relays.
+
 ## Rate limits
 
 Limits are in-memory per app process (Compose runs one app replica); a restart
@@ -440,8 +471,10 @@ default-src 'self';script-src 'self';style-src 'self' 'unsafe-inline';font-src '
 ```
 
 No `upgrade-insecure-requests`. HSTS is sent by the app only when
-`NODE_ENV=production` (`max-age=31536000; includeSubDomains`) and by Caddy at
-the TLS edge; it is absent in development. `/api/*`, `/healthz`, and `/readyz`
+`NODE_ENV=production` and `APP_URL` is `https://` (`max-age=31536000;
+includeSubDomains`); `Caddyfile` scopes its HSTS header to the HTTPS protocol
+via a matcher, and it is absent in development and on plain-HTTP origins.
+`/api/*`, `/healthz`, and `/readyz`
 are `Cache-Control: no-store`. Caddy adds `X-Frame-Options: DENY`,
 `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`; the app
 sets the CSP `frame-ancestors 'none'`. COOP is `same-origin` on every response,

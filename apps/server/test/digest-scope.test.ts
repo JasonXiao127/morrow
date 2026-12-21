@@ -228,7 +228,7 @@ describe("digest tick task-load gate", () => {
       expect(early).toEqual({
         morning: false,
         weekly: false,
-        channels: { webpush: 0 },
+        channels: { webpush: 0, external: 0 },
       });
       expect(sqls.some((sql) => sql.includes("FROM tasks t"))).toBe(false);
 
@@ -326,7 +326,7 @@ describe("digest delivery failure retry", () => {
       expect(failed).toEqual({
         morning: false,
         weekly: false,
-        channels: { webpush: 0 },
+        channels: { webpush: 0, external: 0 },
       });
       expect(sends).toBe(2);
       const markersAfterFailure = database.sqlite
@@ -358,7 +358,7 @@ describe("digest delivery failure retry", () => {
       expect(sent).toEqual({
         morning: true,
         weekly: true,
-        channels: { webpush: 2 },
+        channels: { webpush: 2, external: 0 },
       });
       expect(sends).toBe(4);
       const markersAfterSuccess = database.sqlite
@@ -384,7 +384,7 @@ describe("digest delivery failure retry", () => {
       expect(repeat).toEqual({
         morning: false,
         weekly: false,
-        channels: { webpush: 0 },
+        channels: { webpush: 0, external: 0 },
       });
       expect(sends).toBe(4);
     } finally {

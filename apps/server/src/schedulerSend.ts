@@ -17,6 +17,13 @@ import {
 import { exceptionForOccurrence } from "./schedulerRecurrence.js";
 import type { PushDeliveryResult } from "./push.js";
 
+/** Channels this build can deliver; historical/unknown rows are skipped. */
+export const SUPPORTED_DELIVERY_CHANNELS = new Set([
+  "webpush",
+  "ntfy",
+  "webhook",
+]);
+
 /**
  * Re-check quiet hours and task state after claim, before touching the
  * network. Settings can change between enqueue and send, and M1 may complete
@@ -38,7 +45,7 @@ export function filterClaimedForSend(
   for (const delivery of claimed) {
     // Historical rows may use a channel this build no longer sends. Skip them
     // without a network call or retry loop.
-    if (delivery.channel !== "webpush") {
+    if (!SUPPORTED_DELIVERY_CHANNELS.has(delivery.channel)) {
       db.prepare(
         `UPDATE deliveries
          SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
@@ -68,13 +75,22 @@ export function filterClaimedForSend(
                   t.status, t.snoozed_until, t.deleted_at
              FROM tasks t
              JOIN users u ON u.id = t.user_id
-             LEFT JOIN push_subscriptions s
-               ON s.id = ? AND s.deleted_at IS NULL
+             LEFT JOIN push_subscriptions ps
+               ON ? = 'webpush' AND ps.id = ? AND ps.deleted_at IS NULL
+             LEFT JOIN notification_targets nt
+               ON ? IN ('ntfy','webhook') AND nt.id = ? AND nt.deleted_at IS NULL
              LEFT JOIN users ru
-               ON ru.id = s.user_id AND ru.deleted_at IS NULL
+               ON ru.id = COALESCE(ps.user_id, nt.user_id)
+              AND ru.deleted_at IS NULL
             WHERE t.id = ?`,
         )
-        .get(delivery.subscription_id, delivery.task_id) as typeof row;
+        .get(
+          delivery.channel,
+          delivery.subscription_id,
+          delivery.channel,
+          delivery.subscription_id,
+          delivery.task_id,
+        ) as typeof row;
     } catch (err) {
       // A thrown SELECT is transient (lock, IO), not "task gone": marking
       // the delivery skipped here would permanently drop a reminder for a

@@ -63,10 +63,12 @@
 	# The CSP below must stay directive-for-directive equal to the app's
 	# helmet policy; apps/server/test/headers.test.ts fails on drift. Never add
 	# upgrade-insecure-requests (it breaks plain-http development and LAN use).
-	# HSTS is meaningful only on the HTTPS site; Caddy adds it at the TLS edge.
+	# HSTS is meaningful only on HTTPS; scope it to TLS requests so a plain
+	# HTTP :80 site never advertises Strict-Transport-Security.
 	# COOP (same-origin) is emitted by the app; browsers ignore it on plain http.
+	@https protocol https
+	header @https Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"

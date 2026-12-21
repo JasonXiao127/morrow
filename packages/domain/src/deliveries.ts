@@ -28,54 +28,86 @@ export const LOST_ACCESS_DELIVERY_ERROR =
   "recipient no longer has task access";
 
 /**
- * True when a web-push delivery's subscription owner can still read the task.
+ * Task-readability predicate for a recipient user expression in a query where
+ * the task row is aliased `t` (same owner / list-owner / list-member SQL used
+ * by the access layer). The caller binds the user id parameters it references.
+ */
+function taskAccessSql(userExpr: string): string {
+  return `(
+    (t.list_id IS NULL AND ${userExpr} = t.user_id)
+    OR (t.list_id IS NOT NULL AND (
+      EXISTS (
+        SELECT 1 FROM lists lo
+         WHERE lo.id = t.list_id AND lo.user_id = ${userExpr}
+           AND lo.deleted_at IS NULL
+      )
+      OR EXISTS (
+        SELECT 1
+          FROM list_members lm
+          JOIN lists l ON l.id = lm.list_id
+         WHERE lm.list_id = t.list_id
+           AND lm.user_id = ${userExpr}
+           AND l.deleted_at IS NULL
+      )
+    ))
+  )`;
+}
+
+export const DELIVERY_CHANNELS = ["webpush", "ntfy", "webhook"] as const;
+export type DeliveryChannel = (typeof DELIVERY_CHANNELS)[number];
+const RECIPIENT_CHANNELS_SQL = "('webpush','ntfy','webhook')";
+
+/**
+ * True when a delivery's recipient can no longer read the task.
  *
- * A missing task is already lost access (the access query below finds no
- * row), and a soft-deleted task is now excluded the same way, so both fail
- * closed for direct callers. A missing subscription alone is deliberately
- * NOT lost access: send paths dead-letter missing/disabled subscriptions
- * separately (`push subscription missing or disabled`), and reporting it
- * here would mislabel that ledger row as an access cancellation.
+ * `subscription_id` is a row in `push_subscriptions` for `webpush` and a row
+ * in `notification_targets` for `ntfy`/`webhook`. A missing task is already
+ * lost access (the access query below finds no row), and a soft-deleted task
+ * is excluded the same way, so both fail closed for direct callers. A missing
+ * subscription/target alone is deliberately NOT lost access: send paths
+ * dead-letter missing/disabled recipients separately, and reporting it here
+ * would mislabel that ledger row as an access cancellation.
  */
 export function deliveryRecipientLostAccess(
   db: BetterDb,
   delivery: { channel: string; subscription_id: string; task_id: string },
 ): boolean {
-  if (delivery.channel !== "webpush" || !delivery.subscription_id) return false;
+  if (!delivery.subscription_id) return false;
+  if (
+    delivery.channel !== "webpush" &&
+    delivery.channel !== "ntfy" &&
+    delivery.channel !== "webhook"
+  ) {
+    return false;
+  }
   try {
-    const subscription = db
-      .prepare(
-        "SELECT id FROM push_subscriptions WHERE id = ? AND deleted_at IS NULL",
-      )
-      .get(delivery.subscription_id) as { id: string } | undefined;
-    if (!subscription) return false;
+    const recipient =
+      delivery.channel === "webpush"
+        ? (db
+            .prepare(
+              "SELECT user_id FROM push_subscriptions WHERE id = ? AND deleted_at IS NULL",
+            )
+            .get(delivery.subscription_id) as { user_id: string } | undefined)
+        : (db
+            .prepare(
+              "SELECT user_id FROM notification_targets WHERE id = ? AND deleted_at IS NULL",
+            )
+            .get(delivery.subscription_id) as { user_id: string } | undefined);
+    if (!recipient) return false;
     const row = db
       .prepare(
         `SELECT 1 AS allowed
            FROM tasks t
-           JOIN push_subscriptions s ON s.id = ?
           WHERE t.id = ? AND t.deleted_at IS NULL
-            AND (
-              (t.list_id IS NULL AND s.user_id = t.user_id)
-              OR (t.list_id IS NOT NULL AND (
-                EXISTS (
-                  SELECT 1 FROM lists lo
-                   WHERE lo.id = t.list_id AND lo.user_id = s.user_id
-                     AND lo.deleted_at IS NULL
-                )
-                OR EXISTS (
-                  SELECT 1
-                    FROM list_members lm
-                    JOIN lists l ON l.id = lm.list_id
-                   WHERE lm.list_id = t.list_id
-                     AND lm.user_id = s.user_id
-                     AND l.deleted_at IS NULL
-                )
-              ))
-            )
+            AND ${taskAccessSql("?")}
           LIMIT 1`,
       )
-      .get(delivery.subscription_id, delivery.task_id);
+      .get(
+        delivery.task_id,
+        recipient.user_id,
+        recipient.user_id,
+        recipient.user_id,
+      );
     return !row;
   } catch {
     // If access cannot be checked, err on the side of not sending.
@@ -105,32 +137,28 @@ export function cancelPendingDeliveriesForTask(
                 rev = rev + 1
           WHERE task_id = ?
             AND status IN ('pending', 'retry')
-            AND channel = 'webpush'
+            AND channel IN ${RECIPIENT_CHANNELS_SQL}
             AND subscription_id <> ''
-            AND subscription_id NOT IN (
-              SELECT s.id
-                FROM tasks t
-                JOIN push_subscriptions s
-                  ON (t.list_id IS NULL AND s.user_id = t.user_id)
-                  OR (t.list_id IS NOT NULL AND (
-                    EXISTS (
-                      SELECT 1 FROM lists lo
-                       WHERE lo.id = t.list_id AND lo.user_id = s.user_id
-                         AND lo.deleted_at IS NULL
-                    )
-                    OR EXISTS (
-                      SELECT 1
-                        FROM list_members lm
-                        JOIN lists l ON l.id = lm.list_id
-                       WHERE lm.list_id = t.list_id
-                         AND lm.user_id = s.user_id
-                         AND l.deleted_at IS NULL
-                    )
-                  ))
-               WHERE t.id = ?
+            AND NOT (
+              (channel = 'webpush' AND EXISTS (
+                SELECT 1
+                  FROM tasks t
+                  JOIN push_subscriptions s ON s.id = deliveries.subscription_id
+                 WHERE t.id = deliveries.task_id
+                   AND ${taskAccessSql("s.user_id")}
+              ))
+              OR (channel IN ('ntfy','webhook') AND EXISTS (
+                SELECT 1
+                  FROM tasks t
+                  JOIN notification_targets nt
+                    ON nt.id = deliveries.subscription_id
+                   AND nt.deleted_at IS NULL
+                 WHERE t.id = deliveries.task_id
+                   AND ${taskAccessSql("nt.user_id")}
+              ))
             )`,
       )
-      .run(LOST_ACCESS_DELIVERY_ERROR, toUtcIso(now), taskId, taskId);
+      .run(LOST_ACCESS_DELIVERY_ERROR, toUtcIso(now), taskId);
     return Number(info.changes);
   } catch {
     return 0;
@@ -278,31 +306,25 @@ export function cancelPendingDeliveriesForTaskIds(
               rev = rev + 1
         WHERE task_id IN (${placeholders})
           AND status IN ('pending', 'retry')
-          AND channel = 'webpush'
+          AND channel IN ${RECIPIENT_CHANNELS_SQL}
           AND subscription_id <> ''
-          AND NOT EXISTS (
-            SELECT 1
-              FROM tasks t
-              JOIN push_subscriptions s ON s.id = deliveries.subscription_id
-             WHERE t.id = deliveries.task_id
-               AND (
-                 (t.list_id IS NULL AND s.user_id = t.user_id)
-                 OR (t.list_id IS NOT NULL AND (
-                   EXISTS (
-                     SELECT 1 FROM lists lo
-                      WHERE lo.id = t.list_id AND lo.user_id = s.user_id
-                        AND lo.deleted_at IS NULL
-                   )
-                   OR EXISTS (
-                     SELECT 1
-                       FROM list_members lm
-                       JOIN lists l ON l.id = lm.list_id
-                      WHERE lm.list_id = t.list_id
-                        AND lm.user_id = s.user_id
-                        AND l.deleted_at IS NULL
-                   )
-                 ))
-               )
+          AND NOT (
+            (channel = 'webpush' AND EXISTS (
+              SELECT 1
+                FROM tasks t
+                JOIN push_subscriptions s ON s.id = deliveries.subscription_id
+               WHERE t.id = deliveries.task_id
+                 AND ${taskAccessSql("s.user_id")}
+            ))
+            OR (channel IN ('ntfy','webhook') AND EXISTS (
+              SELECT 1
+                FROM tasks t
+                JOIN notification_targets nt
+                  ON nt.id = deliveries.subscription_id
+                 AND nt.deleted_at IS NULL
+               WHERE t.id = deliveries.task_id
+                 AND ${taskAccessSql("nt.user_id")}
+            ))
           )`;
   try {
     // Chunk to stay well below SQLite's variable limit; the NOT EXISTS is

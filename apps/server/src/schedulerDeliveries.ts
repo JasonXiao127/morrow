@@ -37,11 +37,18 @@ import { dueFallbackInstant, oneOffOccurrenceKey } from "./schedulerRecurrence.j
  * no-device marker is never a candidate: it only exists when the eligible
  * set was empty, and per-subscription rows have a distinct dedupe key.
  */
+type DeliveryChannel = "webpush" | "ntfy" | "webhook";
+
+function channelOf(subscription: SubscriptionRow): DeliveryChannel {
+  return subscription.channel ?? "webpush";
+}
+
 function resetLostAccessSkippedDelivery(
   db: BetterDb,
   taskId: string,
   occurrenceKey: string,
   kind: "reminder" | "digest",
+  channel: DeliveryChannel,
   subscriptionId: string,
   nextAttemptAt: string | null,
   nowIso: string,
@@ -51,9 +58,9 @@ function resetLostAccessSkippedDelivery(
     .prepare(
       `SELECT id, status, last_error FROM deliveries
         WHERE task_id = ? AND occurrence_key = ? AND kind = ?
-          AND channel = 'webpush' AND subscription_id = ?`,
+          AND channel = ? AND subscription_id = ?`,
     )
-    .get(taskId, occurrenceKey, kind, subscriptionId) as
+    .get(taskId, occurrenceKey, kind, channel, subscriptionId) as
     | { id: string; status: string; last_error: string | null }
     | undefined;
   if (
@@ -65,7 +72,7 @@ function resetLostAccessSkippedDelivery(
   }
   if (
     deliveryRecipientLostAccess(db, {
-      channel: "webpush",
+      channel,
       subscription_id: subscriptionId,
       task_id: taskId,
     })
@@ -140,13 +147,14 @@ export function createDeliveries(
   for (const subscription of subscriptions) {
     const nextAttemptAt = attemptForSubscription(subscription);
     firstAttempt ??= nextAttemptAt;
+    const channel = channelOf(subscription);
     const id = newId();
     const info = insert.run(
       id,
       task.id,
       occurrenceKey,
       kind,
-      "webpush",
+      channel,
       subscription.id,
       "pending",
       nextAttemptAt,
@@ -165,6 +173,7 @@ export function createDeliveries(
         task.id,
         occurrenceKey,
         kind,
+        channel,
         subscription.id,
         nextAttemptAt,
         nowIso,
@@ -187,11 +196,15 @@ export function enabledSubscriptionsFor(
   db: BetterDb,
   task: TaskRow,
 ): SubscriptionRow[] {
-  // Shared lists notify every member's devices; private tasks stay owner-only.
+  // Shared lists notify every member's devices and external channels;
+  // private tasks stay owner-only. Every row is tagged with its delivery
+  // channel so createDeliveries, quiet hours and all-day scoping treat both
+  // recipient kinds uniformly.
   if (task.list_id) {
-    return db
+    const push = db
       .prepare(
-        `SELECT DISTINCT s.id, s.user_id, COALESCE(u.timezone, 'UTC') AS timezone
+        `SELECT DISTINCT s.id, s.user_id, COALESCE(u.timezone, 'UTC') AS timezone,
+                'webpush' AS channel
            FROM push_subscriptions s
            JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL
           WHERE s.enabled = 1 AND s.deleted_at IS NULL
@@ -207,16 +220,48 @@ export function enabledSubscriptionsFor(
           ORDER BY s.created_at ASC`,
       )
       .all(task.user_id, task.list_id, task.list_id) as SubscriptionRow[];
+    const targets = db
+      .prepare(
+        `SELECT DISTINCT t.id, t.user_id, COALESCE(u.timezone, 'UTC') AS timezone,
+                t.kind AS channel
+           FROM notification_targets t
+           JOIN users u ON u.id = t.user_id AND u.deleted_at IS NULL
+          WHERE t.enabled = 1 AND t.deleted_at IS NULL
+            AND (
+              t.user_id = ?
+              OR t.user_id = (
+                SELECT l.user_id FROM lists l WHERE l.id = ?
+              )
+              OR t.user_id IN (
+                SELECT lm.user_id FROM list_members lm WHERE lm.list_id = ?
+              )
+            )
+          ORDER BY t.created_at ASC`,
+      )
+      .all(task.user_id, task.list_id, task.list_id) as SubscriptionRow[];
+    return [...push, ...targets];
   }
-  return db
+  const push = db
     .prepare(
-      `SELECT s.id, s.user_id, COALESCE(u.timezone, 'UTC') AS timezone
+      `SELECT s.id, s.user_id, COALESCE(u.timezone, 'UTC') AS timezone,
+              'webpush' AS channel
          FROM push_subscriptions s
          JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL
         WHERE s.user_id = ? AND s.enabled = 1 AND s.deleted_at IS NULL
         ORDER BY s.created_at ASC`,
     )
     .all(task.user_id) as SubscriptionRow[];
+  const targets = db
+    .prepare(
+      `SELECT t.id, t.user_id, COALESCE(u.timezone, 'UTC') AS timezone,
+              t.kind AS channel
+         FROM notification_targets t
+         JOIN users u ON u.id = t.user_id AND u.deleted_at IS NULL
+        WHERE t.user_id = ? AND t.enabled = 1 AND t.deleted_at IS NULL
+        ORDER BY t.created_at ASC`,
+    )
+    .all(task.user_id) as SubscriptionRow[];
+  return [...push, ...targets];
 }
 /**
  * Whether any earlier tick has already inserted a delivery row for this
@@ -348,6 +393,7 @@ interface LostAccessCandidateRow {
   id: string;
   occurrence_key: string;
   subscription_id: string;
+  channel: string;
 }
 
 function lostAccessCandidateRows(
@@ -361,9 +407,10 @@ function lostAccessCandidateRows(
   try {
     rows = db
       .prepare(
-        `SELECT id, occurrence_key, subscription_id FROM deliveries
+        `SELECT id, occurrence_key, subscription_id, channel FROM deliveries
           WHERE task_id = ? AND status = 'skipped'
-            AND last_error = ? AND channel = 'webpush'
+            AND last_error = ?
+            AND channel IN ('webpush','ntfy','webhook')
             AND subscription_id <> ''
           ORDER BY id ASC`,
       )
@@ -374,15 +421,17 @@ function lostAccessCandidateRows(
   if (rows.length === 0) return [];
   const activeKeys = activeOneOffOccurrenceKeys(db, task, nowIso);
   if (activeKeys.size === 0) return [];
-  const byId = new Map(subscriptions.map((sub) => [sub.id, sub]));
+  const byId = new Map(
+    subscriptions.map((sub) => [`${channelOf(sub)}:${sub.id}`, sub]),
+  );
   const result: Array<{ row: LostAccessCandidateRow; timezone: string }> = [];
   for (const row of rows) {
-    const subscription = byId.get(row.subscription_id);
+    const subscription = byId.get(`${row.channel}:${row.subscription_id}`);
     if (!subscription) continue;
     if (!activeKeys.has(row.occurrence_key)) continue;
     if (
       deliveryRecipientLostAccess(db, {
-        channel: "webpush",
+        channel: row.channel,
         subscription_id: row.subscription_id,
         task_id: task.id,
       })
@@ -544,11 +593,13 @@ export function isDischargedFallback(
   if (hasArmedReminderHistory(db, task)) return true;
   const rows = db
     .prepare(
-      `SELECT subscription_id, status, last_error FROM deliveries
+      `SELECT channel, subscription_id, status, last_error FROM deliveries
         WHERE task_id = ? AND occurrence_key = ?
-          AND kind = 'reminder' AND channel = 'webpush'`,
+          AND kind = 'reminder'
+          AND channel IN ('webpush','ntfy','webhook')`,
     )
     .all(task.id, key) as Array<{
+    channel: string;
     subscription_id: string;
     status: string;
     last_error: string | null;
@@ -557,10 +608,11 @@ export function isDischargedFallback(
     return rows.some((row) => row.subscription_id === "");
   }
   const bySubscription = new Map(
-    rows.map((row) => [row.subscription_id, row]),
+    rows.map((row) => [`${row.channel}:${row.subscription_id}`, row]),
   );
   return subscriptions.every((subscription) => {
-    const row = bySubscription.get(subscription.id);
+    const channel = channelOf(subscription);
+    const row = bySubscription.get(`${channel}:${subscription.id}`);
     if (!row) return false;
     if (
       row.status === "skipped" &&
@@ -569,7 +621,7 @@ export function isDischargedFallback(
       // Uncovered only when the recipient can receive again; a recipient
       // who is still locked out stays discharged (row remains skipped).
       return deliveryRecipientLostAccess(db, {
-        channel: "webpush",
+        channel,
         subscription_id: subscription.id,
         task_id: task.id,
       });

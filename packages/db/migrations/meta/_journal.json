@@ -204,6 +204,13 @@
       "when": 1796754472102,
       "tag": "0029_reminder_disabled",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1796840872102,
+      "tag": "0030_notification_targets",
+      "breakpoints": true
     }
   ]
 }

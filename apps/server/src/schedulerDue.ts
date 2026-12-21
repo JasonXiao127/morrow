@@ -629,39 +629,71 @@ export function selectLostAccessRevivalTasks(
           WHERE t.deleted_at IS NULL
             AND t.status = 'open'
             AND t.rrule IS NULL
-            AND EXISTS (
-              SELECT 1 FROM deliveries d
-               JOIN push_subscriptions s
-                 ON s.id = d.subscription_id
-                AND s.deleted_at IS NULL AND s.enabled = 1
-               JOIN users su ON su.id = s.user_id AND su.deleted_at IS NULL
-               WHERE d.task_id = t.id
-                 AND d.status = 'skipped'
-                 AND d.channel = 'webpush'
-                 AND d.subscription_id <> ''
-                 AND d.last_error = 'recipient no longer has task access'
-                 AND d.updated_at >= ?
-                 AND (
-                   (t.list_id IS NULL AND s.user_id = t.user_id)
-                   OR (t.list_id IS NOT NULL AND (
-                     EXISTS (
-                       SELECT 1 FROM lists lo
-                        WHERE lo.id = t.list_id AND lo.user_id = s.user_id
-                          AND lo.deleted_at IS NULL
-                     )
-                     OR EXISTS (
-                       SELECT 1 FROM list_members lm
-                        JOIN lists l ON l.id = lm.list_id
-                        WHERE lm.list_id = t.list_id
-                          AND lm.user_id = s.user_id
-                          AND l.deleted_at IS NULL
-                     )
-                   ))
-                 )
+            AND (
+              EXISTS (
+                SELECT 1 FROM deliveries d
+                 JOIN push_subscriptions s
+                   ON s.id = d.subscription_id
+                  AND s.deleted_at IS NULL AND s.enabled = 1
+                 JOIN users su ON su.id = s.user_id AND su.deleted_at IS NULL
+                 WHERE d.task_id = t.id
+                   AND d.status = 'skipped'
+                   AND d.channel = 'webpush'
+                   AND d.subscription_id <> ''
+                   AND d.last_error = 'recipient no longer has task access'
+                   AND d.updated_at >= ?
+                   AND (
+                     (t.list_id IS NULL AND s.user_id = t.user_id)
+                     OR (t.list_id IS NOT NULL AND (
+                       EXISTS (
+                         SELECT 1 FROM lists lo
+                          WHERE lo.id = t.list_id AND lo.user_id = s.user_id
+                            AND lo.deleted_at IS NULL
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM list_members lm
+                           JOIN lists l ON l.id = lm.list_id
+                          WHERE lm.list_id = t.list_id
+                            AND lm.user_id = s.user_id
+                            AND l.deleted_at IS NULL
+                       )
+                     ))
+                   )
+              )
+              OR EXISTS (
+                SELECT 1 FROM deliveries d
+                 JOIN notification_targets nt
+                   ON nt.id = d.subscription_id
+                  AND nt.deleted_at IS NULL AND nt.enabled = 1
+                 JOIN users nu ON nu.id = nt.user_id AND nu.deleted_at IS NULL
+                 WHERE d.task_id = t.id
+                   AND d.status = 'skipped'
+                   AND d.channel IN ('ntfy','webhook')
+                   AND d.subscription_id <> ''
+                   AND d.last_error = 'recipient no longer has task access'
+                   AND d.updated_at >= ?
+                   AND (
+                     (t.list_id IS NULL AND nt.user_id = t.user_id)
+                     OR (t.list_id IS NOT NULL AND (
+                       EXISTS (
+                         SELECT 1 FROM lists lo
+                          WHERE lo.id = t.list_id AND lo.user_id = nt.user_id
+                            AND lo.deleted_at IS NULL
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM list_members lm
+                           JOIN lists l ON l.id = lm.list_id
+                          WHERE lm.list_id = t.list_id
+                            AND lm.user_id = nt.user_id
+                            AND l.deleted_at IS NULL
+                       )
+                     ))
+                   )
+              )
             )
           ORDER BY t.updated_at DESC, t.id ASC`,
       )
-      .iterate(lookback) as IterableIterator<TaskRow>;
+      .iterate(lookback, lookback) as IterableIterator<TaskRow>;
     const selected: TaskRow[] = [];
     const excluded = new Set(excludeIds);
     for (const row of rows) {

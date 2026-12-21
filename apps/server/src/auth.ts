@@ -6,8 +6,12 @@
  * - Argon2id: 64 MiB / t=3 / p=1 (exceeds the ≥19 MiB, t≥2, p=1 floor).
  *   Unique salt per hash (argon2 default); rehash on login when params stale.
  * - Session cookie: `__Host-reminders_session; Secure; HttpOnly;
- *   SameSite=Strict; Path=/`. 256-bit token, SHA-256 hex at rest, rotated on
- *   login/reset. 7-day idle + 30-day absolute expiry.
+ *   SameSite=Strict; Path=/` when secure cookies are on (`COOKIE_SECURE=auto`
+ *   with an https APP_URL, or `always`). Plain `reminders_session` without
+ *   `Secure` when off (`auto` on plain HTTP, or `never`), so plain-HTTP LAN /
+ *   subnet deployments work; selection is decoupled from NODE_ENV. 256-bit
+ *   token, SHA-256 hex at rest, rotated on login/reset. 7-day idle + 30-day
+ *   absolute expiry.
  * - CSRF: unsafe /api* methods require Origin match or Sec-Fetch-Site
  *   same-origin when those headers are present (browsers always send one);
  *   bare non-browser clients (curl) with neither header are allowed through.
@@ -225,15 +229,19 @@ export function sha256Hex(input: string): string {
   return crypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-/** Dev-only fallback cookie name for http://localhost (no Secure). */
+/**
+ * Unprefixed cookie name used when secure cookies are off (plain-HTTP LAN /
+ * subnet deployments and http://localhost development; no Secure attribute).
+ */
 export const DEV_SESSION_COOKIE = "reminders_session";
 
-/** Read the session token from either the __Host- or dev cookie. */
+/** Read the session token from either the __Host- or plain cookie. */
 export function readSessionToken(req: FastifyRequest): string | null {
   const cookies = (req.cookies as Record<string, string | undefined>) ?? {};
   // `__Host-` is what makes a sibling subdomain unable to plant a Domain-scoped
   // cookie. Honouring the unprefixed fallback in a secure deployment would give
-  // that protection back, so the fallback is dev-only.
+  // that protection back, so the fallback is used only when secure cookies are
+  // off (COOKIE_SECURE=auto on plain HTTP, or explicit never).
   if (loadConfig().isSecureCookies) {
     return cookies[SESSION_COOKIE] ?? null;
   }
@@ -255,9 +263,10 @@ export interface SessionCookieSpec {
 /**
  * Single builder for the session cookie, shared by login/setup issuance
  * (routes.ts `setSessionCookie`) and the rolling-expiry re-issue in
- * `authenticateRequest`. Name and attributes follow the same mode logic as
- * login: `__Host-` + Secure in secure contexts, plain name without Secure
- * for http://localhost development.
+ * `authenticateRequest`. Name and attributes follow `cfg.isSecureCookies`:
+ * `__Host-` + Secure when secure cookies are on (`COOKIE_SECURE=auto` with
+ * https APP_URL, or `always`), plain name without Secure when off (`auto` on
+ * plain HTTP, or explicit `never`). Selection does not depend on NODE_ENV.
  */
 export function buildSessionCookie(
   token: string,

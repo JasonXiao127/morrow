@@ -11,9 +11,12 @@ history live in a database on your machine. No company sits in the middle.
 - The core app does not send your tasks to anyone else. There is no ads
   tracking and no analytics in the core app.
 - Optional extras talk only to services you set up. Push notifications go
-  through the push service built into your browser or phone. Email capture
-  uses a webhook you run. Hermes talks to the model endpoint you choose.
-  All three are off until you turn them on.
+  through the push service built into your browser or phone. External
+  notification channels send through ntfy or a webhook you choose; their
+  privacy mode hides task titles and details, and target URLs and secrets
+  stay out of JSON backups. Email capture uses a webhook you run. Hermes
+  talks to the model endpoint you choose. All of these are off until you
+  turn them on.
 - One honest limit: the server can read your tasks. It has to. It checks due
   times and sends your reminders. Backups can be encrypted with age, so
   backup files are safe to store somewhere else. The app itself is not
@@ -31,6 +34,9 @@ history live in a database on your machine. No company sits in the middle.
   device and sync when the connection returns.
 - Limits to know: iPhone push needs iOS 16.4 or newer, and the app added to
   the Home Screen. Older Safari versions keep less offline storage.
+- Outside HTTPS (and localhost), browsers disable Service Worker offline
+  precaching, Home Screen install, and Web Push. In a plain-HTTP setup, use
+  an external notification channel (ntfy or a webhook) for reminders.
 
 ## What it does
 
@@ -38,8 +44,9 @@ history live in a database on your machine. No company sits in the middle.
   attachments.
 - Repeating tasks, with end dates or counts.
 - Today, Upcoming (list or month), Inbox, Calendar, and Lists views.
-- Reminders by push notification, quiet hours, a morning brief, and a
-  weekly review. Each reminder can be offset from the due time.
+- Reminders by browser push or external notification channels (ntfy or a
+  webhook, with a privacy mode that hides task text), quiet hours, a morning
+  brief, and a weekly review. Each reminder can be offset from the due time.
 - Works offline. Create, edit, complete, snooze, and skip queue on the
   device and sync later.
 - Encrypted JSON backup and restore. Nightly backups run on their own.
@@ -87,6 +94,9 @@ file, and never commit that file.
      `APP_URL=https://localhost`. Caddy makes the local certificate.
    - Real domain: `SITE_ADDRESS=morrow.example.com` and
      `APP_URL=https://morrow.example.com`.
+   - Plain-HTTP LAN / Tailscale subnet router:
+     `APP_URL=http://<lan-ip-or-host>:<port>`, `COOKIE_SECURE=auto`, and use
+     `compose.http.yaml` in step 3.
 2. Run `./deploy/init-env.sh`. It creates secret keys and push keys in
    `.env`, with strict file permissions (it needs Node 22 for local VAPID key
    generation; if Node is unavailable, set the VAPID keys manually). Never
@@ -94,7 +104,11 @@ file, and never commit that file.
 3. Start it: `docker compose up -d --build`
    This runs Caddy on ports 80 and 443 and the app on port 3000 inside
    Docker. The AI port (3001) stays on the private Docker network. The
-   default setup never publishes port 3001 to your network.
+   default setup never publishes port 3001 to your network. For plain HTTP,
+   `docker compose -f compose.yaml -f compose.http.yaml up -d --build app`
+   skips Caddy and publishes the app directly on
+   `${MORROW_HTTP_BIND:-0.0.0.0}:${MORROW_HTTP_PORT:-3000}:3000`; firewall
+   that port to trusted networks.
 4. Open your `APP_URL`. With no accounts yet, it sends you to setup. The
    shipped settings use `SETUP_MODE=token`, so setup asks for the
    `SETUP_TOKEN` that step 2 made. On a trusted home network you can set
@@ -103,9 +117,15 @@ file, and never commit that file.
 5. Make a task with a due date. The reminder arms on its own. The scheduler
    checks every 15 seconds. Settings shows which devices got past
    reminders and when.
-6. Turn on notifications in Settings, under Devices & notifications. Your browser asks for
-   permission. Send the test ping. Push needs HTTPS, except on localhost.
-   Push keys come from step 2.
+6. Turn on notifications in Settings, under Devices & notifications. Your
+   browser asks for permission. Send the test ping. Browser push, offline
+   caching, and install need HTTPS, except on localhost. Push keys come from
+   step 2. External notification channels (ntfy or a webhook, with optional
+   privacy mode that hides task text) also live there and work over plain
+   HTTP. A LAN or Docker ntfy/webhook target needs `NOTIFY_ALLOW_HTTP=1`
+   and/or `NOTIFY_ALLOW_PRIVATE=1` (only the exact value `1` enables each).
+   Webhooks support an optional bearer token or HMAC-SHA256 signing
+   (`X-Morrow-Signature`).
 7. Backups: the app saves a JSON backup every night on its own. It keeps
    14 daily, 8 weekly, and 6 monthly backups. Set `BACKUP_AGE_RECIPIENT`
    to get real encrypted `.json.age` files. Set `BACKUP_AGE_IDENTITY` (or
@@ -130,10 +150,13 @@ file, and never commit that file.
 
 ## Ways to run it
 
-Any HTTPS proxy in front works, as long as it passes the `Host` header and
+Morrow can sit behind Caddy, Tailscale Serve, an external HTTPS proxy, or
+run directly over plain HTTP on a trusted LAN or Tailscale subnet route. Any
+HTTPS proxy in front works, as long as it passes the `Host` header and
 `X-Forwarded-For` / `X-Forwarded-Proto`, and lets server-sent events run.
-`APP_URL` is your public address. `TRUST_PROXY` must be the exact network
-of your proxy. Never set it to `true`, `*`, or a `/0` range.
+`APP_URL` is your public address. `TRUST_PROXY` must be the exact network of
+your proxy when one is in front. Never set it to `true`, `*`, or a `/0`
+range.
 
 | Way | Command | Notes |
 | --- | --- | --- |
@@ -141,10 +164,29 @@ of your proxy. Never set it to `true`, `*`, or a `/0` range.
 | Tailscale Serve | `docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app` | App on `127.0.0.1:3300`. Then run `tailscale serve --bg --https=8443 http://127.0.0.1:3300` and set `APP_URL=https://<machine>.<tailnet>.ts.net:8443` (your Tailscale Serve URL). Set `TRUST_PROXY` to the Docker `edge` network |
 | Your own HTTPS proxy | `docker compose -f compose.yaml -f compose.external.yaml up -d --build app` | App on `127.0.0.1:3300` by default |
 | Caddy plus Tailscale | `docker compose -f compose.yaml -f compose.loopback.yaml up -d --build app caddy` | Caddy keeps 80 and 443 for other sites. Morrow sits on loopback for Tailscale or your proxy |
+| Plain-HTTP LAN / Tailscale subnet router | `docker compose -f compose.yaml -f compose.http.yaml up -d --build app` | Publishes the app directly on `${MORROW_HTTP_BIND:-0.0.0.0}:${MORROW_HTTP_PORT:-3000}:3000`; bundled Caddy is off, `SITE_ADDRESS` is empty, and `TRUST_PROXY` is empty by default (direct clients are not proxied; set it only for a trusted front proxy). Set `APP_URL=http://<lan-ip-or-host>:<port>` and `COOKIE_SECURE=auto`. Firewall the published port; trusted LAN/VPN only |
 | Local development | `pnpm dev` | App on port 3100. Not for production |
 
-One program owns port 443 on a host. Pick one. See `docs/RUNBOOK.md` for
-the full setup matrix.
+One program owns port 443 on a host. Pick one. `COOKIE_SECURE` controls
+session cookies: `auto` (default: secure only when `APP_URL` starts with
+`https://`), `always`, or `never`. HSTS is sent only when `NODE_ENV=production`
+and `APP_URL` starts with `https://`. Plain HTTP sends credentials and session
+cookies in cleartext, so keep it on a trusted LAN/VPN. See `docs/RUNBOOK.md`
+for the full setup matrix.
+
+### External notifications (ntfy / webhook)
+
+In Settings → Devices & notifications, each account can add its own external
+channels alongside browser push. `ntfy` posts to a server and topic (public or
+self-hosted, with an optional bearer token); `webhook` sends generic JSON with
+an optional bearer token or HMAC-SHA256 `X-Morrow-Signature` (usable for
+Apprise, Gotify, Home Assistant, or custom Hermes hooks). Privacy mode sends
+content-free alerts without task titles or details. Targets are owned per
+account; their URLs and secrets are excluded from JSON backups. They work over
+plain HTTP and with AI/Hermes turned off. For LAN or Docker targets, set
+`NOTIFY_ALLOW_HTTP=1` and/or `NOTIFY_ALLOW_PRIVATE=1` (exact value `1`);
+cloud metadata and reserved addresses stay blocked, and public HTTPS targets
+need neither flag.
 
 ## Code layout
 
@@ -156,8 +198,9 @@ the full setup matrix.
   scripts.
 - `integrations/hermes/`: ready-made settings for the optional Hermes
   agent. No secrets in this folder.
-- `apps/server`: the server. Accounts, tasks, scheduler, push, backups,
-  calendar access, capture, and the agent port (3001, private by default).
+- `apps/server`: the server. Accounts, tasks, scheduler, browser push,
+  external notifications (ntfy/webhook), backups, calendar access, capture,
+  and the agent port (3001, private by default).
 - `apps/web`: the web app you see in your browser.
 - `packages/shared`: date, repeat, and reminder math. One copy of the
   rules, used everywhere.
@@ -183,7 +226,7 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
 - `./scripts/release-gate.sh`: full automated release gate on a clean
   committed tree. Runs build, typecheck, tests, the recurrence benchmark, the
   restore drill, HTTP contract and backup round-trip checks, dependency
-  audit, image pin check, all six Compose configs, Radicale CalDAV interop,
+  audit, image pin check, all seven Compose configs, Radicale CalDAV interop,
   and desktop plus mobile browser e2e. Add `--chaos` to run the 200-sequence
   fuzzer.
 - `pnpm verify:http` / `pnpm verify:backup`: fresh throwaway-server HTTP
@@ -217,7 +260,8 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
   `"$APP_URL"`): host-side liveness probe for `/healthz`. The default stack
   publishes only Caddy's 80/443, so the bare default `http://127.0.0.1:3000`
   is not reachable from the host; use `/readyz` for DB/schema/scheduler
-  readiness.
+  readiness. With `compose.http.yaml`, the published app answers directly at
+  `http://<lan-ip>:<port>` and works with the same script.
 
 ## Limits, stated plainly
 
@@ -225,6 +269,13 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
   Encrypted backups are the at-rest protection.
 - No native phone or desktop apps. The web app is the app, by design.
 - No IMAP email polling. Email comes in through a webhook you set up.
+- Plain HTTP sends credentials and session cookies in cleartext, so use it
+  only on a trusted LAN, VPN, or Tailscale subnet route. On non-localhost
+  origins, browsers also disable Service Worker offline precaching, Home
+  Screen install, and Web Push.
+- External notification targets (URLs and write-only secrets) are excluded
+  from JSON backups, so re-add them after a restore. Saved secrets are never
+  shown again.
 - Attachments are not in the JSON backup. Back up the attachments folder
   with your normal server backups.
 - Offline changes stop on conflicts. Morrow never silently overwrites a
@@ -246,7 +297,7 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
 Run `./scripts/release-gate.sh` on a clean committed tree with Node 22. Its
 automated checks include build, typecheck, tests, the recurrence benchmark,
 restore drill, HTTP contract and backup round-trip probes, dependency audit,
-image digest pin check, all six Compose configs, Radicale CalDAV interop, and
+image digest pin check, all seven Compose configs, Radicale CalDAV interop, and
 desktop plus mobile browser e2e. CI runs these as named jobs (`validate` —
 Build, typecheck, test, audit; `Recurrence benchmark`; `CalDAV Radicale
 interop`; `API and browser e2e`; and `Build image and validate Compose`) with a

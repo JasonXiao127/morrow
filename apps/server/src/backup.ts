@@ -46,7 +46,8 @@
  * Allowlist:
  *  - Only the tables/columns in BACKUP_TABLE_ALLOWLIST are written.
  *  - users (password hashes), sessions (tokens), push_subscriptions (push
- *    keys), capture_tokens, attachments (bytes and metadata), caldav_changes,
+ *    keys), notification_targets (webhook/ntfy URLs and write-only secrets),
+ *    capture_tokens, attachments (bytes and metadata), caldav_changes,
  *    operations, deliveries, agent_messages, proposals, backup_runs,
  *    scheduler_state, legacy provider_credentials, VAPID private keys, HMAC
  *    keys, and setup/MCP credentials are excluded.

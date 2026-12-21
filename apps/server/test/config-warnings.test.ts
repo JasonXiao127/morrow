@@ -131,25 +131,247 @@ describe("isPublicOrigin", () => {
 });
 
 describe("sessionCookieWarnings", () => {
-  it("says nothing when secure cookies are off", () => {
-    expect(sessionCookieWarnings("http://192.168.1.10:3000", false)).toEqual([]);
+  it("emits a cleartext notice when secure cookies are off on a non-localhost HTTP origin", () => {
+    const warnings = sessionCookieWarnings("http://192.168.1.10:3000", false);
+    expect(warnings).toHaveLength(1);
+    const text = warnings.join(" ");
+    expect(text).toContain("cleartext");
+    expect(text).toContain("session cookies");
+    expect(text).toContain("LAN");
+    expect(text).toContain("VPN");
+    expect(text).toContain("Tailscale");
   });
 
-  it("says nothing for an https origin", () => {
+  it("says nothing for an https origin with secure cookies on", () => {
     expect(
       sessionCookieWarnings("https://morrow.example.com", true),
     ).toEqual([]);
+    expect(
+      sessionCookieWarnings("https://morrow.example.com", true, "auto"),
+    ).toEqual([]);
+  });
+
+  it("warns when COOKIE_SECURE=never disables secure cookies on an https origin", () => {
+    const warnings = sessionCookieWarnings(
+      "https://morrow.example.com",
+      false,
+      "never",
+    );
+    expect(warnings).toHaveLength(1);
+    const text = warnings.join(" ");
+    expect(text).toContain("COOKIE_SECURE=never");
+    expect(text).toContain("https://morrow.example.com");
+    expect(text).toContain("Secure");
   });
 
   it("says nothing for localhost, which browsers treat as secure", () => {
     expect(sessionCookieWarnings("http://localhost:3000", true)).toEqual([]);
+    expect(sessionCookieWarnings("http://localhost:3000", false)).toEqual([]);
     expect(sessionCookieWarnings("http://127.0.0.1:3000", true)).toEqual([]);
+    expect(sessionCookieWarnings("http://127.0.0.1:3000", false)).toEqual([]);
+    expect(sessionCookieWarnings("http://[::1]:3000", false)).toEqual([]);
   });
 
   it("flags a plain-HTTP LAN origin with secure cookies on", () => {
     const warnings = sessionCookieWarnings("http://192.168.1.10:3000", true);
     expect(warnings).toHaveLength(1);
     expect(warnings.join(" ")).toContain("__Host-");
+  });
+});
+
+describe("COOKIE_SECURE mode", () => {
+  const keys = [
+    "COOKIE_SECURE",
+    "APP_URL",
+    "NODE_ENV",
+    "SETUP_MODE",
+    "SETUP_TOKEN",
+  ] as const;
+
+  function withEnv(
+    values: Record<string, string | undefined>,
+    fn: () => void,
+  ): void {
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      // This suite exercises cookie selection, not first-run; use the explicit
+      // LAN opt-in so loadConfig() does not require a setup token.
+      process.env["SETUP_MODE"] = "open";
+      delete process.env["SETUP_TOKEN"];
+      for (const [k, v] of Object.entries(values)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetConfigCache();
+      fn();
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetConfigCache();
+    }
+  }
+
+  it("auto (default) keys secure cookies off the APP_URL scheme, not NODE_ENV", () => {
+    const cases: Array<{
+      cookieSecure: string | undefined;
+      appUrl: string;
+      nodeEnv: string;
+      expected: boolean;
+    }> = [
+      {
+        cookieSecure: undefined,
+        appUrl: "https://morrow.example.com",
+        nodeEnv: "development",
+        expected: true,
+      },
+      {
+        cookieSecure: "",
+        appUrl: "http://192.168.1.10:3000",
+        nodeEnv: "production",
+        expected: false,
+      },
+      {
+        cookieSecure: " AUTO ",
+        appUrl: "http://192.168.1.10:3000",
+        nodeEnv: "production",
+        expected: false,
+      },
+      {
+        cookieSecure: "auto",
+        appUrl: "https://morrow.example.com",
+        nodeEnv: "production",
+        expected: true,
+      },
+    ];
+    for (const c of cases) {
+      withEnv(
+        {
+          COOKIE_SECURE: c.cookieSecure,
+          APP_URL: c.appUrl,
+          NODE_ENV: c.nodeEnv,
+        },
+        () => {
+          const cfg = loadConfig();
+          expect(cfg.cookieSecureMode).toBe("auto");
+          expect(
+            cfg.isSecureCookies,
+            `COOKIE_SECURE=${String(c.cookieSecure)} APP_URL=${c.appUrl} NODE_ENV=${c.nodeEnv}`,
+          ).toBe(c.expected);
+        },
+      );
+    }
+  });
+
+  it("always forces secure cookies on plain HTTP", () => {
+    for (const nodeEnv of ["production", "development"]) {
+      withEnv(
+        {
+          COOKIE_SECURE: "Always",
+          APP_URL: "http://192.168.1.10:3000",
+          NODE_ENV: nodeEnv,
+        },
+        () => {
+          const cfg = loadConfig();
+          expect(cfg.cookieSecureMode).toBe("always");
+          expect(cfg.isSecureCookies).toBe(true);
+        },
+      );
+    }
+  });
+
+  it("never forces non-secure cookies even on HTTPS", () => {
+    for (const nodeEnv of ["production", "development"]) {
+      withEnv(
+        {
+          COOKIE_SECURE: " NEVER ",
+          APP_URL: "https://morrow.example.com",
+          NODE_ENV: nodeEnv,
+        },
+        () => {
+          const cfg = loadConfig();
+          expect(cfg.cookieSecureMode).toBe("never");
+          expect(cfg.isSecureCookies).toBe(false);
+        },
+      );
+    }
+  });
+
+  it("rejects an invalid COOKIE_SECURE value at boot", () => {
+    for (const bad of ["yes", "true", "auto2", "strict"]) {
+      withEnv(
+        {
+          COOKIE_SECURE: bad,
+          APP_URL: "https://morrow.example.com",
+          NODE_ENV: "production",
+        },
+        () => {
+          expect(() => loadConfig()).toThrow(/COOKIE_SECURE/);
+          expect(() => loadConfig()).toThrow(/auto, always, or never/);
+        },
+      );
+      resetConfigCache();
+    }
+  });
+
+  it("wires loadConfig results into the expected boot warnings", () => {
+    withEnv(
+      {
+        COOKIE_SECURE: "auto",
+        APP_URL: "http://192.168.1.10:3000",
+        NODE_ENV: "production",
+      },
+      () => {
+        const cfg = loadConfig();
+        expect(cfg.isSecureCookies).toBe(false);
+        const warnings = sessionCookieWarnings(
+          cfg.appUrl,
+          cfg.isSecureCookies,
+          cfg.cookieSecureMode,
+        );
+        expect(warnings).toHaveLength(1);
+        expect(warnings.join(" ")).toContain("cleartext");
+      },
+    );
+
+    withEnv(
+      {
+        COOKIE_SECURE: "never",
+        APP_URL: "https://morrow.example.com",
+        NODE_ENV: "production",
+      },
+      () => {
+        const cfg = loadConfig();
+        expect(cfg.isSecureCookies).toBe(false);
+        const warnings = sessionCookieWarnings(
+          cfg.appUrl,
+          cfg.isSecureCookies,
+          cfg.cookieSecureMode,
+        );
+        expect(warnings).toHaveLength(1);
+        expect(warnings.join(" ")).toContain("COOKIE_SECURE=never");
+      },
+    );
+
+    withEnv(
+      {
+        COOKIE_SECURE: "auto",
+        APP_URL: "http://localhost:3000",
+        NODE_ENV: "production",
+      },
+      () => {
+        const cfg = loadConfig();
+        expect(cfg.isSecureCookies).toBe(false);
+        expect(
+          sessionCookieWarnings(
+            cfg.appUrl,
+            cfg.isSecureCookies,
+            cfg.cookieSecureMode,
+          ),
+        ).toEqual([]);
+      },
+    );
   });
 });
 

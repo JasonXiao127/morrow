@@ -4,10 +4,8 @@ import { publishActivity, type ActivityEventRow } from "./sse.js";
 import { pruneChanges } from "./caldavSync.js";
 import { isMaintenanceActive } from "./maintenance.js";
 import { maybeSendDigests } from "./digests.js";
-import {
-  sendClaimedDeliveries,
-  type PushDeliveryResult,
-} from "./push.js";
+import type { PushDeliveryResult } from "./push.js";
+import { sendClaimedDeliveriesUnified } from "./notifications.js";
 import {
   asIso,
   DEFAULT_LEASE_MS,
@@ -184,9 +182,16 @@ async function runSchedulerTickInner(
         .map((delivery) => delivery.claim_token)
         .filter((token): token is string => typeof token === "string" && token.length > 0);
       try {
-        results = await sendClaimedDeliveries(db, sendable, {
+        const mergedNotification = {
+          ...(options.pushOptions?.notification ?? {}),
+          ...(options.notificationOptions ?? {}),
+        };
+        results = await sendClaimedDeliveriesUnified(db, sendable, {
           now,
           ...options.pushOptions,
+          ...(Object.keys(mergedNotification).length > 0
+            ? { notification: mergedNotification }
+            : {}),
         });
       } finally {
         activeClaimTokens = [];
@@ -286,7 +291,17 @@ async function runSchedulerTickInner(
     // Tests and `send:false` calls do not touch the network.
     if (options.send !== false && options.digests !== false) {
       try {
-        await maybeSendDigests(db, now, { ...options.pushOptions, now });
+        const mergedNotification = {
+          ...(options.pushOptions?.notification ?? {}),
+          ...(options.notificationOptions ?? {}),
+        };
+        await maybeSendDigests(db, now, {
+          ...options.pushOptions,
+          now,
+          ...(Object.keys(mergedNotification).length > 0
+            ? { notification: mergedNotification }
+            : {}),
+        });
       } catch (error) {
         logger?.warn(
           { err: error instanceof Error ? error.message : String(error) },

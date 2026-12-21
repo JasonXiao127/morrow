@@ -151,6 +151,8 @@ function parsePort(v: string | undefined, fallback: number): number {
   return n;
 }
 
+export type CookieSecureMode = "auto" | "always" | "never";
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -159,6 +161,8 @@ export interface ServerConfig {
   /** Exact Caddy CIDR(s), e.g. "10.89.0.0/24" or "10.89.0.2/32,10.89.0.3/32". Never true/*. */
   trustProxy: string | string[] | undefined;
   appUrl: string;
+  /** Resolved COOKIE_SECURE mode (auto/always/never). */
+  cookieSecureMode: CookieSecureMode;
   isSecureCookies: boolean;
   /**
    * token: setup requires SETUP_TOKEN (fail-closed default; the shipped
@@ -247,8 +251,31 @@ export function loadConfig(): ServerConfig {
     readSecret("VAPID_PUBLIC_KEY", "vapid_public_key", { secretsDir }) ?? null;
   const readyzToken =
     readSecret("READYZ_TOKEN", "readyz_token", { secretsDir }) ?? null;
+  // Cookie hardening is explicit and decoupled from NODE_ENV: Docker images
+  // run NODE_ENV=production, but a plain-HTTP LAN/subnet deployment needs a
+  // non-Secure, unprefixed cookie or browsers silently drop it. `auto` keys
+  // off the browser-facing scheme (APP_URL); `always`/`never` override it.
+  const rawCookieSecure = (process.env["COOKIE_SECURE"] ?? "")
+    .trim()
+    .toLowerCase();
+  let cookieSecureMode: CookieSecureMode;
+  if (rawCookieSecure === "" || rawCookieSecure === "auto") {
+    cookieSecureMode = "auto";
+  } else if (rawCookieSecure === "always") {
+    cookieSecureMode = "always";
+  } else if (rawCookieSecure === "never") {
+    cookieSecureMode = "never";
+  } else {
+    throw new Error(
+      `invalid COOKIE_SECURE: ${rawCookieSecure} (use auto, always, or never)`,
+    );
+  }
   const isSecureCookies =
-    appUrl.startsWith("https://") || nodeEnv === "production";
+    cookieSecureMode === "always"
+      ? true
+      : cookieSecureMode === "never"
+        ? false
+        : appUrl.startsWith("https://");
 
   cached = {
     host,
@@ -260,6 +287,7 @@ export function loadConfig(): ServerConfig {
     secretsDir,
     trustProxy,
     appUrl,
+    cookieSecureMode,
     isSecureCookies,
     setupMode,
     setupToken,
@@ -425,30 +453,45 @@ export function deploymentUrlWarnings(
 }
 
 /**
- * A `Secure` cookie is stored on an https origin and on `localhost` (browsers
- * treat it as a secure context), but not on a plain-HTTP LAN address. A
- * production build defaulting to `NODE_ENV=production` turns secure cookies on
- * regardless of scheme, so such a deployment issues a session the browser
- * silently drops.
+ * Cookie-mode boot diagnostics. `COOKIE_SECURE=auto` keys secure cookies off
+ * the browser-facing scheme (APP_URL), independent of NODE_ENV. A `Secure`
+ * cookie is stored on an https origin and on `localhost` (browsers treat it as
+ * a secure context), but not on a plain-HTTP LAN address: emitting a
+ * `__Host-`/Secure cookie there makes sign-in silently fail. Conversely,
+ * turning secure cookies off on an HTTPS origin weakens session hardening, and
+ * running plain HTTP on a non-localhost origin exposes credentials in cleartext
+ * (supported only for trusted LAN / VPN / Tailscale subnet routes).
  */
 export function sessionCookieWarnings(
   appUrl: string,
   isSecureCookies: boolean,
+  cookieSecureMode?: CookieSecureMode,
 ): string[] {
-  if (!isSecureCookies) return [];
   let url: URL;
   try {
     url = new URL(appUrl);
   } catch {
     return [];
   }
-  if (url.protocol === "https:") return [];
+  if (url.protocol === "https:") {
+    if (cookieSecureMode === "never" || !isSecureCookies) {
+      return [
+        `COOKIE_SECURE=never disables Secure cookies on the HTTPS origin ${url.origin}. Session cookies will be sent without the Secure attribute (and the __Host- prefix), weakening HTTPS hardening. Use COOKIE_SECURE=auto or always for HTTPS origins.`,
+      ];
+    }
+    return [];
+  }
   const host = url.hostname.toLowerCase();
   if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
     return [];
   }
+  if (isSecureCookies) {
+    return [
+      `APP_URL is ${url.origin} over plain HTTP while secure cookies are on. Browsers refuse to store the __Host- session cookie on a non-localhost origin, so sign-in will silently fail. Use an https origin or terminate TLS in front of the app.`,
+    ];
+  }
   return [
-    `APP_URL is ${url.origin} over plain HTTP while secure cookies are on. Browsers refuse to store the __Host- session cookie on a non-localhost origin, so sign-in will silently fail. Use an https origin or terminate TLS in front of the app.`,
+    `APP_URL is ${url.origin} over plain HTTP with secure cookies off: session cookies and credentials traverse the network in cleartext. This is intended only for a trusted LAN, VPN, or Tailscale subnet-routed deployment where TLS is not available; do not expose it to an untrusted network.`,
   ];
 }
 

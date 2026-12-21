@@ -397,6 +397,7 @@ export const BACKUP_EXCLUDED_TABLES = [
   "sessions", // session tokens
   "operations",
   "push_subscriptions", // p256dh/auth/push endpoints
+  "notification_targets", // webhook/ntfy URLs and write-only secrets
   "deliveries",
   "agent_messages", // legacy assistant table; never exported
   "proposals",

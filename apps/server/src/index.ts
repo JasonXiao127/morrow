@@ -73,6 +73,7 @@ import { sweepStaleRestoreTempFiles } from "./restore.js";
 import { registerCalendarRoutes } from "./caldav.js";
 import { registerCaptureTokenRoutes } from "./captureTokens.js";
 import { registerPushRoutes } from "./routesPush.js";
+import { registerNotificationRoutes } from "./routesNotifications.js";
 import { registerSubtaskRoutes } from "./subtasks.js";
 import { registerTagRoutes } from "./tags.js";
 import { startScheduler, stopScheduler } from "./scheduler.js";
@@ -301,7 +302,11 @@ export async function buildApp() {
   )) {
     app.log.warn(warning);
   }
-  for (const warning of sessionCookieWarnings(cfg.appUrl, cfg.isSecureCookies)) {
+  for (const warning of sessionCookieWarnings(
+    cfg.appUrl,
+    cfg.isSecureCookies,
+    cfg.cookieSecureMode,
+  )) {
     app.log.warn(warning);
   }
   app.log.info({ appUrl: cfg.appUrl }, "configured public origin");
@@ -423,7 +428,12 @@ export async function buildApp() {
         "worker-src": ["'self'"],
       },
     },
-    hsts: cfg.nodeEnv === "production" ? { maxAge: 31536000 } : false,
+    // HSTS is only meaningful (and only safe) on an HTTPS browser origin;
+    // NODE_ENV=production alone must not advertise it on plain-HTTP LAN hosts.
+    hsts:
+      cfg.nodeEnv === "production" && cfg.appUrl.startsWith("https://")
+        ? { maxAge: 31536000 }
+        : false,
     referrerPolicy: { policy: "no-referrer" },
   });
   await app.register(rateLimit, {
@@ -710,6 +720,7 @@ export async function buildApp() {
   await registerAttachmentRoutes(app);
   await registerCaptureTokenRoutes(app);
   await registerCalendarRoutes(app);
+  await registerNotificationRoutes(app);
 
   await registerRoutes(app);
   // M2-PUSH-BEGIN: push subscription/test routes live in their own module so

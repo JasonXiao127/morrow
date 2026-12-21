@@ -47,8 +47,10 @@ const EXPECTED_CSP = [
 
 let buildApp!: () => Promise<FastifyInstance>;
 let apps: FastifyInstance[] = [];
+const originalCookieSecure = process.env["COOKIE_SECURE"];
 
 beforeAll(async () => {
+  delete process.env["COOKIE_SECURE"];
   process.env["NODE_ENV"] = "development";
   process.env["APP_URL"] = "http://127.0.0.1:4581";
   ({ buildApp } = await import("../src/index.js"));
@@ -63,6 +65,8 @@ afterAll(async () => {
     }
   }
   apps = [];
+  if (originalCookieSecure === undefined) delete process.env["COOKIE_SECURE"];
+  else process.env["COOKIE_SECURE"] = originalCookieSecure;
   const { closeDb } = await import("@morrow/db");
   closeDb();
 });
@@ -81,6 +85,8 @@ async function freshApp(
   process.env["SETUP_TOKEN"] = SETUP_TOKEN;
   process.env["NODE_ENV"] = "development";
   process.env["APP_URL"] = "http://127.0.0.1:4581";
+  if (originalCookieSecure === undefined) delete process.env["COOKIE_SECURE"];
+  else process.env["COOKIE_SECURE"] = originalCookieSecure;
   fs.mkdirSync(process.env["SECRETS_DIR"], { recursive: true });
   for (const [key, value] of Object.entries(env)) {
     process.env[key] = value;
@@ -192,6 +198,44 @@ describe("HSTS", () => {
     expect(res.headers["strict-transport-security"]).toBe(
       "max-age=31536000; includeSubDomains",
     );
+  });
+
+  it("is absent on a plain-HTTP production deployment and issues a non-Secure cookie", async () => {
+    const app = await freshApp({
+      NODE_ENV: "production",
+      APP_URL: "http://192.168.1.10:3000",
+    });
+    const health = await app.inject({ method: "GET", url: "/healthz" });
+    expect(health.statusCode).toBe(200);
+    expect(health.headers["strict-transport-security"]).toBeUndefined();
+
+    const setupRes = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
+    });
+    expect(setupRes.statusCode).toBe(201);
+    const setCookie = String(setupRes.headers["set-cookie"]);
+    expect(setCookie).toContain("reminders_session=");
+    expect(setCookie).not.toContain("Secure");
+  });
+
+  it("Caddyfile scopes HSTS to HTTPS requests", () => {
+    const caddyfile = fs.readFileSync(
+      path.resolve(__dirname, "..", "..", "..", "Caddyfile"),
+      "utf8",
+    );
+    const lines = caddyfile.split("\n");
+    const hsts = lines.filter(
+      (line) =>
+        line.includes("Strict-Transport-Security") &&
+        !line.trim().startsWith("#"),
+    );
+    expect(hsts).toHaveLength(1);
+    expect(hsts[0]).toMatch(/header\s+@https\s+Strict-Transport-Security/);
+    expect(
+      lines.some((line) => /^\s*@https\s+protocol\s+https\s*$/.test(line)),
+    ).toBe(true);
   });
 });
 

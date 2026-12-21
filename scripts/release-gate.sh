@@ -127,9 +127,10 @@ docker compose -f compose.yaml -f compose.external.yaml config >/dev/null
 docker compose -f compose.yaml -f compose.loopback.yaml config >/dev/null
 docker compose -f compose.yaml -f compose.dev.yaml config >/dev/null
 docker compose -f compose.yaml -f compose.hermes.yaml config >/dev/null
+docker compose -f compose.yaml -f compose.http.yaml config >/dev/null
 cleanup
 CREATED_ENV=0
-echo "All six Compose configurations are valid"
+echo "All seven Compose configurations are valid"
 
 step "CalDAV Radicale interop (isolated throwaway container)"
 # Uses the digest-pinned Radicale image and a temp Morrow server; clears reuse

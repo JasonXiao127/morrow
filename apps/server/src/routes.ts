@@ -2172,14 +2172,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       .prepare("SELECT * FROM tasks WHERE id = ?")
       .get(id) as Record<string, unknown> | undefined;
     if (!task) return notFound(req, reply);
-    const devices = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS n FROM push_subscriptions
-           WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
-        )
-        .get(auth.user.id) as { n: number }
-    ).n;
+    const devices =
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM push_subscriptions
+             WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
+          )
+          .get(auth.user.id) as { n: number }
+      ).n +
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM notification_targets
+             WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
+          )
+          .get(auth.user.id) as { n: number }
+      ).n;
     const last = db
       .prepare(
         `SELECT d.status, d.last_status, d.sent_at, d.created_at
@@ -2190,13 +2199,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
                 SELECT 1 FROM push_subscriptions ps
                  WHERE ps.id = d.subscription_id AND ps.user_id = ?
               ))
+              OR (d.channel IN ('ntfy','webhook') AND EXISTS (
+                SELECT 1 FROM notification_targets nt
+                 WHERE nt.id = d.subscription_id AND nt.user_id = ?
+              ))
               -- A skipped "no devices" row has no recipient; it is a
               -- task-level event, not another user's push metadata.
-              OR (d.channel = 'webpush' AND d.subscription_id = '')
+              OR d.subscription_id = ''
             )
           ORDER BY d.created_at DESC LIMIT 1`,
       )
-      .get(id, auth.user.id) as
+      .get(id, auth.user.id, auth.user.id) as
       | {
           status: string;
           last_status: string | null;

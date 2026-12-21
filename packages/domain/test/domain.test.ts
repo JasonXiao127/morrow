@@ -239,6 +239,186 @@ describe("@morrow/domain", () => {
     );
     expect(deliveryRecipientLostAccess(db, delivery({}))).toBe(true);
   });
+
+  describe("deliveryRecipientLostAccess notification targets", () => {
+    const TARGET_KINDS = ["ntfy", "webhook"] as const;
+
+    function insertTarget(
+      kind: (typeof TARGET_KINDS)[number],
+      userId: string,
+      deletedAt: string | null = null,
+    ): string {
+      const id = newId();
+      db.prepare(
+        `INSERT INTO notification_targets
+           (id, user_id, kind, label, enabled, privacy_mode, config_json,
+            fail_count, rev, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, 'test target', 1, 0, '{}', 0, 1, ?, ?, ?)`,
+      ).run(id, userId, kind, NOW, NOW, deletedAt);
+      return id;
+    }
+
+    function insertList(ownerId: string): string {
+      const id = newId();
+      db.prepare(
+        `INSERT INTO lists (id, user_id, name, sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, 'target list', 'V00000000000000', 1, ?, ?)`,
+      ).run(id, ownerId, NOW, NOW);
+      return id;
+    }
+
+    function insertTask(
+      ownerId: string,
+      listId: string | null = null,
+    ): string {
+      const id = newId();
+      db.prepare(
+        `INSERT INTO tasks
+           (id, user_id, list_id, title, status, priority, all_day,
+            occurrence_seq, missed_count, sort_key, rev, created_at, updated_at)
+         VALUES (?, ?, ?, 'Target task', 'open', 0, 0, 0, 0,
+                 'V00000000000000', 1, ?, ?)`,
+      ).run(id, ownerId, listId, NOW, NOW);
+      return id;
+    }
+
+    it.each(TARGET_KINDS)(
+      "keeps access for a %s target owner on a live private task",
+      (kind) => {
+        const targetId = insertTarget(kind, USER_ID);
+        const taskId = insertTask(USER_ID);
+        expect(
+          deliveryRecipientLostAccess(db, {
+            channel: kind,
+            subscription_id: targetId,
+            task_id: taskId,
+          }),
+        ).toBe(false);
+      },
+    );
+
+    it.each(TARGET_KINDS)(
+      "revokes %s target access when removed from another owner's shared list",
+      (kind) => {
+        const listId = insertList(OTHER_ID);
+        db.prepare(
+          `INSERT INTO list_members (list_id, user_id, role, created_at)
+           VALUES (?, ?, 'member', ?)`,
+        ).run(listId, USER_ID, NOW);
+        const taskId = insertTask(OTHER_ID, listId);
+        const targetId = insertTarget(kind, USER_ID);
+        const delivery = {
+          channel: kind,
+          subscription_id: targetId,
+          task_id: taskId,
+        };
+        expect(deliveryRecipientLostAccess(db, delivery)).toBe(false);
+        db.prepare(
+          "DELETE FROM list_members WHERE list_id = ? AND user_id = ?",
+        ).run(listId, USER_ID);
+        expect(deliveryRecipientLostAccess(db, delivery)).toBe(true);
+      },
+    );
+
+    it.each(TARGET_KINDS)(
+      "allows a %s target list owner on another user's task and revokes access when the list is deleted",
+      (kind) => {
+        const listId = insertList(USER_ID);
+        db.prepare(
+          `INSERT INTO list_members (list_id, user_id, role, created_at)
+           VALUES (?, ?, 'member', ?)`,
+        ).run(listId, OTHER_ID, NOW);
+        const taskId = insertTask(OTHER_ID, listId);
+        const ownerDelivery = {
+          channel: kind,
+          subscription_id: insertTarget(kind, USER_ID),
+          task_id: taskId,
+        };
+        const memberDelivery = {
+          channel: kind,
+          subscription_id: insertTarget(kind, OTHER_ID),
+          task_id: taskId,
+        };
+        expect(deliveryRecipientLostAccess(db, ownerDelivery)).toBe(false);
+        expect(deliveryRecipientLostAccess(db, memberDelivery)).toBe(false);
+        db.prepare(
+          "UPDATE lists SET deleted_at = ?, rev = rev + 1 WHERE id = ?",
+        ).run(NOW, listId);
+        // The domain access SQL requires lists.deleted_at IS NULL in both the
+        // owner and member arms, so a deleted list hides the task from both.
+        expect(deliveryRecipientLostAccess(db, ownerDelivery)).toBe(true);
+        expect(deliveryRecipientLostAccess(db, memberDelivery)).toBe(true);
+      },
+    );
+
+    it.each(TARGET_KINDS)(
+      "treats a soft-deleted %s target as not lost access",
+      (kind) => {
+        const targetId = insertTarget(kind, USER_ID, NOW);
+        const taskId = insertTask(USER_ID);
+        expect(
+          deliveryRecipientLostAccess(db, {
+            channel: kind,
+            subscription_id: targetId,
+            task_id: taskId,
+          }),
+        ).toBe(false);
+      },
+    );
+
+    it.each(TARGET_KINDS)(
+      "treats a missing %s target as not lost access",
+      (kind) => {
+        const taskId = insertTask(USER_ID);
+        expect(
+          deliveryRecipientLostAccess(db, {
+            channel: kind,
+            subscription_id: newId(),
+            task_id: taskId,
+          }),
+        ).toBe(false);
+      },
+    );
+
+    it.each(TARGET_KINDS)(
+      "fails closed for missing and soft-deleted tasks with a %s target",
+      (kind) => {
+        const targetId = insertTarget(kind, USER_ID);
+        const taskId = insertTask(USER_ID);
+        expect(
+          deliveryRecipientLostAccess(db, {
+            channel: kind,
+            subscription_id: targetId,
+            task_id: newId(),
+          }),
+        ).toBe(true);
+        db.prepare("UPDATE tasks SET deleted_at = ? WHERE id = ?").run(
+          NOW,
+          taskId,
+        );
+        expect(
+          deliveryRecipientLostAccess(db, {
+            channel: kind,
+            subscription_id: targetId,
+            task_id: taskId,
+          }),
+        ).toBe(true);
+      },
+    );
+
+    it("fails closed for a webhook target owner without access to someone else's private list", () => {
+      const listId = insertList(OTHER_ID);
+      const taskId = insertTask(OTHER_ID, listId);
+      const targetId = insertTarget("webhook", USER_ID);
+      expect(
+        deliveryRecipientLostAccess(db, {
+          channel: "webhook",
+          subscription_id: targetId,
+          task_id: taskId,
+        }),
+      ).toBe(true);
+    });
+  });
 });
 
 function liveRow(id: string): Record<string, unknown> {

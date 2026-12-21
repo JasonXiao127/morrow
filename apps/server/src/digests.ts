@@ -17,7 +17,9 @@ import {
   wallDateTimeInZone,
 } from "@morrow/shared";
 import { TASK_ACCESS_SQL } from "./access.js";
+import { sendDirectNotificationTargets } from "./notifications.js";
 import { sendDirectPush, type PushSendOptions } from "./push.js";
+import { isQuietHoursAt, readQuietHours } from "./schedulerQuietHours.js";
 
 interface DigestSettings {
   morning: { enabled: boolean; time: string };
@@ -27,7 +29,7 @@ interface DigestSettings {
 export interface DigestSendResult {
   morning: boolean;
   weekly: boolean;
-  channels: { webpush: number };
+  channels: { webpush: number; external: number };
 }
 
 function parseSetting(value: string): unknown {
@@ -278,6 +280,17 @@ function canSend(db: BetterDb, userId: string): boolean {
           WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
       )
       .get(userId) as { n: number };
+    if ((row?.n ?? 0) > 0) return true;
+  } catch {
+    // Fall through to external targets.
+  }
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM notification_targets
+          WHERE user_id = ? AND enabled = 1 AND deleted_at IS NULL`,
+      )
+      .get(userId) as { n: number };
     return (row?.n ?? 0) > 0;
   } catch {
     return false;
@@ -289,7 +302,8 @@ async function deliver(
   userId: string,
   payload: { title: string; body: string },
   options: PushSendOptions,
-): Promise<{ webpush: number; skipped: boolean }> {
+): Promise<{ webpush: number; external: number; skipped: boolean }> {
+  const now = options.now ?? new Date();
   const push = await sendDirectPush(
     db,
     userId,
@@ -303,10 +317,31 @@ async function deliver(
     },
     options,
   );
-  // `skipped` covers the intentionally disabled/no-provider path consumed by
-  // existing deployments/tests; it is treated as handled below. A real send
-  // with zero successes (`sent: 0`, `failed > 0`, `skipped: false`) is not.
-  return { webpush: push.sent, skipped: push.skipped };
+  const external = await sendDirectNotificationTargets(
+    db,
+    userId,
+    {
+      kind: "digest",
+      title: payload.title,
+      body: payload.body,
+      url: "/today",
+      priority: 0,
+      taskId: null,
+    },
+    { ...(options.notification ?? {}), now },
+  );
+  // `skipped` covers the intentionally disabled/no-provider/no-target path
+  // consumed by existing deployments/tests; it is treated as handled below.
+  // A real send with zero successes (`sent: 0`, `failed > 0`, `skipped: false`)
+  // is not handled and retries next tick.
+  return {
+    webpush: push.sent,
+    external: external.sent,
+    skipped:
+      push.sent + external.sent === 0 &&
+      push.skipped &&
+      external.skipped,
+  };
 }
 
 export interface DigestDueWindows {
@@ -353,7 +388,7 @@ export async function maybeSendDigests(
   const result: DigestSendResult = {
     morning: false,
     weekly: false,
-    channels: { webpush: 0 },
+    channels: { webpush: 0, external: 0 },
   };
   const user = readUser(db);
   if (!user) return result;
@@ -361,6 +396,10 @@ export async function maybeSendDigests(
   const settings = readDigestSettings(db);
   if (!settings.morning.enabled && !settings.weekly.enabled) return result;
   if (!canSend(db, user.id)) return result;
+  // Briefs are non-urgent notifications and stay silent during quiet hours
+  // without advancing the period marker, so they can still send later.
+  const quiet = readQuietHours(db);
+  if (quiet && isQuietHoursAt(now, tz, quiet)) return result;
 
   let wall = "";
   try {
@@ -394,10 +433,11 @@ export async function maybeSendDigests(
     // brief (or the push provider is intentionally disabled). A total
     // transport failure must retry on the next tick instead of losing the
     // brief for the whole day.
-    if (channels.webpush > 0 || channels.skipped) {
+    if (channels.webpush > 0 || channels.external > 0 || channels.skipped) {
       setSetting(db, "digest.lastMorning", localDate);
       result.morning = true;
       result.channels.webpush += channels.webpush;
+      result.channels.external += channels.external;
       recordBriefActivity(db, user.id, "brief.morning", brief, channels);
     }
   }
@@ -406,10 +446,11 @@ export async function maybeSendDigests(
   if (due.weekly) {
     const brief = briefText("weekly", summary);
     const channels = await deliver(db, user.id, brief, options);
-    if (channels.webpush > 0 || channels.skipped) {
+    if (channels.webpush > 0 || channels.external > 0 || channels.skipped) {
       setSetting(db, "digest.lastWeekly", weekKey);
       result.weekly = true;
       result.channels.webpush += channels.webpush;
+      result.channels.external += channels.external;
       recordBriefActivity(db, user.id, "brief.weekly", brief, channels);
     }
   }
@@ -421,7 +462,7 @@ function recordBriefActivity(
   userId: string,
   action: string,
   brief: { title: string; body: string },
-  channels: { webpush: number },
+  channels: { webpush: number; external: number },
 ): void {
   try {
     recordActivity(db, {
@@ -433,7 +474,7 @@ function recordBriefActivity(
       entityType: "brief",
       entityId: newId(),
       after: { channels, body: brief.body.slice(0, 1000) },
-      summary: `${brief.title} sent (${channels.webpush} push)`,
+      summary: `${brief.title} sent (${channels.webpush} push, ${channels.external} external)`,
     });
   } catch {
     // Best-effort audit.

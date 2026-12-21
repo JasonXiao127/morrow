@@ -9,6 +9,10 @@ Morrow is a self-hosted reminders PWA (v1.1.0). Hermes is optional and
 owner-only by default (opt-in `MCP_TENANCY=per_user` adds per-account tokens
 and proposal inboxes). Core reminders, proposals, undo, offline use, push,
 CalDAV, capture, and backup/restore must work with no agent running.
+Plain-HTTP LAN or subnet deployments can use `compose.http.yaml` (disables
+bundled Caddy and publishes the app directly), and reminders, digests, and
+Hermes proposal alerts can also deliver through per-account external
+notification channels (ntfy/webhook, migration `0030`) alongside Web Push.
 
 Phase 0 evidence and locked contracts live in `docs/PHASE-0-BASELINE.md`,
 `docs/adr/` (ADR-01–06), and `docs/PHASE-2-DELETION-MANIFEST.md`. Phase 1A and
@@ -18,8 +22,9 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 
 - `apps/server` — Node 22 + Fastify + better-sqlite3 app on `:3000`. Owns REST +
   SSE + static PWA, auth/CSRF/step-up, tasks/lists/tags/subtasks/attachments,
-  scheduler and delivery ledger, Web Push, JSON backup/restore, CalDAV +
-  ICS, capture/email, and the internal MCP server on `:3001`.
+  scheduler and delivery ledger, Web Push, external notification channels
+  (ntfy/webhook), JSON backup/restore, CalDAV + ICS, capture/email, and the
+  internal MCP server on `:3001`.
 - `apps/web` — React 19 + Vite PWA. Today/Upcoming/Inbox/Calendar, lists,
   TaskDetail, proposal inbox, Settings → Hermes / MCP, offline IndexedDB outbox, service
   worker, SSE, and the delivery ledger. It talks only to same-origin `/api`.
@@ -39,7 +44,8 @@ the isolated browser harness are recorded in `docs/PHASE-1A-5A-REPORT.md`.
 - `deploy/` — env bootstrap, healthcheck, backup cron, and image pin/upgrade
   scripts.
 - `compose.yaml` + `compose.*.yaml` — bundled Caddy, Tailscale Serve, external
-  proxy, loopback, and dev overlays.
+  proxy, loopback, dev, Hermes, and `compose.http.yaml` (plain-HTTP LAN/subnet
+  overlay; disables Caddy) overlays.
 - `docs/` — architecture, API, MCP, agent, PWA, CalDAV, security, runbook,
   roadmap. The PWA is the only client; there is no bundled desktop app.
 
@@ -84,18 +90,18 @@ side effect of code changes. Hermes/MCP operator details are documented in
   `caldav-interop` ("CalDAV Radicale interop": build, `pnpm verify:caldav`);
   `browser` ("API and browser e2e": build, Chromium install, `./e2e.sh`
   desktop/mobile); and `docker` ("Build image and validate Compose":
-  digest-pin checks, revision-labelled image build, six Compose configs,
+  digest-pin checks, revision-labelled image build, seven Compose configs,
   fresh-DB and built-in-default boot checks). A nightly workflow runs the
   chaos fuzzer. `pnpm test` includes the local Web Push receiver
   real-transport test. Build first: workspace packages resolve each other
   through `dist/*` declarations on a clean runner. Keep every gate green.
-- The current suite is 2,992 tests (2,991 passing, 1 conditionally skipped):
-  server 1,389 (1,388 pass + 1 opt-in Radicale full-run guard skipped by
-  default), web 937, shared 399, db 90, agent 133, domain 44. Counts may grow;
+- The current suite is 3,046 tests (3,045 passing, 1 conditionally skipped):
+  server 1,420 (1,419 pass + 1 opt-in Radicale full-run guard skipped by
+  default), web 946, shared 399, db 91, agent 133, domain 57. Counts may grow;
   do not weaken or delete tests to pass.
 - Releases use `./scripts/release-gate.sh` on a clean committed tree with Node
   22; it runs build, typecheck, tests, the recurrence benchmark, restore drill,
-  HTTP/backup probes, audit, digest-pin check, all six Compose configs,
+  HTTP/backup probes, audit, digest-pin check, all seven Compose configs,
   Radicale CalDAV interop, desktop/mobile browser e2e, and optional chaos.
   Live upgrades use `deploy/upgrade.sh`, which refuses dirty trees, labels
   images with the Git revision, smoke-tests the candidate image on a throwaway

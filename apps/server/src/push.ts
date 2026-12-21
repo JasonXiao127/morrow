@@ -49,6 +49,7 @@ import { deliveryRecipientLostAccess } from "./deliveries.js";
 import { readSecret } from "./config.js";
 import { classifyHost, guardUrl, isPrivateClass, pinnedLookupFor, resolveGuardedUrl, UrlGuardError } from "./urlGuard.js";
 import type { ClaimedDelivery } from "./scheduler.js";
+import type { NotificationSendOptions } from "./notifications.js";
 
 export const PUSH_TIMEOUT_MS = 5_000;
 export const PUSH_MAX_PAYLOAD_BYTES = 2_048;
@@ -873,7 +874,8 @@ export function cancelPendingDeliveriesForSubscription(
        SET status = 'skipped', next_attempt_at = NULL, claim_token = NULL,
            lease_until = NULL, last_error = 'subscription removed',
            updated_at = ?, rev = rev + 1
-       WHERE subscription_id = ? AND status IN ('pending', 'retry')`,
+       WHERE subscription_id = ? AND channel = 'webpush'
+         AND status IN ('pending', 'retry')`,
     ).run(now, subscriptionId);
   } catch {
     // best effort
@@ -1225,6 +1227,8 @@ export interface PushSendOptions {
   resolvedTarget?: PushResolvedTarget;
   /** Per-recipient badge counts, shared across one send batch. */
   badgeCache?: Map<string, number>;
+  /** DI/options for external ntfy/webhook channels (tests/operator config). */
+  notification?: NotificationSendOptions;
   logger?: {
     warn: (obj: Record<string, unknown>, msg?: string) => void;
     info: (obj: Record<string, unknown>, msg?: string) => void;
@@ -1452,6 +1456,14 @@ export async function sendClaimedDeliveries(
   const results: PushDeliveryResult[] = [];
   let nextIndex = 0;
   const workers = Math.min(5, Math.max(1, claimed.length));
+  const hasExternal = claimed.some(
+    (delivery) => delivery.channel === "ntfy" || delivery.channel === "webhook",
+  );
+  // Lazy import avoids a static module cycle (notifications.ts imports the
+  // push sender constants/processDelivery above).
+  const notifications = hasExternal
+    ? await import("./notifications.js")
+    : null;
 
   async function worker(): Promise<void> {
     for (;;) {
@@ -1460,7 +1472,26 @@ export async function sendClaimedDeliveries(
       if (index >= claimed.length) return;
       const delivery = claimed[index]!;
       try {
-        results.push(await processDelivery(db, delivery, sharedOptions));
+        if (
+          notifications &&
+          (delivery.channel === "ntfy" || delivery.channel === "webhook")
+        ) {
+          results.push(
+            await notifications.processClaimedNotificationDelivery(
+              db,
+              delivery,
+              {
+                ...(options.notification ?? {}),
+                now:
+                  options.now ??
+                  options.notification?.now ??
+                  new Date(),
+              },
+            ),
+          );
+        } else {
+          results.push(await processDelivery(db, delivery, sharedOptions));
+        }
       } catch (error) {
         results.push({
           id: delivery.id,

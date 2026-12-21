@@ -1,0 +1,36 @@
+# Direct plain-HTTP overlay for LAN, VPN, or Tailscale subnet-routed access
+# (no bundled Caddy, no TLS front door).
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.http.yaml up -d --build app
+#
+# Then set in .env:
+#   APP_URL=http://<lan-ip-or-host>:<port>
+#   COOKIE_SECURE=auto
+#
+# COOKIE_SECURE=auto resolves to non-Secure/unprefixed session cookies for a
+# plain-http APP_URL (and stays Secure/__Host- for https), independent of
+# NODE_ENV. The session cookie and credentials travel over HTTP in cleartext:
+# use this only on a trusted LAN, VPN, or Tailscale subnet route, and firewall
+# the published port so it is not reachable from untrusted networks.
+#
+# This overlay publishes the app directly, so clients reach the app without a
+# proxy in front: TRUST_PROXY is cleared by default so Fastify sees real client
+# IPs for rate limiting. Set TRUST_PROXY explicitly (exact CIDR/IP(s)) only if
+# a trusted front proxy terminates connections to the app.
+#
+# SITE_ADDRESS is cleared for the app because SITE_ADDRESS describes the
+# bundled Caddy; leaving it set would log a misleading mismatch warning.
+#
+# MORROW_HTTP_BIND defaults to 0.0.0.0 so LAN/subnet peers can connect; narrow
+# it (e.g. to a specific LAN or Tailscale interface address) and firewall the
+# port. MORROW_HTTP_PORT is the host port (default 3000); keep APP_URL aligned.
+services:
+  app:
+    ports:
+      - "${MORROW_HTTP_BIND:-0.0.0.0}:${MORROW_HTTP_PORT:-3000}:3000"
+    environment:
+      SITE_ADDRESS: ""
+      TRUST_PROXY: "${TRUST_PROXY:-}"
+  caddy:
+    profiles: ["disabled"]

@@ -176,6 +176,7 @@ jobs:
           docker compose -f compose.yaml -f compose.loopback.yaml config >/dev/null
           docker compose -f compose.yaml -f compose.dev.yaml config >/dev/null
           docker compose -f compose.yaml -f compose.hermes.yaml config >/dev/null
+          docker compose -f compose.yaml -f compose.http.yaml config >/dev/null
 
       # Proves the packaged image can resolve every workspace package (including
       # @morrow/domain), open a fresh DB, and answer /healthz. This is the

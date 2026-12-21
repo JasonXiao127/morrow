@@ -631,6 +631,50 @@ export const pushSubscriptions = sqliteTable(
   ],
 );
 
+/**
+ * Pluggable external notification channels (ntfy + generic webhook). Owned
+ * per account. `secret_value` is write-only: never returned by the API, never
+ * logged, and the whole table is excluded from JSON backups (alongside
+ * push_subscriptions). `privacy_mode` sends content-free payloads.
+ */
+export const notificationTargets = sqliteTable(
+  "notification_targets",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    label: text("label").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    privacyMode: integer("privacy_mode", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    configJson: text("config_json").notNull(),
+    secretValue: text("secret_value"),
+    failCount: integer("fail_count").notNull().default(0),
+    lastStatus: text("last_status"),
+    lastError: text("last_error"),
+    lastSuccessAt: text("last_success_at"),
+    rev: integer("rev").notNull().default(1),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    deletedAt: text("deleted_at"),
+  },
+  (t) => [
+    index("notification_targets_user_idx").on(t.userId),
+    check(
+      "notification_targets_kind_check",
+      sql`${t.kind} in ('ntfy','webhook')`,
+    ),
+    check(
+      "notification_targets_fail_count_check",
+      sql`${t.failCount} >= 0`,
+    ),
+    check("notification_targets_rev_check", sql`${t.rev} >= 1`),
+  ],
+);
+
 export const deliveries = sqliteTable(
   "deliveries",
   {
@@ -672,9 +716,7 @@ export const deliveries = sqliteTable(
     ),
     check(
       "deliveries_channel_check",
-      // 'ntfy' is historical compatibility only: old databases may still hold
-      // rows from the removed channel. No current writer creates it.
-      sql`${t.channel} in ('webpush','ntfy')`,
+      sql`${t.channel} in ('webpush','ntfy','webhook')`,
     ),
     check(
       "deliveries_status_check",
@@ -943,6 +985,8 @@ export type Attachment = typeof attachments.$inferSelect;
 export type CaptureToken = typeof captureTokens.$inferSelect;
 export type Operation = typeof operations.$inferSelect;
 export type PushSubscription = typeof pushSubscriptions.$inferSelect;
+export type NotificationTarget = typeof notificationTargets.$inferSelect;
+export type NewNotificationTarget = typeof notificationTargets.$inferInsert;
 export type Delivery = typeof deliveries.$inferSelect;
 export type AgentConversation = typeof agentConversations.$inferSelect;
 export type AgentMessage = typeof agentMessages.$inferSelect;

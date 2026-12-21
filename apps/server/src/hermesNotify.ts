@@ -27,6 +27,7 @@ import type { BetterDb } from "@morrow/db";
 import { recordActivity } from "@morrow/domain";
 import { isValidTimeZone, newId, toUtcIso } from "@morrow/shared";
 import { readHermesSettings } from "./hermes.js";
+import { sendDirectNotificationTargets } from "./notifications.js";
 import {
   batchBucket,
   pushTopic,
@@ -121,7 +122,7 @@ function recordNotifyActivity(
       },
       summary:
         result.sent > 0
-          ? `Hermes proposal notification sent (${result.sent} push)`
+          ? `Hermes proposal notification sent (${result.sent} ${result.sent === 1 ? "notification" : "notifications"})`
           : "Hermes proposal notification not sent",
       createdAt: toUtcIso(now),
     });
@@ -201,13 +202,14 @@ export async function notifyProposalCreated(
     // `user_id` itself (the existing push-subscription query path) and
     // returns `skipped` cleanly when VAPID is unconfigured or the user has
     // no devices — the transport is never touched in those cases.
-    const result = await sendDirectPush(
+    const proposalUrl = `/today?review=${encodeURIComponent(proposalId)}`;
+    const push = await sendDirectPush(
       db,
       userId,
       {
         title,
         body: "Tap to review in Morrow.",
-        url: `/today?review=${encodeURIComponent(proposalId)}`,
+        url: proposalUrl,
         taskId: null,
         deliveryId: `proposal:${proposalId}`,
         tag: topic,
@@ -221,6 +223,27 @@ export async function notifyProposalCreated(
         now,
       },
     );
+    const external = await sendDirectNotificationTargets(
+      db,
+      userId,
+      {
+        kind: "proposal",
+        title,
+        body: "Tap to review in Morrow.",
+        url: proposalUrl,
+        priority: 1,
+        deliveryId: `proposal:${proposalId}`,
+        tag: topic,
+        taskId: null,
+      },
+      { ...(opts.notification ?? {}), now },
+    );
+    const result: DirectPushResult = {
+      sent: push.sent + external.sent,
+      failed: push.failed + external.failed,
+      disabled: push.disabled + external.disabled,
+      skipped: push.skipped && external.skipped,
+    };
     recordNotifyActivity(db, proposalId, userId, result, now);
     return { proposalId, ...result };
   } catch (error) {

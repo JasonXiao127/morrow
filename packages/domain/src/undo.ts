@@ -426,7 +426,7 @@ const DELIVERY_SNAPSHOT_COLUMNS = new Set([
 ]);
 
 const DELIVERY_KINDS = new Set(["reminder", "digest", "test"]);
-const DELIVERY_CHANNELS = new Set(["webpush", "ntfy"]);
+const DELIVERY_CHANNELS = new Set(["webpush", "ntfy", "webhook"]);
 const DELIVERY_STATUSES = new Set([
   "pending",
   "retry",

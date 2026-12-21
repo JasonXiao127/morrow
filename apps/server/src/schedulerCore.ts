@@ -1,6 +1,7 @@
 import type { BetterDb } from "@morrow/db";
 import { isValidTimeZone, toUtcIso } from "@morrow/shared";
 import type { ActivityEventRow } from "./sse.js";
+import type { NotificationSendOptions } from "./notifications.js";
 import { PUSH_TIMEOUT_MS, type PushSendOptions } from "./push.js";
 
 export const SCHEDULER_TICK_MS = 15_000;
@@ -117,6 +118,8 @@ export interface TickOptions extends EnqueueOptions, ClaimOptions {
   skipLease?: boolean;
   send?: boolean;
   pushOptions?: PushSendOptions;
+  /** Test/operator DI for external ntfy/webhook sends in this tick. */
+  notificationOptions?: NotificationSendOptions;
   logger?: SchedulerLogger;
   /** Enable app-scheduled nightly JSON backups (prod). Tests leave this off. */
   nightlyBackup?: boolean;
@@ -192,6 +195,8 @@ export interface SubscriptionRow {
   id: string;
   user_id: string;
   timezone: string;
+  /** Delivery channel for this recipient (legacy callers default webpush). */
+  channel?: "webpush" | "ntfy" | "webhook";
 }
 
 export interface ActivityInput {

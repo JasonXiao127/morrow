@@ -732,7 +732,7 @@ verification); `recurrence-benchmark` ("Recurrence benchmark": build shared
 package, `pnpm bench:recurrence`); `caldav-interop` ("CalDAV Radicale
 interop": build, `pnpm verify:caldav`); `browser` ("API and browser e2e":
 Chromium install, `./e2e.sh`); and `docker` ("Build image and validate
-Compose": digest-pin check, revision-labelled image build, six Compose configs,
+Compose": digest-pin check, revision-labelled image build, seven Compose configs,
 fresh-database and built-in-default image boot checks). A nightly workflow
 ("Nightly chaos") runs the 200-sequence chaos fuzzer. The local gate
 additionally checks the toolchain, clean tree, and final tree; it covers the

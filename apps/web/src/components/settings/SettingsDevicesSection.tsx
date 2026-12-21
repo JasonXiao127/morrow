@@ -16,6 +16,7 @@ import { statusToneForPermission } from "@/lib/status";
 import { formatStorageBytes } from "@/lib/storage";
 import type { SettingsDevicesState } from "./useSettingsDevices";
 import type { SettingsPushActions } from "./useSettingsPushActions";
+import { SettingsNotificationTargetsPanel } from "./SettingsNotificationTargetsPanel";
 
 export function SettingsDevicesSection({
   devices,
@@ -47,8 +48,8 @@ export function SettingsDevicesSection({
       <div>
         <h2 className="serif text-22">Devices &amp; notifications</h2>
         <p className="mt-1 text-13 text-muted">
-          Reminders stay inside the app until push is connected. No fake
-          “all set.”
+          Reminders stay inside the app until push or an external channel is
+          connected. No fake “all set.”
         </p>
       </div>
 
@@ -75,9 +76,9 @@ export function SettingsDevicesSection({
           role="note"
         >
           <Lock className="mr-1 inline h-3.5 w-3.5" aria-hidden="true" />
-          Push needs a secure HTTPS origin. Open Morrow at its HTTPS
-          address (not a plain HTTP LAN address) before enabling
-          notifications.
+          Browser Web Push, Service Worker offline precache, and Home Screen
+          install require HTTPS. External notification channels below (ntfy /
+          webhook) work over plain HTTP.
         </div>
       ) : null}
 
@@ -358,6 +359,8 @@ export function SettingsDevicesSection({
         ) : null}
       </Panel>
 
+      <SettingsNotificationTargetsPanel />
+
       <Panel title="Install" description="Installable on desktop and mobile.">
         <InstallHelp />
       </Panel>
@@ -375,7 +378,8 @@ export function SettingsDevicesSection({
         >
           <p className="text-13 leading-relaxed text-muted">
             The workspace owner manages these global delivery channels.
-            Your own push devices above still work normally.
+            Your own push devices and external channels above still work
+            normally.
           </p>
         </Panel>
       )}
