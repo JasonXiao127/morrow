@@ -9,8 +9,9 @@ with a proposal inbox and command palette, never a chat home.
 
 ## Components
 
-- **TLS front door:** bundled Caddy is the default (ports 80/443, reverse
-  proxy to `app:3000`, `flush_interval -1` + no `encode` on SSE
+- **TLS front door:** bundled Caddy is the default (host ports default 80/443,
+  configurable with `MORROW_CADDY_HTTP_PORT` / `MORROW_CADDY_HTTPS_PORT`;
+  reverse proxy to `app:3000`, `flush_interval -1` + no `encode` on SSE
   (`/api/events`), CSP/HSTS/nosniff/referrer-policy matching the app helmet
   policy). `compose.tailscale.yaml` serves the app over a private `*.ts.net`
   certificate with Caddy disabled; `compose.external.yaml` publishes the app
@@ -150,8 +151,9 @@ provider credential in the browser.
 ## Deployment
 
 `compose.yaml`: Caddy + app (`/data` volume, `MCP_HOST` on the app's static
-`agent` address, non-root). It has no sidecar, provider volumes, or egress
-network. `compose.hermes.yaml` is the opt-in MCP exposure (loopback publish or
+`agent` address, non-root; Caddy's published host ports default to 80/443 and
+are configurable with `MORROW_CADDY_HTTP_PORT` / `MORROW_CADDY_HTTPS_PORT`). It
+has no sidecar, provider volumes, or egress network. `compose.hermes.yaml` is the opt-in MCP exposure (loopback publish or
 Docker `agent`-network attachment). `compose.tailscale.yaml` and
 `compose.external.yaml` disable Caddy and publish the app on
 `127.0.0.1:${MORROW_LOOPBACK_PORT:-3300}` for a private Tailscale or external

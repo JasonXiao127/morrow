@@ -1,19 +1,21 @@
 # Morrow v0.3 — compose bundle (plan §10 Deployment).
 #
-# Services: caddy (only public ports 80/443) + app (edge+agent). The optional
-# Hermes agent attaches out of band; see compose.hermes.yaml and
+# Services: caddy (only public ports, default 80/443) + app (edge+agent). The
+# optional Hermes agent attaches out of band; see compose.hermes.yaml and
 # integrations/hermes/.
 #
 # Front doors:
 #   Bundled Caddy (default):
 #     docker compose up -d --build
+#     Host ports default to 80/443; override MORROW_CADDY_HTTP_PORT /
+#     MORROW_CADDY_HTTPS_PORT in .env or edit the port mapping below.
 #   Tailscale Serve (private HTTPS, Caddy disabled):
 #     docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app
 #   External TLS proxy (nginx/Traefik/host Caddy, Caddy disabled):
 #     docker compose -f compose.yaml -f compose.external.yaml up -d --build app
 #   Caddy for other sites + a host-level proxy for Morrow:
 #     docker compose -f compose.yaml -f compose.loopback.yaml up -d --build app caddy
-#   Dev (app on :3100, Caddy on 80/443):
+#   Dev (app on :3100, Caddy on configured host ports, default 80/443):
 #     docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 # The overlays publish the app on MORROW_PROXY_BIND:MORROW_LOOPBACK_PORT
 # (default 127.0.0.1:3300). See docs/RUNBOOK.md ("TLS options").
@@ -36,8 +38,11 @@ services:
       # (localhost auto-HTTPS), regardless of what .env says.
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
     ports:
-      - "80:80"
-      - "443:443"
+      # Host ports are configurable; Caddy keeps listening on 80/443 inside
+      # the container. Keep APP_URL aligned with the browser URL including any
+      # non-default port (e.g. https://morrow.example.com:8443).
+      - "${MORROW_CADDY_HTTP_PORT:-80}:80"
+      - "${MORROW_CADDY_HTTPS_PORT:-443}:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

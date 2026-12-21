@@ -102,9 +102,14 @@ file, and never commit that file.
    generation; if Node is unavailable, set the VAPID keys manually). Never
    commit `.env` or `data/`.
 3. Start it: `docker compose up -d --build`
-   This runs Caddy on ports 80 and 443 and the app on port 3000 inside
-   Docker. The AI port (3001) stays on the private Docker network. The
-   default setup never publishes port 3001 to your network. For plain HTTP,
+   This runs Caddy on host ports 80 and 443 by default and the app on port
+   3000 inside Docker. Change Caddy’s published host ports with
+   `MORROW_CADDY_HTTP_PORT` / `MORROW_CADDY_HTTPS_PORT` (in `.env` or the
+   `ports:` mapping in `compose.yaml`); keep `APP_URL` aligned with the
+   browser URL, including any non-default port (for example
+   `APP_URL=https://morrow.example.com:8443`). The AI port (3001) stays on the
+   private Docker network. The default setup never publishes port 3001 to your
+   network. For plain HTTP,
    `docker compose -f compose.yaml -f compose.http.yaml up -d --build app`
    skips Caddy and publishes the app directly on
    `${MORROW_HTTP_BIND:-0.0.0.0}:${MORROW_HTTP_PORT:-3000}:3000`; firewall
@@ -160,7 +165,7 @@ range.
 
 | Way | Command | Notes |
 | --- | --- | --- |
-| Bundled Caddy (default) | `docker compose up -d --build` | Caddy takes ports 80 and 443 |
+| Bundled Caddy (default) | `docker compose up -d --build` | Caddy takes host ports 80 and 443 by default (`MORROW_CADDY_HTTP_PORT` / `MORROW_CADDY_HTTPS_PORT`; set `APP_URL` to match any custom port) |
 | Tailscale Serve | `docker compose -f compose.yaml -f compose.tailscale.yaml up -d --build app` | App on `127.0.0.1:3300`. Then run `tailscale serve --bg --https=8443 http://127.0.0.1:3300` and set `APP_URL=https://<machine>.<tailnet>.ts.net:8443` (your Tailscale Serve URL). Set `TRUST_PROXY` to the Docker `edge` network |
 | Your own HTTPS proxy | `docker compose -f compose.yaml -f compose.external.yaml up -d --build app` | App on `127.0.0.1:3300` by default |
 | Caddy plus Tailscale | `docker compose -f compose.yaml -f compose.loopback.yaml up -d --build app caddy` | Caddy keeps 80 and 443 for other sites. Morrow sits on loopback for Tailscale or your proxy |
@@ -260,7 +265,8 @@ Run these from the repo root with Node 22 (`.nvmrc`) and pnpm 9.12.3.
 - `docker compose config`: check the Docker setup files are valid.
 - `./deploy/healthcheck.sh https://morrow.example.com` (or pass an exported
   `"$APP_URL"`): host-side liveness probe for `/healthz`. The default stack
-  publishes only Caddy's 80/443, so the bare default `http://127.0.0.1:3000`
+  publishes only Caddy's configured host ports (80/443 by default), so the
+  bare default `http://127.0.0.1:3000`
   is not reachable from the host; use `/readyz` for DB/schema/scheduler
   readiness. With `compose.http.yaml`, the published app answers directly at
   `http://<lan-ip>:<port>` and works with the same script.

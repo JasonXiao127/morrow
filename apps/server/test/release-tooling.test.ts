@@ -586,7 +586,33 @@ describe("release tooling", () => {
     );
     expect(healthcheck).toContain("Host-side liveness probe");
     expect(healthcheck).toContain("this script is not copied into the image");
-    expect(healthcheck).toContain("default stack\n# publishes Caddy on 80/443");
+    expect(healthcheck).toContain(
+      "default stack\n# publishes Caddy on configured host ports (default 80/443)",
+    );
+  });
+
+  it("keeps bundled Caddy host ports configurable in Compose", () => {
+    const compose = readText("compose.yaml");
+    expect(compose).toContain('"${MORROW_CADDY_HTTP_PORT:-80}:80"');
+    expect(compose).toContain('"${MORROW_CADDY_HTTPS_PORT:-443}:443"');
+    expect(compose).not.toMatch(/^\s*-\s*"80:80"\s*$/m);
+    expect(compose).not.toMatch(/^\s*-\s*"443:443"\s*$/m);
+
+    const dev = readText("compose.dev.yaml");
+    expect(dev).not.toMatch(/^\s*-\s*"80:80"\s*$/m);
+    expect(dev).not.toMatch(/^\s*-\s*"443:443"\s*$/m);
+
+    const envExample = readText(".env.example");
+    expect(envExample).toContain("MORROW_CADDY_HTTP_PORT");
+    expect(envExample).toContain("MORROW_CADDY_HTTPS_PORT");
+
+    const readme = readText("README.md");
+    expect(readme).toContain("MORROW_CADDY_HTTP_PORT");
+    expect(readme).toContain("MORROW_CADDY_HTTPS_PORT");
+
+    const runbook = readText("docs/RUNBOOK.md");
+    expect(runbook).toContain("MORROW_CADDY_HTTP_PORT");
+    expect(runbook).toContain("MORROW_CADDY_HTTPS_PORT");
   });
 
   it("bounds benchmark shutdown timers and maps verify-script signals correctly", () => {

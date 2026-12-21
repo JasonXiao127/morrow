@@ -2,8 +2,8 @@
 # Host-side liveness probe for Morrow app (plan §5 GET /healthz, §10 Setup).
 # Container HEALTHCHECKs in Dockerfile.app and compose.yaml use an inline node
 # fetch instead; this script is not copied into the image. The default stack
-# publishes Caddy on 80/443, not the app's internal port 3000, so pass a
-# reachable base URL (or export APP_URL).
+# publishes Caddy on configured host ports (default 80/443), not the app's
+# internal port 3000, so pass a reachable base URL (or export APP_URL).
 # Usage: ./deploy/healthcheck.sh [base_url]  (default $APP_URL or http://127.0.0.1:3000)
 set -eu
 

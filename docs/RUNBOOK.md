@@ -12,9 +12,10 @@ host just to run Morrow.
 ## Deploy (fresh host)
 
 Prerequisites: Docker Engine with Compose v2, Node 22 for local VAPID key
-generation in `deploy/init-env.sh` (or set the VAPID keys manually), ports
-80/443 reachable (or the Tailscale path below), and enough disk for the SQLite
-file plus backups.
+generation in `deploy/init-env.sh` (or set the VAPID keys manually), the
+bundled Caddy host ports reachable (default 80/443; change
+`MORROW_CADDY_HTTP_PORT` / `MORROW_CADDY_HTTPS_PORT`, or use the Tailscale path
+below), and enough disk for the SQLite file plus backups.
 
 ```sh
 cd /opt/morrow
@@ -55,6 +56,28 @@ TLS. Choose one pair before the first setup. The app warns at boot when the
 pair disagrees; the scheme/host still affects absolute links and the default
 VAPID subject, even though same-origin mutations and relative PWA/CalDAV/push
 URLs continue to work. See “TLS options” before exposing the instance.
+
+**Custom Caddy host ports.** The bundled Caddy still listens on 80/443 inside
+its container, but Compose publishes those ports on the host through
+`MORROW_CADDY_HTTP_PORT` (default `80`) and `MORROW_CADDY_HTTPS_PORT` (default
+`443`). Set them in `.env` or edit the `ports:` mapping in `compose.yaml` when
+another service already owns 80/443. Keep `APP_URL` aligned with the browser
+URL including the port, and leave `SITE_ADDRESS` as the bare hostname:
+
+```dotenv
+SITE_ADDRESS=morrow.example.com
+APP_URL=https://morrow.example.com:8443
+# .env or compose.yaml
+MORROW_CADDY_HTTPS_PORT=8443
+```
+
+Do not add the custom port to `SITE_ADDRESS` unless Caddy itself is configured
+to listen on that port inside the container; with the default mapping,
+`SITE_ADDRESS=morrow.example.com` and `SITE_ADDRESS=localhost` stay unchanged.
+Caddy's automatic HTTP→HTTPS redirect still points at Caddy's site port (443),
+so open the `APP_URL` origin directly when HTTPS is on a non-default host port.
+`MORROW_CADDY_HTTP_PORT` only changes the published HTTP host port; it does not
+alter `SITE_ADDRESS=:80` for plain-HTTP local use.
 
 Check the stack:
 
@@ -1357,7 +1380,7 @@ listed in `.env.example` and `docs/SECURITY.md`).
 | Integrations | `CALDAV_TOKEN`, `EMAIL_ALLOWED_FROM` | `CALDAV_TOKEN` is a deprecated env-only owner fallback (prefer per-user CalDAV tokens). `EMAIL_ALLOWED_FROM` is a comma-separated exact sender allowlist; when set, missing senders are rejected. |
 | MCP | `MCP_ENABLED`, `MCP_TENANCY`, `MCP_HOST`, `MCP_PORT`, `MCP_ALLOWED_HOSTS`, `REMINDERS_MCP_TOKEN`, `MORROW_MCP_PORT` | `MCP_ENABLED=false` (case-insensitive) disables the listener; `MCP_TENANCY` opts into `per_user` only (case-insensitive, trimmed; any other value stays owner-only). `MCP_HOST` defaults loopback / Compose agent address; `MCP_ALLOWED_HOSTS` is the Host+Origin hostname allowlist (no wildcards). `REMINDERS_MCP_TOKEN` file `reminders_mcp_token` wins over env; `MORROW_MCP_PORT` is only the `compose.hermes.yaml` loopback publish port. |
 | Hermes | `HERMES_MODE`, `HERMES_GATEWAY_URL`, `HERMES_LLM_API_KEY`, `OPENAI_API_KEY`, `HERMES_LLM_BASE_URL`, `HERMES_LLM_MODEL`, `HERMES_GATEWAY_ALLOW_HTTP`, `HERMES_ALLOW_HTTP`, `HERMES_GATEWAY_ALLOW_PRIVATE`, `HERMES_ALLOW_PRIVATE`, `HERMES_GATEWAY_ALLOW_LOOPBACK`, `HERMES_UPSTREAM_TIMEOUT_MS` | AI-off/default is `HERMES_MODE=off`. Direct-LLM key order: file `hermes_llm_api_key`, `HERMES_LLM_API_KEY`, `OPENAI_API_KEY`. Gateway guard relaxations require exact `1` and weaken SSRF protection. See “Model and gateway environment” above. |
-| Compose networks/ports | `MORROW_EDGE_SUBNET`, `MORROW_AGENT_SUBNET`, `MORROW_AGENT_IP`, `MORROW_PROXY_BIND`, `MORROW_LOOPBACK_PORT`, `MORROW_DEV_PORT`, `MORROW_MCP_PORT`, `MORROW_GIT_SHA` | Compose-only defaults: edge `172.22.0.0/16`, agent `172.30.250.0/24`/`172.30.250.10`, loopback bind `127.0.0.1:3300`, dev `3100`, Hermes loopback `3001`; `MORROW_GIT_SHA` defaults to `unknown` on direct builds (set by `deploy/upgrade.sh`). |
+| Compose networks/ports | `MORROW_EDGE_SUBNET`, `MORROW_AGENT_SUBNET`, `MORROW_AGENT_IP`, `MORROW_PROXY_BIND`, `MORROW_LOOPBACK_PORT`, `MORROW_DEV_PORT`, `MORROW_MCP_PORT`, `MORROW_CADDY_HTTP_PORT`, `MORROW_CADDY_HTTPS_PORT`, `MORROW_GIT_SHA` | Compose-only defaults: edge `172.22.0.0/16`, agent `172.30.250.0/24`/`172.30.250.10`, loopback bind `127.0.0.1:3300`, dev `3100`, Hermes loopback `3001`, bundled Caddy host ports `80`/`443`; `MORROW_GIT_SHA` defaults to `unknown` on direct builds (set by `deploy/upgrade.sh`). |
 
 ### Host scripts, deploy, and test tooling
 

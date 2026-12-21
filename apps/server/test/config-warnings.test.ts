@@ -38,6 +38,56 @@ describe("deploymentUrlWarnings", () => {
     expect(deploymentUrlWarnings(":443", "https://localhost")).toEqual([]);
   });
 
+  it("accepts a mapped non-default host port while SITE_ADDRESS names the host", () => {
+    expect(
+      deploymentUrlWarnings(
+        "morrow.example.com",
+        "https://morrow.example.com:8443",
+      ),
+    ).toEqual([]);
+    expect(
+      deploymentUrlWarnings(
+        "localhost",
+        "https://localhost:8443",
+      ),
+    ).toEqual([]);
+    expect(
+      deploymentUrlWarnings(
+        "morrow.example.com:8443",
+        "https://morrow.example.com:8443",
+      ),
+    ).toEqual([]);
+  });
+
+  it("flags an explicit SITE_ADDRESS port that disagrees with APP_URL", () => {
+    const warnings = deploymentUrlWarnings(
+      "morrow.example.com:8443",
+      "https://morrow.example.com:9443",
+    );
+    expect(warnings.join(" ")).toContain("does not match SITE_ADDRESS");
+    expect(
+      deploymentUrlWarnings(
+        "morrow.example.com:8443",
+        "https://morrow.example.com",
+      ).join(" "),
+    ).toContain("does not match SITE_ADDRESS");
+  });
+
+  it("still flags a hostname mismatch on non-default ports", () => {
+    expect(
+      deploymentUrlWarnings(
+        "morrow.example.com",
+        "https://other.example.com:8443",
+      ).join(" "),
+    ).toContain("does not match SITE_ADDRESS");
+    expect(
+      deploymentUrlWarnings(
+        "morrow.example.com:8443",
+        "https://other.example.com:8443",
+      ).join(" "),
+    ).toContain("does not match SITE_ADDRESS");
+  });
+
   it("flags the scaffold's known scheme mismatch", () => {
     const warnings = deploymentUrlWarnings("localhost", "http://localhost");
     expect(warnings.join(" ")).toContain("serves https");

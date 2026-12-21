@@ -434,6 +434,8 @@ export function deploymentUrlWarnings(
       : "http:"
     : "https:";
   let siteHost: string | null = null;
+  let siteHostname: string | null = null;
+  let siteHasExplicitPort = false;
   if (!site.startsWith(":")) {
     try {
       const parsed = new URL(
@@ -443,6 +445,8 @@ export function deploymentUrlWarnings(
       );
       expectedScheme = parsed.protocol === "http:" ? "http:" : "https:";
       siteHost = parsed.host;
+      siteHostname = parsed.hostname;
+      siteHasExplicitPort = parsed.port !== "";
     } catch {
       warnings.push(`SITE_ADDRESS is not a valid host or URL: ${site}.`);
       return warnings;
@@ -454,10 +458,18 @@ export function deploymentUrlWarnings(
       `APP_URL uses ${app.protocol.slice(0, -1)} but SITE_ADDRESS=${site} serves ${expectedScheme.slice(0, -1)}. Set APP_URL to the exact browser origin.`,
     );
   }
-  if (siteHost && app.host !== siteHost) {
-    warnings.push(
-      `APP_URL host (${app.host}) does not match SITE_ADDRESS (${siteHost}). Absolute links and the default VAPID subject will point at the wrong host.`,
-    );
+  if (siteHost && siteHostname) {
+    // A hostname SITE_ADDRESS (no explicit port) can be published on a
+    // non-default host port by Compose port mapping; APP_URL names that
+    // browser-visible port. Only warn on a real host mismatch, or when
+    // SITE_ADDRESS itself pins a port and APP_URL disagrees.
+    const hostMismatch = app.hostname !== siteHostname;
+    const portMismatch = siteHasExplicitPort && app.host !== siteHost;
+    if (hostMismatch || portMismatch) {
+      warnings.push(
+        `APP_URL host (${app.host}) does not match SITE_ADDRESS (${siteHost}). Absolute links and the default VAPID subject will point at the wrong host.`,
+      );
+    }
   }
   return warnings;
 }
