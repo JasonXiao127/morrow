@@ -6,12 +6,12 @@
  * - Argon2id: 64 MiB / t=3 / p=1 (exceeds the ≥19 MiB, t≥2, p=1 floor).
  *   Unique salt per hash (argon2 default); rehash on login when params stale.
  * - Session cookie: `__Host-reminders_session; Secure; HttpOnly;
- *   SameSite=Strict; Path=/` when secure cookies are on (`COOKIE_SECURE=auto`
- *   with an https APP_URL, or `always`). Plain `reminders_session` without
- *   `Secure` when off (`auto` on plain HTTP, or `never`), so plain-HTTP LAN /
- *   subnet deployments work; selection is decoupled from NODE_ENV. 256-bit
- *   token, SHA-256 hex at rest, rotated on login/reset. 7-day idle + 30-day
- *   absolute expiry.
+ *   SameSite=Strict; Path=/` on secure requests (HTTPS, or `COOKIE_SECURE=always`),
+ *   and plain `reminders_session` without `Secure` on plain-HTTP requests
+ *   (including a LAN/Tailscale IP while `APP_URL` is an HTTPS origin), so
+ *   plain-HTTP LAN / subnet deployments work; selection is per request and
+ *   decoupled from NODE_ENV. 256-bit token, SHA-256 hex at rest, rotated on
+ *   login/reset. 7-day idle + 30-day absolute expiry.
  * - CSRF: unsafe /api* methods require Origin match or Sec-Fetch-Site
  *   same-origin when those headers are present (browsers always send one);
  *   bare non-browser clients (curl) with neither header are allowed through.
@@ -230,19 +230,95 @@ export function sha256Hex(input: string): string {
 }
 
 /**
- * Unprefixed cookie name used when secure cookies are off (plain-HTTP LAN /
- * subnet deployments and http://localhost development; no Secure attribute).
+ * Unprefixed cookie name used when secure cookies are off for a request
+ * (plain-HTTP LAN / subnet deployments and http://localhost development; no
+ * Secure attribute).
  */
 export const DEV_SESSION_COOKIE = "reminders_session";
+
+export interface SessionCookieRequestContext {
+  protocol?: string;
+  hostname?: string;
+  headers?: { host?: string | string[] | undefined };
+}
+
+function normalizeHostname(host: unknown): string | null {
+  if (typeof host !== "string") return null;
+  let candidate = host.trim().toLowerCase();
+  if (!candidate) return null;
+  // A bare IPv6 literal (e.g. Fastify's hostname "::1") needs brackets to
+  // parse as a URL authority.
+  if (!candidate.startsWith("[") && (candidate.match(/:/g)?.length ?? 0) > 1) {
+    candidate = `[${candidate}]`;
+  }
+  try {
+    return new URL(`http://${candidate}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isCanonicalHttpsHost(
+  hostname: string | null,
+  appUrl: string,
+): boolean {
+  if (!hostname) return false;
+  try {
+    const app = new URL(appUrl);
+    return (
+      app.protocol === "https:" && app.hostname.toLowerCase() === hostname
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the session cookie for *this request* must carry Secure and the
+ * `__Host-` prefix. `always`/`never` are explicit overrides. `auto` follows
+ * the browser-facing transport so one instance can serve its canonical HTTPS
+ * origin (Tailscale Serve / proxy) and a direct plain-HTTP LAN/subnet IP:
+ *
+ * - HTTPS requests (direct or via a trusted proxy's X-Forwarded-Proto) stay
+ *   `__Host-` + Secure.
+ * - Plain-HTTP requests to APP_URL's own hostname stay secure too, so the
+ *   canonical HTTPS origin cannot silently downgrade if proxy headers are
+ *   missing or an alternate port is hit over HTTP.
+ * - Other plain-HTTP requests (e.g. http://192.168.x.x:3300 while APP_URL is
+ *   the Tailscale HTTPS origin) get the unprefixed non-Secure cookie the
+ *   browser will actually store.
+ *
+ * Unit-test/fake requests with no transport fields fall back to the
+ * APP_URL-scheme default (`cfg.isSecureCookies`).
+ */
+export function sessionCookieSecureForRequest(
+  req?: SessionCookieRequestContext,
+): boolean {
+  const cfg = loadConfig();
+  if (cfg.cookieSecureMode === "always") return true;
+  if (cfg.cookieSecureMode === "never") return false;
+  const rawProtocol = req?.protocol;
+  if (typeof rawProtocol !== "string" || rawProtocol === "") {
+    return cfg.isSecureCookies;
+  }
+  const protocol = rawProtocol.toLowerCase();
+  if (protocol === "https") return true;
+  if (protocol !== "http") return cfg.isSecureCookies;
+  const hostname =
+    normalizeHostname(req?.hostname) ??
+    normalizeHostname(req?.headers?.host);
+  if (isCanonicalHttpsHost(hostname, cfg.appUrl)) return true;
+  return false;
+}
 
 /** Read the session token from either the __Host- or plain cookie. */
 export function readSessionToken(req: FastifyRequest): string | null {
   const cookies = (req.cookies as Record<string, string | undefined>) ?? {};
   // `__Host-` is what makes a sibling subdomain unable to plant a Domain-scoped
-  // cookie. Honouring the unprefixed fallback in a secure deployment would give
-  // that protection back, so the fallback is used only when secure cookies are
-  // off (COOKIE_SECURE=auto on plain HTTP, or explicit never).
-  if (loadConfig().isSecureCookies) {
+  // cookie. Honouring the unprefixed fallback in a secure request would give
+  // that protection back, so the fallback is used only on non-secure requests
+  // (COOKIE_SECURE=auto on plain HTTP, or explicit never).
+  if (sessionCookieSecureForRequest(req)) {
     return cookies[SESSION_COOKIE] ?? null;
   }
   return cookies[SESSION_COOKIE] ?? cookies[DEV_SESSION_COOKIE] ?? null;
@@ -263,17 +339,18 @@ export interface SessionCookieSpec {
 /**
  * Single builder for the session cookie, shared by login/setup issuance
  * (routes.ts `setSessionCookie`) and the rolling-expiry re-issue in
- * `authenticateRequest`. Name and attributes follow `cfg.isSecureCookies`:
- * `__Host-` + Secure when secure cookies are on (`COOKIE_SECURE=auto` with
- * https APP_URL, or `always`), plain name without Secure when off (`auto` on
- * plain HTTP, or explicit `never`). Selection does not depend on NODE_ENV.
+ * `authenticateRequest`. Callers with a request pass the request-level
+ * decision from `sessionCookieSecureForRequest`: `__Host-` + Secure when
+ * secure, plain name without Secure when not. Omitted (unit tests / callers
+ * with no request) uses the APP_URL-scheme default. Selection does not depend
+ * on NODE_ENV.
  */
 export function buildSessionCookie(
   token: string,
   maxAgeSeconds: number,
+  secureOverride?: boolean,
 ): SessionCookieSpec {
-  const cfg = loadConfig();
-  const secure = cfg.isSecureCookies;
+  const secure = secureOverride ?? loadConfig().isSecureCookies;
   return {
     name: secure ? SESSION_COOKIE : DEV_SESSION_COOKIE,
     value: token,
@@ -702,7 +779,11 @@ export function authenticateRequest(
         Math.round((Date.parse(nextExpires) - now) / 1000),
       );
       if (cookieMaxAgeSeconds > 0) {
-        const spec = buildSessionCookie(raw, cookieMaxAgeSeconds);
+        const spec = buildSessionCookie(
+          raw,
+          cookieMaxAgeSeconds,
+          sessionCookieSecureForRequest(req),
+        );
         // Stash for the onSend hook (index.ts): covers every caller that
         // authenticates without threading a reply through.
         try {

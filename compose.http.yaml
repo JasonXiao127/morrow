@@ -8,11 +8,13 @@
 #   APP_URL=http://<lan-ip-or-host>:<port>
 #   COOKIE_SECURE=auto
 #
-# COOKIE_SECURE=auto resolves to non-Secure/unprefixed session cookies for a
-# plain-http APP_URL (and stays Secure/__Host- for https), independent of
-# NODE_ENV. The session cookie and credentials travel over HTTP in cleartext:
-# use this only on a trusted LAN, VPN, or Tailscale subnet route, and firewall
-# the published port so it is not reachable from untrusted networks.
+# COOKIE_SECURE=auto resolves per request: plain-HTTP requests get
+# non-Secure/unprefixed session cookies (including on a LAN/Tailscale IP
+# while APP_URL remains an https origin), while HTTPS requests and the
+# APP_URL host stay Secure/__Host-. Independent of NODE_ENV. The session
+# cookie and credentials travel over HTTP in cleartext on the HTTP origin:
+# use this only on a trusted LAN, VPN, or Tailscale subnet route, and
+# firewall the published port so it is not reachable from untrusted networks.
 #
 # This overlay publishes the app directly, so clients reach the app without a
 # proxy in front: TRUST_PROXY is cleared by default so Fastify sees real client

@@ -163,6 +163,13 @@ export interface ServerConfig {
   appUrl: string;
   /** Resolved COOKIE_SECURE mode (auto/always/never). */
   cookieSecureMode: CookieSecureMode;
+  /**
+   * APP_URL-scheme default (and `always`/`never` override) used for startup
+   * diagnostics and request context without transport fields. Actual
+   * per-request cookie selection is `sessionCookieSecureForRequest` in
+   * auth.ts, which in `auto` also accepts plain-HTTP LAN/subnet requests
+   * while APP_URL is an HTTPS origin.
+   */
   isSecureCookies: boolean;
   /**
    * token: setup requires SETUP_TOKEN (fail-closed default; the shipped
@@ -253,8 +260,11 @@ export function loadConfig(): ServerConfig {
     readSecret("READYZ_TOKEN", "readyz_token", { secretsDir }) ?? null;
   // Cookie hardening is explicit and decoupled from NODE_ENV: Docker images
   // run NODE_ENV=production, but a plain-HTTP LAN/subnet deployment needs a
-  // non-Secure, unprefixed cookie or browsers silently drop it. `auto` keys
-  // off the browser-facing scheme (APP_URL); `always`/`never` override it.
+  // non-Secure, unprefixed cookie or browsers silently drop it. `auto` uses
+  // the request transport at runtime (canonical https APP_URL host / HTTPS
+  // requests stay Secure, plain-HTTP LAN/subnet IPs get the plain cookie);
+  // this APP_URL-scheme value is the default/diagnostic baseline and
+  // `always`/`never` override it.
   const rawCookieSecure = (process.env["COOKIE_SECURE"] ?? "")
     .trim()
     .toLowerCase();
@@ -453,14 +463,17 @@ export function deploymentUrlWarnings(
 }
 
 /**
- * Cookie-mode boot diagnostics. `COOKIE_SECURE=auto` keys secure cookies off
- * the browser-facing scheme (APP_URL), independent of NODE_ENV. A `Secure`
- * cookie is stored on an https origin and on `localhost` (browsers treat it as
- * a secure context), but not on a plain-HTTP LAN address: emitting a
- * `__Host-`/Secure cookie there makes sign-in silently fail. Conversely,
- * turning secure cookies off on an HTTPS origin weakens session hardening, and
- * running plain HTTP on a non-localhost origin exposes credentials in cleartext
- * (supported only for trusted LAN / VPN / Tailscale subnet routes).
+ * Cookie-mode boot diagnostics. With `COOKIE_SECURE=auto` the APP_URL scheme
+ * sets the default and per-request selection (auth.ts) keeps HTTPS requests
+ * and the canonical HTTPS host on `__Host-`/Secure while allowing plain-HTTP
+ * LAN/subnet IP requests to receive the non-Secure cookie; NODE_ENV is not
+ * consulted. A `Secure` cookie is stored on an https origin and on `localhost`
+ * (browsers treat it as a secure context), but not on a plain-HTTP LAN
+ * address: emitting a `__Host-`/Secure cookie there makes sign-in silently
+ * fail. Conversely, turning secure cookies off on an HTTPS origin weakens
+ * session hardening, and running plain HTTP on a non-localhost origin exposes
+ * credentials in cleartext (supported only for trusted LAN / VPN / Tailscale
+ * subnet routes).
  */
 export function sessionCookieWarnings(
   appUrl: string,

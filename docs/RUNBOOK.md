@@ -1174,25 +1174,31 @@ service. For multiple tailnet hostnames, use Tailscale Services or separate
 nodes; Tailscale Serve does not do arbitrary SNI routing.
 
 **Morrow at multiple origins.** Each origin is a separate install: its own
-`__Host-` cookie, service worker, and push subscription. Access works, but
-there is no shared login, and installing at two HTTPS origins produces
-duplicate notifications. `APP_URL` remains the single canonical origin for
-absolute links (digests, external integrations); Web Push click URLs and
-CalDAV hrefs are relative. All origins must be HTTPS in production because
-`APP_URL=https` makes session cookies `Secure`. See `docs/PWA.md` ("Multiple
+cookie, service worker, and push subscription. Access works, but there is no
+shared login, and installing at two HTTPS origins produces duplicate
+notifications. With `COOKIE_SECURE=auto`, an HTTPS origin (or the host named
+by an `https://` `APP_URL`) uses the `__Host-` + `Secure` cookie, while a
+direct plain-HTTP LAN/Tailscale IP origin gets the plain `reminders_session`
+cookie so it can sign in as well. `APP_URL` remains the single canonical
+origin for absolute links (digests, external integrations); Web Push click
+URLs and CalDAV hrefs are relative. Plain HTTP is trusted-LAN/VPN only and
+still lacks service worker/PWA install/Web Push. See `docs/PWA.md` ("Multiple
 origins").
 
 ### LAN only, and iOS caveats
 
-Plain HTTP on a LAN IP is not a supported production origin:
+Plain HTTP on a LAN IP works for the browser app only on a trusted LAN, VPN, or
+Tailscale subnet route (for example `compose.http.yaml` or a direct LAN port):
 
-- The production image sets `NODE_ENV=production`, so session cookies are
-  `Secure`; browsers will not store/send them over `http://192.168.x.x` and
-  login will fail. `http://localhost` is exempt because it is a trustworthy
-  origin; a phone is not localhost.
+- Under `COOKIE_SECURE=auto`, session cookies follow the request transport, so
+  `http://192.168.x.x` receives the non-Secure `reminders_session` cookie and
+  login works even while `APP_URL` is an HTTPS Tailscale/proxy origin. Plain
+  HTTP sends credentials and session cookies in cleartext; firewall the port.
 - Service workers, PWA install, Notification/Push, and Web Locks require a
   secure context. iOS Safari will not offer Home Screen push on plain HTTP;
-  iOS 16.4+ also requires the app to be **installed to the Home Screen**.
+  iOS 16.4+ also requires the app to be **installed to the Home Screen**. Use
+  an external notification channel (ntfy or webhook) for reminders on plain
+  HTTP.
 - Self-signed certificates are not trusted by iOS for push; install the CA on
   the device or use a public/Tailscale certificate.
 

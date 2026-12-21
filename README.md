@@ -168,11 +168,13 @@ range.
 | Local development | `pnpm dev` | App on port 3100. Not for production |
 
 One program owns port 443 on a host. Pick one. `COOKIE_SECURE` controls
-session cookies: `auto` (default: secure only when `APP_URL` starts with
-`https://`), `always`, or `never`. HSTS is sent only when `NODE_ENV=production`
-and `APP_URL` starts with `https://`. Plain HTTP sends credentials and session
-cookies in cleartext, so keep it on a trusted LAN/VPN. See `docs/RUNBOOK.md`
-for the full setup matrix.
+session cookies: `auto` (default) follows the request transport, so HTTPS
+requests and requests to an `https://` `APP_URL`'s own host get the `__Host-`
+cookie with `Secure`, while a plain-HTTP LAN/Tailscale IP origin gets the
+non-Secure cookie so it can sign in too. `always` and `never` override that.
+HSTS is sent only when `NODE_ENV=production` and `APP_URL` starts with
+`https://`. Plain HTTP sends credentials and session cookies in cleartext, so
+keep it on a trusted LAN/VPN. See `docs/RUNBOOK.md` for the full setup matrix.
 
 ### External notifications (ntfy / webhook)
 

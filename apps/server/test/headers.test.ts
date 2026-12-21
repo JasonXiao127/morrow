@@ -239,6 +239,88 @@ describe("HSTS", () => {
   });
 });
 
+describe("session cookie origin scheme", () => {
+  it("login works on a plain-HTTP LAN IP while APP_URL is the HTTPS Tailscale origin", async () => {
+    const app = await freshApp({
+      NODE_ENV: "production",
+      APP_URL: "https://morrow.example.ts.net:8443",
+    });
+    const lanHost = "192.168.1.10:3300";
+    const setupRes = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: { host: lanHost },
+      payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
+    });
+    expect(setupRes.statusCode).toBe(201);
+    const rawSetupCookie = setupRes.headers["set-cookie"];
+    const setupCookies = Array.isArray(rawSetupCookie)
+      ? rawSetupCookie
+      : [String(rawSetupCookie)];
+    const setupSession = setupCookies.find((value) =>
+      value.startsWith("reminders_session="),
+    );
+    expect(setupSession).toBeTruthy();
+    expect(setupSession).not.toContain("Secure");
+    expect(
+      setupCookies.some((value) =>
+        value.startsWith("__Host-reminders_session="),
+      ),
+    ).toBe(false);
+
+    const loginRes = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      headers: { host: lanHost },
+      payload: { username: "owner", password: PASSWORD },
+    });
+    expect(loginRes.statusCode).toBe(200);
+    const rawLoginCookie = loginRes.headers["set-cookie"];
+    const loginCookies = Array.isArray(rawLoginCookie)
+      ? rawLoginCookie
+      : [String(rawLoginCookie)];
+    const loginSession = loginCookies.find((value) =>
+      value.startsWith("reminders_session="),
+    );
+    expect(loginSession).toBeTruthy();
+    expect(loginSession).not.toContain("Secure");
+
+    const bootstrap = await app.inject({
+      method: "GET",
+      url: "/api/bootstrap",
+      headers: {
+        host: lanHost,
+        cookie: loginSession!.split(";")[0]!,
+      },
+    });
+    expect(bootstrap.statusCode).toBe(200);
+    expect(
+      (bootstrap.json() as { user?: { username?: string } }).user?.username,
+    ).toBe("owner");
+  });
+
+  it("keeps the __Host-/Secure cookie on the canonical HTTPS host", async () => {
+    const app = await freshApp({
+      NODE_ENV: "production",
+      APP_URL: "https://morrow.example.com",
+      TRUST_PROXY: "127.0.0.1/32",
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/setup",
+      headers: {
+        host: "morrow.example.com",
+        "x-forwarded-proto": "https",
+      },
+      payload: { token: SETUP_TOKEN, password: PASSWORD, timezone: "UTC" },
+    });
+    expect(res.statusCode).toBe(201);
+    const setCookie = String(res.headers["set-cookie"]);
+    expect(setCookie).toContain("__Host-reminders_session=");
+    expect(setCookie).toContain("Secure");
+  });
+});
+
 describe("cache rules", () => {
   it("sets no-store on every /api response, including errors", async () => {
     const app = await freshApp();

@@ -88,6 +88,7 @@ import {
 } from "@morrow/shared";
 import { releasePushSubscriptionForUser } from "./push.js";
 import {
+  DEV_SESSION_COOKIE,
   SESSION_COOKIE,
   authenticateRequest,
   buildSessionCookie,
@@ -109,6 +110,7 @@ import {
   readSessionToken,
   revokeSession,
   rotateSession,
+  sessionCookieSecureForRequest,
   setupTokensEqual,
   verifyLoginPassword,
   verifyPassword,
@@ -176,13 +178,14 @@ export function bootstrapTasksMeta(
 
 
 /** Cookie name: __Host- prefix in secure contexts, plain fallback for http dev. */
-export function sessionCookieName(): string {
-  return loadConfig().isSecureCookies
+export function sessionCookieName(req?: FastifyRequest): string {
+  return sessionCookieSecureForRequest(req)
     ? SESSION_COOKIE
-    : "reminders_session";
+    : DEV_SESSION_COOKIE;
 }
 
 function setSessionCookie(
+  req: FastifyRequest,
   reply: FastifyReply,
   token: string,
   maxAgeSeconds?: number,
@@ -192,23 +195,21 @@ function setSessionCookie(
   const spec = buildSessionCookie(
     token,
     maxAgeSeconds ?? loadConfig().sessionIdleSeconds,
+    sessionCookieSecureForRequest(req),
   );
   reply.setCookie(spec.name, spec.value, spec.options);
 }
 
 function clearSessionCookie(reply: FastifyReply): void {
-  const cfg = loadConfig();
-  const opts = {
+  // Clear both names: the active one for this request plus any stale
+  // counterpart from another origin/mode (HTTPS __Host- vs plain HTTP).
+  const base = {
     path: "/",
     httpOnly: true,
-    secure: cfg.isSecureCookies,
     sameSite: "strict" as const,
   };
-  // Clear both names: the active one plus any stale counterpart from a
-  // previous secure/dev mode switch.
-  reply.clearCookie(sessionCookieName(), opts);
-  reply.clearCookie(SESSION_COOKIE, { ...opts, secure: true });
-  reply.clearCookie("reminders_session", { ...opts, secure: false });
+  reply.clearCookie(DEV_SESSION_COOKIE, { ...base, secure: false });
+  reply.clearCookie(SESSION_COOKIE, { ...base, secure: true });
 }
 
 import {
@@ -800,7 +801,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           ip: req.ip,
           userAgent: req.headers["user-agent"],
         });
-        setSessionCookie(reply, token);
+        setSessionCookie(req, reply, token);
       },
     });
     if (replay) return replay;
@@ -834,7 +835,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         ip: req.ip,
         userAgent: req.headers["user-agent"],
       });
-      setSessionCookie(reply, token);
+      setSessionCookie(req, reply, token);
       const result = { user: publicUser(user) };
       if (opKey) {
         try {
@@ -954,7 +955,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         ip: req.ip,
         userAgent: req.headers["user-agent"],
       });
-      setSessionCookie(reply, token);
+      setSessionCookie(req, reply, token);
       return reply.send({ user: publicUser(verified) });
     },
   );
@@ -1097,7 +1098,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         userAgent: req.headers["user-agent"],
       });
       confirmStepUp(rotated.session.id);
-      setSessionCookie(reply, rotated.token);
+      setSessionCookie(req, reply, rotated.token);
       return reply.send({ ok: true, revokedSessions: revoked });
     },
   );

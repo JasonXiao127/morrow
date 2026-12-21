@@ -67,16 +67,19 @@ Session cookies:
 
 `COOKIE_SECURE` selects the cookie security mode: `auto` (default), `always`,
 or `never`; any other value is rejected at boot. With `auto`, secure cookies
-are used only when `APP_URL` starts with `https://` (decoupled from
-`NODE_ENV`, so the production Docker image on a plain-HTTP LAN issues usable
-cookies). `always` forces secure cookies and warns on a non-localhost `http://`
-`APP_URL`; `never` forces the non-secure cookie and warns on an `https://`
-`APP_URL`.
+are chosen per request, decoupled from `NODE_ENV`: HTTPS requests (direct or
+via a trusted proxy's `X-Forwarded-Proto`) and requests to an `https://`
+`APP_URL`'s own hostname use `__Host-` + `Secure`, while plain-HTTP requests
+to another address (for example `http://192.168.1.10:3300` while `APP_URL` is
+the Tailscale HTTPS origin) get the unprefixed non-Secure cookie the browser
+will store. `always` forces secure cookies even on plain HTTP and warns on a
+non-localhost `http://` `APP_URL`; `never` forces the non-secure cookie and
+warns on an `https://` `APP_URL`.
 
 | Mode / context | Name | Flags |
 |---|---|---|
-| Secure (`auto` with `https://` `APP_URL`, or `always`) | `__Host-reminders_session` | `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` |
-| Non-secure (`auto` with `http://` `APP_URL`, or `never`) | `reminders_session` | `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (no `Secure`) |
+| Secure (`auto` on HTTPS or an `https://` `APP_URL` host, or `always`) | `__Host-reminders_session` | `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` |
+| Non-secure (`auto` on plain HTTP to another host, or `never`) | `reminders_session` | `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (no `Secure`) |
 
 Plain HTTP is for trusted LAN, VPN, or Tailscale subnet-router deployments
 only, never the public internet: credentials and session cookies traverse the

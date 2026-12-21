@@ -14,6 +14,7 @@ import {
   SESSION_COOKIE,
   buildSessionCookie,
   readSessionToken,
+  sessionCookieSecureForRequest,
 } from "../src/auth.js";
 import { resetConfigCache } from "../src/config.js";
 
@@ -36,8 +37,22 @@ function setEnv(values: Record<string, string | undefined>): void {
   resetConfigCache();
 }
 
-function request(cookies: Record<string, string>): FastifyRequest {
-  return { cookies } as unknown as FastifyRequest;
+function request(
+  cookies: Record<string, string>,
+  transport: { protocol?: string; hostname?: string; host?: string } = {},
+): FastifyRequest {
+  return {
+    cookies,
+    ...(transport.protocol !== undefined
+      ? { protocol: transport.protocol }
+      : {}),
+    ...(transport.hostname !== undefined
+      ? { hostname: transport.hostname }
+      : {}),
+    ...(transport.host !== undefined
+      ? { headers: { host: transport.host } }
+      : {}),
+  } as unknown as FastifyRequest;
 }
 
 afterEach(() => {
@@ -155,5 +170,83 @@ describe("readSessionToken", () => {
   it("returns null when no cookie is present", () => {
     setEnv({ APP_URL: "http://localhost:3000", NODE_ENV: "development" });
     expect(readSessionToken(request({}))).toBeNull();
+  });
+
+  describe("auto mode follows the request transport", () => {
+    it("uses the plain non-Secure cookie on a plain-HTTP LAN IP while APP_URL is an HTTPS Tailscale origin", () => {
+      setEnv({
+        APP_URL: "https://morrow.example.ts.net:8443",
+        NODE_ENV: "production",
+      });
+      const req = request(
+        { [DEV_SESSION_COOKIE]: "lan-token" },
+        { protocol: "http", hostname: "192.168.1.10" },
+      );
+      expect(sessionCookieSecureForRequest(req)).toBe(false);
+      expect(readSessionToken(req)).toBe("lan-token");
+      const spec = buildSessionCookie(
+        "tok",
+        60,
+        sessionCookieSecureForRequest(req),
+      );
+      expect(spec.name).toBe(DEV_SESSION_COOKIE);
+      expect(spec.options.secure).toBe(false);
+    });
+
+    it("keeps the __Host-/Secure cookie on APP_URL's own hostname even over plain HTTP", () => {
+      // Protects the canonical HTTPS origin from a downgrade when proxy
+      // headers are missing or an alternate port is hit over HTTP.
+      setEnv({
+        APP_URL: "https://morrow.example.com",
+        NODE_ENV: "production",
+      });
+      const req = request(
+        {
+          [SESSION_COOKIE]: "host-token",
+          [DEV_SESSION_COOKIE]: "planted-by-subdomain",
+        },
+        { protocol: "http", hostname: "morrow.example.com" },
+      );
+      expect(sessionCookieSecureForRequest(req)).toBe(true);
+      expect(readSessionToken(req)).toBe("host-token");
+      const spec = buildSessionCookie(
+        "tok",
+        60,
+        sessionCookieSecureForRequest(req),
+      );
+      expect(spec.name).toBe(SESSION_COOKIE);
+      expect(spec.options.secure).toBe(true);
+    });
+
+    it("keeps Secure on an alternate origin requested over HTTPS", () => {
+      setEnv({
+        APP_URL: "https://morrow.example.ts.net:8443",
+        NODE_ENV: "production",
+      });
+      const req = request(
+        { [SESSION_COOKIE]: "https-token" },
+        { protocol: "https", hostname: "192.168.1.10" },
+      );
+      expect(sessionCookieSecureForRequest(req)).toBe(true);
+      expect(readSessionToken(req)).toBe("https-token");
+    });
+
+    it("honours explicit COOKIE_SECURE=always and never overrides per request", () => {
+      setEnv({
+        APP_URL: "https://morrow.example.com",
+        NODE_ENV: "production",
+        COOKIE_SECURE: "never",
+      });
+      const httpsReq = request({}, { protocol: "https", hostname: "morrow.example.com" });
+      expect(sessionCookieSecureForRequest(httpsReq)).toBe(false);
+
+      setEnv({
+        APP_URL: "https://morrow.example.com",
+        NODE_ENV: "production",
+        COOKIE_SECURE: "always",
+      });
+      const httpReq = request({}, { protocol: "http", hostname: "192.168.1.10" });
+      expect(sessionCookieSecureForRequest(httpReq)).toBe(true);
+    });
   });
 });
