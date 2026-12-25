@@ -14,8 +14,20 @@ import { HermesPocketBar } from "@/components/HermesPocketBar";
 import {
   askHermesStream,
   hermesTurnsForRequest,
+  HERMES_MAX_TURN_CHARS,
   HERMES_MAX_TURNS,
 } from "@/lib/hermes";
+import {
+  clearHermesThread,
+  HERMES_THREAD_STORAGE_KEY,
+  loadHermesThread,
+  saveHermesThread,
+} from "@/lib/hermes-thread";
+import {
+  getActiveHermesAsk,
+  resetActiveHermesAsk,
+} from "@/lib/hermes-active";
+import { MemoryStorage } from "./helpers.js";
 
 const state = vi.hoisted(() => ({
   toast: vi.fn(),
@@ -23,7 +35,8 @@ const state = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   // Mutable account/route for the mocked app data + router below (the
   // cross-account and fresh-retry-context tests flip these mid-test).
-  pocketUserId: "user-1",
+  pocketUserId: "user-1" as string | null,
+  pocketRole: "owner" as "owner" | "member",
   pocketPathname: "/today",
   shellCloseRail: vi.fn(),
   hermesAvailable: true,
@@ -62,8 +75,13 @@ vi.mock("@/lib/queries", () => ({
     lists: [],
     tasks: [],
     dailyNotes: [],
-    user: { id: state.pocketUserId, role: "owner", timezone: "UTC" },
-    bootstrap: { user: { role: "owner" }, mcpTenancy: "owner" },
+    user: state.pocketUserId
+      ? { id: state.pocketUserId, role: state.pocketRole, timezone: "UTC" }
+      : null,
+    bootstrap: {
+      user: { role: state.pocketRole },
+      mcpTenancy: "owner",
+    },
   }),
 }));
 
@@ -211,6 +229,53 @@ function installJsonFakeTransport(
   );
 }
 
+interface DeferredTransport {
+  resolve: (reply: string, proposal?: unknown) => void;
+  reject: (error: unknown) => void;
+  signal: () => AbortSignal | null;
+}
+
+function installDeferredJsonTransport(
+  options: { rejectOnAbort?: boolean } = {},
+): DeferredTransport {
+  let resolveResponse: ((response: Response) => void) | null = null;
+  let rejectResponse: ((reason?: unknown) => void) | null = null;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      requestSignal = init?.signal ?? null;
+      if (options.rejectOnAbort !== false) {
+        init?.signal?.addEventListener("abort", () => {
+          rejectResponse?.(new DOMException("Aborted", "AbortError"));
+        });
+      }
+      return new Promise<Response>((resolve, reject) => {
+        resolveResponse = resolve;
+        rejectResponse = reject;
+      });
+    }),
+  );
+  return {
+    resolve: (reply, proposal = null) => {
+      resolveResponse?.(
+        new Response(
+          JSON.stringify({
+            reply,
+            proposal,
+            mode: "direct_llm",
+            persisted: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    },
+    reject: (error) => {
+      rejectResponse?.(error);
+    },
+    signal: () => requestSignal,
+  };
+}
+
 function progressbar(): HTMLElement {
   return screen.getByRole("progressbar");
 }
@@ -226,10 +291,13 @@ const originalMatchMedia = Object.getOwnPropertyDescriptor(
 
 afterEach(() => {
   cleanup();
+  resetActiveHermesAsk();
+  window.sessionStorage.clear();
   state.shellCloseRail.mockClear();
   state.planMutate.mockClear();
   requestSignal = null;
   state.pocketUserId = "user-1";
+  state.pocketRole = "owner";
   state.pocketPathname = "/today";
   state.hermesAvailable = true;
   state.planPending = false;
@@ -595,6 +663,31 @@ describe("hermesTurnsForRequest", () => {
     expect(HERMES_MAX_TURNS).toBe(3);
     expect(hermesTurnsForRequest(turns)).toEqual(turns.slice(-3));
     expect(turns).toHaveLength(6);
+  });
+
+  it("clips outbound turns over HERMES_MAX_TURN_CHARS without mutating display turns", () => {
+    expect(HERMES_MAX_TURN_CHARS).toBe(4000);
+    const longReply = "r".repeat(8000);
+    const atCap = "c".repeat(HERMES_MAX_TURN_CHARS);
+    const turns = [
+      { role: "user" as const, text: "question" },
+      { role: "assistant" as const, text: longReply },
+      { role: "assistant" as const, text: atCap },
+    ];
+
+    const sent = hermesTurnsForRequest(turns);
+
+    expect(sent).toHaveLength(3);
+    expect(sent[0]).toEqual(turns[0]);
+    expect(sent[1]).toEqual({
+      role: "assistant",
+      text: longReply.slice(0, HERMES_MAX_TURN_CHARS),
+    });
+    expect(sent[1]?.text).toHaveLength(HERMES_MAX_TURN_CHARS);
+    expect(sent[2]).toEqual({ role: "assistant", text: atCap });
+    // Display/sessionStorage copies keep the full 8,000-char reply.
+    expect(turns[1]?.text).toBe(longReply);
+    expect(turns[1]?.text).toHaveLength(8000);
   });
 });
 
@@ -1106,6 +1199,11 @@ describe("HermesPocketBar cross-account reset (U6)", () => {
 
     submit("Account one question");
     expect(await screen.findByText("Account one answer")).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+      ).not.toBeNull(),
+    );
 
     state.pocketUserId = "user-2";
     rerender(
@@ -1127,6 +1225,357 @@ describe("HermesPocketBar cross-account reset (U6)", () => {
     expect(
       (screen.getByLabelText("Ask Hermes") as HTMLTextAreaElement).value,
     ).toBe("");
+    await waitFor(() =>
+      expect(
+        window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+      ).toBeNull(),
+    );
+  });
+
+  it("ignores a stored thread owned by another account and discards it", () => {
+    saveHermesThread("user-1", {
+      turns: [
+        { role: "user", text: "user-1 secret" },
+        { role: "assistant", text: "user-1 reply" },
+      ],
+      exchange: {
+        prompt: "user-1 secret",
+        reply: "user-1 reply",
+        proposalId: null,
+      },
+    });
+    state.pocketUserId = "user-2";
+    renderPocket();
+
+    expect(screen.queryByText("user-1 secret")).toBeNull();
+    expect(screen.queryByText("user-1 reply")).toBeNull();
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).toBeNull();
+  });
+});
+
+describe("HermesPocketBar session persistence", () => {
+  it("restores the same tab session's thread after leaving and sends prior turns as context", async () => {
+    const captured: CapturedAskPayload[] = [];
+    installJsonFakeTransport(["First answer.", "Second answer."], captured);
+    const first = renderPocket();
+
+    submit("Remember this");
+    expect(await screen.findByText("First answer.")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    first.unmount();
+
+    renderPocket();
+    expect(screen.getByText("Remember this")).toBeTruthy();
+    expect(screen.getByText("First answer.")).toBeTruthy();
+
+    submit("Follow up");
+    expect(await screen.findByText("Second answer.")).toBeTruthy();
+    expect(captured[1]?.prompt).toBe("Follow up");
+    expect(captured[1]?.turns).toEqual([
+      { role: "user", text: "Remember this" },
+      { role: "assistant", text: "First answer." },
+    ]);
+  });
+
+  it("restores the latest proposal card with the thread", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            reply: "I prepared that.",
+            proposal: {
+              proposalId: "prop-restored",
+              status: "pending",
+              appliedImmediately: false,
+              operationCount: 1,
+              reviewUrl: "/?review=prop-restored",
+              summary: "Restored proposal",
+            },
+            mode: "direct_llm",
+            persisted: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    const first = renderPocket();
+    submit("Plan with proposal");
+    expect(await screen.findByText("I prepared that.")).toBeTruthy();
+    expect(await screen.findByTestId("inline-proposal")).toBeTruthy();
+    first.unmount();
+
+    renderPocket();
+    expect(screen.getByText("Plan with proposal")).toBeTruthy();
+    expect(screen.getByText("I prepared that.")).toBeTruthy();
+    expect(await screen.findByTestId("inline-proposal")).toBeTruthy();
+  });
+
+  it("Clear removes the persisted session thread so it does not come back", async () => {
+    const captured: CapturedAskPayload[] = [];
+    installJsonFakeTransport(["Clearable answer."], captured);
+    const first = renderPocket();
+    submit("Clear me");
+    expect(await screen.findByText("Clearable answer.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByText("Clear me")).toBeNull();
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).toBeNull();
+    first.unmount();
+
+    renderPocket();
+    expect(screen.queryByText("Clear me")).toBeNull();
+    expect(screen.queryByText("Clearable answer.")).toBeNull();
+    expect(screen.getByText("Ask about the day.")).toBeTruthy();
+  });
+
+  it("restores a failed ask after unmount and can retry it", async () => {
+    const captured: CapturedAskPayload[] = [];
+    installFailThenJsonTransport("Recovered answer.", captured);
+    const first = renderPocket();
+
+    submit("Failed question");
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Hermes gateway unreachable.",
+    );
+    first.unmount();
+
+    const view = renderPocket();
+    expect(screen.getByText("Failed question")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Hermes gateway unreachable.",
+    );
+    expect(loadHermesThread("user-1").failedAsk).toMatchObject({
+      prompt: "Failed question",
+    });
+
+    // Retry after remount reads the NEW live context, not the old one.
+    state.pocketPathname = "/inbox";
+    view.rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          })
+        }
+      >
+        <HermesPocketBar />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Recovered answer.")).toBeTruthy();
+    expect(captured).toHaveLength(2);
+    expect(captured[1]?.prompt).toBe("Failed question");
+    expect(captured[1]?.turns).toEqual([]);
+    expect(captured[1]?.context?.activeView).toBe("inbox");
+  });
+
+  it("restores a stopped ask after unmount and Clear returns its prompt to the composer", async () => {
+    installStream();
+    const first = renderPocket();
+    submit("Stop me after leaving");
+    expect(await screen.findByRole("status")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Stop waiting for Hermes" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByText("Stopped before Hermes replied.")).toBeTruthy();
+    first.unmount();
+
+    renderPocket();
+    expect(screen.getByText("Stop me after leaving")).toBeTruthy();
+    expect(screen.getByText("Stopped before Hermes replied.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    const composer = screen.getByLabelText(
+      "Ask Hermes",
+    ) as HTMLTextAreaElement;
+    expect(composer.value).toBe("Stop me after leaving");
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).toBeNull();
+  });
+
+  it("persists a reply and proposal that resolve after unmount", async () => {
+    const transport = installDeferredJsonTransport();
+    const first = renderPocket();
+    submit("Unmounted pending question");
+    expect(await screen.findByRole("status")).toBeTruthy();
+    first.unmount();
+
+    transport.resolve("Late answer from Hermes.", {
+      proposalId: "prop-late",
+      status: "pending",
+      appliedImmediately: false,
+      operationCount: 1,
+      reviewUrl: "/?review=prop-late",
+      summary: "Late proposal",
+    });
+    await waitFor(() =>
+      expect(loadHermesThread("user-1").exchange).not.toBeNull(),
+    );
+
+    renderPocket();
+    expect(screen.getByText("Unmounted pending question")).toBeTruthy();
+    expect(screen.getByText("Late answer from Hermes.")).toBeTruthy();
+    expect(await screen.findByTestId("inline-proposal")).toBeTruthy();
+  });
+
+  it("shows pending status, elapsed time, and a working Stop after remounting mid-request", async () => {
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const transport = installDeferredJsonTransport();
+      const first = renderPocket();
+      submit("Still thinking");
+      expect(await screen.findByRole("status")).toBeTruthy();
+      first.unmount();
+
+      nowSpy.mockReturnValue(1_005_000);
+      renderPocket();
+      expect(screen.getByText("Still thinking")).toBeTruthy();
+      expect(screen.getByRole("status")).toBeTruthy();
+      expect(screen.getByTestId("hermes-elapsed").textContent).toBe("0:05");
+      expect(
+        screen.getByRole("button", { name: "Stop waiting for Hermes" }),
+      ).toBeTruthy();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Stop waiting for Hermes" }),
+      );
+      await waitFor(() => expect(transport.signal()?.aborted).toBe(true));
+      expect(await screen.findByRole("button", { name: "Retry" })).toBeTruthy();
+      expect(screen.getByText("Stopped before Hermes replied.")).toBeTruthy();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("persists a rejection that arrives after unmount and shows Retry on remount", async () => {
+    const transport = installDeferredJsonTransport();
+    const first = renderPocket();
+    submit("Will reject later");
+    expect(await screen.findByRole("status")).toBeTruthy();
+    first.unmount();
+
+    transport.reject(new TypeError("Failed to fetch"));
+    await waitFor(() =>
+      expect(loadHermesThread("user-1").failedAsk).not.toBeNull(),
+    );
+
+    renderPocket();
+    expect(screen.getByText("Will reject later")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Can't reach Morrow",
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("never resurrects a cleared thread when a late response arrives", async () => {
+    const transport = installDeferredJsonTransport({ rejectOnAbort: false });
+    const first = renderPocket();
+    submit("Do not resurrect");
+    expect(await screen.findByRole("status")).toBeTruthy();
+    first.unmount();
+
+    clearHermesThread();
+    expect(getActiveHermesAsk()).toBeNull();
+    expect(transport.signal()?.aborted).toBe(true);
+    transport.resolve("Stale reply");
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).toBeNull();
+    renderPocket();
+    expect(screen.queryByText("Do not resurrect")).toBeNull();
+    expect(screen.queryByText("Stale reply")).toBeNull();
+  });
+
+  it("drops a late reply after an account switch while pending", async () => {
+    const transport = installDeferredJsonTransport({ rejectOnAbort: false });
+    const view = renderPocket();
+    submit("Old account pending");
+    expect(await screen.findByRole("status")).toBeTruthy();
+
+    state.pocketUserId = "user-2";
+    view.rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          })
+        }
+      >
+        <HermesPocketBar />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("Old account pending")).toBeNull(),
+    );
+    expect(getActiveHermesAsk()).toBeNull();
+
+    transport.resolve("Old account late reply");
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).toBeNull();
+    expect(screen.queryByText("Old account late reply")).toBeNull();
+  });
+
+  it("does not abort an active ask when clearing a non-browser mock storage", async () => {
+    const transport = installDeferredJsonTransport({ rejectOnAbort: false });
+    renderPocket();
+    submit("Mock storage check");
+    expect(await screen.findByRole("status")).toBeTruthy();
+    const activeBefore = getActiveHermesAsk();
+    expect(activeBefore).not.toBeNull();
+
+    clearHermesThread(new MemoryStorage());
+
+    expect(getActiveHermesAsk()).toBe(activeBefore);
+    expect(transport.signal()?.aborted).toBe(false);
+  });
+
+  it("does not wipe stored history on a transient null-user disallowed render", () => {
+    saveHermesThread("user-1", {
+      turns: [
+        { role: "user", text: "Keep me" },
+        { role: "assistant", text: "Kept reply" },
+      ],
+      exchange: null,
+      failedAsk: null,
+    });
+    state.pocketUserId = "user-1";
+    state.pocketRole = "member";
+    const { rerender } = renderPocket();
+    expect(screen.queryByLabelText("Ask Hermes")).toBeNull();
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).not.toBeNull();
+
+    state.pocketUserId = null;
+    rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          })
+        }
+      >
+        <HermesPocketBar />
+      </QueryClientProvider>,
+    );
+    expect(
+      window.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY),
+    ).not.toBeNull();
   });
 });
 

@@ -1261,9 +1261,17 @@ sg docker -c 'docker compose up -d caddy app'
 ## Hermes MCP operations
 
 Owner-only by default and optional. See [`docs/MCP.md`](MCP.md) and
-`integrations/hermes/`. There is no persistent in-app chat history, model
-catalog, provider credential API, or sidecar; the stateless in-app pocket uses
-the operator-configured direct-LLM/gateway environment described below.
+`integrations/hermes/`. There is no persistent server-side in-app chat
+history, model catalog, provider credential API, or sidecar; Morrow stores no
+conversation and sends no session/conversation key to `hermes_gateway` (only
+`prompt`, up to 3 turns clipped to 4,000 characters by the browser client,
+`context`, and the workspace snapshot). The browser pocket keeps only the
+current tab session's thread — including failed and stopped asks — in
+`sessionStorage` (per signed-in user; cleared on Clear, sign-out, session
+expiry, fresh login, and workspace restore; new tab/browser session starts
+empty). An in-flight ask lives in client memory only and cannot survive a full
+reload. `sessionStorage` is never `localStorage`. The pocket uses the
+operator-configured direct-LLM/gateway environment described below.
 
 ### Mint, rotate, revoke
 
@@ -1311,11 +1319,13 @@ the env fallback applies).
   OpenAI-compatible endpoint (a LAN/loopback model endpoint is allowed by
   design). These credentials are never returned by settings/bootstrap or
   exported in backups.
-- Gateway: the configured URL is resolved, urlGuard-checked, and DNS-pinned at
-  call time. Private/loopback hosts and plain HTTP are rejected unless you
-  explicitly relax the guard with the exact value `1`:
-  `HERMES_GATEWAY_ALLOW_PRIVATE=1`, `HERMES_GATEWAY_ALLOW_HTTP=1` (legacy
-  aliases `HERMES_ALLOW_PRIVATE`/`HERMES_ALLOW_HTTP`;
+- Gateway: only `prompt`, up to 3 turns (each clipped to 4,000 characters by
+  the browser client), `context`, and the workspace snapshot are forwarded;
+  Morrow sends no session/conversation key. The configured URL is resolved,
+  urlGuard-checked, and DNS-pinned at call time. Private/loopback hosts and
+  plain HTTP are rejected unless you explicitly relax the guard with the exact
+  value `1`: `HERMES_GATEWAY_ALLOW_PRIVATE=1`, `HERMES_GATEWAY_ALLOW_HTTP=1`
+  (legacy aliases `HERMES_ALLOW_PRIVATE`/`HERMES_ALLOW_HTTP`;
   `HERMES_GATEWAY_ALLOW_LOOPBACK=1` also enables private). Enable these only
   for a trusted gateway you control.
 - `HERMES_UPSTREAM_TIMEOUT_MS` overrides the per-call upstream budget (default

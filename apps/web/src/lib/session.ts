@@ -14,6 +14,7 @@ import {
 } from "./push";
 import { registerServiceWorker } from "./pwa";
 import { purgeLocalData } from "./storage";
+import { clearHermesThread } from "./hermes-thread";
 import { clearUndo } from "./undo";
 import { readWorkspaceStamp } from "./workspace-state";
 
@@ -74,6 +75,7 @@ export async function endSession(options: { expired?: boolean } = {}): Promise<v
     }
   }
   clearUndo();
+  clearHermesThread();
   resetLaunchOutboxState();
   resetPushLaunchState();
   try {
@@ -148,6 +150,9 @@ export async function prepareFreshSession(options: {
   resetLaunchOutboxState();
   resetPushLaunchState();
   clearExplicitSignOut();
+  // A fresh login/setup is a new browser session: never carry a previous
+  // account's in-app Hermes thread into it.
+  clearHermesThread();
   const cleanup = (async () => {
     // One overall deadline shared by both steps (the outer withTimeout
     // below remains as a backstop): a blocked IDB open times out here

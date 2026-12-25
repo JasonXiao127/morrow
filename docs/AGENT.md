@@ -69,11 +69,20 @@ Quotas: 20 proposal operations including pending and 30 tool calls/minute.
 
 ## In-app pocket
 
-`POST /api/hermes/ask` is stateless and never stores a conversation. It accepts
-at most three ephemeral turns. `hermesMode` is `off` (default), `direct_llm`
-(OpenAI-compatible endpoint via environment/SECRETS_DIR), or `hermes_gateway`
-(forwarded to `hermesGatewayUrl`, SSRF-guarded). When off, the ask UI is hidden
-and deterministic Plan my day remains.
+`POST /api/hermes/ask` is stateless and never stores a conversation on the
+server. It accepts at most three ephemeral turns (the server sends only
+`prompt`, up to 3 `turns`, `context`, and the workspace snapshot to
+`hermes_gateway` — no session/conversation key). The browser keeps the
+current tab session's display thread — including failed and stopped asks — in
+`sessionStorage` (scoped to the signed-in user, never `localStorage`, and
+cleared on Clear, sign-out, fresh login, session expiry, or workspace
+restore), so closing the panel or reloading restores the same chat and
+continues its context without carrying old chats into a new session. A new
+tab or browser session starts empty; an in-flight ask lives only in client
+memory and cannot survive a full reload. `hermesMode` is `off` (default),
+`direct_llm` (OpenAI-compatible endpoint via environment/SECRETS_DIR), or
+`hermes_gateway` (forwarded to `hermesGatewayUrl`, SSRF-guarded). When off,
+the ask UI is hidden and deterministic Plan my day remains.
 
 The request context includes the active view/list/date, selected reminder and
 its notes, the active daily scratchpad, and the active list header note. The

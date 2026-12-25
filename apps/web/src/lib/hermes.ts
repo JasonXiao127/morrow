@@ -1,9 +1,10 @@
 /**
  * In-app Hermes Pocket client (v1.1).
  *
- * The server is stateless: this client keeps the full ephemeral thread in
- * component memory for display and never persists a chat thread. Only the
- * request payload is windowed (see `HERMES_MAX_TURNS`).
+ * The server is stateless: this client keeps the full thread for display,
+ * persisted per browser tab session in `sessionStorage` (see
+ * `hermes-thread.ts`), and windows only the request payload
+ * (see `HERMES_MAX_TURNS`).
  *
  * `askHermesStream` consumes the live-progress SSE twin of `/hermes/ask` and
  * falls back to the plain JSON contract if a proxy or an older server answers
@@ -57,11 +58,30 @@ export interface HermesTurn {
  */
 export const HERMES_MAX_TURNS = 3;
 
-/** The last `HERMES_MAX_TURNS` messages, for the request payload only. */
+/**
+ * Server cap for each `turns[].text` on `/hermes/ask` (`routesHermes`
+ * `turnSchema`: `z.string().min(1).max(4000)`). Assistant replies can be up
+ * to 8,000 chars and stay fully visible locally; outbound request copies are
+ * clipped to this cap so a long prior reply cannot make every follow-up fail
+ * with `400 invalid_request`.
+ */
+export const HERMES_MAX_TURN_CHARS = 4000;
+
+/**
+ * The last `HERMES_MAX_TURNS` messages, for the request payload only. Each
+ * outbound text is clipped to {@link HERMES_MAX_TURN_CHARS} without mutating
+ * the caller's display turns.
+ */
 export function hermesTurnsForRequest(
   turns: readonly HermesTurn[],
 ): HermesTurn[] {
-  return turns.slice(-HERMES_MAX_TURNS);
+  return turns.slice(-HERMES_MAX_TURNS).map((turn) => ({
+    role: turn.role,
+    text:
+      turn.text.length > HERMES_MAX_TURN_CHARS
+        ? turn.text.slice(0, HERMES_MAX_TURN_CHARS)
+        : turn.text,
+  }));
 }
 
 /**
@@ -408,9 +428,45 @@ const STAGE_ORDER: Record<HermesProgressStage, number> = {
   proposal: 3,
 };
 
+/**
+ * Advance the monotonic stage display for one ask. Server frames can land
+ * back-to-back (or an earlier stage can arrive late after a reconnect), so a
+ * late/replayed earlier-stage event may only refresh the elapsed clock and
+ * must never regress the label/stage. Shared by `useAskHermes` and the
+ * session-scoped active-ask coordinator.
+ */
+export function advanceHermesProgress(
+  previous: HermesProgress | null,
+  furthestStage: HermesProgressStage | null,
+  event: HermesProgressEvent,
+): {
+  progress: HermesProgress;
+  furthestStage: HermesProgressStage | null;
+} {
+  if (furthestStage && STAGE_ORDER[event.stage] < STAGE_ORDER[furthestStage]) {
+    return {
+      furthestStage,
+      progress: previous
+        ? {
+            ...previous,
+            elapsedMs: Math.max(previous.elapsedMs, event.elapsedMs),
+          }
+        : { ...event, steps: [event] },
+    };
+  }
+  return {
+    furthestStage: event.stage,
+    progress: {
+      ...event,
+      steps: mergeHermesSteps(previous?.steps ?? [], event),
+    },
+  };
+}
+
 export function useAskHermes(options: UseAskHermesOptions = {}) {
   const queryClient = useQueryClient();
   const [progress, setProgress] = useState<HermesProgress | null>(null);
+  const progressRef = useRef<HermesProgress | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   // Furthest server stage seen in the current mutation. Server frames can
@@ -426,37 +482,27 @@ export function useAskHermes(options: UseAskHermesOptions = {}) {
       // and the synthetic `waiting` stage keeps the bar indeterminate until
       // the first real server frame replaces it.
       furthestServerStageRef.current = null;
-      setProgress({
+      progressRef.current = {
         stage: "waiting",
         label: "Sending to Hermes…",
         elapsedMs: 0,
         steps: [],
-      });
+      };
+      setProgress(progressRef.current);
       const controller = new AbortController();
       controllerRef.current = controller;
       try {
         return await askHermesStream(input, {
           signal: controller.signal,
           onProgress: (event) => {
-            const furthest = furthestServerStageRef.current;
-            if (furthest && STAGE_ORDER[event.stage] < STAGE_ORDER[furthest]) {
-              // Late or replayed earlier-stage frame: keep the furthest
-              // label/stage, refreshing only the elapsed clock.
-              setProgress((previous) =>
-                previous
-                  ? {
-                      ...previous,
-                      elapsedMs: Math.max(previous.elapsedMs, event.elapsedMs),
-                    }
-                  : previous,
-              );
-              return;
-            }
-            furthestServerStageRef.current = event.stage;
-            setProgress((previous) => ({
-              ...event,
-              steps: mergeHermesSteps(previous?.steps ?? [], event),
-            }));
+            const next = advanceHermesProgress(
+              progressRef.current,
+              furthestServerStageRef.current,
+              event,
+            );
+            furthestServerStageRef.current = next.furthestStage;
+            progressRef.current = next.progress;
+            setProgress(next.progress);
           },
         });
       } finally {

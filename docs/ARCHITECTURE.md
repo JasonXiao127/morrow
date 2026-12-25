@@ -41,8 +41,9 @@ with a proposal inbox and command palette, never a chat home.
   The in-app Hermes pocket is a separate stateless `POST /api/hermes/ask`
   route: `hermesMode = "off"` (default), `direct_llm` (OpenAI-compatible
   endpoint read from the environment/SECRETS_DIR), or `hermes_gateway`
-  (SSRF-guarded forward). It stores no conversation; the client keeps at most
-  three ephemeral turns.
+  (SSRF-guarded forward). The server stores no conversation; the browser
+  keeps the current tab session's thread in `sessionStorage` and sends at
+  most three ephemeral turns per request.
 - **Product modules (v0.2+):** `tags`, `subtasks`, `attachments`, `captureTokens`
   (Shortcuts/email webhook), `caldav` (VEVENT feed + VTODO CalDAV collection),
   and `digests` (morning/weekly briefs). `access.ts` is the single

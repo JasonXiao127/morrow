@@ -160,8 +160,9 @@ exception, camelCase `{id,taskId,filename,mimeType,bytes,sha256,rev,createdAt,ur
   roll forward to the next valid date on or after today, and end-zone
   peeling tolerates up to two trailing plain-word junk tokens.
 - There is no chat runtime, model catalog, provider credential API, or
-  in-app conversation store. Hermes is an external MCP client; see
-  [`docs/MCP.md`](MCP.md).
+  server-side in-app conversation store. Hermes is an external MCP client; the
+  browser pocket keeps only the current tab session's display thread in
+  `sessionStorage`; see [`docs/MCP.md`](MCP.md).
 
 ## Product surfaces (v1.1.0)
 

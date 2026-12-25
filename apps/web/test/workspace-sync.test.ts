@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 import { api } from "@/api";
 import { MemoryStorage, fakeWindow } from "./helpers.js";
 import { peekUndo, pushUndo } from "@/lib/undo";
+import {
+  getActiveHermesAsk,
+  resetActiveHermesAsk,
+  startActiveHermesAsk,
+} from "@/lib/hermes-active";
+import {
+  HERMES_THREAD_STORAGE_KEY,
+  saveHermesThread,
+} from "@/lib/hermes-thread";
 import {
   readWorkspaceStamp,
   writeWorkspaceStamp,
@@ -26,7 +36,9 @@ describe("workspace reconciliation", () => {
   });
 
   afterEach(() => {
+    resetActiveHermesAsk();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("adopts a first-run stamp without clearing local state", async () => {
@@ -84,6 +96,92 @@ describe("workspace reconciliation", () => {
       await expect(reconcileWorkspaceState(storage)).resolves.toBe(true);
       expect(peekUndo()).toBeUndefined();
       expect(win.sessionStorage.getItem("morrow.undo.v1")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears the persisted Hermes session thread on workspace reset", async () => {
+    const win = fakeWindow();
+    vi.stubGlobal("window", win);
+    try {
+      saveHermesThread(
+        "user-1",
+        {
+          turns: [
+            { role: "user", text: "pre-reset question" },
+            { role: "assistant", text: "pre-reset answer" },
+          ],
+          exchange: null,
+        },
+        win.sessionStorage,
+      );
+      expect(win.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY)).not.toBeNull();
+      writeWorkspaceStamp({ userId: "user-1", epoch: 2 }, storage);
+      vi.spyOn(api, "workspaceState").mockResolvedValue({
+        user: { id: "user-1" },
+        workspaceEpoch: 3,
+      });
+
+      await expect(reconcileWorkspaceState(storage)).resolves.toBe(true);
+      expect(win.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("aborts an in-flight Hermes ask on workspace reset so a late reply cannot resurrect the thread", async () => {
+    const win = fakeWindow();
+    vi.stubGlobal("window", win);
+    const deferred: {
+      resolve: ((response: Response) => void) | null;
+      signal: AbortSignal | null;
+    } = { resolve: null, signal: null };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        deferred.signal = init?.signal ?? null;
+        return new Promise<Response>((resolve) => {
+          deferred.resolve = resolve;
+        });
+      }),
+    );
+    try {
+      const queryClient = new QueryClient();
+      startActiveHermesAsk({
+        ownerUserId: "user-1",
+        input: {
+          prompt: "pre-reset in-flight ask",
+          context: { activeView: "today" },
+        },
+        priorTurns: [],
+        queryClient,
+      });
+      expect(getActiveHermesAsk()).not.toBeNull();
+      writeWorkspaceStamp({ userId: "user-1", epoch: 2 }, storage);
+      vi.spyOn(api, "workspaceState").mockResolvedValue({
+        user: { id: "user-1" },
+        workspaceEpoch: 3,
+      });
+
+      await expect(reconcileWorkspaceState(storage)).resolves.toBe(true);
+      expect(getActiveHermesAsk()).toBeNull();
+      expect(deferred.signal?.aborted).toBe(true);
+
+      deferred.resolve?.(
+        new Response(
+          JSON.stringify({
+            reply: "stale late reply",
+            proposal: null,
+            mode: "direct_llm",
+            persisted: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(win.sessionStorage.getItem(HERMES_THREAD_STORAGE_KEY)).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }

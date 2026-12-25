@@ -130,13 +130,27 @@ context keys pass through), never stores a thread, and returns
 turn's `text` are capped at 4,000 characters (longer input is rejected,
 not clipped — as is a fourth turn).
 
+Morrow's server stores no conversation and sends **no** session or
+conversation key to `hermes_gateway`; it forwards only `prompt`, up to 3
+`turns`, `context`, and the workspace snapshot. The browser pocket keeps the
+current tab session's thread — including failed and stopped asks — in
+`sessionStorage` (scoped to the signed-in user, never `localStorage`; cleared
+on Clear, sign-out, session expiry, fresh login, and workspace restore). A new
+tab or browser session starts empty. An in-flight ask is tracked in client
+memory only and cannot survive a full reload. A long assistant reply (up to
+8,000 characters) stays fully visible in the UI and stored thread; it is
+clipped only when sent back in `turns` to fit the 4,000-character turn schema
+cap.
+
 - `hermesMode = "off"` returns `409 hermes_off`; the UI hides the ask input but
   keeps deterministic Plan my day.
 - `hermesMode = "direct_llm"` calls an OpenAI-compatible endpoint configured by
   `HERMES_LLM_API_KEY` (or `OPENAI_API_KEY`), `HERMES_LLM_BASE_URL`, and
   `HERMES_LLM_MODEL`. Missing credentials return `503 hermes_config_missing`.
-- `hermesMode = "hermes_gateway"` forwards prompt/turns/workspace to the
-  configured `hermesGatewayUrl`, guarded by `urlGuard.ts`. Private/loopback
+- `hermesMode = "hermes_gateway"` forwards only `prompt`, up to 3 `turns`
+  (each clipped to 4,000 characters by the browser client), `context`, and the
+  workspace snapshot to the configured `hermesGatewayUrl` — no session or
+  conversation key — guarded by `urlGuard.ts`. Private/loopback
   hosts need `HERMES_GATEWAY_ALLOW_PRIVATE=1`; plain HTTP needs
   `HERMES_GATEWAY_ALLOW_HTTP=1`.
 - Credentials are never returned by `/api/bootstrap`, `/api/settings`, or JSON

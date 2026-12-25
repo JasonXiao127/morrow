@@ -9,8 +9,6 @@ import {
   ClipboardCheck,
   Menu,
   MoreHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
   PanelRight,
   Search,
   Settings,
@@ -132,10 +130,8 @@ export function TopBar() {
     openInspector,
     railTab,
     railVisible,
-    sidebarCollapsed,
     sidebarOpen,
     toggleRail,
-    toggleSidebar,
     selectedTaskId,
   } = useShell();
   const { data: bootstrap } = useBootstrapQuery();
@@ -350,21 +346,6 @@ export function TopBar() {
         onClick={openSidebar}
       >
         <Menu className="h-[18px] w-[18px]" aria-hidden="true" />
-      </button>
-
-      <button
-        type="button"
-        className="icon-btn hidden min-[1180px]:inline-flex"
-        aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-        aria-pressed={!sidebarCollapsed}
-        title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-        onClick={toggleSidebar}
-      >
-        {sidebarCollapsed ? (
-          <PanelLeftOpen className="h-[18px] w-[18px]" aria-hidden="true" />
-        ) : (
-          <PanelLeftClose className="h-[18px] w-[18px]" aria-hidden="true" />
-        )}
       </button>
 
       <Link

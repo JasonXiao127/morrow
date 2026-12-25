@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useRouterState } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
   Check,
@@ -14,20 +15,30 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { apiErrorMessage } from "@/api";
 import { useAppData } from "@/lib/queries";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { usePlanMyDay } from "@/lib/proposals";
 import {
   buildHermesAskInput,
-  isAbortError,
   isHermesThreadNearBottom,
-  useAskHermes,
   useHermesSettings,
   type HermesAskInput,
   type HermesProgressStage,
   type HermesTurn,
 } from "@/lib/hermes";
+import {
+  cancelActiveHermesAsk,
+  getActiveHermesAsk,
+  startActiveHermesAsk,
+  useActiveHermesAsk,
+} from "@/lib/hermes-active";
+import {
+  clearHermesThread,
+  loadHermesThread,
+  saveHermesThread,
+  type HermesExchange,
+  type HermesFailedAsk,
+} from "@/lib/hermes-thread";
 import { listDisplayName, todayKeyInZone } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import {
@@ -96,12 +107,6 @@ export function isCoarsePointer(): boolean {
   }
 }
 
-interface HermesExchange {
-  prompt: string;
-  reply: string;
-  proposalId: string | null;
-}
-
 function InlineProposal({ proposalId }: { proposalId: string }) {
   const query = useProposal(proposalId);
   const shell = useShell();
@@ -143,10 +148,11 @@ function InlineProposal({ proposalId }: { proposalId: string }) {
 
 /**
  * Full-height Hermes panel. The server stays stateless; this component keeps
- * the full ephemeral thread for display (bubbles are never windowed away)
- * and sends only the last few messages as context (see
- * `hermesTurnsForRequest`). Quick actions stay above the thread, the thread
- * scrolls, and the composer is pinned to the bottom.
+ * the full thread for display (bubbles are never windowed away), scoped to
+ * the current browser tab session in `sessionStorage` so closing the panel or
+ * reloading restores the same chat, and sends only the last few messages as
+ * context (see `hermesTurnsForRequest`). Quick actions stay above the thread,
+ * the thread scrolls, and the composer is pinned to the bottom.
  */
 export function HermesPocketBar({
   variant = "rail",
@@ -156,9 +162,7 @@ export function HermesPocketBar({
   const { user, bootstrap, tasks, lists, dailyNotes } = useAppData();
   const allowed = canUseMcpProposals(bootstrap, user);
   const settings = useHermesSettings(allowed);
-  // Pocket asks render failures inline (below), so the hook's error toast is
-  // suppressed for this caller only.
-  const ask = useAskHermes({ suppressErrorToast: true });
+  const queryClient = useQueryClient();
   const plan = usePlanMyDay();
   const shell = useShell();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
@@ -187,35 +191,49 @@ export function HermesPocketBar({
   const retryFocusEligibleRef = useRef(false);
   // Cross-account guard: the host keys this bar by user.id (remount), and
   // this ref+effect are the belt-and-suspenders reset if the id changes
-  // without a remount. Callbacks from a previous account's ask check the
-  // owner id captured at dispatch and drop their result.
+  // without a remount. The coordinator is likewise keyed by ownerUserId.
   const userId = user?.id ?? null;
   const currentUserIdRef = useRef(userId);
   currentUserIdRef.current = userId;
   const previousUserIdRef = useRef<string | null | undefined>(undefined);
-  const askCancelRef = useRef(ask.cancel);
-  askCancelRef.current = ask.cancel;
-  // Synchronous in-flight lock: `ask.isPending` flips on render, so two
-  // submit signals in the same tick (Enter keydown + form submit) could
-  // otherwise both pass the pending check and dispatch twice.
+  const activeAsk = useActiveHermesAsk(userId);
+  const isPending = activeAsk !== null;
+  const pendingPrompt = activeAsk?.prompt ?? null;
+  const progress = activeAsk?.progress ?? null;
+  // Synchronous in-flight lock: `isPending` flips on render, so two submit
+  // signals in the same tick (Enter keydown + form submit) could otherwise
+  // both pass the pending check and dispatch twice.
   const sendLockRef = useRef(false);
   const wasPendingRef = useRef(false);
+  const pendingOwnerRef = useRef<string | null>(null);
   const [prompt, setPrompt] = useState("");
-  // Display state: every message in this pocket session, never sliced. The
-  // server cap applies only to the copies sent with each request.
-  const [turns, setTurns] = useState<HermesTurn[]>([]);
-  const [exchange, setExchange] = useState<HermesExchange | null>(null);
+  // Display state: every completed message in this browser-tab session, never
+  // sliced. The owner id travels with the state so a cross-account render can
+  // never persist or display the previous account's thread. The server cap
+  // applies only to the copies sent with each request.
+  const [thread, setThread] = useState<{
+    ownerUserId: string | null;
+    turns: HermesTurn[];
+    exchange: HermesExchange | null;
+    failedAsk: HermesFailedAsk | null;
+  }>(() => {
+    const restored = loadHermesThread(userId);
+    return {
+      ownerUserId: userId,
+      turns: restored.turns,
+      exchange: restored.exchange,
+      failedAsk: restored.failedAsk,
+    };
+  });
+  const turns = thread.ownerUserId === userId ? thread.turns : [];
+  const exchange = thread.ownerUserId === userId ? thread.exchange : null;
   // A failed or stopped ask, kept visible in-thread with its Retry action.
   // `prompt` is the failed user text (Retry resends it with a freshly built
   // context, not the stale captured payload); `priorTurns` is the full
   // display thread from before the user turn, so a successful retry commits
   // exactly one user turn. `message` is null when the user pressed Stop
   // (not a failure to alert on).
-  const [failedAsk, setFailedAsk] = useState<{
-    prompt: string;
-    priorTurns: HermesTurn[];
-    message: string | null;
-  } | null>(null);
+  const failedAsk = thread.ownerUserId === userId ? thread.failedAsk : null;
   const [elapsedTick, setElapsedTick] = useState(0);
 
   const detailDate = pathname.startsWith("/day/")
@@ -252,35 +270,59 @@ export function HermesPocketBar({
   }, []);
 
   // Cross-account reset (defense in depth behind the host's user key):
-  // on an actual id change, cancel any in-flight ask and drop every piece
-  // of ephemeral thread state so nothing from the previous account renders.
+  // on an actual id change, cancel any in-flight ask, clear the previous
+  // session's stored thread, and reset the composer so nothing from the
+  // previous account renders or is sent as context.
   useEffect(() => {
     const previous = previousUserIdRef.current;
     previousUserIdRef.current = userId;
     if (!previous || previous === userId) return;
-    askCancelRef.current?.();
+    // A transient null user (bootstrap/logout teardown) is not an account
+    // switch: do not wipe the stored tab-session thread here. Real session
+    // boundaries clear it explicitly via session/workspace lifecycle.
+    if (!userId) return;
     sendLockRef.current = false;
     focusRetryOnSettleRef.current = false;
     retryFocusEligibleRef.current = false;
     threadNearBottomRef.current = true;
+    pendingOwnerRef.current = null;
+    clearHermesThread();
     setPrompt("");
-    setTurns([]);
-    setExchange(null);
-    setFailedAsk(null);
+    setThread({
+      ownerUserId: userId,
+      turns: [],
+      exchange: null,
+      failedAsk: null,
+    });
     setElapsedTick(0);
   }, [userId]);
 
+  // Persist only the thread owned by the current account. On an account
+  // switch the render still carries the old ownerUserId, so this effect skips
+  // writing stale turns under the new account while the reset above runs. A
+  // transient null user / disallowed render must never wipe stored history.
   useEffect(() => {
-    if (!ask.isPending) {
+    if (!allowed || !userId || thread.ownerUserId !== userId) return;
+    saveHermesThread(userId, {
+      turns: thread.turns,
+      exchange: thread.exchange,
+      failedAsk: thread.failedAsk,
+    });
+  }, [allowed, thread, userId]);
+
+  const activeStartedAt = activeAsk?.startedAt ?? null;
+  useEffect(() => {
+    if (!isPending || activeStartedAt === null || !userId) {
       setElapsedTick(0);
       return;
     }
-    setElapsedTick(0);
+    pendingOwnerRef.current = userId;
+    setElapsedTick(Math.max(0, Date.now() - activeStartedAt));
     const timer = window.setInterval(() => {
-      setElapsedTick((value) => value + 1_000);
+      setElapsedTick(Math.max(0, Date.now() - activeStartedAt));
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [ask.isPending]);
+  }, [activeStartedAt, isPending, userId]);
 
   // On settle (success, error, or Stop) focus would otherwise drop to
   // <body>: the focused element is the Stop button (unmounted) or the send
@@ -293,9 +335,22 @@ export function HermesPocketBar({
   // dismissed (composer/send-button branches still apply).
   useEffect(() => {
     const wasPending = wasPendingRef.current;
-    wasPendingRef.current = ask.isPending;
-    if (!ask.isPending) sendLockRef.current = false;
-    if (!wasPending || ask.isPending) return;
+    wasPendingRef.current = isPending;
+    if (!isPending) sendLockRef.current = false;
+    if (!wasPending || isPending) return;
+    const settledOwner = pendingOwnerRef.current;
+    pendingOwnerRef.current = null;
+    if (!userId || settledOwner !== userId) return;
+    // The coordinator writes the completed/reply-or-failed snapshot to
+    // sessionStorage before clearing the active entry, so reload it even
+    // when this component stayed mounted.
+    const loaded = loadHermesThread(userId);
+    setThread({
+      ownerUserId: userId,
+      turns: loaded.turns,
+      exchange: loaded.exchange,
+      failedAsk: loaded.failedAsk,
+    });
     const composer = inputRef.current;
     if (!composer) return;
     const active = document.activeElement;
@@ -303,15 +358,19 @@ export function HermesPocketBar({
       active === composer ||
       active === sendButtonRef.current ||
       (active === document.body && !isCoarsePointer());
-    if (focusRetryOnSettleRef.current) {
+    const failedWithError =
+      loaded.failedAsk !== null && loaded.failedAsk.message !== null;
+    if (failedWithError) {
+      focusRetryOnSettleRef.current = true;
       retryFocusEligibleRef.current = eligible;
       if (!eligible) {
         focusRetryOnSettleRef.current = false;
         retryFocusEligibleRef.current = false;
         return;
       }
-      // The failed bubble usually mounts in this same commit; if it has
-      // not yet, the failedAsk effect below focuses Retry when it appears.
+      // The failed bubble usually mounts after the state update above; if
+      // it has not yet, the failedAsk effect below focuses Retry when it
+      // appears.
       if (retryButtonRef.current) {
         retryButtonRef.current.focus({ preventScroll: true });
         focusRetryOnSettleRef.current = false;
@@ -320,7 +379,7 @@ export function HermesPocketBar({
       return;
     }
     if (eligible) composer.focus({ preventScroll: true });
-  }, [ask.isPending]);
+  }, [isPending, userId]);
 
   // Late-mount half of the failure focus move (see the settle effect).
   useEffect(() => {
@@ -343,64 +402,44 @@ export function HermesPocketBar({
     const thread = threadRef.current;
     if (!thread || !threadNearBottomRef.current) return;
     thread.scrollTo?.({ top: thread.scrollHeight });
-  }, [exchange, turns, ask.isPending, failedAsk]);
+  }, [exchange, turns, isPending, failedAsk]);
 
-  // Dispatch one ask (fresh send or retry). On failure or Stop the user turn
-  // stays visible in-thread via `failedAsk` with a Retry action; on success
-  // the exchange commits exactly one user turn plus the assistant reply,
-  // superseding the failed bubble. Results arriving after an account switch
-  // are dropped (owner-id guard) so a previous account's late reply can
-  // never commit into the new account's thread.
+  // Dispatch one ask (fresh send or retry). The module-level coordinator owns
+  // the request so completing/stopping/failing persists even if this panel
+  // unmounts. Results arriving after an account switch/session boundary are
+  // dropped by the coordinator's generation/owner guards.
   const startAsk = useCallback(
     (
       input: HermesAskInput,
       priorTurns: HermesTurn[],
       clearDraft: boolean,
     ) => {
-      if (ask.isPending || sendLockRef.current) return;
+      if (isPending || sendLockRef.current || getActiveHermesAsk()) return;
+      const ownerUserId = currentUserIdRef.current;
+      if (!ownerUserId) return;
       sendLockRef.current = true;
       focusRetryOnSettleRef.current = false;
       retryFocusEligibleRef.current = false;
       if (clearDraft) setPrompt("");
-      setExchange(null);
-      setFailedAsk(null);
-      const ownerUserId = currentUserIdRef.current;
-      ask.mutate(input, {
-        onSuccess: (result) => {
-          if (currentUserIdRef.current !== ownerUserId) return;
-          focusRetryOnSettleRef.current = false;
-          setFailedAsk(null);
-          setExchange({
-            prompt: input.prompt,
-            reply: result.reply,
-            proposalId: result.proposal?.proposalId ?? null,
-          });
-          setTurns([
-            ...priorTurns,
-            { role: "user" as const, text: input.prompt },
-            { role: "assistant" as const, text: result.reply },
-          ]);
-        },
-        onError: (error) => {
-          if (currentUserIdRef.current !== ownerUserId) return;
-          if (isAbortError(error)) {
-            // Stopped by the user: keep the prompt with Retry, but no alert
-            // and no Retry-focus steal (settle returns to the composer).
-            focusRetryOnSettleRef.current = false;
-            setFailedAsk({ prompt: input.prompt, priorTurns, message: null });
-            return;
-          }
-          // Failure: settle focuses the Retry button (see settle effect).
-          focusRetryOnSettleRef.current = true;
-          setFailedAsk({
-            prompt: input.prompt,
-            priorTurns,
-            message: apiErrorMessage(error),
-          });
-        },
+      pendingOwnerRef.current = ownerUserId;
+      setThread((previous) =>
+        previous.ownerUserId === ownerUserId
+          ? { ...previous, exchange: null, failedAsk: null }
+          : {
+              ownerUserId,
+              turns: [],
+              exchange: null,
+              failedAsk: null,
+            },
+      );
+      startActiveHermesAsk({
+        ownerUserId,
+        input,
+        priorTurns,
+        queryClient,
       });
     },
-    [ask],
+    [isPending, queryClient],
   );
 
   // The one context builder every send/retry uses, evaluated at dispatch
@@ -551,8 +590,12 @@ export function HermesPocketBar({
     );
   }
 
-  const elapsedMs = Math.max(elapsedTick, ask.progress?.elapsedMs ?? 0);
-  const progressBar = hermesProgressBarState(ask.progress?.stage ?? null);
+  const elapsedMs = Math.max(
+    elapsedTick,
+    activeAsk ? Math.max(0, Date.now() - activeAsk.startedAt) : 0,
+    progress?.elapsedMs ?? 0,
+  );
+  const progressBar = hermesProgressBarState(progress?.stage ?? null);
   const hasThread = turns.length > 0 || exchange !== null || failedAsk !== null;
 
   return (
@@ -566,7 +609,7 @@ export function HermesPocketBar({
               "Plan my day. Use my daily scratchpad, list notes, Inbox, overdue reminders, and upcoming deadlines. Propose the smallest useful set of changes and explain the shape of the day.",
             )
           }
-          disabled={ask.isPending}
+          disabled={isPending}
         >
           <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
           Plan my day
@@ -579,7 +622,7 @@ export function HermesPocketBar({
               "Summarize my workspace: what needs attention today, what is overdue, what is coming up this week, and anything useful from my scratchpad and list notes.",
             )
           }
-          disabled={ask.isPending}
+          disabled={isPending}
         >
           Summarize
         </button>
@@ -587,7 +630,7 @@ export function HermesPocketBar({
           type="button"
           className="chip"
           onClick={() => send(EXTRACT_PROMPT)}
-          disabled={ask.isPending}
+          disabled={isPending}
         >
           <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
           Extract tasks
@@ -596,7 +639,7 @@ export function HermesPocketBar({
           <button
             type="button"
             className="chip ml-auto text-faint"
-            disabled={ask.isPending}
+            disabled={isPending}
             onClick={() => {
               // Clearing a failed ask restores its prompt into the composer
               // first, so the text is not lost with the bubble; the draft
@@ -604,9 +647,16 @@ export function HermesPocketBar({
               if (failedAsk) setPrompt(failedAsk.prompt);
               focusRetryOnSettleRef.current = false;
               retryFocusEligibleRef.current = false;
-              setTurns([]);
-              setExchange(null);
-              setFailedAsk(null);
+              pendingOwnerRef.current = null;
+              sendLockRef.current = false;
+              // Resets any active ask as well as removing the stored thread.
+              clearHermesThread();
+              setThread({
+                ownerUserId: userId,
+                turns: [],
+                exchange: null,
+                failedAsk: null,
+              });
             }}
           >
             <X className="h-3 w-3" aria-hidden="true" /> Clear
@@ -628,7 +678,7 @@ export function HermesPocketBar({
         )}
         aria-live="polite"
       >
-        {!hasThread && !ask.isPending ? (
+        {!hasThread && !isPending ? (
           <div className="mt-6 space-y-2 px-1 text-center">
             <p className="serif text-17 text-ink">Ask about the day.</p>
             <p className="text-12 leading-relaxed text-muted">
@@ -687,7 +737,7 @@ export function HermesPocketBar({
           </div>
         ) : null}
 
-        {failedAsk && !ask.isPending ? (
+        {failedAsk && !isPending ? (
           // aria-live="off": the bubble lives inside the polite thread live
           // region, which would re-announce the prompt text; the role=alert
           // message inside stays the single assertive announcement.
@@ -718,20 +768,20 @@ export function HermesPocketBar({
               type="button"
               className="chip mt-1.5"
               onClick={retryFailed}
-              disabled={ask.isPending}
+              disabled={isPending}
             >
               Retry
             </button>
           </div>
         ) : null}
 
-        {ask.isPending && ask.pendingPrompt ? (
+        {isPending && pendingPrompt ? (
           <div className="rounded-md border border-hairline bg-canvas/70 px-2.5 py-2">
             <p className="text-11 font-semibold uppercase tracking-wide text-faint">
               You
             </p>
             <p className="mt-0.5 whitespace-pre-line text-12 leading-relaxed text-ink-soft">
-              {ask.pendingPrompt}
+              {pendingPrompt}
             </p>
           </div>
         ) : null}
@@ -744,7 +794,7 @@ export function HermesPocketBar({
           Out here the card's own status region announces the label once,
           and the steps list stays browseable by screen-reader/virtual
           cursor instead of being hidden from AT. */}
-      {ask.isPending ? (
+      {isPending ? (
         <div className="shrink-0 px-3 pb-2">
           {progressBar.indeterminate ? (
             <style>{`@keyframes hermes-progress-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(210%); } } .hermes-progress-indeterminate { animation: hermes-progress-indeterminate 1.6s ease-in-out infinite; }`}</style>
@@ -761,7 +811,7 @@ export function HermesPocketBar({
                 aria-hidden="true"
               />
               <p className="min-w-0 flex-1 truncate text-12 text-ink-soft">
-                {ask.progress?.label ?? "Sending to Hermes…"}
+                {progress?.label ?? "Sending to Hermes…"}
               </p>
               <span
                 data-testid="hermes-elapsed"
@@ -773,7 +823,7 @@ export function HermesPocketBar({
               <button
                 type="button"
                 className="chip chip-active shrink-0"
-                onClick={ask.cancel}
+                onClick={cancelActiveHermesAsk}
                 aria-label="Stop waiting for Hermes"
               >
                 <X className="h-3 w-3" aria-hidden="true" /> Stop
@@ -781,7 +831,7 @@ export function HermesPocketBar({
             </div>
             <div
               role="progressbar"
-              aria-label={ask.progress?.label ?? "Sending to Hermes…"}
+              aria-label={progress?.label ?? "Sending to Hermes…"}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={progressBar.valueNow ?? undefined}
@@ -799,18 +849,18 @@ export function HermesPocketBar({
                 style={{ width: `${progressBar.percent}%` }}
               />
             </div>
-            {ask.progress?.steps.length ? (
+            {progress?.steps.length ? (
               <ol
                 aria-label="Hermes progress steps"
                 className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-11 text-faint"
               >
-                {ask.progress.steps.map((step, index) => (
+                {progress.steps.map((step, index) => (
                   <li
                     key={step.stage}
                     className="inline-flex items-center gap-1"
                   >
                     {index > 0 ? <span aria-hidden="true">→</span> : null}
-                    {step.stage === ask.progress?.stage ? (
+                    {step.stage === progress?.stage ? (
                       <span className="font-medium text-ink-soft">
                         {STEP_TITLES[step.stage]}
                       </span>
@@ -859,9 +909,9 @@ export function HermesPocketBar({
             ref={sendButtonRef}
             type="submit"
             className="icon-btn mb-0.5 h-9 w-9 shrink-0"
-            disabled={ask.isPending || !prompt.trim()}
+            disabled={isPending || !prompt.trim()}
             aria-label="Send to Hermes"
-            aria-busy={ask.isPending}
+            aria-busy={isPending}
           >
             <ArrowUp className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -873,7 +923,7 @@ export function HermesPocketBar({
               ? `Context: ${activeDate} scratchpad`
               : `Context: ${activeDate} scratchpad and open work`}
           {selectedTask ? ` · ${selectedTask.title}` : ""}
-          {ask.isPending ? " · Sending paused while Hermes responds" : ""}
+          {isPending ? " · Sending paused while Hermes responds" : ""}
         </p>
       </form>
     </div>

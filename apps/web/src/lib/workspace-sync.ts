@@ -46,6 +46,10 @@ export async function reconcileWorkspaceState(
     // Dynamic import avoids a static outbox -> workspace-sync -> undo cycle.
     const { clearUndo } = await import("./undo");
     clearUndo({ removeStorage: true });
+    // The Hermes pocket thread may reference proposal ids and notes from the
+    // pre-restore workspace; start the restored workspace with a clean thread.
+    const { clearHermesThread } = await import("./hermes-thread");
+    clearHermesThread();
   }
   writeWorkspaceStamp(current, storage);
   return decision.reset;

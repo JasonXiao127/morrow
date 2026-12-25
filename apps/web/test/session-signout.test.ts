@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   setQueryPersistenceEnabled: vi.fn(),
   clearAppBadge: vi.fn(async () => undefined),
   purgeLocalData: vi.fn(async () => undefined),
+  clearHermesThread: vi.fn(),
   queryClear: vi.fn(),
   queryGetData: vi.fn(),
 }));
@@ -77,6 +78,16 @@ vi.mock("@/lib/idb", async (importOriginal) => {
   };
 });
 
+vi.mock("@/lib/hermes-thread", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/hermes-thread")>();
+  return {
+    ...actual,
+    clearHermesThread: mocks.clearHermesThread,
+  };
+});
+
+import { HERMES_THREAD_STORAGE_KEY } from "@/lib/hermes-thread";
 import {
   EXPLICIT_SIGNOUT_KEY,
   clearExplicitSignOut,
@@ -88,17 +99,20 @@ import {
 
 beforeEach(() => {
   localStorage.clear();
+  window.sessionStorage.clear();
   mocks.logout.mockReset();
   mocks.unsubscribeFromPush.mockReset().mockResolvedValue(false);
   mocks.resyncPushSubscription.mockReset().mockResolvedValue(false);
   mocks.queryGetData.mockReset();
   mocks.purgeLocalData.mockClear();
+  mocks.clearHermesThread.mockClear();
   mocks.clearAppBadge.mockClear();
   mocks.queryClear.mockClear();
 });
 
 afterEach(() => {
   localStorage.clear();
+  window.sessionStorage.clear();
   clearExplicitSignOut();
 });
 
@@ -140,12 +154,25 @@ describe("explicit sign-out marker", () => {
     expect(mocks.unsubscribeFromPush).not.toHaveBeenCalled();
   });
 
+  it("clears the in-app Hermes session thread on sign-out and fresh login", async () => {
+    window.sessionStorage.setItem(HERMES_THREAD_STORAGE_KEY, "session-thread");
+    await endSession();
+    // purgeLocalData is mocked and does not touch sessionStorage here, so
+    // this isolates the explicit session-boundary clear.
+    expect(mocks.clearHermesThread).toHaveBeenCalledTimes(1);
+
+    mocks.clearHermesThread.mockClear();
+    await prepareFreshSession();
+    expect(mocks.clearHermesThread).toHaveBeenCalledTimes(1);
+  });
+
   it("does not set the explicit marker for an expired session", async () => {
     markExplicitSignOut();
     clearExplicitSignOut();
     await endSession({ expired: true });
     expect(mocks.logout).not.toHaveBeenCalled();
     expect(hasExplicitSignOut()).toBe(false);
+    expect(mocks.clearHermesThread).toHaveBeenCalledTimes(1);
   });
 
   it("releases the previous account's push binding on an account switch", async () => {

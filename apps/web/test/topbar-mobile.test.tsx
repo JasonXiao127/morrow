@@ -253,6 +253,13 @@ describe("TopBar at phone widths", () => {
     ).toBeNull();
   });
 
+  it("leaves the desktop sidebar collapse control to the sidebar header", () => {
+    render(<TopBar />);
+    expect(
+      screen.queryByRole("button", { name: /^(Collapse|Expand) sidebar$/ }),
+    ).toBeNull();
+  });
+
   it("collapses secondary actions below md and shows them at md+", () => {
     render(<TopBar />);
 
