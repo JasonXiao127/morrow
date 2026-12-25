@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { Task } from "@/api";
 import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
+import { useMenuCollisionPadding } from "@/lib/useMobileViewport";
 import type { TaskEditField } from "./TaskDetailEditForm";
 
 export function TaskDetailFooter({
@@ -52,6 +53,7 @@ export function TaskDetailFooter({
   beginEdit: (field?: TaskEditField) => void;
   setConfirmDelete: Dispatch<SetStateAction<boolean>>;
 }) {
+  const collisionPadding = useMenuCollisionPadding();
   return (
     <div className="safe-bottom flex shrink-0 flex-nowrap items-center gap-2 overflow-x-auto border-t border-hairline bg-surface px-4 py-3">
       {editing ? (
@@ -114,7 +116,8 @@ export function TaskDetailFooter({
           <DropdownMenu.Content
             sideOffset={6}
             align="end"
-            className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1 text-13 shadow-lg"
+            collisionPadding={collisionPadding}
+            className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1.5 text-13 shadow-lg"
           >
             {[
               { label: "10 minutes", until: inMinutes(10) },
@@ -123,7 +126,7 @@ export function TaskDetailFooter({
             ].map((option) => (
               <DropdownMenu.Item
                 key={option.label}
-                className="min-h-11 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
                 onSelect={() => snooze(task, option.until)}
               >
                 <span>{option.label}</span>
@@ -150,12 +153,13 @@ export function TaskDetailFooter({
           <DropdownMenu.Content
             sideOffset={6}
             align="end"
-            className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1 text-13 shadow-lg"
+            collisionPadding={collisionPadding}
+            className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1.5 text-13 shadow-lg"
           >
             {variant === "inspector" ? (
               <DropdownMenu.Item
                 onSelect={openFullPage}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               >
                 <ArrowLeft
                   className="h-4 w-4 rotate-180 text-muted"
@@ -166,14 +170,14 @@ export function TaskDetailFooter({
             ) : null}
             <DropdownMenu.Item
               onSelect={() => beginEdit("title")}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
             >
               <Pencil className="h-4 w-4 text-muted" aria-hidden="true" />
               Edit
             </DropdownMenu.Item>
             <DropdownMenu.Item
               onSelect={() => beginEdit("date")}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
             >
               <CalendarClock className="h-4 w-4 text-muted" aria-hidden="true" />
               Change date
@@ -181,7 +185,7 @@ export function TaskDetailFooter({
             </DropdownMenu.Item>
             <DropdownMenu.Item
               onSelect={() => beginEdit("repeat")}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
             >
               <Repeat2 className="h-4 w-4 text-muted" aria-hidden="true" />
               Change repeat
@@ -191,7 +195,7 @@ export function TaskDetailFooter({
               <DropdownMenu.Item
                 onSelect={() => reopen(task)}
                 disabled={reopening}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
               >
                 <Undo2 className="h-4 w-4 text-muted" aria-hidden="true" />
                 Mark incomplete
@@ -200,7 +204,7 @@ export function TaskDetailFooter({
             <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
             <DropdownMenu.Item
               onSelect={() => setConfirmDelete(true)}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
             >
               <Trash2 className="h-4 w-4" aria-hidden="true" />
               Delete

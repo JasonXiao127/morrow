@@ -102,6 +102,46 @@ describe("mobile toast-over-sheet CSS contract", () => {
     expectDeclaration(entryRule, "--y", "translateY(-100%)");
   });
 
+  it("also moves toasts to the top and caps the stack while a mobile menu is open", () => {
+    const toasterRule = selectorRule(
+      'body:has([role="menu"][data-state="open"]) [data-sonner-toaster]',
+      { media: MOBILE_MEDIA },
+    );
+    expect(toasterRule?.atRules).toEqual([MOBILE_MEDIA]);
+    expectDeclaration(
+      toasterRule,
+      "top",
+      "var(--morrow-dialog-toast-top, calc(env(safe-area-inset-top, 0px) + 12px))",
+      true,
+    );
+    expectDeclaration(toasterRule, "bottom", "auto", true);
+
+    const hiddenRule = selectorRule(
+      'body:has([role="menu"][data-state="open"]) [data-sonner-toast]:not([data-front="true"])',
+      { media: MOBILE_MEDIA },
+    );
+    expect(hiddenRule?.atRules).toEqual([MOBILE_MEDIA]);
+    expectDeclaration(hiddenRule, "visibility", "hidden");
+    expectDeclaration(hiddenRule, "pointer-events", "none");
+
+    const toastRule = selectorRule(
+      'body:has([role="menu"][data-state="open"]) [data-sonner-toast]',
+      { media: MOBILE_MEDIA },
+    );
+    expect(toastRule?.atRules).toEqual([MOBILE_MEDIA]);
+    expectDeclaration(toastRule, "top", "0");
+    expectDeclaration(toastRule, "bottom", "auto");
+    expectDeclaration(toastRule, "--lift", "1");
+    expectDeclaration(toastRule, "--lift-amount", "calc(1 * var(--gap))");
+
+    const entryRule = selectorRule(
+      'body:has([role="menu"][data-state="open"]) [data-sonner-toast]:not([data-mounted="true"])',
+      { media: MOBILE_MEDIA },
+    );
+    expect(entryRule?.atRules).toEqual([MOBILE_MEDIA]);
+    expectDeclaration(entryRule, "--y", "translateY(-100%)");
+  });
+
   it("keeps the fine-pointer 24px floor on the unlayered base rule", () => {
     const closeSelector =
       '[data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button]';
@@ -133,7 +173,18 @@ describe("mobile toast-over-sheet CSS contract", () => {
     expect(closeRule!.layers).toEqual([]);
     expectDeclaration(closeRule, "min-width", "44px");
     expectDeclaration(closeRule, "min-height", "44px");
-    expectDeclaration(closeRule, "transform", "translate(-15%, -20%)");
+    // Anchored to the top-right corner (away from the leading icon/text)
+    // instead of straddling the top-left checkmark.
+    expectDeclaration(closeRule, "left", "auto");
+    expectDeclaration(closeRule, "right", "0");
+    expectDeclaration(closeRule, "transform", "translate(25%, -25%)");
+
+    const paddingRule = selectorRule(
+      '[data-sonner-toaster] [data-sonner-toast][data-styled="true"]:has(> [data-close-button])',
+      { media: COARSE_MEDIA },
+    );
+    expect(paddingRule?.atRules).toEqual([COARSE_MEDIA]);
+    expectDeclaration(paddingRule, "padding-right", "48px");
 
     const actionRule = rules.find((candidate) => {
       if (!candidate.atRules.includes(COARSE_MEDIA)) return false;

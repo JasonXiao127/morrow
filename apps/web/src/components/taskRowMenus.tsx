@@ -15,6 +15,7 @@ import {
 import type { Task, TaskList } from "@/api";
 import { addDays, dateKey, listDisplayName } from "@/lib/format";
 import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
+import { useMenuCollisionPadding } from "@/lib/useMobileViewport";
 import {
   MenuPickDateInput,
   handlePickDateCloseAutoFocus,
@@ -80,6 +81,7 @@ export function TriageToolbar({
   sendToToday: () => void;
   sendToScratchpadPending: boolean;
 }) {
+  const collisionPadding = useMenuCollisionPadding();
   return (
     <div className="touch-reveal-visible flex shrink-0 items-center opacity-100 transition-opacity focus-within:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100 max-md:ml-auto">
       <DropdownMenu.Root
@@ -105,6 +107,7 @@ export function TriageToolbar({
           <DropdownMenu.Content
             align="end"
             sideOffset={4}
+            collisionPadding={collisionPadding}
             onEscapeKeyDown={() => {
               scheduleDismissSourceRef.current = "escape";
             }}
@@ -123,28 +126,28 @@ export function TriageToolbar({
                 scheduleDismissSourceRef,
               )
             }
-            className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-44 overflow-y-auto rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
+            className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-44 overflow-y-auto rounded-md border border-hairline bg-canvas p-1.5 text-13 text-ink shadow-lg"
           >
             <DropdownMenu.Item
-              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               onSelect={() => scheduleOn(today)}
             >
               Today
             </DropdownMenu.Item>
             <DropdownMenu.Item
-              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               onSelect={() => scheduleOn(dateKey(addDays(baseDate, 1)))}
             >
               Tomorrow
             </DropdownMenu.Item>
             <DropdownMenu.Item
-              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               onSelect={() => scheduleOn(dateKey(addDays(baseDate, 7)))}
             >
               Next Week
             </DropdownMenu.Item>
             <DropdownMenu.Item
-              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               onSelect={(event) => {
                 // Keep the menu open and move keyboard focus
                 // into the date input below: Radix traps
@@ -200,10 +203,11 @@ export function TriageToolbar({
           <DropdownMenu.Content
             align="end"
             sideOffset={4}
-            className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-48 overflow-y-auto rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
+            collisionPadding={collisionPadding}
+            className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-48 overflow-y-auto rounded-md border border-hairline bg-canvas p-1.5 text-13 text-ink shadow-lg"
           >
             <DropdownMenu.Item
-              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               onSelect={() => moveToList(null)}
             >
               Inbox (no list)
@@ -213,7 +217,7 @@ export function TriageToolbar({
               .map((candidate) => (
                 <DropdownMenu.Item
                   key={candidate.id}
-                  className="min-h-10 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+                  className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
                   onSelect={() => moveToList(candidate.id)}
                 >
                   {listDisplayName(candidate)}
@@ -294,6 +298,7 @@ export function ActionsMenu({
   skip: (task: Task) => void;
   setConfirmDelete: (open: boolean) => void;
 }) {
+  const collisionPadding = useMenuCollisionPadding();
   return (
     <DropdownMenu.Root
       open={actionsOpen}
@@ -317,6 +322,7 @@ export function ActionsMenu({
         <DropdownMenu.Content
           align="end"
           sideOffset={4}
+          collisionPadding={collisionPadding}
           onEscapeKeyDown={() => {
             actionsDismissSourceRef.current = "escape";
           }}
@@ -335,18 +341,18 @@ export function ActionsMenu({
               actionsDismissSourceRef,
             )
           }
-          className="z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-52 overflow-y-auto rounded-md border border-hairline bg-canvas p-1 text-13 text-ink shadow-lg"
+          className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-52 overflow-y-auto rounded-md border border-hairline bg-canvas p-1.5 text-13 text-ink shadow-lg"
         >
           <DropdownMenu.Item
             onSelect={openDetails}
-            className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+            className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
           >
             <ChevronRight className="h-4 w-4 text-muted" aria-hidden="true" />
             Open details
           </DropdownMenu.Item>
           <DropdownMenu.Item
             onSelect={beginNoteEdit}
-            className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+            className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
           >
             <FileText className="h-4 w-4 text-muted" aria-hidden="true" />
             {task.notes ? "Edit note" : "Add note"}
@@ -373,25 +379,25 @@ export function ActionsMenu({
                 Schedule
               </DropdownMenu.Label>
               <DropdownMenu.Item
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
                 onSelect={() => scheduleOn(today)}
               >
                 Today
               </DropdownMenu.Item>
               <DropdownMenu.Item
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
                 onSelect={() => scheduleOn(dateKey(addDays(baseDate, 1)))}
               >
                 Tomorrow
               </DropdownMenu.Item>
               <DropdownMenu.Item
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
                 onSelect={() => scheduleOn(dateKey(addDays(baseDate, 7)))}
               >
                 Next Week
               </DropdownMenu.Item>
               <DropdownMenu.Item
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
                 onSelect={(event) => {
                   // Keep the menu open and move keyboard focus
                   // into the date input below (see the triage
@@ -451,7 +457,7 @@ export function ActionsMenu({
           ].map((option) => (
             <DropdownMenu.Item
               key={option.label}
-              className="min-h-11 cursor-pointer rounded-sm px-2.5 py-2 outline-none data-[highlighted]:bg-selection"
+              className="min-h-10 cursor-pointer rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
               onSelect={() => snooze(task, option.until)}
               disabled={snoozing}
             >
@@ -464,7 +470,7 @@ export function ActionsMenu({
           {task.rrule ? (
             <DropdownMenu.Item
               onSelect={() => skip(task)}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection"
             >
               <SkipForward className="h-4 w-4 text-muted" aria-hidden="true" />
               Skip this occurrence
@@ -474,7 +480,7 @@ export function ActionsMenu({
             <DropdownMenu.Item
               onSelect={() => reopen(task)}
               disabled={reopening}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
             >
               <Undo2 className="h-4 w-4 text-muted" aria-hidden="true" />
               Mark incomplete
@@ -483,7 +489,7 @@ export function ActionsMenu({
             <DropdownMenu.Item
               onSelect={() => complete(task)}
               disabled={completing}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+              className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 outline-none data-[highlighted]:bg-selection data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
             >
               <Check className="h-4 w-4 text-muted" aria-hidden="true" />
               Mark done
@@ -492,7 +498,7 @@ export function ActionsMenu({
           <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
           <DropdownMenu.Item
             onSelect={() => setConfirmDelete(true)}
-            className="flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
+            className="flex min-h-10 cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-danger outline-none data-[highlighted]:bg-danger-soft"
           >
             <Trash2 className="h-4 w-4" aria-hidden="true" />
             Delete

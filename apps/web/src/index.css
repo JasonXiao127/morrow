@@ -460,6 +460,35 @@ hr {
     border-color: var(--faint);
   }
 
+  /* Date inputs (task pickers, repeat/repeat-end fields) render as an
+     oversized empty rounded box on iOS Safari dark mode unless appearance,
+     color-scheme, and the inner WebKit date value are normalized. The
+     pick-date menu also overlays a visible placeholder/calendar cue. */
+  .date-input {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding-left: 2.25rem;
+    text-align: left;
+    color-scheme: inherit;
+    -webkit-appearance: none;
+    appearance: none;
+  }
+  .date-input::-webkit-date-and-time-value {
+    min-height: 1.25rem;
+    text-align: left;
+  }
+  .date-input::-webkit-datetime-edit {
+    text-align: left;
+  }
+  .date-input::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+    opacity: 0.65;
+  }
+  .dark .date-input::-webkit-calendar-picker-indicator {
+    filter: invert(0.85);
+  }
+
   .textarea {
     width: 100%;
     min-height: 96px;
@@ -976,7 +1005,8 @@ hr {
      band, pushing the toaster below the sheet header. Older Safari without
      :has keeps bottom toasts (safe degradation - the rule simply does not
      match). */
-  body:has([role="dialog"][data-state="open"]) [data-sonner-toaster] {
+  body:has([role="dialog"][data-state="open"]) [data-sonner-toaster],
+  body:has([role="menu"][data-state="open"]) [data-sonner-toaster] {
     top: var(
       --morrow-dialog-toast-top,
       calc(env(safe-area-inset-top, 0px) + 12px)
@@ -991,6 +1021,8 @@ hr {
      hidden toast's layout box measurable for Sonner so the stack lays out
      correctly once the dialog closes. */
   body:has([role="dialog"][data-state="open"])
+    [data-sonner-toast]:not([data-front="true"]),
+  body:has([role="menu"][data-state="open"])
     [data-sonner-toast]:not([data-front="true"]) {
     visibility: hidden;
     pointer-events: none;
@@ -1003,15 +1035,56 @@ hr {
      mounted/expanded transforms Sonner sets on each toast. Desktop is
      deliberately excluded: there the transient overlap of a bottom toast
      with an open composer is accepted, and this fix is mobile-only. */
-  body:has([role="dialog"][data-state="open"]) [data-sonner-toast] {
+  body:has([role="dialog"][data-state="open"]) [data-sonner-toast],
+  body:has([role="menu"][data-state="open"]) [data-sonner-toast] {
     top: 0;
     bottom: auto;
     --lift: 1;
     --lift-amount: calc(1 * var(--gap));
   }
   body:has([role="dialog"][data-state="open"])
+    [data-sonner-toast]:not([data-mounted="true"]),
+  body:has([role="menu"][data-state="open"])
     [data-sonner-toast]:not([data-mounted="true"]) {
     --y: translateY(-100%);
+  }
+
+  /* Task-row and task-detail menus become full-width bottom action sheets
+     on phones. Anchoring the Radix popper wrapper to the safe bottom edge
+     keeps the tall flattened Actions menu (Schedule + Pick date + Snooze)
+     above the tab bar instead of plunging through it and clipping at the
+     viewport bottom, while the backdrop and z-index cover the capture FAB.
+     Older Safari without :has falls back to the Radix collisionPadding. */
+  [data-radix-popper-content-wrapper]:has(> .task-menu-sheet) {
+    position: fixed !important;
+    inset: auto 0 0 0 !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    transform: none !important;
+    z-index: 60 !important;
+  }
+
+  body:has([role="menu"].task-menu-sheet[data-state="open"])::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: var(--overlay);
+    pointer-events: none;
+  }
+
+  .task-menu-sheet {
+    width: 100%;
+    min-width: 0 !important;
+    max-height: min(78dvh, calc(100dvh - env(safe-area-inset-top, 0px) - 12px));
+    border-radius: 16px 16px 0 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-left: 0;
+    padding: 0.5rem 0.5rem calc(0.5rem + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -12px 40px -20px rgb(0 0 0 / 0.45);
+    overscroll-behavior: contain;
+    animation: morrow-slide-up 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 }
 
@@ -1111,14 +1184,20 @@ hr {
   }
 
   /* Sonner renders its own 20px close badge and 24px-tall action button;
-     grow both boxes to 44px. The close badge keeps its corner-straddling
-     look while staying inside the 12px mobile toaster inset (-20% of 44px
-     rises 8.8px, leaving room for the 2px outline). */
+     grow both boxes to 44px. Move the close badge to the inline-end
+     top-right corner and reserve right padding so the 44px circle never
+     sits on top of the leading checkmark/warning icon or the toast text
+     (and only protrudes 11px into the 12px mobile toaster inset). */
+  [data-sonner-toaster] [data-sonner-toast][data-styled="true"]:has(> [data-close-button]) {
+    padding-right: 48px;
+  }
   [data-sonner-toaster] [data-sonner-toast][data-styled="true"]
     [data-close-button] {
     min-width: 44px;
     min-height: 44px;
-    transform: translate(-15%, -20%);
+    left: auto;
+    right: 0;
+    transform: translate(25%, -25%);
   }
   [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button],
   [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-cancel] {

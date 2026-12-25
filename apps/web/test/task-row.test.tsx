@@ -1304,6 +1304,8 @@ describe("overflow schedule menu and title clamp", () => {
     expect(classes).toContain("overflow-y-auto");
     expect(classes).toContain("min-w-52");
     expect(classes).toContain("shadow-lg");
+    // Mobile CSS anchors menus carrying this class as bottom action sheets.
+    expect(classes).toContain("task-menu-sheet");
   });
 
   it("caps the triage schedule menu to the Radix available height with internal scroll", async () => {
@@ -2218,6 +2220,29 @@ describe("pick-date inputs inside dropdown menus vs Radix typeahead", () => {
 });
 
 describe("MenuPickDateInput pending reporting", () => {
+  it("shows a calendar cue and placeholder while empty, hiding it once a date is staged", () => {
+    const { container } = render(
+      <MenuPickDateInput id="pick-cue" onCommit={() => undefined} />,
+    );
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    expect(input.closest(".pick-date-field")).toBeTruthy();
+    const classes = input.className.split(/\s+/);
+    expect(classes).toEqual(
+      expect.arrayContaining([
+        "input",
+        "date-input",
+        "min-h-10",
+        "w-full",
+        "min-w-0",
+      ]),
+    );
+    expect(container.querySelector("svg")).toBeTruthy();
+    expect(screen.getByText("Select date")).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: "2027-01-15" } });
+    expect(screen.queryByText("Select date")).toBeNull();
+  });
+
   // The parent flushes from `onPendingChange` when Radix dismisses the
   // menu from outside (before blur can fire), so the contract is:
   // raw value on every `change`; `null` on Enter-commit, Escape-cancel,
