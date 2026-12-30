@@ -38,6 +38,41 @@ function formatWhen(iso: string | null | undefined): string {
   return date.toLocaleString();
 }
 
+function describeUserAgent(raw: string | null | undefined): string {
+  const ua = (raw ?? "").trim();
+  if (!ua) return "Unknown device";
+  const browser =
+    /Edg\//.test(ua)
+      ? "Edge"
+      : /OPR\//.test(ua)
+        ? "Opera"
+        : /Chrome\/|CriOS\//.test(ua)
+          ? "Chrome"
+          : /Firefox\/|FxiOS\//.test(ua)
+            ? "Firefox"
+            : /Safari\//.test(ua)
+              ? "Safari"
+              : null;
+  const os =
+    /Android/.test(ua)
+      ? "Android"
+      : /iPhone|iPad|iPod/.test(ua)
+        ? "iOS"
+        : /CrOS/.test(ua)
+          ? "ChromeOS"
+          : /Windows NT/.test(ua)
+            ? "Windows"
+            : /Mac OS X|Macintosh/.test(ua)
+              ? "macOS"
+              : /Linux|X11/.test(ua)
+                ? "Linux"
+                : null;
+  if (browser && os) return `${browser} on ${os}`;
+  if (browser) return browser;
+  if (os) return os;
+  return ua;
+}
+
 export function PasswordPanel() {
   const { changePassword } = useSessionMutations();
   const [currentPassword, setCurrentPassword] = useState("");
@@ -165,38 +200,56 @@ export function SessionsPanel() {
         />
       </div>
       <div className="space-y-2">
-        {(query.data ?? []).map((session) => (
-          <div
-            key={session.id}
-            className="flex flex-wrap items-center gap-2 rounded-md border border-hairline bg-canvas px-3 py-2"
-          >
-            <Smartphone className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-13 text-ink-soft">
-                {session.current ? "This device" : session.userAgent || "Unknown device"}
-              </p>
-              <p className="mono truncate text-11 text-faint">
-                Last seen {formatWhen(session.lastSeenAt)} · expires{" "}
-                {formatWhen(session.expiresAt)}
-              </p>
+        {(query.data ?? []).map((session) => {
+          const rawAgent = session.userAgent?.trim() || null;
+          const deviceLabel = describeUserAgent(rawAgent);
+          return (
+            <div
+              key={session.id}
+              className="flex flex-wrap items-start gap-2 rounded-md border border-hairline bg-canvas px-3 py-2"
+            >
+              <Smartphone
+                className="mt-0.5 h-4 w-4 shrink-0 text-muted"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p
+                    className="truncate text-13 text-ink-soft"
+                    title={rawAgent ?? undefined}
+                  >
+                    {deviceLabel}
+                  </p>
+                  {session.current ? (
+                    <span className="inline-flex shrink-0 items-center rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-11 font-medium text-success">
+                      This device
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 flex flex-wrap gap-x-1 text-12 text-faint tabular">
+                  <span className="whitespace-nowrap">
+                    Last seen {formatWhen(session.lastSeenAt)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="whitespace-nowrap">
+                    expires {formatWhen(session.expiresAt)}
+                  </span>
+                </p>
+              </div>
+              {session.current ? null : (
+                <button
+                  type="button"
+                  className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
+                  onClick={() => void revokeOther(session.id)}
+                  disabled={revoke.isPending}
+                  aria-label={`Revoke session for ${deviceLabel} (last seen ${formatWhen(session.lastSeenAt)})`}
+                >
+                  Revoke
+                </button>
+              )}
             </div>
-            {session.current ? (
-              <span className="rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-11 text-success">
-                current
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
-                onClick={() => void revokeOther(session.id)}
-                disabled={revoke.isPending}
-                aria-label={`Revoke session for ${session.current ? "This device" : session.userAgent || "Unknown device"} (last seen ${formatWhen(session.lastSeenAt)})`}
-              >
-                Revoke
-              </button>
-            )}
-          </div>
-        ))}
+          );
+        })}
         {query.data?.length === 0 ? (
           <p className="text-13 text-muted">No active sessions.</p>
         ) : null}
@@ -354,6 +407,12 @@ export function QuietHoursPanel() {
     setEnd((quiet.end ?? "07:00").slice(0, 5));
   }, [quiet.enabled, quiet.start, quiet.end]);
 
+  const savedEnabled = Boolean(quiet.enabled);
+  const savedStart = (quiet.start ?? "22:00").slice(0, 5);
+  const savedEnd = (quiet.end ?? "07:00").slice(0, 5);
+  const dirty =
+    enabled !== savedEnabled || start !== savedStart || end !== savedEnd;
+
   const save = () => {
     updateSettings.mutate({
       quietHours: {
@@ -383,7 +442,7 @@ export function QuietHoursPanel() {
           <span className="field-label">From</span>
           <input
             type="time"
-            className="input"
+            className="input max-w-[160px]"
             value={start}
             disabled={!enabled}
             onChange={(event) => setStart(event.target.value)}
@@ -393,7 +452,7 @@ export function QuietHoursPanel() {
           <span className="field-label">Until</span>
           <input
             type="time"
-            className="input"
+            className="input max-w-[160px]"
             value={end}
             disabled={!enabled}
             onChange={(event) => setEnd(event.target.value)}
@@ -401,9 +460,9 @@ export function QuietHoursPanel() {
         </label>
         <button
           type="button"
-          className="btn btn-primary"
+          className={dirty ? "btn btn-primary" : "btn btn-secondary"}
           onClick={save}
-          disabled={updateSettings.isPending}
+          disabled={updateSettings.isPending || !dirty}
         >
           Save quiet hours
         </button>
@@ -443,6 +502,18 @@ export function DigestPanel() {
     digest.weekly?.time,
   ]);
 
+  const savedMorning = Boolean(digest.morning?.enabled);
+  const savedMorningTime = (digest.morning?.time ?? "08:00").slice(0, 5);
+  const savedWeekly = Boolean(digest.weekly?.enabled);
+  const savedWeeklyDay = String(digest.weekly?.day ?? 1);
+  const savedWeeklyTime = (digest.weekly?.time ?? "08:00").slice(0, 5);
+  const dirty =
+    morning !== savedMorning ||
+    morningTime !== savedMorningTime ||
+    weekly !== savedWeekly ||
+    weeklyDay !== savedWeeklyDay ||
+    weeklyTime !== savedWeeklyTime;
+
   const save = () => {
     updateSettings.mutate({
       digest: {
@@ -474,41 +545,43 @@ export function DigestPanel() {
           </label>
           <input
             type="time"
-            className="input"
+            className="input max-w-[160px]"
             value={morningTime}
             disabled={!morning}
             onChange={(event) => setMorningTime(event.target.value)}
             aria-label="Morning brief time"
           />
         </div>
-        <div className="flex flex-wrap items-end gap-3">
-          <label className="flex min-h-11 cursor-pointer items-center gap-2 text-13 text-ink-soft">
-            <input
-              type="checkbox"
-              className="h-4 w-4 accent-[var(--accent)]"
-              checked={weekly}
-              onChange={(event) => setWeekly(event.target.checked)}
-            />
-            Weekly review
-          </label>
-          <select
-            className="select"
-            value={weeklyDay}
-            disabled={!weekly}
-            onChange={(event) => setWeeklyDay(event.target.value)}
-            aria-label="Weekly review day"
-          >
-            {["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map(
-              (day, index) => (
-                <option key={day} value={index}>
-                  {day}
-                </option>
-              ),
-            )}
-          </select>
+        <div className="grid items-center gap-2.5 sm:grid-cols-[1fr_160px]">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-13 text-ink-soft">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-[var(--accent)]"
+                checked={weekly}
+                onChange={(event) => setWeekly(event.target.checked)}
+              />
+              Weekly review
+            </label>
+            <select
+              className="select"
+              value={weeklyDay}
+              disabled={!weekly}
+              onChange={(event) => setWeeklyDay(event.target.value)}
+              aria-label="Weekly review day"
+            >
+              {["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map(
+                (day, index) => (
+                  <option key={day} value={index}>
+                    {day}
+                  </option>
+                ),
+              )}
+            </select>
+          </div>
           <input
             type="time"
-            className="input"
+            className="input max-w-[160px] sm:max-w-none"
             value={weeklyTime}
             disabled={!weekly}
             onChange={(event) => setWeeklyTime(event.target.value)}
@@ -518,9 +591,9 @@ export function DigestPanel() {
         <div className="flex justify-end">
           <button
             type="button"
-            className="btn btn-primary"
+            className={dirty ? "btn btn-primary" : "btn btn-secondary"}
             onClick={save}
-            disabled={updateSettings.isPending}
+            disabled={updateSettings.isPending || !dirty}
           >
             Save briefs
           </button>
@@ -530,7 +603,11 @@ export function DigestPanel() {
   );
 }
 
-export function TagsSettingsPanel() {
+export function TagsSettingsPanel({
+  hideTitle = false,
+}: {
+  hideTitle?: boolean;
+} = {}) {
   const tags = useTags();
   const create = useCreateTag();
   const update = useUpdateTag();
@@ -549,8 +626,8 @@ export function TagsSettingsPanel() {
     }
   };
 
-  return (
-    <Panel title="Tags" description="Labels shared across lists. Task details can add or remove them.">
+  const content = (
+    <>
       <form
         className="flex gap-2"
         onSubmit={(event) => {
@@ -598,9 +675,11 @@ export function TagsSettingsPanel() {
                 autoFocus
               />
             ) : (
-              <span className="min-w-0 flex-1 truncate text-13 text-ink-soft">
-                {tag.name}
-                <span className="ml-2 text-11 text-faint">{tag.openCount ?? 0}</span>
+              <span className="flex min-w-0 flex-1 items-center gap-2 text-13 text-ink-soft">
+                <span className="min-w-0 truncate">{tag.name}</span>
+                <span className="status-pill bg-surface-sunken text-muted">
+                  {tag.openCount ?? 0}
+                </span>
               </span>
             )}
             {editingId === tag.id ? (
@@ -649,6 +728,26 @@ export function TagsSettingsPanel() {
           <li className="px-3 py-3 text-13 text-muted">No tags yet.</li>
         ) : null}
       </ul>
+    </>
+  );
+
+  if (hideTitle) {
+    return (
+      <section className="rounded-md border border-hairline bg-surface p-4 md:p-5">
+        <p className="text-12 leading-relaxed text-muted">
+          Labels shared across lists. Task details can add or remove them.
+        </p>
+        <div className="mt-4">{content}</div>
+      </section>
+    );
+  }
+
+  return (
+    <Panel
+      title="Tags"
+      description="Labels shared across lists. Task details can add or remove them."
+    >
+      {content}
     </Panel>
   );
 }
@@ -656,7 +755,7 @@ export function TagsSettingsPanel() {
 export function CaptureTokensPanel() {
   const query = useCaptureTokens();
   const { create, revoke } = useCaptureTokenMutations();
-  const [name, setName] = useState("Shortcuts");
+  const [name, setName] = useState("");
   const [kind, setKind] = useState<"capture" | "caldav">("capture");
   const [stepUpPassword, setStepUpPassword] = useState("");
   // Snapshot of the minted token with the kind/name chosen at creation
@@ -712,6 +811,7 @@ export function CaptureTokensPanel() {
           value={name}
           maxLength={80}
           placeholder="Token name"
+          aria-describedby="capture-token-name-help"
           onChange={(event) => setName(event.target.value)}
         />
         <select
@@ -753,6 +853,9 @@ export function CaptureTokensPanel() {
           Create token
         </button>
       </form>
+      <p id="capture-token-name-help" className="mt-1.5 text-12 text-faint">
+        e.g. Siri or script
+      </p>
 
       {freshToken ? (
         <div className="mt-3 rounded-md border border-warning/30 bg-warning-soft p-3">
@@ -814,7 +917,7 @@ export function CaptureTokensPanel() {
                   {token.kind === "caldav" ? "CalDAV" : "Capture"}
                 </span>
               </p>
-              <p className="mono text-11 text-faint">
+              <p className="font-mono text-12 text-faint tabular">
                 last used {formatWhen(token.lastUsedAt)}
                 {token.expiresAt
                   ? ` · expires ${formatWhen(token.expiresAt)}`
@@ -843,6 +946,22 @@ export function CaptureTokensPanel() {
 export function CalendarIntegrationPanel() {
   const origin =
     typeof window !== "undefined" ? window.location.origin : "https://morrow.example.com";
+  const feedUrl = `${origin}/api/calendar.ics?token=<caldav-token>`;
+  const caldavUrl = `${origin}/caldav/`;
+  const [copiedField, setCopiedField] = useState<"feed" | "caldav" | null>(
+    null,
+  );
+  const copy = async (value: string, field: "feed" | "caldav") => {
+    const copied = await copyToClipboard(value);
+    setCopiedField(copied ? field : null);
+    if (copied) {
+      toast.success("Copied to clipboard.");
+    } else {
+      toast.error("Couldn’t copy automatically.", {
+        description: "Select the URL and copy it manually.",
+      });
+    }
+  };
   return (
     <Panel
       title="Calendar (ICS / CalDAV)"
@@ -850,15 +969,37 @@ export function CalendarIntegrationPanel() {
     >
       <div className="space-y-3 text-12 leading-relaxed text-muted">
         <div>
-          <p className="font-semibold text-ink-soft">Read-only feed</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold text-ink-soft">Read-only feed</p>
+            <button
+              type="button"
+              className="btn btn-ghost min-h-11 px-2 text-12"
+              onClick={() => void copy(feedUrl, "feed")}
+              aria-label="Copy read-only feed URL"
+            >
+              <Copy className="h-4 w-4" aria-hidden="true" />
+              {copiedField === "feed" ? "Copied" : "Copy"}
+            </button>
+          </div>
           <p className="mono mt-1 break-all rounded-md border border-hairline bg-canvas px-2.5 py-2 text-11">
-            {origin}/api/calendar.ics?token=&lt;caldav-token&gt;
+            {feedUrl}
           </p>
         </div>
         <div>
-          <p className="font-semibold text-ink-soft">CalDAV server</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold text-ink-soft">CalDAV server</p>
+            <button
+              type="button"
+              className="btn btn-ghost min-h-11 px-2 text-12"
+              onClick={() => void copy(caldavUrl, "caldav")}
+              aria-label="Copy CalDAV server URL"
+            >
+              <Copy className="h-4 w-4" aria-hidden="true" />
+              {copiedField === "caldav" ? "Copied" : "Copy"}
+            </button>
+          </div>
           <p className="mono mt-1 break-all rounded-md border border-hairline bg-canvas px-2.5 py-2 text-11">
-            {origin}/caldav/
+            {caldavUrl}
           </p>
           <p className="mt-1">
             Username <span className="mono">owner</span>; password is a token

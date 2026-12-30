@@ -79,7 +79,7 @@ export function CaptureFab({ visible = true }: { visible?: boolean } = {}) {
       type="button"
       onClick={() => openCapture()}
       className={cn(
-        "fixed bottom-[calc(76px+env(safe-area-inset-bottom,0px))] right-4 z-30 flex h-14 w-14 items-center justify-center rounded-full border border-accent-strong bg-accent text-accent-ink shadow-lg transition-all active:scale-95 md:hidden",
+        "fixed bottom-[calc(68px+env(safe-area-inset-bottom,0px))] right-4 z-30 flex h-12 w-12 items-center justify-center rounded-full border border-accent-strong bg-accent text-accent-ink shadow-lg transition-all active:scale-95 md:hidden",
         visible
           ? "translate-y-0 opacity-100"
           : "pointer-events-none translate-y-16 opacity-0",
@@ -88,7 +88,7 @@ export function CaptureFab({ visible = true }: { visible?: boolean } = {}) {
       aria-hidden={visible ? undefined : true}
       tabIndex={visible ? undefined : -1}
     >
-      <Plus className="h-6 w-6" strokeWidth={2.2} aria-hidden="true" />
+      <Plus className="h-5 w-5" strokeWidth={2.2} aria-hidden="true" />
     </button>
   );
 }

@@ -168,10 +168,10 @@ export function LoginPage() {
         </button>
       </form>
 
-      <p className="mt-4 text-center text-12 leading-relaxed text-muted">
-        There is no password reset email. The instance operator can reset
-        your password on the server with the reset-password CLI - see
-        RUNBOOK.
+      <p className="safe-bottom mt-4 text-left text-12 leading-relaxed text-muted">
+        There is no password reset email. The instance operator can reset your
+        password on the server with the reset-password CLI — see{" "}
+        <code className="mono">RUNBOOK</code>.
       </p>
 
       {setupStatus.data?.setupRequired === true ? (

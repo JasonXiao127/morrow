@@ -42,14 +42,25 @@ export function SettingsDevicesSection({
     removeDevice,
     sendTestPing,
   } = pushActions;
+  const snapshotSavedLabel = snapshotSavedAt
+    ? new Date(snapshotSavedAt).toLocaleString()
+    : null;
+  const snapshotValue = !snapshotPersistStatus
+    ? "Checking…"
+    : snapshotPersistStatus.status === "cap"
+      ? `Snapshot too large — offline copy may be stale${snapshotSavedLabel ? ` (last saved ${snapshotSavedLabel})` : ""}`
+      : snapshotPersistStatus.status === "error"
+        ? `Snapshot save failed — offline copy may be stale${snapshotSavedLabel ? ` (last saved ${snapshotSavedLabel})` : ""}`
+        : snapshotSavedLabel
+          ? `Last saved ${snapshotSavedLabel}`
+          : "No offline snapshot saved yet";
 
   return (
     <div className="space-y-4">
       <div>
         <h2 className="serif text-22">Devices &amp; notifications</h2>
         <p className="mt-1 text-13 text-muted">
-          Reminders stay inside the app until push or an external channel is
-          connected. No fake “all set.”
+          Browser notifications and connected delivery channels.
         </p>
       </div>
 
@@ -178,17 +189,7 @@ export function SettingsDevicesSection({
           />
           <Row
             label="Offline snapshot"
-            value={
-              !snapshotPersistStatus
-                ? "Checking…"
-                : snapshotPersistStatus.status === "cap"
-                  ? `Snapshot too large — offline copy may be stale${snapshotSavedAt ? ` (last saved ${new Date(snapshotSavedAt).toLocaleString()})` : ""}`
-                  : snapshotPersistStatus.status === "error"
-                    ? `Snapshot save failed — offline copy may be stale${snapshotSavedAt ? ` (last saved ${new Date(snapshotSavedAt).toLocaleString()})` : ""}`
-                    : snapshotSavedAt
-                      ? `Last saved ${new Date(snapshotSavedAt).toLocaleString()}`
-                      : "No offline snapshot saved yet"
-            }
+            value={<span className="tabular">{snapshotValue}</span>}
             status={
               !snapshotPersistStatus ? (
                 <StatusPill tone="muted">checking</StatusPill>

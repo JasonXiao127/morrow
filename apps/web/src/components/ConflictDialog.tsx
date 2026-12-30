@@ -7,6 +7,71 @@ import { formatTaskDate } from "@/lib/format";
 import { useAppData } from "@/lib/queries";
 import { DialogFrame } from "./DialogFrame";
 
+function numericRev(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Resolve the two sides of a revision mismatch when the report exposes them:
+ * the server copy's `rev` (authoritative) and the revision the pending edit
+ * was based on, either attached explicitly by the reporter or encoded in its
+ * detail string (for example "rev 4 → rev 5" or "(rev 5, expected 4)").
+ */
+function revisionInfo(report: ConflictReport | null): {
+  server: number | null;
+  yours: number | null;
+} {
+  if (!report) return { server: null, yours: null };
+  const extra = report as unknown as Record<string, unknown>;
+  const extraRev = (...keys: string[]): number | null => {
+    for (const key of keys) {
+      const value = numericRev(extra[key]);
+      if (value !== null) return value;
+    }
+    return null;
+  };
+  const detail = report.detail ?? "";
+  let server = numericRev(report.currentTask?.rev) ?? extraRev("serverRev");
+  let yours = extraRev(
+    "yourRev",
+    "yourEditRev",
+    "expectedRev",
+    "expectedRevision",
+    "baseRev",
+    "baseRevision",
+    "clientRev",
+  );
+
+  if (server === null) {
+    const current = detail.match(
+      /\bcurrent rev(?:ision)?(?:\s+is)?\s+(\d+)\b/i,
+    );
+    if (current) server = Number(current[1]);
+  }
+  if (yours === null || server === null) {
+    const arrow =
+      detail.match(/\brev\s+(\d+)\s*(?:→|->)\s*rev\s+(\d+)\b/i) ??
+      detail.match(/\brev\s+(\d+)\s*(?:→|->)\s*(\d+)\b/i);
+    if (arrow) {
+      if (yours === null) yours = Number(arrow[1]);
+      if (server === null) server = Number(arrow[2]);
+    }
+  }
+  if (yours === null) {
+    const expected = detail.match(
+      /\bexpected(?:\s+rev(?:ision)?)?\s*[:=]?\s*(\d+)\b/i,
+    );
+    if (expected) yours = Number(expected[1]);
+  }
+  if (server === null) {
+    const parenthetical = detail.match(/\(\s*rev\s+(\d+)\b/i);
+    if (parenthetical) server = Number(parenthetical[1]);
+  }
+  // A mismatch needs two different revisions; ignore a duplicate hint.
+  if (server !== null && yours === server) yours = null;
+  return { server, yours };
+}
+
 /**
  * 412/428/409 resolver (plan §5). Shows the current server copy and requires
  * an explicit choice: reload (discard the pending edit) or overwrite the
@@ -21,6 +86,7 @@ export function ConflictDialog({
 }) {
   const { user } = useAppData();
   const [busy, setBusy] = useState<"reload" | "overwrite" | null>(null);
+  const revisions = revisionInfo(report);
 
   const run = async (kind: "reload" | "overwrite") => {
     const action = kind === "reload" ? report?.reload : report?.overwrite;
@@ -67,15 +133,36 @@ export function ConflictDialog({
             <p className="mt-1.5 font-medium text-ink">
               {report.currentTask.title}
             </p>
-            <p className="mt-0.5 text-12 text-muted">
-              {formatTaskDate(
-                report.currentTask,
-                user?.timezone ?? undefined,
-              )}
-              {typeof report.currentTask.rev === "number"
-                ? ` · revision ${report.currentTask.rev}`
-                : ""}
-            </p>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-12 text-muted">
+              <span>
+                {formatTaskDate(
+                  report.currentTask,
+                  user?.timezone ?? undefined,
+                )}
+              </span>
+              {revisions.server !== null ? (
+                <span className="meta-pill">
+                  server rev {revisions.server}
+                </span>
+              ) : null}
+              {revisions.yours !== null ? (
+                <span className="meta-pill">
+                  your edit rev {revisions.yours}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {!report?.currentTask &&
+        (revisions.server !== null || revisions.yours !== null) ? (
+          <div className="mt-4 flex flex-wrap items-center gap-1.5 text-12 text-muted">
+            {revisions.server !== null ? (
+              <span className="meta-pill">server rev {revisions.server}</span>
+            ) : null}
+            {revisions.yours !== null ? (
+              <span className="meta-pill">your edit rev {revisions.yours}</span>
+            ) : null}
           </div>
         ) : null}
 

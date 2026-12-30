@@ -25,7 +25,7 @@ export function InboxPage() {
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
-        eyebrow={<span className="label-caps">No date, no pressure</span>}
+        eyebrow={<span className="label-caps">Inbox</span>}
         title={
           <span data-page-focus-target tabIndex={-1}>
             Inbox
@@ -37,12 +37,13 @@ export function InboxPage() {
                 unscheduled.length,
                 "reminder",
               )} waiting for a date.`
-            : "Everything without a home lands here."
+            : "Unfiled tasks without a date."
         }
       />
 
       <div className="mt-5">
         <InlineQuickAdd
+          className="quick-add-rest"
           defaultDate={null}
           autoFocusKey
           placeholder="Capture something for later…"

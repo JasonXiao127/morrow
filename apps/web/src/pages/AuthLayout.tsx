@@ -5,7 +5,7 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 export function AuthLayout({ children }: { children: ReactNode }) {
   return (
     <main className="safe-top flex min-h-[100dvh] bg-canvas">
-      <aside className="hidden w-[46%] flex-col justify-between border-r border-hairline bg-surface p-10 lg:flex xl:p-14">
+      <aside className="desk-canvas paper-dots hidden w-[46%] flex-col justify-between border-r border-hairline p-10 lg:flex xl:p-14">
         <div className="flex items-center gap-2.5">
           <BrandMark className="h-9 w-9" />
           <span className="serif text-28 leading-none">Morrow</span>
@@ -16,7 +16,7 @@ export function AuthLayout({ children }: { children: ReactNode }) {
           <p className="serif mt-5 text-[clamp(2.75rem,5vw,4.5rem)] leading-[1.02] text-ink">
             Capture it,{" "}
             <br />
-            sort it later.
+            <span className="serif-italic text-accent">sort it later.</span>
           </p>
           <p className="mt-6 max-w-md text-15 leading-relaxed text-muted">
             A quiet place for dates, reminders, and the things you don’t want to
@@ -35,7 +35,7 @@ export function AuthLayout({ children }: { children: ReactNode }) {
           </p>
           <p className="flex items-center gap-3">
             <span className="h-px w-6 bg-accent" aria-hidden="true" />
-            One user. No feed. No algorithm.
+            Private, self-hosted reminders.
           </p>
         </div>
       </aside>

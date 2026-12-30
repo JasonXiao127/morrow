@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CloudOff, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -59,6 +59,27 @@ function describeReplay(result: ReplayResult): string {
   return "Nothing needed syncing.";
 }
 
+/**
+ * Local online-state subscription (mirrors hooks.useOnline) so the panel
+ * does not depend on that hook being part of partially mocked hook modules.
+ */
+function useBrowserOnline(): boolean {
+  const [online, setOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine,
+  );
+  useEffect(() => {
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, []);
+  return online;
+}
+
 export function OutboxPanel({
   open,
   onOpenChange,
@@ -67,10 +88,12 @@ export function OutboxPanel({
   onOpenChange: (open: boolean) => void;
 }) {
   const outbox = useOutboxState();
+  const online = useBrowserOnline();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
 
   const replay = async () => {
+    if (!online) return;
     setBusy(true);
     try {
       const result = await replayOutbox();
@@ -234,16 +257,25 @@ export function OutboxPanel({
         </div>
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
-          <p className="text-12 text-faint">
-            Creates, edits, completions, snoozes, skips, and deletes are saved
-            on this device and sync when you reconnect. Conflicts pause the
-            queue so nothing is lost silently.
-          </p>
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <p className="text-12 text-faint">
+              Creates, edits, completions, snoozes, skips, and deletes are
+              saved on this device and sync when you reconnect. Conflicts pause
+              the queue so nothing is lost silently.
+            </p>
+            {!online ? (
+              <p className="text-12 font-medium text-warning" role="status">
+                Reconnect to replay pending changes.
+              </p>
+            ) : null}
+          </div>
           <button
             type="button"
             className="btn btn-primary"
             onClick={() => void replay()}
-            disabled={busy || outbox.syncing || outbox.count === 0}
+            disabled={
+              !online || busy || outbox.syncing || outbox.count === 0
+            }
             aria-busy={busy || outbox.syncing}
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />

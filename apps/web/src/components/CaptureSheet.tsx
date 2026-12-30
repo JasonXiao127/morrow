@@ -3,6 +3,7 @@ import {
   Bell,
   CalendarClock,
   Check,
+  Flag,
   List as ListIcon,
   Repeat2,
   Sparkles,
@@ -100,6 +101,21 @@ function parsedDateLabel(
     return `All day · ${formatDateKey(key)}`;
   }
   return null;
+}
+
+/**
+ * The parser stores priority as 1–4 where 4 is most urgent (`#p1`); the
+ * visible capture shorthand is the inverse (`#p4` for priority 1). Clamp
+ * unexpected parser values so the preview can never render outside `#p1`–`#p4`.
+ */
+function parsedPriorityPreview(
+  parsed: ParsedCapture | null,
+): { tag: string; name: string } | null {
+  const raw = parsed?.priority;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  const priority = Math.min(4, Math.max(1, Math.round(raw)));
+  const names = ["", "Low", "Medium", "High", "Urgent"];
+  return { tag: `#p${5 - priority}`, name: names[priority] ?? "" };
 }
 
 /**
@@ -339,6 +355,7 @@ export function CaptureSheet({
   }, [ignoreParsedTitle, displayParsed?.title, title]);
   const parsedListId = resolveCaptureListId(displayParsed, lists);
   const parsedList = lists.find((list) => list.id === parsedListId);
+  const priorityPreview = parsedPriorityPreview(displayParsed);
 
   const markScheduleManual = () => {
     setManualSchedule(true);
@@ -633,7 +650,7 @@ export function CaptureSheet({
                 Saves as “{savedTitle}”
                 <button
                   type="button"
-                  className="inline-flex min-h-11 items-center underline underline-offset-2"
+                  className="inline-flex min-h-11 items-center rounded px-1 underline underline-offset-2 transition-colors hover:bg-raised/70"
                   onClick={() => setIgnoreParsedTitle(true)}
                 >
                   keep mine
@@ -643,7 +660,7 @@ export function CaptureSheet({
             {dateLabel ? (
               <button
                 type="button"
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft hover:border-hairline-strong"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft transition-colors hover:border-hairline-strong hover:bg-selection hover:text-ink"
                 onClick={() => dateRef.current?.focus()}
               >
                 <CalendarClock className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
@@ -653,12 +670,21 @@ export function CaptureSheet({
             {effectiveRecurrence !== "none" ? (
               <button
                 type="button"
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft hover:border-hairline-strong"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft transition-colors hover:border-hairline-strong hover:bg-selection hover:text-ink"
                 onClick={() => repeatRef.current?.focus()}
               >
                 <Repeat2 className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
                 {recurrenceText}
               </button>
+            ) : null}
+            {priorityPreview ? (
+              <span
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft"
+                title={`Priority: ${priorityPreview.name}`}
+              >
+                <Flag className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+                {priorityPreview.tag}
+              </span>
             ) : null}
             {reminderLabel ? (
               <span className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft">

@@ -35,10 +35,11 @@ export function DayPage() {
   if (!parsed) {
     return (
       <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
-        <PageHeader
+        <EmptyState
+          icon={<CalendarDays className="h-5 w-5" aria-hidden="true" />}
           title="That date isn’t valid."
           description="Use YYYY-MM-DD in the address, or go back to Today."
-          actions={
+          action={
             <Link to="/today" className="btn btn-secondary">
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
               Back to Today
@@ -93,8 +94,8 @@ export function DayPage() {
         title={label}
         description={
           open.length === 0
-            ? `Nothing scheduled for ${date}.`
-            : `${open.length} ${plural(open.length, "reminder")} on ${date}.`
+            ? `Nothing scheduled for ${label}.`
+            : `${open.length} ${plural(open.length, "reminder")} on ${label}.`
         }
         actions={
           <div className="flex flex-wrap items-center gap-1.5">
@@ -144,7 +145,7 @@ export function DayPage() {
       ) : (
         <div className="mt-7">
           <TaskGroup
-            title={label}
+            title="Scheduled"
             tasks={open}
             lists={lists}
             showList

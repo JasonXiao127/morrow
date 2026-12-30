@@ -25,11 +25,13 @@ import { cn } from "@/lib/utils";
 export function ProposalCard({
   proposal,
   compact = false,
+  hidePermalink = false,
   onReview,
   onApplied,
 }: {
   proposal: Proposal;
   compact?: boolean;
+  hidePermalink?: boolean;
   onReview?: () => void;
   onApplied?: (proposal: Proposal) => void;
 }) {
@@ -106,18 +108,22 @@ export function ProposalCard({
                 ? "Proposal"
                 : `Proposal · ${proposalStateLabel(proposal)}`}
             </span>
-            <span className="flex items-center gap-1 text-12 text-faint">
-              {pending ? "Nothing changed yet" : ""}
-              <Link
-                to="/proposal/$proposalId"
-                params={{ proposalId: proposal.id }}
-                className="icon-btn -mr-1"
-                title="Opens proposal"
-                aria-label={`Open proposal: ${proposal.summary}`}
-              >
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
-              </Link>
-            </span>
+            {pending || !hidePermalink ? (
+              <span className="flex items-center gap-1 text-12 text-faint">
+                {pending ? "Nothing changed yet" : ""}
+                {hidePermalink ? null : (
+                  <Link
+                    to="/proposal/$proposalId"
+                    params={{ proposalId: proposal.id }}
+                    className="icon-btn -mr-1"
+                    title="Opens proposal"
+                    aria-label={`Open proposal: ${proposal.summary}`}
+                  >
+                    <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                  </Link>
+                )}
+              </span>
+            ) : null}
           </div>
           <p className="serif mt-1.5 break-words text-17 leading-snug text-ink">{summary}</p>
           {proposal.preview.length > 0 ? (

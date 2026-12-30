@@ -132,6 +132,17 @@ export function TaskRow({
   const time = taskTimeLabel(task, user?.timezone ?? undefined);
   const recurrence = recurrenceLabel(task.rrule);
   const highPriority = isHighPriority(task.priority);
+  const numericPriority =
+    typeof task.priority === "number"
+      ? task.priority
+      : typeof task.priority === "string" && task.priority.trim() !== ""
+        ? Number(task.priority)
+        : 0;
+  const checkPriority = highPriority
+    ? numericPriority >= 4
+      ? "urgent"
+      : "high"
+    : undefined;
   const pendingSync = isPendingSyncTask(task);
   const notePreview = task.notes?.trim() ? task.notes.trim() : null;
   const noteTooltip = notePreview ? notePreview.slice(0, 120) : null;
@@ -372,6 +383,7 @@ export function TaskRow({
     if (done) return;
     const point = event.touches[0];
     if (!point) return;
+    if (point.clientX < 24 || point.clientX > window.innerWidth - 24) return;
     touch.current = { x: point.clientX, y: point.clientY, active: true };
   };
 
@@ -625,6 +637,64 @@ export function TaskRow({
     });
   };
 
+  const titleControl = titleEditing ? (
+    <input
+      ref={titleInputRef}
+      className="input h-8 min-w-0 flex-1 text-15"
+      aria-label={`Rename ${task.title}`}
+      value={titleDraft}
+      maxLength={500}
+      onChange={(event) => setTitleDraft(event.target.value)}
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === "Escape") {
+          event.preventDefault();
+          restoreTitleFocusAfterEscape(titleInputRef.current);
+          cancelTitleEdit();
+        } else if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          void saveTitle();
+        }
+      }}
+    />
+  ) : (
+    <button
+      type="button"
+      ref={titleButtonRef}
+      className="task-title-btn min-w-0 flex-1 text-left"
+      onMouseDown={() => {
+        lastTitlePressAt.current = Date.now();
+      }}
+      onClick={() => {
+        lastTitlePressAt.current = Date.now();
+        selectTask(task.id);
+      }}
+      onDoubleClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        beginTitleEdit();
+      }}
+      aria-current={selected ? "true" : undefined}
+      title="Double-click to rename"
+    >
+      {/* No bare `block` here: `.block` sorts after `.line-clamp-2` in
+          the built CSS and would override line-clamp's `display:-webkit-box`,
+          disabling the 2-line clamp below md. `md:block` (in the md media
+          query, later in the sheet) restores block display for the
+          single-line truncate at md+. */}
+      <span
+        className={cn(
+          "text-15 line-clamp-2 break-words md:block md:truncate",
+          done ? "text-faint line-through" : "text-ink",
+        )}
+      >
+        {task.title}
+      </span>
+    </button>
+  );
+
   return (
     <>
       <div className="relative overflow-hidden border-b border-hairline last:border-b-0">
@@ -651,6 +721,7 @@ export function TaskRow({
         </div>
         <div
           data-task-id={task.id}
+          data-list-color={listColorSlug(list?.color)}
           data-selected={selected || undefined}
           className={cn(
             "task-row group flex min-h-12 touch-pan-y items-center gap-0.5 px-1 transition-colors",
@@ -698,6 +769,8 @@ export function TaskRow({
           <button
             type="button"
             className="task-check"
+            data-priority={checkPriority}
+            data-checked={done || undefined}
             aria-label={
               done
                 ? `Mark incomplete: ${task.title}`
@@ -721,11 +794,7 @@ export function TaskRow({
               toggleDone(event.currentTarget);
             }}
           >
-            <span
-              className={
-                done ? "border-accent bg-accent text-accent-ink" : undefined
-              }
-            >
+            <span>
               {done ? (
                 <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden="true" />
               ) : null}
@@ -745,78 +814,24 @@ export function TaskRow({
               triage && !done && "max-[479px]:basis-[calc(100%-2.875rem)]",
             )}
           >
-            {/* The title is flex-1 min-w-0 with no fixed basis: it
-                wraps to two lines below md while trailing meta demotes
-                to the next line via the flex-wrap container; md+ stays
-                a single-line row. */}
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 md:flex-nowrap">
+            {/* Below md, title and metadata stack so the title gets the
+                full row width and metadata wraps onto its own line; md+
+                returns to a single line with a vertically aligned
+                trailing ledger slot. */}
+            <div className="flex min-w-0 flex-col flex-wrap gap-1 md:flex-row md:flex-nowrap md:items-center md:justify-between md:gap-4">
               {highPriority ? (
-                <Flag
-                  className="h-3 w-3 shrink-0 fill-accent text-accent"
-                  aria-label="High priority"
-                />
-              ) : null}
-
-              {titleEditing ? (
-                <input
-                  ref={titleInputRef}
-                  className="input h-8 min-w-0 flex-1 text-15"
-                  aria-label={`Rename ${task.title}`}
-                  value={titleDraft}
-                  maxLength={500}
-                  onChange={(event) => setTitleDraft(event.target.value)}
-                  onClick={(event) => event.stopPropagation()}
-                  onDoubleClick={(event) => event.stopPropagation()}
-                  onKeyDown={(event) => {
-                    event.stopPropagation();
-                    if (event.key === "Escape") {
-                      event.preventDefault();
-                      restoreTitleFocusAfterEscape(titleInputRef.current);
-                      cancelTitleEdit();
-                    } else if (event.key === "Enter" && !event.shiftKey) {
-                      event.preventDefault();
-                      void saveTitle();
-                    }
-                  }}
-                />
+                <div className="flex min-w-0 flex-1 items-start gap-1.5 md:items-center">
+                  <Flag
+                    className="mt-1 h-3 w-3 shrink-0 fill-accent text-accent md:mt-0"
+                    aria-label="High priority"
+                  />
+                  {titleControl}
+                </div>
               ) : (
-                <button
-                  type="button"
-                  ref={titleButtonRef}
-                  className="task-title-btn min-w-0 flex-1 text-left"
-                  onMouseDown={() => {
-                    lastTitlePressAt.current = Date.now();
-                  }}
-                  onClick={() => {
-                    lastTitlePressAt.current = Date.now();
-                    selectTask(task.id);
-                  }}
-                  onDoubleClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    beginTitleEdit();
-                  }}
-                  aria-current={selected ? "true" : undefined}
-                  title="Double-click to rename"
-                >
-                  {/* No bare `block` here: `.block` sorts after
-                      `.line-clamp-2` in the built CSS and would override
-                      line-clamp's `display:-webkit-box`, disabling the
-                      2-line clamp below md. `md:block` (in the md media
-                      query, later in the sheet) restores block display
-                      for the single-line truncate at md+. */}
-                  <span
-                    className={cn(
-                      "text-15 line-clamp-2 break-words md:block md:truncate",
-                      done ? "text-faint line-through" : "text-ink",
-                    )}
-                  >
-                    {task.title}
-                  </span>
-                </button>
+                titleControl
               )}
 
-              <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-x-2 gap-y-0.5 overflow-hidden text-12 text-muted md:flex-nowrap">
+              <div className="flex max-w-full shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 overflow-hidden text-12 text-muted md:ml-auto md:flex-nowrap md:justify-end">
                 {notePreview ? (
                   <button
                     type="button"
@@ -835,8 +850,8 @@ export function TaskRow({
                 {timeBadge || recurrence ? (
                   <span
                     className={cn(
-                      "md:whitespace-nowrap",
-                      overdue && !done && "text-danger",
+                      "tabular whitespace-nowrap",
+                      overdue && !done ? "text-danger" : "text-faint",
                     )}
                   >
                     {timeBadge ? (
@@ -849,7 +864,7 @@ export function TaskRow({
 
                 {snoozed ? (
                   <span
-                    className="inline-flex items-center gap-1 text-warning md:whitespace-nowrap"
+                    className="inline-flex items-center gap-1 whitespace-nowrap text-warning"
                     title={`Snoozed until ${snoozeUntilLabel(
                       task,
                       user?.timezone ?? undefined,
@@ -861,7 +876,7 @@ export function TaskRow({
                 ) : null}
 
                 {overdue && !done ? (
-                  <span className="font-medium text-danger md:whitespace-nowrap">
+                  <span className="meta-pill meta-pill-accent font-medium">
                     Overdue
                   </span>
                 ) : null}
@@ -873,16 +888,25 @@ export function TaskRow({
                   />
                 ) : null}
 
-                {showList && list ? (
-                  <span
-                    className="inline-flex min-w-0 items-center gap-1"
-                    data-list-color={listColorSlug(list.color)}
-                  >
-                    <span className="list-dot" aria-hidden="true" />
-                    <span className="hidden max-w-24 truncate md:inline">
-                      {listDisplayName(list)}
+                {showList ? (
+                  list ? (
+                    <span className="md:flex md:w-28 md:shrink-0 md:justify-end">
+                      <span
+                        className="meta-pill meta-pill-list min-w-0 w-fit max-w-full gap-1 max-md:border-0 max-md:bg-transparent max-md:p-0"
+                        data-list-color={listColorSlug(list.color)}
+                      >
+                        <span className="list-dot" aria-hidden="true" />
+                        <span className="hidden max-w-full truncate md:inline">
+                          {listDisplayName(list)}
+                        </span>
+                      </span>
                     </span>
-                  </span>
+                  ) : (
+                    <span
+                      className="hidden md:inline-block md:w-28 md:shrink-0"
+                      aria-hidden="true"
+                    />
+                  )
                 ) : null}
               </div>
             </div>

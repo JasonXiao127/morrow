@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Activity } from "lucide-react";
+import { Activity, Clock3 } from "lucide-react";
 import { apiFetch } from "@/api";
 import { ACTIVITY_EVENT } from "@/lib/events";
 import { formatRelativeTime } from "@/lib/format";
@@ -32,6 +32,12 @@ function humanAction(action: string): string {
     "proposal.dismiss": "Dismissed",
   };
   return map[action] ?? action.replace(/[._]/g, " ");
+}
+
+function capitalizeFirst(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return trimmed;
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 /** Recent workspace activity in the top bar (v1.1 replaces the sticky card). */
@@ -84,7 +90,7 @@ export function ActivityPopover() {
         >
           <div className="flex items-center justify-between px-2.5 py-2">
             <span className="label-caps">Recent activity</span>
-            <span className="text-[11px] text-faint">🕒</span>
+            <Clock3 className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
           </div>
           <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
           {query.isPending ? (
@@ -92,22 +98,27 @@ export function ActivityPopover() {
           ) : rows.length === 0 ? (
             <p className="px-2.5 py-3 text-12 text-muted">Nothing yet.</p>
           ) : (
-            <ul className="max-h-80 overflow-y-auto">
+            <ul className="max-h-80 divide-y divide-hairline overflow-y-auto overscroll-contain">
               {rows.map((row) => {
                 const at = row.createdAt ?? row.created_at;
+                const title = capitalizeFirst(humanAction(row.action));
+                const summary = capitalizeFirst(row.summary ?? "");
+                const showSummary = summary !== "" && summary !== title;
                 return (
                   <li
                     key={row.seq}
                     className="rounded-sm px-2.5 py-2 hover:bg-selection/60"
                   >
                     <p className="text-12 font-medium text-ink-soft">
-                      {humanAction(row.action)}
+                      {title}
                     </p>
-                    <p className="mt-0.5 line-clamp-2 text-12 leading-snug text-muted">
-                      {row.summary}
-                    </p>
+                    {showSummary ? (
+                      <p className="mt-0.5 line-clamp-2 text-12 leading-snug text-muted">
+                        {summary}
+                      </p>
+                    ) : null}
                     {at ? (
-                      <p className="mt-0.5 text-[11px] text-faint">
+                      <p className="mt-0.5 tabular text-[11px] text-faint">
                         {formatRelativeTime(Date.parse(at), now)}
                       </p>
                     ) : null}

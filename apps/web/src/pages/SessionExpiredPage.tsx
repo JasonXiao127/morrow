@@ -34,10 +34,14 @@ export function SessionExpiredPage() {
             </Link>
           </div>
           <p className="mt-6 text-12 leading-relaxed text-faint">
-            Sessions idle out after 7 days and end absolutely after 30 days.
+            Sessions expire after 7 days idle or 30 days total.
           </p>
         </div>
       </div>
+
+      <p className="safe-bottom px-5 pb-6 text-center text-12 text-faint">
+        Morrow is software you run. Nothing here is a feed.
+      </p>
     </main>
   );
 }

@@ -55,12 +55,12 @@ export function TaskDetailFooter({
 }) {
   const collisionPadding = useMenuCollisionPadding();
   return (
-    <div className="safe-bottom flex shrink-0 flex-nowrap items-center gap-2 overflow-x-auto border-t border-hairline bg-surface px-4 py-3">
+    <div className="safe-bottom flex shrink-0 flex-nowrap items-center gap-2 overflow-x-auto border-t border-hairline bg-surface px-4 py-3 md:justify-end">
       {editing ? (
         <>
           <button
             type="button"
-            className="btn btn-secondary min-w-max flex-1 whitespace-nowrap"
+            className="btn btn-secondary min-w-max flex-1 whitespace-nowrap md:min-w-[110px] md:flex-none"
             onClick={cancelEdit}
             disabled={updateTaskPending}
           >
@@ -68,7 +68,7 @@ export function TaskDetailFooter({
           </button>
           <button
             type="button"
-            className="btn btn-primary min-w-max flex-1 whitespace-nowrap"
+            className="btn btn-primary min-w-max flex-1 whitespace-nowrap md:min-w-[150px] md:flex-none"
             onClick={() => void save()}
             disabled={updateTaskPending}
             aria-busy={updateTaskPending}
@@ -80,7 +80,7 @@ export function TaskDetailFooter({
         <>
       <button
         type="button"
-        className="btn btn-primary min-w-max flex-1 whitespace-nowrap"
+        className="btn btn-primary min-w-max flex-1 whitespace-nowrap md:min-w-[160px] md:flex-none"
         onClick={() => (done ? reopen(task) : complete(task))}
         disabled={completing || (done && reopening)}
         aria-busy={done ? reopening : completing}

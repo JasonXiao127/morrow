@@ -113,6 +113,7 @@ export function DailyScratchpad({
   });
   const [value, setValue] = useState(note?.content ?? "");
   const [focused, setFocused] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [status, setStatus] = useState<SaveStatus>("idle");
   valueRef.current = value;
   saveRef.current = save;
@@ -245,6 +246,10 @@ export function DailyScratchpad({
     window.addEventListener("morrow:focus-scratchpad", focus);
     return () => window.removeEventListener("morrow:focus-scratchpad", focus);
   }, []);
+
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [date]);
 
   // Awaited flush (chip create, Extract tasks): resolves only once the
   // note is saved, or swallows the failure (the save hook owns the error
@@ -381,6 +386,7 @@ export function DailyScratchpad({
 
   const label = formatGroupDate(date, new Date(), user?.timezone ?? undefined);
   const hasContent = value.trim() !== "";
+  const editorOpen = mobileOpen || hasContent || focused;
   const timezone =
     user?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const bullets = scratchpadBullets(value);
@@ -405,115 +411,132 @@ export function DailyScratchpad({
 
   return (
     <section
-      className={cn("mt-8", className)}
+      className={cn("mt-8 pb-20 md:pb-0", className)}
       aria-labelledby={`scratchpad-${date}`}
       data-daily-scratchpad={date}
     >
-      <div className="flex items-center gap-2 border-t border-hairline pt-3">
-        <h2 id={`scratchpad-${date}`} className="label-caps">
-          Scratchpad
-        </h2>
-        <span className="text-12 text-faint">{label}</span>
-        <div className="ml-auto flex items-center gap-2">
-          {status !== "idle" ? (
-            <span
-              className="text-11 text-faint"
-              role="status"
-              aria-live="polite"
-            >
-              {status === "saving" ? "Saving…" : "Saved"}
-            </span>
-          ) : null}
-          {hasContent ? (
-            <button
-              type="button"
-              className="chip"
-              onClick={() => {
-                void (async () => {
-                  // Flush an unsaved draft first so Hermes sees the text the
-                  // user is looking at, not the previous autosave snapshot.
-                  const flushing = flushPendingSave();
-                  if (flushing) await flushing;
-                  shell.openHermesWithPrompt(
-                    `Extract tasks from the daily scratchpad for ${date}. Preserve the note text exactly; propose create_item operations only.`,
-                  );
-                })();
-              }}
-              title="Ask Hermes to propose reminders from this note"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              Extract tasks
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {!focused && hasContent ? (
-        <div
-          className="mt-2 cursor-text px-1 py-1"
-          onClick={(event) => {
-            if ((event.target as HTMLElement).closest("a")) return;
-            setFocused(true);
-            window.requestAnimationFrame(() => textareaRef.current?.focus());
-          }}
-        >
-          <Markdown className="text-14">{value}</Markdown>
-        </div>
-      ) : null}
-
-      <textarea
-        ref={textareaRef}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => {
-          setFocused(false);
-          // Flush a pending debounce before the preview replaces the editor.
-          flushPendingSaveInBackground(true);
-        }}
-        onKeyDown={onKeyDown}
-        placeholder={`Jot down notes, meeting thoughts, or fleeting context for ${label}…`}
-        aria-label={`Scratchpad for ${date}`}
-        rows={Math.max(3, Math.min(14, value.split("\n").length + 1))}
-        className={cn(
-          "mt-2 w-full resize-none border-0 bg-transparent px-1 py-1 text-14 leading-relaxed text-ink outline-none placeholder:text-faint",
-          !focused && hasContent && "sr-only",
-        )}
-        data-daily-scratchpad-input
-      />
-
-      {bullets.length > 0 ? (
-        <ul
-          className="mt-1 flex flex-wrap gap-1.5 px-1"
-          aria-label={`Bullets in the scratchpad for ${date}`}
-        >
-          {bullets.map((bullet) => (
-            <li key={bullet.lineIndex}>
-              {/* Mouse down would blur the editor into preview, shifting this
-                  chip before mouseup and eating the click; prevent that for
-                  mouse only (touch left alone so scroll is not blocked). */}
+      <div className="scratchpad-sheet paper-dots px-3.5 py-3">
+        <div className="flex items-center gap-2">
+          <h2 id={`scratchpad-${date}`} className="label-caps">
+            Scratchpad
+          </h2>
+          <span className="text-12 text-faint">{label}</span>
+          <div className="ml-auto flex items-center gap-2">
+            {status !== "idle" ? (
+              <span
+                className="text-11 text-faint"
+                role="status"
+                aria-live="polite"
+              >
+                {status === "saving" ? "Saving…" : "Saved"}
+              </span>
+            ) : null}
+            {hasContent ? (
               <button
                 type="button"
                 className="chip"
-                disabled={createTask.isPending}
-                aria-busy={createTask.isPending}
-                aria-label={`Add as task for ${date}: ${bullet.title}`}
-                title={`Add as task for ${date}: ${bullet.title}`}
-                onPointerDown={(event) => {
-                  if (event.pointerType === "mouse") event.preventDefault();
+                onClick={() => {
+                  void (async () => {
+                    // Flush an unsaved draft first so Hermes sees the text the
+                    // user is looking at, not the previous autosave snapshot.
+                    const flushing = flushPendingSave();
+                    if (flushing) await flushing;
+                    shell.openHermesWithPrompt(
+                      `Extract tasks from the daily scratchpad for ${date}. Preserve the note text exactly; propose create_item operations only.`,
+                    );
+                  })();
                 }}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => void addBulletAsTask(bullet)}
+                title="Ask Hermes to propose reminders from this note"
               >
-                <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="max-w-48 truncate">
-                  Add as task for {date}: {bullet.title}
-                </span>
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                Extract tasks
               </button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
+            ) : null}
+          </div>
+        </div>
+
+        {!hasContent && !editorOpen ? (
+          <button
+            type="button"
+            className="chip mt-2 md:hidden"
+            aria-expanded="false"
+            onClick={() => {
+              setMobileOpen(true);
+              window.requestAnimationFrame(() => textareaRef.current?.focus());
+            }}
+          >
+            Today’s note
+          </button>
+        ) : null}
+
+        {!focused && hasContent ? (
+          <div
+            className="mt-2 cursor-text px-1 py-1"
+            onClick={(event) => {
+              if ((event.target as HTMLElement).closest("a")) return;
+              setFocused(true);
+              window.requestAnimationFrame(() => textareaRef.current?.focus());
+            }}
+          >
+            <Markdown className="text-14">{value}</Markdown>
+          </div>
+        ) : null}
+
+        <textarea
+          ref={textareaRef}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          onFocus={() => setFocused(true)}
+          onBlur={() => {
+            setFocused(false);
+            // Flush a pending debounce before the preview replaces the editor.
+            flushPendingSaveInBackground(true);
+          }}
+          onKeyDown={onKeyDown}
+          placeholder={`Jot down notes, meeting thoughts, or fleeting context for ${label}…`}
+          aria-label={`Scratchpad for ${date}`}
+          rows={Math.max(3, Math.min(14, value.split("\n").length + 1))}
+          className={cn(
+            "mt-2 w-full resize-none border-0 bg-transparent px-1 py-1 text-14 leading-relaxed text-ink outline-none placeholder:text-faint",
+            !focused && hasContent && "sr-only",
+            !editorOpen && "hidden md:block",
+          )}
+          data-daily-scratchpad-input
+        />
+
+        {bullets.length > 0 ? (
+          <ul
+            className="mt-1 flex flex-wrap gap-1.5 px-1"
+            aria-label={`Bullets in the scratchpad for ${date}`}
+          >
+            {bullets.map((bullet) => (
+              <li key={bullet.lineIndex}>
+                {/* Mouse down would blur the editor into preview, shifting this
+                    chip before mouseup and eating the click; prevent that for
+                    mouse only (touch left alone so scroll is not blocked). */}
+                <button
+                  type="button"
+                  className="chip"
+                  disabled={createTask.isPending}
+                  aria-busy={createTask.isPending}
+                  aria-label={`Add as task for ${date}: ${bullet.title}`}
+                  title={`Add as task for ${date}: ${bullet.title}`}
+                  onPointerDown={(event) => {
+                    if (event.pointerType === "mouse") event.preventDefault();
+                  }}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => void addBulletAsTask(bullet)}
+                >
+                  <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="max-w-48 truncate">
+                    {label}: {bullet.title}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
     </section>
   );
 }

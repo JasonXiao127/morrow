@@ -18,15 +18,13 @@ export function EmptyState({
       className={
         compact
           ? "flex flex-col items-center px-6 py-10 text-center"
-          : "flex flex-col items-center rounded-lg border border-hairline bg-surface px-6 py-12 text-center"
+          : "empty-state-card paper-dots flex flex-col items-center px-6 py-12 text-center"
       }
     >
       {icon ? (
-        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full border border-hairline bg-canvas text-muted">
-          {icon}
-        </div>
+        <div className="empty-state-emblem mb-4">{icon}</div>
       ) : null}
-      <h2 className="serif text-22 text-ink">{title}</h2>
+      <h2 className="serif-italic text-22 text-ink">{title}</h2>
       {description ? (
         <p className="mt-2 max-w-sm text-13 leading-relaxed text-muted">
           {description}

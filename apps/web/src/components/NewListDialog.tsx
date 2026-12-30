@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { apiErrorMessage } from "@/api";
 import { useCreateList } from "@/lib/queries";
-import { uuidv7 } from "@/lib/utils";
+import { cn, uuidv7 } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
 
 const COLORS = [
@@ -104,20 +104,32 @@ export function NewListDialog({
 
         <fieldset className="mt-5">
           <legend className="field-label">Colour</legend>
-          <div className="flex flex-wrap gap-1.5">
-            {COLORS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                data-list-color={option.id}
-                aria-label={option.label}
-                aria-pressed={color === option.id}
-                className="flex h-11 w-11 items-center justify-center rounded-md border border-transparent hover:bg-selection aria-pressed:border-hairline-strong aria-pressed:bg-selection"
-                onClick={() => setColor(option.id)}
-              >
-                <span className="list-dot h-4 w-4" aria-hidden="true" />
-              </button>
-            ))}
+          <div
+            role="radiogroup"
+            aria-label="List colour"
+            className="flex flex-wrap gap-1.5"
+          >
+            {COLORS.map((option) => {
+              const active = color === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  data-list-color={option.id}
+                  aria-label={option.label}
+                  className={cn(
+                    "flex h-11 w-11 items-center justify-center rounded-md border border-transparent hover:bg-selection",
+                    active &&
+                      "ring-2 ring-accent ring-offset-2 ring-offset-canvas",
+                  )}
+                  onClick={() => setColor(option.id)}
+                >
+                  <span className="list-dot h-4 w-4" aria-hidden="true" />
+                </button>
+              );
+            })}
           </div>
         </fieldset>
 

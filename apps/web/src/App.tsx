@@ -77,6 +77,7 @@ import { inMinutes } from "@/lib/schedule";
 import { cn, isEditableTarget, isInteractiveTarget } from "@/lib/utils";
 
 export function ShellSkeleton() {
+  const rowWidths = ["w-2/3", "w-1/2", "w-3/4", "w-2/5", "w-3/5"];
   return (
     <div
       className="flex h-[100dvh] overflow-hidden bg-canvas"
@@ -84,7 +85,10 @@ export function ShellSkeleton() {
       aria-live="polite"
     >
       <div className="hidden w-[236px] shrink-0 border-r border-hairline bg-surface p-4 md:block">
-        <div className="skeleton h-8 w-32" />
+        <div className="flex items-center gap-2.5">
+          <div className="skeleton h-8 w-8 rounded-lg" />
+          <div className="skeleton h-4 w-20" />
+        </div>
         <div className="mt-8 space-y-2">
           <div className="skeleton h-10 w-full" />
           <div className="skeleton h-10 w-full" />
@@ -97,18 +101,35 @@ export function ShellSkeleton() {
         </div>
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex h-14 items-center border-b border-hairline px-5">
-          <div className="skeleton h-9 w-64" />
+        <div className="flex h-14 items-center gap-3 border-b border-hairline px-4 md:px-5">
+          <div className="skeleton h-8 w-8 rounded-lg md:hidden" />
+          <div className="skeleton h-9 w-44 rounded-md md:hidden" />
+          <div className="skeleton hidden h-11 w-full max-w-sm rounded-md md:block" />
+          <div className="ml-auto flex items-center gap-2">
+            <div className="skeleton h-8 w-8 rounded-full" />
+            <div className="skeleton h-8 w-8 rounded-full" />
+            <div className="skeleton hidden h-8 w-8 rounded-full sm:block" />
+          </div>
         </div>
         <div className="mx-auto w-full max-w-3xl px-4 py-8 md:px-8">
           <div className="skeleton h-4 w-44" />
           <div className="skeleton mt-4 h-9 w-72" />
           <div className="skeleton mt-3 h-4 w-56" />
           <div className="skeleton mt-8 h-12 w-full" />
-          <div className="mt-8 space-y-2">
-            <div className="skeleton h-14 w-full" />
-            <div className="skeleton h-14 w-full" />
-            <div className="skeleton h-14 w-full" />
+          <div className="mt-8 border-t border-hairline">
+            {rowWidths.map((width, index) => (
+              <div
+                key={index}
+                className="flex min-h-14 items-center gap-3 border-b border-hairline px-2 py-3"
+              >
+                <div className="skeleton h-[18px] w-[18px] shrink-0 rounded-full" />
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className={cn("skeleton h-4", width)} />
+                  <div className="skeleton h-3 w-24" />
+                </div>
+                <div className="skeleton h-3 w-16 shrink-0" />
+              </div>
+            ))}
           </div>
         </div>
         <span className="sr-only">Loading Morrow</span>
@@ -127,7 +148,7 @@ function BootstrapFailure({
   isRetrying: boolean;
 }) {
   return (
-    <main className="safe-top flex min-h-[100dvh] items-center justify-center bg-canvas px-6 py-12">
+    <main className="desk-canvas safe-top flex min-h-[100dvh] items-center justify-center bg-canvas px-6 py-12">
       <div className="w-full max-w-md">
         <div className="mb-8 flex items-center gap-3">
           <BrandMark className="h-9 w-9" />
@@ -156,6 +177,9 @@ function BootstrapFailure({
             Sign in again
           </Link>
         </div>
+        <p className="safe-bottom mt-12 text-center text-12 text-faint">
+          Morrow is software you run. Nothing here is a feed.
+        </p>
       </div>
     </main>
   );
@@ -485,6 +509,21 @@ export function App() {
   const hermesSettings = useHermesSettings(canUseProposals);
   const activePanel = resolvePanelKind(proposalId, railTab, selectedTaskId);
   const railVisible = railDesktop ? !railCollapsed : overlayOpen;
+  // Keep desktop Sonner toasts clear of the open 360px rail (index.css
+  // targets body[data-rail-open="true"] at >=1100px). Remove the flag on
+  // collapse, layout change, and unmount so it never leaks.
+  const shellVisible = Boolean(data) || (!isPending && !isError);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (railDesktop && !railCollapsed && shellVisible) {
+      document.body.dataset.railOpen = "true";
+    } else {
+      delete document.body.dataset.railOpen;
+    }
+    return () => {
+      delete document.body.dataset.railOpen;
+    };
+  }, [isError, isPending, railDesktop, railCollapsed, shellVisible]);
   const previousRailTab = useRef<RailTab>("calendar");
   // Ctrl/Cmd+J pressed while bootstrap data is still undefined: queued
   // intent (stamped with the press time; expires after 10s), opened once
@@ -1181,14 +1220,31 @@ export function App() {
   const fabVisible = !(
     pathname.startsWith("/tasks/") ||
     pathname === "/settings" ||
+    pathname === "/install" ||
+    pathname === "/trash" ||
+    pathname === "/proposals" ||
+    pathname.startsWith("/proposal/") ||
     isCalendarMonthView ||
     // Hidden behind the mobile BottomSheet / tablet SlideOver (both
     // driven by `panelOpen`) while the contextual panel is open.
     panelOpen
   );
 
+  // TaskDetail and ProposalReviewPanel render their own close ×; omit the
+  // host header close button for those overlays to avoid a duplicate, but
+  // keep it for Calendar, Hermes, and the empty inspector so mobile/tablet
+  // users always have a reachable way out.
+  const panelOwnsClose =
+    activePanel === "proposal" ||
+    (activePanel === "task" && selectedTask !== null);
+
   const railContent = (
-    <ContextualPanelHost tasks={tasks} lists={lists} variant="rail" />
+    <ContextualPanelHost
+      tasks={tasks}
+      lists={lists}
+      variant="rail"
+      showClose={!panelOwnsClose}
+    />
   );
 
   return (
@@ -1226,7 +1282,7 @@ export function App() {
               // reclaim focus on close.
               inert={sidebarOpen ? true : undefined}
               className={cn(
-                "min-w-0 flex-1 overflow-y-auto focus:outline-none",
+                "desk-canvas min-w-0 flex-1 overflow-y-auto focus:outline-none",
                 fabVisible && "pb-28 md:pb-0",
               )}
             >
@@ -1292,7 +1348,12 @@ export function App() {
           title={panelTitle ?? "Details"}
           hideHeader
         >
-          <ContextualPanelHost tasks={tasks} lists={lists} variant="sheet" />
+          <ContextualPanelHost
+            tasks={tasks}
+            lists={lists}
+            variant="sheet"
+            showClose={!panelOwnsClose}
+          />
         </BottomSheet>
       ) : null}
 

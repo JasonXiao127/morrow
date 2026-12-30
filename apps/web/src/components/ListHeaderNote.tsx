@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, FileText, Sparkles } from "lucide-react";
 import type { TaskList } from "@/api";
-import { listDisplayName, plural } from "@/lib/format";
+import { listDisplayName } from "@/lib/format";
 import { useUpdateListNote } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useShell } from "./shell-context";
@@ -57,7 +57,6 @@ function freshSaveState(list: TaskList): ListNoteSaveState {
  */
 export function ListHeaderNote({
   list,
-  openCount,
 }: {
   list: TaskList;
   openCount: number;
@@ -280,7 +279,6 @@ export function ListHeaderNote({
   if (!hasNote && !editing) {
     return (
       <p className="mt-1 text-12 text-muted">
-        {openCount} open {plural(openCount, "task")} ·{" "}
         <button
           type="button"
           className="text-accent underline underline-offset-2"

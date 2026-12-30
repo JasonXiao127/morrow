@@ -1,4 +1,4 @@
-import { Plus, Sparkles, Sun } from "lucide-react";
+import { ChevronDown, Plus, Sparkles, Sun } from "lucide-react";
 import { DailyScratchpad } from "@/components/DailyScratchpad";
 import { EmptyState } from "@/components/EmptyState";
 import { InlineQuickAdd } from "@/components/InlineQuickAdd";
@@ -7,14 +7,17 @@ import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
 import { LoadMoreButton, TaskListError, TaskListSkeleton } from "@/components/TaskListStates";
 import { useShell } from "@/components/shell-context";
 import {
+  addDays,
   completedTodayTasks,
+  dateKey,
   formatLongDate,
+  isHighPriority,
   isOpenTaskForDisplay,
   isTaskBeforeToday,
   isTaskDueToday,
-  isTaskOverdue,
-  plural,
+  parseDateKey,
   sortTasks,
+  taskDayKey,
   todayKeyInZone,
 } from "@/lib/format";
 import { canUseMcpProposals } from "@/lib/mcp";
@@ -39,6 +42,7 @@ export function TodayPage() {
   const pending = pendingProposals.data?.proposals ?? [];
   const now = new Date();
 
+  const todayKey = todayKeyInZone(zone, now);
   const open = view.tasks
     .filter((task) => isOpenTaskForDisplay(task, zone))
     .sort(sortTasks);
@@ -50,16 +54,49 @@ export function TodayPage() {
   );
   const completedToday = completedTodayTasks(bootstrapTasks, zone, now);
 
-  const total = overdue.length + dueToday.length;
-  const overdueCount = open.filter((task) =>
-    isTaskOverdue(task, now, zone),
+  // The header counts come from the full bootstrap snapshot (the paginated
+  // Today view alone omits tomorrow) without changing Sidebar's Today badge,
+  // which remains strictly overdue + due today.
+  const openBootstrap = bootstrapTasks.filter((task) =>
+    isOpenTaskForDisplay(task, zone),
+  );
+  const todayDate = parseDateKey(todayKey);
+  const tomorrowKey = todayDate
+    ? dateKey(addDays(todayDate, 1))
+    : null;
+  const tomorrowTasks =
+    tomorrowKey === null
+      ? []
+      : openBootstrap
+          .filter((task) => taskDayKey(task, zone) === tomorrowKey)
+          .sort(sortTasks);
+  const overdueCount = openBootstrap.filter((task) =>
+    isTaskBeforeToday(task, now, zone),
   ).length;
-  const summary =
-    total === 0
-      ? "No reminders due. Enjoy the clear list."
-      : `${total} ${plural(total, "reminder")}${
-          overdueCount > 0 ? ` · ${overdueCount} overdue` : ""
-        }`;
+  const todayCount = openBootstrap.filter((task) =>
+    isTaskDueToday(task, now, zone),
+  ).length;
+  const priorityCount = openBootstrap.filter(
+    (task) =>
+      isHighPriority(task.priority) &&
+      (isTaskBeforeToday(task, now, zone) ||
+        isTaskDueToday(task, now, zone)),
+  ).length;
+  const total = overdue.length + dueToday.length;
+  const summaryParts: string[] = [];
+  if (overdueCount === 0 && todayCount === 0) {
+    summaryParts.push("No reminders due.");
+  } else {
+    if (overdueCount > 0) summaryParts.push(`${overdueCount} overdue`);
+    if (todayCount > 0) summaryParts.push(`${todayCount} today`);
+    if (priorityCount > 0) summaryParts.push(`${priorityCount} priority`);
+  }
+  if (tomorrowTasks.length > 0) {
+    summaryParts.push(`${tomorrowTasks.length} tomorrow`);
+  }
+  const summary = summaryParts.join(" · ");
+  const tomorrowOpen =
+    overdue.length + dueToday.length + tomorrowTasks.length <= 12;
 
   const planMyDay = () => {
     // aria-disabled keeps the button focusable while pending; this guard
@@ -79,6 +116,35 @@ export function TodayPage() {
     });
   };
 
+  const tomorrowPeek =
+    tomorrowTasks.length > 0 ? (
+      <details className="group mt-6" open={tomorrowOpen}>
+        <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-13 font-medium text-muted [&::-webkit-details-marker]:hidden">
+          <ChevronDown
+            className="h-4 w-4 shrink-0 transition-transform group-open:rotate-180"
+            aria-hidden="true"
+          />
+          <span>Tomorrow</span>
+          <span className="text-12 tabular-nums text-faint">
+            {tomorrowTasks.length}
+          </span>
+          {!tomorrowOpen && tomorrowTasks[0] ? (
+            <span className="min-w-0 flex-1 truncate text-12 text-faint">
+              {tomorrowTasks[0]?.title}
+            </span>
+          ) : null}
+        </summary>
+        <div className="mt-1 [&>section>div:first-child]:hidden">
+          <TaskGroup
+            title="Tomorrow"
+            tasks={tomorrowTasks}
+            lists={lists}
+            showList
+          />
+        </div>
+      </details>
+    ) : null;
+
   return (
     <div className="mx-auto w-full max-w-[820px] px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
@@ -86,7 +152,7 @@ export function TodayPage() {
         eyebrow={
           <button
             type="button"
-            className="today-date-btn serif text-17 text-muted hover:text-ink"
+            className="today-date-btn serif-italic text-15 text-muted hover:text-ink"
             onClick={openCalendar}
             title="Open the calendar panel"
           >
@@ -99,7 +165,7 @@ export function TodayPage() {
           canUseProposals ? (
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn border-accent/30 bg-accent-soft/45 text-ink hover:bg-accent-soft/80"
               onClick={planMyDay}
               aria-disabled={plan.isPending ? true : undefined}
               aria-busy={plan.isPending}
@@ -119,7 +185,8 @@ export function TodayPage() {
 
       <div className="mt-5">
         <InlineQuickAdd
-          defaultDate={todayKeyInZone(zone, now)}
+          className="quick-add-rest"
+          defaultDate={todayKey}
           autoFocusKey
           placeholder="Add a reminder for today…"
         />
@@ -128,7 +195,7 @@ export function TodayPage() {
       {pending.length > 0 ? (
         <button
           type="button"
-          className="mt-3 flex w-full items-center gap-2 rounded-md border border-hairline bg-surface/60 px-3 py-2 text-left text-12 text-muted hover:border-hairline-strong hover:bg-selection/50"
+          className="proposal-strip mt-3 flex w-full items-center gap-2 px-3 py-2 text-left text-12 text-muted transition-colors hover:text-ink"
           onClick={() => openProposal(pending[0]!.id)}
         >
           <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
@@ -164,7 +231,8 @@ export function TodayPage() {
               </button>
             }
           />
-          <DailyScratchpad date={todayKeyInZone(zone, now)} />
+          {tomorrowPeek}
+          <DailyScratchpad date={todayKey} />
         </div>
       ) : (
         <div className="mt-7">
@@ -175,8 +243,17 @@ export function TodayPage() {
             showList
             tone="overdue"
           />
-          <TaskGroup title="Today" tasks={dueToday} lists={lists} showList />
-          <DailyScratchpad date={todayKeyInZone(zone, now)} />
+          <div
+            className={
+              overdue.length === 0
+                ? "[&>section>div:first-child]:hidden"
+                : undefined
+            }
+          >
+            <TaskGroup title="Today" tasks={dueToday} lists={lists} showList />
+          </div>
+          {tomorrowPeek}
+          <DailyScratchpad date={todayKey} />
           <CompletedGroup tasks={completedToday} lists={lists} showList />
           <LoadMoreButton
             hasNextPage={view.hasNextPage}

@@ -138,19 +138,21 @@ function CalendarTask({
   const { complete, reopen } = useTaskActions();
   return (
     <div
+      data-list-color={listColorSlug(list?.color)}
       className={cn(
-        "group flex max-w-full items-center gap-1 rounded-sm px-1 py-0.5 text-left text-[11px] leading-tight",
+        "calendar-task-pill group flex max-w-full items-center gap-1 py-0.5 text-left text-[11px] leading-tight",
         done ? "text-faint" : "text-ink-soft",
       )}
     >
       <button
         type="button"
         className={cn(
-          "touch-icon-44 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border max-sm:hidden",
+          "touch-icon-44 flex h-3 w-3 shrink-0 items-center justify-center rounded-full border transition-colors max-sm:hidden",
           done
-            ? "border-accent bg-accent text-accent-ink"
-            : "border-hairline-strong text-transparent hover:border-success hover:bg-success-soft hover:text-success",
+            ? "border-[color:var(--list-color,var(--accent))] bg-[var(--list-color,var(--accent))] text-accent-ink"
+            : "border-[color:var(--list-color,var(--accent))] text-transparent hover:bg-[var(--list-color,var(--accent))] hover:text-accent-ink",
         )}
+        data-list-color={listColorSlug(list?.color)}
         aria-label={
           done ? `Mark incomplete: ${task.title}` : `Complete: ${task.title}`
         }
@@ -161,13 +163,8 @@ function CalendarTask({
           else complete(task);
         }}
       >
-        <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
+        <Check className="h-2 w-2" strokeWidth={3} aria-hidden="true" />
       </button>
-      <span
-        className="h-1.5 w-1.5 shrink-0 rounded-full bg-current opacity-70"
-        data-list-color={listColorSlug(list?.color)}
-        aria-hidden="true"
-      />
       <button
         type="button"
         onClick={(event) => {
@@ -331,7 +328,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
               </button>
             </>
           ) : null}
-          <span className="mono shrink-0 whitespace-nowrap text-11 text-faint">
+          <span className="shrink-0 whitespace-nowrap text-12 font-medium text-faint tabular">
           {[...byDay.values()]
             .flat()
             .filter((task) => {
@@ -340,7 +337,8 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
                 `${anchor.getFullYear()}-${pad(anchor.getMonth() + 1)}`,
               );
             }).length}{" "}
-          <span className="sr-only sm:not-sr-only">scheduled</span>
+          <span className="sr-only hidden sm:not-sr-only sm:inline">scheduled</span>
+          <span className="sm:hidden">due</span>
           </span>
         </div>
       </div>
@@ -350,7 +348,10 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
           {weekdays.map((day) => (
             <div
               key={day}
-              className="px-1 py-2 text-center text-[10px] font-semibold uppercase tracking-wide text-faint"
+              className={cn(
+                "px-1 py-2 text-center text-[10px] font-semibold uppercase tracking-wide text-faint",
+                (day === "Sat" || day === "Sun") && "bg-surface/75",
+              )}
             >
               {day}
             </div>
@@ -361,13 +362,18 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
             const key = dayKey(date);
             const inMonth = date.getMonth() === month;
             const isToday = key === todayKey;
+            const isWeekend = date.getDay() === 0 || date.getDay() === 6;
             const dayTasks = byDay.get(key) ?? [];
             return (
               <div
                 key={key}
                 className={cn(
                   "relative border-b border-r border-hairline p-0 align-top transition-colors last:border-r-0 md:p-1.5",
-                  !inMonth && "bg-canvas/60 text-faint",
+                  !inMonth
+                    ? "bg-surface-sunken/70 text-faint"
+                    : isWeekend
+                      ? "bg-surface/75"
+                      : "bg-canvas",
                 )}
               >
                 <div className="relative mb-1">
@@ -405,7 +411,23 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
                     </span>
                   ) : null}
                 </div>
-                <div className="space-y-0.5">
+                {dayTasks.length > 0 ? (
+                  <div
+                    className="flex items-center justify-center gap-1 sm:hidden"
+                    aria-hidden="true"
+                  >
+                    {dayTasks.slice(0, 3).map((task) => (
+                      <span
+                        key={task.id}
+                        className="h-[5px] w-[5px] shrink-0 rounded-full bg-[var(--list-color,var(--accent))]"
+                        data-list-color={listColorSlug(
+                          taskList(task, lists)?.color,
+                        )}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+                <div className="hidden space-y-0.5 sm:block">
                   {dayTasks.slice(0, 3).map((task) => (
                     <CalendarTask
                       key={task.id}

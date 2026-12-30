@@ -198,6 +198,13 @@ export function ContextualPanelHost({
         ) : null}
       </div>
 
+      {proposalActive ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline bg-accent-soft/40 px-3 py-1.5 text-12">
+          <span className="font-medium text-accent">Reviewing proposal</span>
+          <span className="text-faint">Returns to tab on close</span>
+        </div>
+      ) : null}
+
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {proposalActive ? (
           <div id="rail-panel-proposal" className="flex min-h-0 flex-1 flex-col">

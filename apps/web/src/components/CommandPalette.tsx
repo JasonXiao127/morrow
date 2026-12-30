@@ -48,6 +48,14 @@ import { cn } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
 import { useShell } from "./shell-context";
 
+function formatScratchpadSnippet(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*[-*•]\s+/, "").trim())
+    .filter((line) => line.length > 0)
+    .join(" · ");
+}
+
 function PaletteItem({
   icon,
   children,
@@ -211,7 +219,7 @@ export function CommandPalette({
         label="Command palette"
         className="flex max-h-[min(70dvh,560px)] flex-col"
       >
-        <div className="flex items-center gap-2 border-b border-hairline px-3 input-shell rounded-t-md">
+        <div className="palette-input-shell flex items-center gap-2 border-b border-hairline px-3">
           <Search className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
           <Command.Input
             autoFocus
@@ -232,10 +240,17 @@ export function CommandPalette({
             <button
               type="button"
               className="btn btn-secondary mt-4"
-              onClick={() => go(() => window.setTimeout(() => openCapture(), 50))}
+              onClick={() =>
+                go(() =>
+                  window.setTimeout(
+                    () => openCapture(undefined, { title: search.trim() }),
+                    50,
+                  ),
+                )
+              }
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              Add something
+              {`Add "${search.trim()}"`}
             </button>
           </Command.Empty>
 
@@ -574,7 +589,7 @@ export function CommandPalette({
                         {formatDateKey(note.date)}
                       </span>
                       <span className="mt-0.5 line-clamp-2 block text-12 leading-relaxed text-faint">
-                        {note.content.trim()}
+                        {formatScratchpadSnippet(note.content)}
                       </span>
                     </span>
                   </PaletteItem>

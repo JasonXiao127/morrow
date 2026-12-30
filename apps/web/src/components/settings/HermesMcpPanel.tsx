@@ -134,6 +134,29 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   const activeTokens = tokens.filter((token) => !token.revokedAt);
   const snippet = hermesConfigSnippet(plaintext);
 
+  const savedMode =
+    typeof settings["hermesMode"] === "string"
+      ? (settings["hermesMode"] as string)
+      : "off";
+  const savedApprovalPolicy =
+    typeof settings["hermesApprovalPolicy"] === "string"
+      ? (settings["hermesApprovalPolicy"] as string)
+      : "always_review";
+  const savedGatewayUrl =
+    typeof settings["hermesGatewayUrl"] === "string"
+      ? (settings["hermesGatewayUrl"] as string)
+      : "";
+  // Absent on older servers/workspace settings means ON (effective default).
+  const currentNotifyProposals =
+    typeof settings["hermesNotifyProposals"] === "boolean"
+      ? (settings["hermesNotifyProposals"] as boolean)
+      : true;
+  const hermesChanged =
+    mode !== savedMode ||
+    approvalPolicy !== savedApprovalPolicy ||
+    gatewayUrl.trim() !== savedGatewayUrl ||
+    notifyProposals !== currentNotifyProposals;
+
   const confirmStepUp = async (): Promise<boolean> => {
     if (!password) {
       toast.error("Enter your Morrow password first.", {
@@ -171,13 +194,8 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   };
 
   const saveHermesSettings = async (): Promise<void> => {
-    // Absent means ON (effective default), so compare against that when the
-    // stored setting is missing, and only include the key when the user
-    // actually changed it: an untouched absent setting stays absent.
-    const currentNotifyProposals =
-      typeof settings["hermesNotifyProposals"] === "boolean"
-        ? (settings["hermesNotifyProposals"] as boolean)
-        : true;
+    // Absent means ON (effective default), so only include the key when the
+    // user actually changed it: an untouched absent setting stays absent.
     const next = {
       hermesMode: mode,
       hermesApprovalPolicy: approvalPolicy,
@@ -186,26 +204,6 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
         ? { hermesNotifyProposals: notifyProposals }
         : {}),
     };
-    const current = {
-      hermesMode:
-        typeof settings["hermesMode"] === "string"
-          ? (settings["hermesMode"] as string)
-          : "off",
-      hermesApprovalPolicy:
-        typeof settings["hermesApprovalPolicy"] === "string"
-          ? (settings["hermesApprovalPolicy"] as string)
-          : "always_review",
-      hermesGatewayUrl:
-        typeof settings["hermesGatewayUrl"] === "string"
-          ? (settings["hermesGatewayUrl"] as string)
-          : "",
-      hermesNotifyProposals: currentNotifyProposals,
-    };
-    const hermesChanged =
-      next.hermesMode !== current.hermesMode ||
-      next.hermesApprovalPolicy !== current.hermesApprovalPolicy ||
-      next.hermesGatewayUrl !== current.hermesGatewayUrl ||
-      notifyProposals !== current.hermesNotifyProposals;
     // Changing Hermes configuration needs a fresh step-up, like the MCP
     // actions above; a same-value save is a server no-op and must not prompt.
     if (hermesChanged && !(await confirmStepUp())) return;
@@ -335,7 +333,9 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
               <div className="mt-3 flex justify-end">
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className={
+                    hermesChanged ? "btn btn-primary" : "btn btn-secondary"
+                  }
                   disabled={updateSettings.isPending}
                   aria-busy={updateSettings.isPending}
                   onClick={() => void saveHermesSettings()}
@@ -377,7 +377,14 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
             <div className="mt-3">
               <Row
                 label="Endpoint"
-                value={<span className="mono text-12">{MCP_DEFAULT_URL}</span>}
+                value={
+                  <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="mono text-12">{MCP_DEFAULT_URL}</span>
+                    <span className="text-12 text-muted">
+                      host-loopback fallback
+                    </span>
+                  </span>
+                }
                 status={
                   <StatusPill tone={status?.enabled ? "success" : "muted"}>
                     {status?.enabled ? "on" : "off"}
@@ -426,7 +433,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => void mintToken()}
-                disabled={rotate.isPending}
+                disabled={rotate.isPending || !password}
                 aria-busy={rotate.isPending}
               >
                 {rotate.isPending

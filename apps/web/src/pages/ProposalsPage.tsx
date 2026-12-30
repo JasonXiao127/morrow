@@ -113,18 +113,20 @@ export function ProposalsPage() {
         description="Changes Hermes or Plan my day prepared. Nothing changes until you approve it."
         actions={
           <>
-            <button
-              ref={planButtonRef}
-              type="button"
-              className="btn btn-secondary"
-              onClick={planMyDay}
-              aria-disabled={plan.isPending ? true : undefined}
-              aria-busy={plan.isPending}
-              title="Propose a plan for today without changing anything"
-            >
-              <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
-              {plan.isPending ? "Planning…" : "Plan my day"}
-            </button>
+            {pending.length > 0 ? (
+              <button
+                ref={planButtonRef}
+                type="button"
+                className="btn btn-secondary"
+                onClick={planMyDay}
+                aria-disabled={plan.isPending ? true : undefined}
+                aria-busy={plan.isPending}
+                title="Propose a plan for today without changing anything"
+              >
+                <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
+                {plan.isPending ? "Planning…" : "Plan my day"}
+              </button>
+            ) : null}
             <Link to="/today" className="btn btn-secondary">
               Today
             </Link>
@@ -162,11 +164,13 @@ export function ProposalsPage() {
                 description="Nothing needs your approval. Plan my day can suggest a small schedule for today; Hermes will send changes here when it has some."
                 action={
                   <button
+                    ref={planButtonRef}
                     type="button"
                     className="btn btn-secondary"
                     onClick={planMyDay}
                     aria-disabled={plan.isPending ? true : undefined}
                     aria-busy={plan.isPending}
+                    title="Propose a plan for today without changing anything"
                   >
                     <Sparkles
                       className="h-4 w-4 text-accent"
@@ -258,8 +262,14 @@ export function ProposalsPage() {
                     onUndone={() => {
                       // The receipt disappears after invalidation; keep focus
                       // on the stable Plan my day action rather than dropping
-                      // it on <body>.
+                      // it on <body>. Re-apply after the pending/empty swap
+                      // commits so the ref points at the mounted button.
                       planButtonRef.current?.focus();
+                      window.requestAnimationFrame(() => {
+                        window.requestAnimationFrame(() => {
+                          planButtonRef.current?.focus();
+                        });
+                      });
                     }}
                   />
                 ))}

@@ -70,6 +70,7 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
           // anchor because the key does not change.
           key={showAgenda ? selectedDate.slice(0, 7) : "default-month"}
           anchorDateKey={showAgenda ? selectedDate : null}
+          selectedDateKey={showAgenda ? selectedDate : null}
           tasks={tasks}
           onSelectDate={(date) => {
             void navigate({ to: "/day/$date", params: { date } });
@@ -82,7 +83,7 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
           <p className="label-caps">On this day</p>
           <button
             type="button"
-            className="touch-min-44 text-12 text-accent underline underline-offset-2"
+            className="btn btn-ghost min-h-8 px-2 text-12 text-accent hover:bg-accent-soft/60"
             onClick={() =>
               void navigate({
                 to: "/day/$date",

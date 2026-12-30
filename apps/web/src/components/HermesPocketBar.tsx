@@ -5,12 +5,13 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import { useRouterState } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
   Check,
   Loader2,
+  RotateCcw,
   Sparkles,
   Wand2,
   X,
@@ -597,6 +598,10 @@ export function HermesPocketBar({
   );
   const progressBar = hermesProgressBarState(progress?.stage ?? null);
   const hasThread = turns.length > 0 || exchange !== null || failedAsk !== null;
+  const failedAskMessage = failedAsk?.message ?? null;
+  const failedAskNeedsSettings =
+    failedAskMessage !== null &&
+    /HERMES_LLM_API_KEY|OPENAI_API_KEY|SECRETS_DIR/.test(failedAskMessage);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={onPocketKeyDown}>
@@ -673,7 +678,7 @@ export function HermesPocketBar({
           );
         }}
         className={cn(
-          "min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3",
+          "scroll-fade-top min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3",
           variant === "sheet" && "max-h-[45dvh]",
         )}
         aria-live="polite"
@@ -763,15 +768,30 @@ export function HermesPocketBar({
                 Stopped before Hermes replied.
               </p>
             )}
-            <button
-              ref={retryButtonRef}
-              type="button"
-              className="chip mt-1.5"
-              onClick={retryFailed}
-              disabled={isPending}
-            >
-              Retry
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                ref={retryButtonRef}
+                type="button"
+                className="btn btn-secondary mt-2 min-h-8 gap-1.5 px-2.5 py-1 text-12"
+                onClick={retryFailed}
+                disabled={isPending}
+              >
+                <RotateCcw
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                />
+                Retry
+              </button>
+              {failedAskNeedsSettings ? (
+                <Link
+                  to="/settings"
+                  search={{ section: "mcp" }}
+                  className="btn btn-secondary mt-2 min-h-8 px-2.5 py-1 text-12"
+                >
+                  Open Hermes settings
+                </Link>
+              ) : null}
+            </div>
           </div>
         ) : null}
 
@@ -888,7 +908,7 @@ export function HermesPocketBar({
           send(prompt);
         }}
       >
-        <div className="flex items-end gap-1 rounded-md border border-accent/50 bg-canvas/80 px-1.5 py-1 transition-colors focus-within:border-accent">
+        <div className="input-shell hermes-composer flex items-end gap-1 rounded-xl border border-hairline-strong border-accent/50 bg-raised p-1.5 pl-3 transition-colors focus-within:border-accent">
           <textarea
             ref={inputRef}
             value={prompt}

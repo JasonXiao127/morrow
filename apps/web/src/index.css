@@ -10,7 +10,7 @@
 --------------------------------------------------------------------------- */
 
 :root {
-  --canvas: #faf7f0;
+  --canvas: #fdfbf6;
   --surface: #f4efe5;
   --raised: #fffdf8;
   --ink: #1c1a16;
@@ -34,6 +34,42 @@
   --selection: #efe4d3;
   --focus: #b3401a;
   --overlay: rgb(28 26 22 / 0.34);
+  --surface-sunken: #efe9dc;
+  --check-border: #bdb29e;
+  --accent-soft-strong: #ebd2c3;
+  --accent-ring: color-mix(in srgb, var(--accent) 22%, transparent);
+  --disabled-bg: #ece5d8;
+  --disabled-border: #ddd3c1;
+  --disabled-ink: #5e574c;
+  --disabled-danger-ink: #8f4738;
+  --switch-off-bg: #d5cbb8;
+  --switch-thumb: #fffdf8;
+  --shadow-card: 0 1px 2px rgb(28 26 22 / 0.06),
+    0 8px 24px -18px rgb(28 26 22 / 0.25);
+  --shadow-popover: 0 12px 32px -12px rgb(28 26 22 / 0.28),
+    0 2px 6px rgb(28 26 22 / 0.08);
+  --shadow-dialog: 0 24px 64px -32px rgb(28 26 22 / 0.45);
+  --shadow-card-hover: 0 2px 4px rgb(28 26 22 / 0.07),
+    0 14px 32px -16px rgb(28 26 22 / 0.28);
+  --shadow-stamp: 0 2px 0 var(--accent-lip),
+    0 8px 18px -10px color-mix(in srgb, var(--accent) 45%, transparent);
+  --shadow-pill: 0 1px 2px rgb(28 26 22 / 0.1),
+    0 4px 10px -6px rgb(28 26 22 / 0.16);
+  --bevel-light: rgb(255 255 255 / 0.78);
+
+  --accent-lip: #8a2c0e;
+  --pigment-persimmon: #b3401a;
+  --pigment-moss: #5e6b4a;
+  --pigment-ochre: #855c16;
+  --pigment-slate: #4f6473;
+  --pigment-plum: #6e4a5a;
+  --pigment-rose: #9a4f58;
+  --paper-dot-color: rgb(28 26 22 / 0.09);
+  --lamp-glow: radial-gradient(
+    120% 72% at 50% 0%,
+    rgb(255 252 242 / 0.9),
+    transparent 68%
+  );
 
   --list-persimmon: #b3401a;
   --list-moss: #5e6b4a;
@@ -89,6 +125,42 @@
   --selection: #33291f;
   --focus: #e07a4e;
   --overlay: rgb(5 4 3 / 0.58);
+  --surface-sunken: #14110e;
+  --check-border: #5c5246;
+  --accent-soft-strong: #4a2a1d;
+  --accent-ring: color-mix(in srgb, var(--accent) 28%, transparent);
+  --disabled-bg: #2a251f;
+  --disabled-border: #3d362d;
+  --disabled-ink: #9c9182;
+  --disabled-danger-ink: #c98677;
+  --switch-off-bg: #453d33;
+  --switch-thumb: #efe8dc;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.35),
+    0 8px 24px -18px rgb(0 0 0 / 0.55);
+  --shadow-popover: 0 12px 32px -12px rgb(0 0 0 / 0.6),
+    0 2px 6px rgb(0 0 0 / 0.4);
+  --shadow-dialog: 0 24px 64px -32px rgb(0 0 0 / 0.72);
+  --shadow-card-hover: 0 2px 4px rgb(0 0 0 / 0.3),
+    0 16px 34px -16px rgb(0 0 0 / 0.6);
+  --shadow-stamp: 0 2px 0 var(--accent-lip),
+    0 8px 18px -10px color-mix(in srgb, var(--accent) 45%, transparent);
+  --shadow-pill: 0 1px 2px rgb(0 0 0 / 0.3),
+    0 4px 12px -6px rgb(0 0 0 / 0.45);
+  --bevel-light: rgb(255 255 255 / 0.08);
+
+  --accent-lip: #b55430;
+  --pigment-persimmon: #e07a4e;
+  --pigment-moss: #9aac7c;
+  --pigment-ochre: #d3a463;
+  --pigment-slate: #91aebd;
+  --pigment-plum: #c197ad;
+  --pigment-rose: #d3969d;
+  --paper-dot-color: rgb(241 234 224 / 0.07);
+  --lamp-glow: radial-gradient(
+    120% 70% at 50% 0%,
+    rgb(86 60 38 / 0.16),
+    transparent 66%
+  );
 
   --list-persimmon: #e07a4e;
   --list-moss: #9aac7c;
@@ -107,6 +179,7 @@
 
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
+  --color-surface-sunken: var(--surface-sunken);
   --color-raised: var(--raised);
   --color-ink: var(--ink);
   --color-ink-soft: var(--ink-soft);
@@ -114,9 +187,11 @@
   --color-faint: var(--faint);
   --color-hairline: var(--hairline);
   --color-hairline-strong: var(--hairline-strong);
+  --color-check-border: var(--check-border);
   --color-accent: var(--accent);
   --color-accent-strong: var(--accent-strong);
   --color-accent-soft: var(--accent-soft);
+  --color-accent-soft-strong: var(--accent-soft-strong);
   --color-accent-ink: var(--accent-ink);
   --color-success: var(--success);
   --color-success-soft: var(--success-soft);
@@ -191,10 +266,51 @@ main {
   color: var(--ink);
 }
 
-:where(a, button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
+:where(a, button, [role="button"], summary, [tabindex]:not([tabindex="-1"])):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
   border-radius: 4px;
+}
+
+/* Single-layer form field focus: border + soft accent ring only. Composite
+   shells draw the ring on their wrapper and suppress the inner field's
+   outline/border/shadow so the focus treatment never double-paints. */
+:where(input, select, textarea):focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.input-shell:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+  outline: none;
+}
+/* Keep the Hermes composer visually on the hairline-strong border until
+   focused (the legacy border-accent/50 class remains for its test contract
+   but must not tint the resting surface). */
+.input-shell.hermes-composer {
+  border-color: var(--hairline-strong);
+}
+.input-shell.hermes-composer:focus-within {
+  border-color: var(--accent);
+}
+.input-shell input:focus-visible,
+.input-shell textarea:focus-visible {
+  outline: none;
+  border: 0;
+  box-shadow: none;
+}
+
+.palette-input-shell:focus-within {
+  outline: none;
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+.palette-input-shell input:focus-visible,
+.palette-input-shell textarea:focus-visible {
+  outline: none;
+  border: 0;
+  box-shadow: none;
 }
 
 /* Sonner's own stylesheet sets `outline: 0` on toast buttons (and a
@@ -238,13 +354,18 @@ button,
 
 button:disabled {
   cursor: not-allowed;
+}
+button:disabled:not(.btn) {
   opacity: 0.55;
 }
 
 /* Focusable pending actions (aria-disabled instead of disabled) keep the
-   disabled look while staying in the tab order. */
+   disabled look while staying in the tab order. .btn variants use the
+   legible neutral disabled tokens instead of a faded fill. */
 button[aria-disabled="true"] {
   cursor: not-allowed;
+}
+button[aria-disabled="true"]:not(.btn) {
   opacity: 0.55;
 }
 
@@ -286,12 +407,18 @@ hr {
   .serif {
     font-family: var(--font-display);
     font-weight: 400;
-    letter-spacing: -0.015em;
+    font-optical-sizing: auto;
+    letter-spacing: -0.02em;
   }
 
   .mono {
     font-family: var(--font-code);
     font-feature-settings: "zero" 1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
   }
 
   .label-caps {
@@ -320,27 +447,40 @@ hr {
     white-space: nowrap;
     cursor: pointer;
     transition: background-color 140ms ease, border-color 140ms ease,
-      color 140ms ease;
+      color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
   }
 
   .btn-primary {
     background: var(--accent);
     color: var(--accent-ink);
     border-color: var(--accent);
+    box-shadow: var(--shadow-stamp);
   }
   .btn-primary:hover {
     background: var(--accent-strong);
     border-color: var(--accent-strong);
   }
+  .btn-primary:active:not(:disabled):not([aria-disabled="true"]) {
+    transform: translateY(1px);
+    box-shadow: 0 1px 0 var(--accent-lip);
+  }
 
   .btn-secondary {
-    background: transparent;
+    background: var(--raised);
     color: var(--ink);
     border-color: var(--hairline-strong);
+    box-shadow: inset 0 1px 0 var(--bevel-light),
+      0 1px 2px rgb(28 26 22 / 0.05);
   }
   .btn-secondary:hover {
     background: var(--selection);
     border-color: var(--hairline-strong);
+  }
+
+  .btn:active:not(:disabled):not([aria-disabled="true"]),
+  .chip:active:not(:disabled),
+  .icon-btn:active:not(:disabled) {
+    transform: translateY(1px) scale(0.99);
   }
 
   .btn-ghost {
@@ -361,6 +501,45 @@ hr {
   .btn-danger:hover {
     background: var(--danger-soft);
     border-color: var(--danger);
+  }
+
+  /* Disabled buttons keep legible neutral ink on a sunken surface instead of
+     a faded white-on-pale-salmon fill. */
+  .btn-primary:disabled,
+  .btn-secondary:disabled,
+  .btn-ghost:disabled,
+  .btn-primary[aria-disabled="true"],
+  .btn-secondary[aria-disabled="true"],
+  .btn-ghost[aria-disabled="true"] {
+    cursor: not-allowed;
+    opacity: 1;
+    background: var(--disabled-bg);
+    border-color: var(--disabled-border);
+    color: var(--disabled-ink);
+  }
+  .btn-danger:disabled,
+  .btn-danger[aria-disabled="true"] {
+    cursor: not-allowed;
+    opacity: 1;
+    background: var(--disabled-bg);
+    border-color: var(--disabled-border);
+    color: var(--disabled-danger-ink);
+  }
+  .btn-primary:disabled:hover,
+  .btn-secondary:disabled:hover,
+  .btn-ghost:disabled:hover,
+  .btn-danger:disabled:hover,
+  .btn-primary[aria-disabled="true"]:hover,
+  .btn-secondary[aria-disabled="true"]:hover,
+  .btn-ghost[aria-disabled="true"]:hover,
+  .btn-danger[aria-disabled="true"]:hover {
+    background: var(--disabled-bg);
+    border-color: var(--disabled-border);
+  }
+  .btn:disabled,
+  .btn[aria-disabled="true"] {
+    box-shadow: none;
+    transform: none;
   }
 
   /* v1.1 inline quick-add chips and segmented List/Month toggle. */
@@ -395,8 +574,9 @@ hr {
     gap: 2px;
     border: 1px solid var(--hairline-strong);
     border-radius: 12px;
-    background: var(--surface);
+    background: var(--surface-sunken);
     padding: 2px;
+    box-shadow: inset 0 1px 2px rgb(28 26 22 / 0.08);
   }
   .segmented-item {
     display: inline-flex;
@@ -409,15 +589,18 @@ hr {
     font-weight: 600;
     color: var(--muted);
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease,
+      box-shadow 140ms ease;
   }
   .segmented-item:hover {
     color: var(--ink);
   }
   .segmented-item.is-active,
+  .segmented-item[aria-selected="true"],
   .segmented-item[aria-pressed="true"] {
-    background: var(--canvas);
+    background: var(--raised);
     color: var(--ink);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+    box-shadow: var(--shadow-pill);
   }
 
   .icon-btn {
@@ -459,6 +642,18 @@ hr {
   .input:hover {
     border-color: var(--faint);
   }
+  .input[aria-invalid="true"],
+  .textarea[aria-invalid="true"],
+  .select[aria-invalid="true"] {
+    border-color: var(--danger);
+  }
+  .input[aria-invalid="true"]:focus-visible,
+  .textarea[aria-invalid="true"]:focus-visible,
+  .select[aria-invalid="true"]:focus-visible {
+    outline: none;
+    border-color: var(--danger);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
+  }
 
   /* Date inputs (task pickers, repeat/repeat-end fields) render as an
      oversized empty rounded box on iOS Safari dark mode unless appearance,
@@ -486,6 +681,7 @@ hr {
     opacity: 0.65;
   }
   .dark .date-input::-webkit-calendar-picker-indicator {
+    opacity: 0.9;
     filter: invert(0.85);
   }
 
@@ -559,6 +755,7 @@ hr {
   }
 
   .nav-item {
+    position: relative;
     display: flex;
     min-height: 44px;
     align-items: center;
@@ -579,6 +776,16 @@ hr {
     color: var(--accent);
     font-weight: 600;
   }
+  .nav-item[aria-current="page"]::before {
+    content: "";
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: 0;
+    width: 2.5px;
+    border-radius: 999px;
+    background: var(--pigment-persimmon, var(--accent));
+  }
 
   .list-dot {
     width: 8px;
@@ -590,21 +797,27 @@ hr {
 
   [data-list-color="persimmon"] {
     --list-color: var(--list-persimmon);
+    --list-pigment: var(--pigment-persimmon);
   }
   [data-list-color="moss"] {
     --list-color: var(--list-moss);
+    --list-pigment: var(--pigment-moss);
   }
   [data-list-color="ochre"] {
     --list-color: var(--list-ochre);
+    --list-pigment: var(--pigment-ochre);
   }
   [data-list-color="slate"] {
     --list-color: var(--list-slate);
+    --list-pigment: var(--pigment-slate);
   }
   [data-list-color="plum"] {
     --list-color: var(--list-plum);
+    --list-pigment: var(--pigment-plum);
   }
   [data-list-color="rose"] {
     --list-color: var(--list-rose);
+    --list-pigment: var(--pigment-rose);
   }
 
   .task-check {
@@ -622,11 +835,11 @@ hr {
   }
   .task-check > span {
     display: flex;
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     align-items: center;
     justify-content: center;
-    border: 1.5px solid var(--hairline-strong);
+    border: 1.5px solid var(--check-border);
     border-radius: 999px;
     background: var(--canvas);
     transition: background-color 140ms ease, border-color 140ms ease,
@@ -638,9 +851,60 @@ hr {
     width: 18px;
     height: 18px;
   }
+  /* Checklist rows use a 20px rounded square to read as a checkbox. */
+  .task-check[data-mode="checklist"] > span,
+  .checklist-row .task-check > span {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+  }
   .task-check:hover > span {
     border-color: var(--accent);
     color: var(--accent);
+  }
+  .task-check[data-priority="high"] > span {
+    border-color: var(--accent);
+  }
+  .task-check[data-priority="urgent"] > span {
+    border-color: var(--pigment-persimmon, var(--danger));
+    background: color-mix(
+      in srgb,
+      var(--pigment-persimmon, var(--danger)) 10%,
+      var(--canvas)
+    );
+  }
+  .task-check[data-checked="true"] > span {
+    border-color: var(--list-pigment, var(--accent));
+    background: var(--list-pigment, var(--accent));
+    color: var(--accent-ink);
+    animation: morrow-check-pop 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .task-check[data-checked="true"]:hover > span {
+    border-color: var(--list-pigment, var(--accent));
+    color: var(--accent-ink);
+  }
+
+  /* Radix switches: warm off-track, accent on-track, neutral disabled track
+     and thumb. */
+  button[role="switch"] {
+    background: var(--switch-off-bg);
+    border: 1px solid var(--hairline-strong);
+  }
+  button[role="switch"][aria-checked="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  button[role="switch"] > span {
+    background: var(--switch-thumb);
+  }
+  button[role="switch"]:disabled,
+  button[role="switch"][aria-disabled="true"] {
+    background: var(--disabled-bg);
+    border-color: var(--disabled-border);
+  }
+  button[role="switch"]:disabled > span,
+  button[role="switch"][aria-disabled="true"] > span {
+    background: var(--disabled-ink);
   }
 
   .skip-link {
@@ -718,6 +982,9 @@ hr {
     text-decoration: underline;
     text-underline-offset: 2px;
   }
+  .prose-morrow input[type="checkbox"] {
+    accent-color: var(--accent);
+  }
   .prose-morrow code {
     border: 1px solid var(--hairline);
     border-radius: 4px;
@@ -725,6 +992,7 @@ hr {
     padding: 0.1em 0.3em;
     font-family: var(--font-code);
     font-size: 0.85em;
+    white-space: nowrap;
   }
   /* A long fenced line must scroll inside the code box, not widen the pane. */
   .prose-morrow pre {
@@ -749,6 +1017,40 @@ hr {
   .prose-morrow strong {
     color: var(--ink);
     font-weight: 600;
+  }
+
+  /* Scroll masks are theme-agnostic silhouettes. */
+  .scroll-fade-y {
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 24px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 24px),
+      transparent 100%
+    );
+  }
+  .scroll-fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent, black 16px);
+    mask-image: linear-gradient(to bottom, transparent, black 16px);
+  }
+  .scroll-fade-x {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      #000 0%,
+      #000 calc(100% - 28px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      #000 0%,
+      #000 calc(100% - 28px),
+      transparent 100%
+    );
   }
 
   .dialog-overlay {
@@ -778,11 +1080,34 @@ hr {
     outline-offset: 2px;
   }
 
-  /* Visible keyboard focus for borderless inputs (palette, composer). The
-     wrapper draws the ring so the input itself can stay borderless. */
-  .input-shell:focus-within {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
+  /* Elevation: dialogs and sheets float on the dialog shadow; menus and
+     poppers on the lighter popover shadow. */
+  .center-dialog,
+  .sheet-content,
+  .slideover-panel {
+    box-shadow: var(--shadow-dialog);
+  }
+  [role="menu"],
+  [data-radix-popper-content-wrapper] > div {
+    box-shadow: var(--shadow-popover);
+  }
+
+  .sheet-handle {
+    width: 36px;
+    height: 4px;
+    margin: 0.5rem auto 0.25rem;
+    border-radius: 999px;
+    background: var(--hairline-strong);
+  }
+
+  .callout-warn {
+    border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+    border-radius: 12px;
+    background: var(--warning-soft);
+    color: var(--warning);
+    padding: 0.75rem 0.875rem;
+    font-size: 13px;
+    line-height: 1.45;
   }
 
   .center-dialog {
@@ -858,6 +1183,223 @@ hr {
 
   .scroll-fade {
     mask-image: linear-gradient(to bottom, transparent, black 8px);
+  }
+
+  /* Pass 2 stationery system: editorial type, tactile controls, paper tools. */
+  .display-title {
+    font-family: var(--font-display);
+    font-weight: 400;
+    font-optical-sizing: auto;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    color: var(--ink);
+  }
+
+  .serif-italic {
+    font-family: var(--font-display);
+    font-style: italic;
+    font-weight: 400;
+    font-optical-sizing: auto;
+    letter-spacing: -0.015em;
+  }
+
+  .desk-canvas {
+    background-color: var(--canvas);
+    background-image: var(--lamp-glow);
+    background-repeat: no-repeat;
+    background-size: 100% 320px;
+  }
+
+  .paper-dots {
+    background-image: radial-gradient(
+      var(--paper-dot-color) 1px,
+      transparent 1px
+    );
+    background-size: 18px 18px;
+    background-position: 0 0;
+  }
+
+  .desk-canvas.paper-dots {
+    background-image: var(--lamp-glow),
+      radial-gradient(var(--paper-dot-color) 1px, transparent 1px);
+    background-size: 100% 320px, 18px 18px;
+  }
+
+  .topbar-search {
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    background: var(--surface-sunken);
+    box-shadow: inset 0 1px 2px rgb(28 26 22 / 0.06);
+    transition: background-color 140ms ease, border-color 140ms ease,
+      box-shadow 140ms ease;
+  }
+  .topbar-search:hover {
+    background: var(--raised);
+    border-color: var(--hairline-strong);
+  }
+
+  .task-row {
+    position: relative;
+    transition: background-color 140ms ease, opacity 160ms ease;
+  }
+  .task-row[data-completing="true"] {
+    opacity: 0.55;
+  }
+
+  .quick-add-rest {
+    border-top: 1px solid color-mix(in srgb, var(--hairline) 68%, transparent);
+    margin-top: 0.25rem;
+    padding-top: 0.25rem;
+  }
+
+  .proposal-strip {
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--hairline));
+    border-radius: 12px;
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--accent-soft) 68%, var(--raised)),
+      var(--accent-soft)
+    );
+    box-shadow: inset 0 1px 0 var(--bevel-light), var(--shadow-pill);
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    background: var(--surface);
+    padding: 0.0625rem 0.5rem;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .meta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    background: var(--surface);
+    padding: 0.0625rem 0.45rem;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .meta-pill-accent {
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--hairline));
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .meta-pill-list {
+    border-color: color-mix(
+      in srgb,
+      var(--list-pigment, var(--list-color, var(--accent))) 32%,
+      var(--hairline)
+    );
+    background: color-mix(
+      in srgb,
+      var(--list-pigment, var(--list-color, var(--accent))) 10%,
+      var(--raised)
+    );
+    color: var(--ink-soft);
+  }
+
+  .index-card {
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--hairline);
+    border-radius: 16px;
+    background: var(--raised);
+    box-shadow: var(--shadow-card);
+    transition: transform 160ms ease, box-shadow 160ms ease,
+      border-color 160ms ease;
+  }
+  .index-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3px;
+    background: var(--list-pigment, var(--list-color, var(--accent)));
+  }
+  .index-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--hairline-strong);
+    box-shadow: var(--shadow-card-hover);
+  }
+
+  .calendar-task-pill {
+    position: relative;
+    border-left: 2px solid
+      var(--list-pigment, var(--list-color, var(--accent)));
+    border-radius: 6px;
+    padding-inline: 0.375rem;
+    background: color-mix(
+      in srgb,
+      var(--list-pigment, var(--list-color, var(--accent))) 12%,
+      var(--raised)
+    );
+  }
+  .calendar-task-pill:hover {
+    background: color-mix(
+      in srgb,
+      var(--list-pigment, var(--list-color, var(--accent))) 20%,
+      var(--raised)
+    );
+  }
+
+  .scratchpad-sheet {
+    border-left: 3px solid
+      color-mix(in srgb, var(--accent) 55%, var(--hairline));
+    border-radius: 0 12px 12px 0;
+  }
+
+  .empty-state-card {
+    position: relative;
+    border: 1px dashed var(--hairline-strong);
+    border-radius: 16px;
+    background-color: color-mix(in srgb, var(--surface) 45%, transparent);
+    box-shadow: none;
+  }
+
+  .empty-state-emblem {
+    display: inline-flex;
+    width: 56px;
+    height: 56px;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: inset 0 1px 0 var(--bevel-light), var(--shadow-pill);
+  }
+}
+
+@keyframes morrow-check-pop {
+  0% {
+    transform: scale(0.82);
+  }
+  55% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (max-width: 480px) {
+  .prose-morrow code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .prose-morrow pre code {
+    white-space: pre;
   }
 }
 
@@ -981,6 +1523,20 @@ hr {
 
 [cmdk-group] + [cmdk-group] {
   margin-top: 0.25rem;
+}
+
+/* Toast card polish (unlayered so it out-specifies Sonner's defaults). */
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"] {
+  box-shadow: var(--shadow-popover);
+  border-color: var(--hairline-strong);
+}
+
+/* Desktop right-rail clearance: while the inspector rail is open, keep
+   toasts clear of the 360px panel. */
+@media (min-width: 1100px) {
+  body[data-rail-open="true"] [data-sonner-toaster] {
+    right: calc(360px + 20px) !important;
+  }
 }
 
 /* Mobile toasts sit above the tab bar and FAB. */
@@ -1215,5 +1771,22 @@ hr {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .index-card:hover,
+  .btn-primary:active,
+  .btn:active,
+  .chip:active,
+  .icon-btn:active,
+  .task-check[data-checked="true"] > span {
+    transform: none !important;
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .hermes-progress-indeterminate {
+    animation: none !important;
+    width: 100% !important;
+    opacity: 0.55;
   }
 }

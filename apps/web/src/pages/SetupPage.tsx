@@ -44,9 +44,11 @@ export function SetupPage() {
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
   );
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [alreadySetup, setAlreadySetup] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const mismatch = confirm.length > 0 && confirm !== password;
 
   const submit = async () => {
     setError(null);
@@ -205,14 +207,41 @@ export function SetupPage() {
           <label htmlFor="setup-confirm" className="field-label">
             Confirm password
           </label>
-          <input
-            id="setup-confirm"
-            type={showPassword ? "text" : "password"}
-            className="input"
-            value={confirm}
-            onChange={(event) => setConfirm(event.target.value)}
-            autoComplete="new-password"
-          />
+          <div className="relative">
+            <input
+              id="setup-confirm"
+              type={showConfirm ? "text" : "password"}
+              className="input pr-12"
+              value={confirm}
+              onChange={(event) => setConfirm(event.target.value)}
+              autoComplete="new-password"
+              aria-invalid={mismatch}
+              aria-describedby={mismatch ? "setup-confirm-mismatch" : undefined}
+            />
+            <button
+              type="button"
+              className="absolute right-0 top-0 flex h-11 w-11 items-center justify-center text-muted hover:text-ink"
+              onClick={() => setShowConfirm((visible) => !visible)}
+              aria-label={
+                showConfirm ? "Hide confirm password" : "Show confirm password"
+              }
+            >
+              {showConfirm ? (
+                <EyeOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Eye className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+          {mismatch ? (
+            <p
+              id="setup-confirm-mismatch"
+              role="alert"
+              className="field-help text-danger"
+            >
+              The two passwords don’t match.
+            </p>
+          ) : null}
         </div>
 
         <div>
@@ -231,7 +260,9 @@ export function SetupPage() {
               </option>
             ))}
           </select>
-          <p className="field-help">Now: {localTimeFor(timezone)}</p>
+          <p className="field-help">
+            Now: <span className="tabular">{localTimeFor(timezone)}</span>
+          </p>
         </div>
 
         {error ? (

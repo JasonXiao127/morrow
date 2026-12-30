@@ -80,7 +80,7 @@ export function SettingsPage() {
       <PageHeader
         eyebrow={<span className="label-caps">Morrow · v1.1</span>}
         title="Settings"
-        description="Account, time, Hermes, delivery, and the quiet parts."
+        description="Manage your account, sync, and notifications."
       />
 
       <div className="mt-6 grid gap-7 md:grid-cols-[190px_minmax(0,1fr)]">
@@ -88,7 +88,7 @@ export function SettingsPage() {
           aria-label="Settings sections"
           className="min-w-0 md:sticky md:top-6 md:self-start"
         >
-          <ul className="flex gap-1 overflow-x-auto pb-1 md:flex-col md:overflow-visible md:pb-0">
+          <ul className="scroll-fade-x flex gap-1 overflow-x-auto pb-1 md:[-webkit-mask-image:none] md:mask-none md:flex-col md:overflow-visible md:pb-0 md:pr-0">
             {visibleSections.map((item) => {
               const active = section === item.id;
               return (
@@ -134,6 +134,7 @@ export function SettingsPage() {
               isOwner={isOwner}
               perUserMcp={perUserMcp}
               user={user}
+              settings={settings}
               zones={zones}
               detected={detected}
               updateSettings={updateSettings}
@@ -188,7 +189,7 @@ export function SettingsPage() {
                   Group reminders across lists with reusable labels.
                 </p>
               </div>
-              <TagsSettingsPanel />
+              <TagsSettingsPanel hideTitle />
             </div>
           ) : null}
 

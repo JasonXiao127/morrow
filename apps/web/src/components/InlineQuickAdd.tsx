@@ -336,8 +336,8 @@ export function InlineQuickAdd({
       className={cn(
         "rounded-lg border px-1.5 py-0.5 transition-all duration-150",
         expanded
-          ? "border-hairline bg-surface/70 py-1.5 shadow-sm"
-          : "border-transparent bg-transparent hover:border-hairline/70",
+          ? "border-solid border-accent/60 bg-raised py-1.5 shadow-sm ring-2 ring-[var(--accent-ring)]"
+          : "border-dashed border-hairline-strong/80 bg-surface/40 hover:border-hairline-strong hover:bg-surface/75",
         className,
       )}
       onSubmit={(event) => {

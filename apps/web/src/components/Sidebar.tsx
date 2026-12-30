@@ -17,6 +17,7 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { usePushStatus } from "@/lib/push";
@@ -199,6 +200,11 @@ export function Sidebar({
     if (task.listId) listCounts.set(task.listId, (listCounts.get(task.listId) ?? 0) + 1);
   }
   const sortedLists = sortSidebarLists(lists);
+  const sortedTags = [...tags].sort(
+    (left, right) =>
+      (right.openCount ?? 0) - (left.openCount ?? 0) ||
+      left.name.localeCompare(right.name),
+  );
 
   const signOut = async () => {
     if (signingOut) return;
@@ -312,7 +318,7 @@ export function Sidebar({
         </div>
 
         <nav
-          className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-2 py-3"
+          className="scroll-fade-y min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-2 py-3"
           aria-label="Main navigation"
         >
           <div className="space-y-0.5">
@@ -393,6 +399,12 @@ export function Sidebar({
                       <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                         <span className="list-dot" aria-hidden="true" />
                       </span>
+                      {list.shared ? (
+                        <Users
+                          className="h-3.5 w-3.5 shrink-0 text-faint"
+                          aria-label="Shared list"
+                        />
+                      ) : null}
                       <span className="sr-only">{name}</span>
                     </Link>
                   </Hint>
@@ -414,7 +426,15 @@ export function Sidebar({
                     <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                       <span className="list-dot" aria-hidden="true" />
                     </span>
-                    <span className="truncate">{name}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate">{name}</span>
+                      {list.shared ? (
+                        <Users
+                          className="h-3.5 w-3.5 shrink-0 text-faint"
+                          aria-label="Shared list"
+                        />
+                      ) : null}
+                    </span>
                     {list.pinned ? (
                       <Pin
                         className={cn(
@@ -515,16 +535,20 @@ export function Sidebar({
             ) : null}
           </div>
 
-          {tags.length > 0 ? (
+          {sortedTags.length > 0 ? (
             <>
-              <div className="my-3 h-px bg-hairline" />
+              {collapsed ? (
+                <hr className="mx-3 my-2 border-hairline" />
+              ) : (
+                <div className="my-3 h-px bg-hairline" />
+              )}
               {!collapsed ? (
                 <div className="mb-1 px-2">
                   <span className="label-caps">Tags</span>
                 </div>
               ) : null}
               <div className="space-y-0.5">
-                {tags.slice(0, 12).map((tag) => {
+                {sortedTags.map((tag) => {
                   const active = pathname === `/tags/${tag.id}`;
                   const label = (
                     <Link
@@ -596,12 +620,12 @@ export function Sidebar({
               <button
                 type="button"
                 className={cn(
-                  "mt-1 flex min-h-11 w-full items-center gap-2 rounded-md p-1 text-left hover:bg-selection",
+                  "mt-1 flex min-h-11 w-full items-center gap-2 rounded-lg p-1 text-left transition-colors hover:bg-selection",
                   collapsed && "justify-center",
                 )}
                 aria-label="Account menu"
               >
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hairline bg-accent-soft text-12 font-semibold text-accent">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hairline bg-accent-soft text-12 font-semibold text-accent ring-1 ring-inset ring-hairline-strong">
                   {initials(name)}
                 </span>
                 {!collapsed ? (

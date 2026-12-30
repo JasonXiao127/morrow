@@ -247,6 +247,9 @@ export function DialogFrame({
             <Dialog.Title>{title}</Dialog.Title>
             <Dialog.Description>{description ?? title}</Dialog.Description>
           </VisuallyHidden>
+          {kind === "sheet" ? (
+            <div className="sheet-handle md:hidden" aria-hidden="true" />
+          ) : null}
           {children}
         </Dialog.Content>
       </Dialog.Portal>

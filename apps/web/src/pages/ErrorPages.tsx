@@ -8,7 +8,7 @@ export function ErrorPage({ error }: { error?: unknown }) {
 
   return (
     <FatalError
-      title="This page slipped away."
+      title="Something went wrong."
       description="Morrow hit an unexpected problem. Your tasks are safe on the server. Reload to try again."
     />
   );

@@ -1,4 +1,5 @@
 import type { Dispatch, RefObject, SetStateAction } from "react";
+import { CalendarDays, Clock } from "lucide-react";
 import type { Task, TaskList } from "@/api";
 import { listDisplayName, todayKeyInZone } from "@/lib/format";
 import { RECURRENCE_OPTIONS } from "@/lib/schedule";
@@ -216,14 +217,20 @@ export function TaskDetailEditForm({
           <label htmlFor="task-date" className="field-label">
             When
           </label>
-          <input
-            id="task-date"
-            ref={dateRef}
-            type={allDay ? "date" : "datetime-local"}
-            className="input"
-            value={dateValue}
-            onChange={(event) => setDateValue(event.target.value)}
-          />
+          <div className="relative">
+            <CalendarDays
+              className="pointer-events-none absolute top-1/2 left-3 z-[1] h-4 w-4 -translate-y-1/2 text-muted"
+              aria-hidden="true"
+            />
+            <input
+              id="task-date"
+              ref={dateRef}
+              type={allDay ? "date" : "datetime-local"}
+              className="input date-input"
+              value={dateValue}
+              onChange={(event) => setDateValue(event.target.value)}
+            />
+          </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <label className="flex min-h-11 cursor-pointer items-center gap-2 text-12 text-muted">
               <input
@@ -326,14 +333,20 @@ export function TaskDetailEditForm({
                 <option value="count">After a number of times</option>
               </select>
               {repeatEndMode === "date" ? (
-                <input
-                  type="date"
-                  className="input mt-2"
-                  value={repeatUntilDate}
-                  min={dateValue.slice(0, 10)}
-                  onChange={(event) => setRepeatUntilDate(event.target.value)}
-                  aria-label="Repeat end date"
-                />
+                <div className="relative mt-2">
+                  <CalendarDays
+                    className="pointer-events-none absolute top-1/2 left-3 z-[1] h-4 w-4 -translate-y-1/2 text-muted"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="date"
+                    className="input date-input"
+                    value={repeatUntilDate}
+                    min={dateValue.slice(0, 10)}
+                    onChange={(event) => setRepeatUntilDate(event.target.value)}
+                    aria-label="Repeat end date"
+                  />
+                </div>
               ) : null}
               {repeatEndMode === "count" ? (
                 <input
@@ -429,13 +442,19 @@ export function TaskDetailEditForm({
             <label htmlFor="task-reminder-time" className="field-label">
               Reminder time
             </label>
-            <input
-              id="task-reminder-time"
-              type="time"
-              className="input"
-              value={reminderTime}
-              onChange={(event) => setReminderTime(event.target.value)}
-            />
+            <div className="relative">
+              <Clock
+                className="pointer-events-none absolute top-1/2 left-3 z-[1] h-4 w-4 -translate-y-1/2 text-muted"
+                aria-hidden="true"
+              />
+              <input
+                id="task-reminder-time"
+                type="time"
+                className="input date-input"
+                value={reminderTime}
+                onChange={(event) => setReminderTime(event.target.value)}
+              />
+            </div>
             <p className="field-help">Local time on the due date.</p>
           </div>
         ) : null}

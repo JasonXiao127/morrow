@@ -28,7 +28,15 @@ export function TagPage({ tagId }: { tagId: string }) {
     return (
       <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
         <PageHeader
-          eyebrow="Tag"
+          eyebrow={
+            <Link
+              to="/today"
+              className="label-caps inline-flex min-h-11 items-center gap-1.5 hover:text-ink"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Back
+            </Link>
+          }
           title="Tag not found"
           description="It may have been renamed or removed on another device."
           actions={
@@ -58,7 +66,7 @@ export function TagPage({ tagId }: { tagId: string }) {
             className="label-caps inline-flex min-h-11 items-center gap-1.5 hover:text-ink"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            Today
+            Back
           </Link>
         }
         title={
@@ -72,6 +80,7 @@ export function TagPage({ tagId }: { tagId: string }) {
           <button
             type="button"
             className="btn btn-primary"
+            aria-label="Add reminder"
             onClick={() => openCapture()}
           >
             <Plus className="h-4 w-4" aria-hidden="true" />

@@ -14,6 +14,7 @@ import {
   Share2,
   Trash2,
   Undo2,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage, authApi, listApi, type Task } from "@/api";
@@ -167,7 +168,7 @@ export function ListPage() {
         <div className="mt-8">
           <EmptyState
             icon={<ListIcon className="h-5 w-5" aria-hidden="true" />}
-            title="This list slipped away."
+            title="List not found."
             description={
               <>
                 Recently deleted keeps a copy for 30 days. Restore it from
@@ -254,10 +255,16 @@ export function ListPage() {
             ref={titleRef}
             tabIndex={-1}
             data-list-focus-target
-            className="flex items-center gap-2.5"
+            className="flex flex-wrap items-center gap-2.5"
           >
             <span className="list-dot h-3 w-3" aria-hidden="true" />
             {listDisplayName(list)}
+            {list.shared ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-surface px-2 py-0.5 text-11 font-medium text-muted">
+                <Users className="h-3 w-3" aria-hidden="true" />
+                Shared
+              </span>
+            ) : null}
           </span>
         }
         description={`${open.length} open ${plural(open.length, "task")}.`}
@@ -410,14 +417,20 @@ export function ListPage() {
           ) : null}
           <ul className="divide-y divide-hairline overflow-hidden rounded-md border border-hairline bg-surface/60">
             {open.map((task: Task) => (
-              <li key={task.id} className="flex min-h-11 items-center gap-2 px-2">
+              <li
+                key={task.id}
+                className="checklist-row flex min-h-11 items-center gap-2 px-2"
+              >
                 <button
                   type="button"
-                  className="touch-icon-44 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-hairline-strong text-transparent transition-colors hover:border-success hover:bg-success-soft hover:text-success"
+                  className="task-check touch-icon-44 shrink-0"
+                  data-mode="checklist"
                   aria-label={`Check ${task.title}`}
                   onClick={() => complete(task)}
                 >
-                  <Check className="h-4 w-4" aria-hidden="true" />
+                  <span className="text-transparent transition-colors hover:text-accent">
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                  </span>
                 </button>
                 <button
                   type="button"

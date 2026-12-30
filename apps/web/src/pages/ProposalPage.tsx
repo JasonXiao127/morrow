@@ -141,6 +141,7 @@ export function ProposalPage() {
   }
 
   const pageCopy = proposalPageCopy(proposal);
+  const pending = proposal.status === "pending";
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
@@ -150,7 +151,16 @@ export function ProposalPage() {
             Proposal · {proposalStateLabel(proposal)}
           </span>
         }
-        title={pageCopy.title}
+        title={
+          pending ? (
+            <>
+              Pending proposal
+              <span className="sr-only"> {proposal.summary}</span>
+            </>
+          ) : (
+            pageCopy.title
+          )
+        }
         description={pageCopy.description}
         actions={
           <Link to="/proposals" className="btn btn-secondary">
@@ -160,7 +170,7 @@ export function ProposalPage() {
         }
       />
       <div className="mt-5">
-        <ProposalCard proposal={proposal} />
+        <ProposalCard proposal={proposal} hidePermalink />
       </div>
       <p className="mt-6 text-12 leading-relaxed text-muted">
         Proposals come from Hermes or the deterministic Plan my day. Lists,

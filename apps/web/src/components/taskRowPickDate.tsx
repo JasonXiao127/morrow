@@ -270,31 +270,28 @@ export function MenuPickDateInput({
   };
 
   return (
-    <div className="pick-date-field relative mt-1">
-      <CalendarDays
-        className="pointer-events-none absolute top-1/2 left-3 z-[1] h-4 w-4 -translate-y-1/2 text-muted"
-        aria-hidden="true"
-      />
-      <input
-        id={id}
-        ref={inputRef}
-        type="date"
-        className="input date-input min-h-10 w-full min-w-0 text-13"
-        value={value}
-        onChange={(event) => {
-          updateValue(event.target.value);
-          onPendingChange?.(event.target.value);
-        }}
-        onKeyDown={onKeyDown}
-        onBlur={onBlur}
-      />
-      {value === "" ? (
-        <span
-          className="pointer-events-none absolute inset-y-0 right-9 left-9 flex items-center text-13 text-faint"
+    <div className="pick-date-field mt-1">
+      <div className="relative">
+        <CalendarDays
+          className="pointer-events-none absolute top-1/2 left-3 z-[1] h-4 w-4 -translate-y-1/2 text-muted"
           aria-hidden="true"
-        >
-          Select date
-        </span>
+        />
+        <input
+          id={id}
+          ref={inputRef}
+          type="date"
+          className="input date-input min-h-10 w-full min-w-0 text-13"
+          value={value}
+          onChange={(event) => {
+            updateValue(event.target.value);
+            onPendingChange?.(event.target.value);
+          }}
+          onKeyDown={onKeyDown}
+          onBlur={onBlur}
+        />
+      </div>
+      {value === "" ? (
+        <p className="mt-1 px-0.5 text-12 text-faint">Select date</p>
       ) : null}
     </div>
   );

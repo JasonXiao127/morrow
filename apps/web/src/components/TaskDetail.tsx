@@ -12,6 +12,7 @@ import {
   Check,
   ChevronRight,
   Cloud,
+  ExternalLink,
   Paperclip,
   Pencil,
   SkipForward,
@@ -855,6 +856,16 @@ export function TaskDetail({
         <span className="ml-auto mono text-12 text-faint">
           {task.id.slice(0, 8)}
         </span>
+        {variant === "inspector" ? (
+          <Link
+            to="/tasks/$taskId"
+            params={{ taskId: task.id }}
+            className="icon-btn"
+            aria-label="Open full task page"
+          >
+            <ExternalLink className="h-4 w-4" aria-hidden="true" />
+          </Link>
+        ) : null}
         {onClose ? (
           <button
             type="button"
@@ -1065,7 +1076,7 @@ export function TaskDetail({
           <button
             type="button"
             ref={editTaskButtonRef}
-            className="btn btn-secondary"
+            className="btn btn-ghost"
             onClick={() => beginEdit("title")}
           >
             <Pencil className="h-4 w-4" aria-hidden="true" />

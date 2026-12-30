@@ -365,7 +365,7 @@ export function RecentlyDeletedPage() {
                         </button>
                         <button
                           type="button"
-                          className="btn btn-danger min-h-11 px-3 text-12"
+                          className="btn btn-danger min-h-11 px-3 text-12 hover:bg-danger-soft"
                           onClick={() =>
                             setPurgeTarget({
                               kind: "list",
@@ -374,6 +374,7 @@ export function RecentlyDeletedPage() {
                             })
                           }
                         >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           Purge
                         </button>
                       </div>
@@ -434,7 +435,7 @@ export function RecentlyDeletedPage() {
                         </button>
                         <button
                           type="button"
-                          className="btn btn-danger min-h-11 px-3 text-12"
+                          className="btn btn-danger min-h-11 px-3 text-12 hover:bg-danger-soft"
                           onClick={() =>
                             setPurgeTarget({
                               kind: "task",
@@ -443,6 +444,7 @@ export function RecentlyDeletedPage() {
                             })
                           }
                         >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           Purge
                         </button>
                       </div>

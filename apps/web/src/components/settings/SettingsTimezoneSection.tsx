@@ -60,7 +60,12 @@ export function SettingsTimezoneSection({
           </button>
         </div>
         <div className="mt-4 rounded-md border border-hairline bg-canvas px-3 py-2.5">
-          <p className="text-12 text-muted">Local time now</p>
+          <p className="text-12 text-muted">
+            Local time now ·{" "}
+            <span className="text-ink-soft">
+              {timezone.replace(/_/g, " ")}
+            </span>
+          </p>
           <p className="mono mt-0.5 text-15 text-ink">
             {localTimeFor(timezone)}
           </p>

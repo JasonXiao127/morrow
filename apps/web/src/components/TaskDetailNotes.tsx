@@ -486,9 +486,12 @@ export function TaskDetailNotesSection({
   return (
     <section className="mt-7" aria-labelledby="task-notes-heading">
       <div className="mb-2 flex flex-wrap items-center gap-2">
-        <h3 id="task-notes-heading" className="label-caps shrink-0">
-          Notes
-        </h3>
+        <div className="min-w-0">
+          <h3 id="task-notes-heading" className="label-caps shrink-0">
+            Notes
+          </h3>
+          <p className="mt-0.5 text-11 text-faint">Markdown supported</p>
+        </div>
         <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
           {noteStatus !== "idle" ? (
             <span
@@ -550,7 +553,7 @@ export function TaskDetailNotesSection({
             window.requestAnimationFrame(() => noteRef.current?.focus());
           }}
         >
-          <Markdown>{noteDraft}</Markdown>
+          <Markdown className="leading-relaxed">{noteDraft}</Markdown>
           <p className="mt-2 text-11 text-faint">
             Click to edit · links open normally
           </p>
@@ -641,7 +644,7 @@ export function TaskDetailNotesSection({
             beginNoteEdit();
           }}
         >
-          <Markdown>{task.notes}</Markdown>
+          <Markdown className="leading-relaxed">{task.notes}</Markdown>
         </div>
       ) : (
         <button

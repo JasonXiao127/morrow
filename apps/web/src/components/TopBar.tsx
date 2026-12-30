@@ -57,7 +57,7 @@ function SyncStatus() {
           await refetch();
         })();
       }}
-      className="hidden min-h-11 min-w-11 items-center justify-center gap-2 rounded-md px-2 text-12 text-muted hover:bg-selection sm:flex"
+      className="hidden min-h-11 min-w-11 items-center justify-center gap-2 rounded-lg px-2 text-12 text-muted transition-colors hover:bg-selection sm:flex"
       title={label}
       aria-label={`${label}. Refresh now.`}
     >
@@ -338,7 +338,7 @@ export function TopBar() {
     <header className="safe-top relative flex min-h-14 shrink-0 items-center gap-1 border-b border-hairline bg-canvas px-2 md:gap-3 md:px-5">
       <button
         type="button"
-        className="icon-btn min-[1180px]:hidden"
+        className="icon-btn rounded-lg min-[1180px]:hidden"
         aria-label="Open navigation"
         aria-haspopup="dialog"
         aria-expanded={sidebarOpen}
@@ -350,7 +350,7 @@ export function TopBar() {
 
       <Link
         to="/today"
-        className="flex min-h-11 items-center gap-2 rounded-md pl-1 md:hidden"
+        className="flex min-h-11 items-center gap-2 rounded-lg pl-1 transition-colors hover:bg-selection md:hidden"
         aria-label="Morrow — Today"
       >
         <BrandMark className="h-7 w-7" />
@@ -362,7 +362,7 @@ export function TopBar() {
       <button
         type="button"
         onClick={openPalette}
-        className="ml-1 hidden h-11 w-full max-w-sm items-center gap-2 rounded-md border border-hairline bg-surface px-3 text-left text-13 text-muted transition-colors hover:border-hairline-strong md:flex lg:ml-3"
+        className="topbar-search ml-1 hidden h-11 w-full max-w-sm items-center gap-2 px-3 text-left text-13 text-muted md:flex lg:ml-3"
         aria-label="Search or jump to. Open command palette."
       >
         <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -374,7 +374,7 @@ export function TopBar() {
         <SyncStatus />
         <button
           type="button"
-          className="icon-btn md:hidden"
+          className="icon-btn rounded-lg md:hidden"
           aria-label="Search and commands"
           onClick={openPalette}
         >
@@ -383,7 +383,7 @@ export function TopBar() {
         {canUseProposals ? (
           <button
             type="button"
-            className="icon-btn relative hidden md:inline-flex"
+            className="icon-btn relative hidden rounded-lg md:inline-flex"
             aria-label={
               firstPending
                 ? `Review proposal: ${firstPending.summary}`
@@ -408,8 +408,9 @@ export function TopBar() {
         <button
           type="button"
           className={cn(
-            "icon-btn hidden md:inline-flex",
-            railVisible && "text-accent",
+            "icon-btn hidden rounded-lg md:inline-flex",
+            railVisible &&
+              "border border-hairline-strong bg-selection text-ink",
           )}
           aria-label="Contextual panel"
           aria-pressed={railVisible}
@@ -430,7 +431,7 @@ export function TopBar() {
         <button
           ref={overflowButtonRef}
           type="button"
-          className="icon-btn relative md:hidden"
+          className="icon-btn relative rounded-lg md:hidden"
           aria-label={overflowButtonLabel(pendingCount)}
           aria-haspopup="menu"
           aria-expanded={overflowOpen}
@@ -461,13 +462,13 @@ export function TopBar() {
             role="menu"
             aria-label="More actions"
             onKeyDown={onOverflowPanelKeyDown}
-            className="absolute right-2 top-full z-[60] mt-1 w-64 max-w-[calc(100vw-1rem)] rounded-md border border-hairline bg-canvas p-1 text-ink shadow-lg md:hidden"
+            className="absolute right-2 top-full z-[60] mt-1 w-64 max-w-[calc(100vw-1rem)] rounded-lg border border-hairline bg-canvas p-1 text-ink shadow-lg md:hidden"
           >
             {canUseProposals ? (
               <button
                 type="button"
                 role="menuitem"
-                className="flex min-h-11 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-13 hover:bg-selection focus-visible:bg-selection"
+                className="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-13 transition-colors hover:bg-selection focus-visible:bg-selection"
                 onClick={runOverflowAction(() => {
                   if (firstPending) openProposal(firstPending.id);
                   else void navigate({ to: "/proposals" });
@@ -497,7 +498,7 @@ export function TopBar() {
               type="button"
               role="menuitem"
               className={cn(
-                "flex min-h-11 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-13 hover:bg-selection focus-visible:bg-selection",
+                "flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-13 transition-colors hover:bg-selection focus-visible:bg-selection",
                 railVisible && railTab === "calendar" && "text-accent",
               )}
               onClick={runOverflowAction(openCalendar)}
@@ -515,7 +516,7 @@ export function TopBar() {
               type="button"
               role="menuitem"
               className={cn(
-                "flex min-h-11 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-13 hover:bg-selection focus-visible:bg-selection",
+                "flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-13 transition-colors hover:bg-selection focus-visible:bg-selection",
                 railVisible && railTab === "hermes" && "text-accent",
               )}
               onClick={runOverflowAction(openHermes)}
@@ -535,7 +536,7 @@ export function TopBar() {
                   : "Inspector: select a reminder"
               }
               className={cn(
-                "flex min-h-11 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-13 hover:bg-selection focus-visible:bg-selection",
+                "flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-13 transition-colors hover:bg-selection focus-visible:bg-selection",
                 railVisible &&
                   railTab === "task" &&
                   Boolean(selectedTaskId) &&
@@ -549,7 +550,7 @@ export function TopBar() {
               />
               <span className="flex-1 truncate">Inspector</span>
             </button>
-            <div className="flex items-center gap-1 rounded-md px-1">
+            <div className="flex items-center gap-1 rounded-lg px-1">
               <ActivityPopover />
               <span className="text-13">Recent activity</span>
             </div>
@@ -558,7 +559,7 @@ export function TopBar() {
 
         <Link
           to="/settings"
-          className="icon-btn relative min-[1180px]:hidden"
+          className="icon-btn relative rounded-lg min-[1180px]:hidden"
           aria-label={
             notificationsNeedAttention
               ? "Settings. Notifications need attention."

@@ -129,7 +129,7 @@ export function UpcomingPage() {
       <PageHeader
         eyebrow={
           <span className="serif text-17 text-muted">
-            {formatMonthYear(now, zone)}
+            {mode === "month" ? "Calendar" : formatMonthYear(now, zone)}
           </span>
         }
         title="Upcoming"
@@ -187,12 +187,12 @@ export function UpcomingPage() {
           {dateFilter ? (
             <button
               type="button"
-              className="mt-2 text-12 text-accent underline underline-offset-2"
+              className="btn btn-secondary mt-2 min-h-8 gap-1.5 px-2.5 text-12"
               onClick={() =>
                 void navigate({ to: "/upcoming", search: { view: "list" } })
               }
             >
-              Clear the {dateFilter} filter
+              Clear the {formatGroupDate(dateFilter, now, zone)} filter
             </button>
           ) : null}
 

@@ -69,6 +69,7 @@ export function MiniCalendar({
   tasks,
   onSelectDate,
   anchorDateKey,
+  selectedDateKey,
 }: {
   tasks: Task[];
   onSelectDate?: (date: string) => void;
@@ -79,6 +80,8 @@ export function MiniCalendar({
    * today when that month is the current month.
    */
   anchorDateKey?: string | null;
+  /** Optional active day highlight (e.g. the routed `/day/<date>` route). */
+  selectedDateKey?: string | null;
 }) {
   const navigate = useNavigate();
   const { user, settings, dailyNotes } = useAppData();
@@ -243,6 +246,7 @@ export function MiniCalendar({
           const key = dateKey(date);
           const inMonth = date.getMonth() === month;
           const isToday = key === todayKey;
+          const isSelected = selectedDateKey === key;
           const count = scheduled.get(key) ?? 0;
           const hasNote = noteDates.has(key);
           return (
@@ -258,33 +262,44 @@ export function MiniCalendar({
               }`}
               aria-current={isToday ? "date" : undefined}
               className={cn(
-                "touch-min-44 relative flex h-9 items-center justify-center rounded-md text-[11px] tabular-nums transition-colors hover:bg-selection",
+                "touch-min-44 relative flex h-9 flex-col items-center justify-center gap-0.5 rounded-md text-[11px] tabular-nums transition-colors hover:bg-selection",
                 isToday
                   ? "bg-accent font-semibold text-accent-ink"
                   : !inMonth
                     ? "text-faint"
                     : "text-ink-soft",
+                !isToday &&
+                  isSelected &&
+                  "bg-accent-soft font-semibold text-accent ring-1 ring-inset ring-accent",
+                isToday &&
+                  isSelected &&
+                  "ring-2 ring-accent/40 ring-offset-1 ring-offset-surface",
               )}
             >
-              {date.getDate()}
-              {count > 0 ? (
-                <span
-                  className={cn(
-                    "absolute bottom-1.5 h-1 w-1 rounded-full",
-                    isToday ? "bg-accent-ink" : "bg-accent",
-                  )}
-                  aria-hidden="true"
-                />
-              ) : null}
-              {hasNote ? (
-                <span
-                  className={cn(
-                    "absolute bottom-0.5 h-0.5 w-2 rounded-full",
-                    isToday ? "bg-accent-ink/60" : "bg-ink/30",
-                  )}
-                  aria-hidden="true"
-                />
-              ) : null}
+              <span className="flex h-4 items-center leading-none">
+                {date.getDate()}
+              </span>
+              <span
+                className="flex h-1 items-center justify-center gap-0.5"
+                aria-hidden="true"
+              >
+                {count > 0 ? (
+                  <span
+                    className={cn(
+                      "h-1 w-1 rounded-full",
+                      isToday ? "bg-accent-ink" : "bg-accent",
+                    )}
+                  />
+                ) : null}
+                {hasNote ? (
+                  <span
+                    className={cn(
+                      "h-0.5 w-2.5 rounded-full",
+                      isToday ? "bg-accent-ink/60" : "bg-ink/30",
+                    )}
+                  />
+                ) : null}
+              </span>
             </button>
           );
         })}

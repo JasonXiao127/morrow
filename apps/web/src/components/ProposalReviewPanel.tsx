@@ -94,10 +94,10 @@ function DiffCard({
             {item.detail}
           </p>
           {canMove ? (
-            <label className="mt-1.5 flex items-center gap-1 text-[11px] text-muted">
+            <label className="mt-1.5 flex min-w-0 flex-col gap-1 text-[11px] text-muted">
               <span className="shrink-0">● List</span>
               <select
-                className="touch-min-44 min-h-8 min-w-0 flex-1 rounded border border-hairline bg-canvas px-1 text-[11px] text-ink-soft"
+                className="touch-min-44 min-h-8 w-full min-w-[140px] rounded border border-hairline bg-canvas px-1.5 text-[11px] text-ink-soft"
                 value={listId === undefined ? "" : (listId ?? "__inbox__")}
                 disabled={!pending}
                 onChange={(event) => {

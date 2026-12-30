@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, CheckSquare, List, Pin, PinOff, Plus } from "lucide-react";
+import { ArrowUpRight, CheckSquare, List, Pin, Plus, Users } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
 import { NewListDialog } from "@/components/NewListDialog";
 import { PageHeader } from "@/components/PageHeader";
@@ -38,10 +38,10 @@ function ListCard({
   return (
     <div
       data-list-color={listColorSlug(list.color)}
-      className="group flex min-h-[164px] flex-col rounded-lg border border-hairline bg-surface p-3.5 transition-colors hover:border-hairline-strong hover:bg-selection/40"
+      className="index-card group flex min-h-[164px] flex-col p-3.5"
     >
       <div className="flex items-start gap-2">
-        <span className="list-dot mt-1.5" aria-hidden="true" />
+        <span className="list-dot mt-2.5" aria-hidden="true" />
         <Link
           to="/lists/$listId"
           params={{ listId: list.id }}
@@ -53,7 +53,6 @@ function ListCard({
           </h2>
           <p className="mt-0.5 text-12 text-muted">
             {open.length} open {plural(open.length, "task")}
-            {checklist ? " · checklist" : ""}
           </p>
         </Link>
         <button
@@ -69,18 +68,31 @@ function ListCard({
           }
         >
           {list.pinned ? (
-            <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
+            <Pin
+              className="h-3.5 w-3.5 fill-accent/20 text-accent"
+              aria-hidden="true"
+            />
           ) : (
             <Pin className="h-3.5 w-3.5" aria-hidden="true" />
           )}
         </button>
       </div>
 
-      {checklist ? (
-        <span className="mt-2 inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
-          <CheckSquare className="h-3 w-3" aria-hidden="true" />
-          checklist
-        </span>
+      {checklist || list.shared ? (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {checklist ? (
+            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
+              <CheckSquare className="h-3 w-3" aria-hidden="true" />
+              checklist
+            </span>
+          ) : null}
+          {list.shared ? (
+            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
+              <Users className="h-3 w-3" aria-hidden="true" />
+              Shared
+            </span>
+          ) : null}
+        </div>
       ) : null}
 
       <ul className="mt-2.5 min-h-0 flex-1 space-y-0.5">
@@ -89,7 +101,14 @@ function ListCard({
         ) : (
           preview.map((task) => (
             <li key={task.id} className="flex items-center gap-1.5 text-12">
-              <span className="h-1 w-1 shrink-0 rounded-full bg-faint" aria-hidden="true" />
+              {checklist ? (
+                <span
+                  className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-check-border bg-canvas"
+                  aria-hidden="true"
+                />
+              ) : (
+                <span className="list-dot" aria-hidden="true" />
+              )}
               <span className="truncate text-ink-soft">{task.title}</span>
             </li>
           ))
@@ -99,7 +118,7 @@ function ListCard({
       <Link
         to="/lists/$listId"
         params={{ listId: list.id }}
-        className="mt-2 inline-flex items-center gap-1 text-[11px] text-faint transition-colors group-hover:text-accent"
+        className="mt-auto inline-flex items-center gap-1 border-t border-hairline/70 pt-3 text-[11px] text-faint transition-colors group-hover:text-accent"
         tabIndex={-1}
         aria-hidden="true"
       >
@@ -118,22 +137,25 @@ export function ListsPage() {
   return (
     <div className="mx-auto w-full max-w-[980px] px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
-        eyebrow={<span className="label-caps">Contexts, not folders</span>}
+        eyebrow={<span className="label-caps">Lists</span>}
         title="Lists"
-        description="Optional homes for related reminders. Pin the ones you use every day; Today and Inbox work without them."
+        description="Group related tasks or keep reusable checklists."
         actions={
           <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => setNewListOpen(true)}
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              New list
-            </button>
+            {lists.length > 0 ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setNewListOpen(true)}
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                New list
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn btn-primary"
+              aria-label="Add reminder"
               onClick={() => openCapture()}
             >
               <Plus className="h-4 w-4" aria-hidden="true" />

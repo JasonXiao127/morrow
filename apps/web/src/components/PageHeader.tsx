@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { cn } from "@/lib/utils";
 
 export function PageHeader({
   eyebrow,
@@ -16,13 +17,15 @@ export function PageHeader({
   bordered?: boolean;
 }) {
   return (
-    <header className={bordered ? "border-b border-hairline pb-5 md:pb-6" : "pb-4 md:pb-5"}>
-      <div className="flex flex-wrap items-start justify-between gap-4">
+    <header
+      className={cn("pb-4 md:pb-5", bordered && "border-b border-hairline")}
+    >
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="min-w-0">
           {eyebrow ? (
             <div className="mb-1.5 text-13 text-muted">{eyebrow}</div>
           ) : null}
-          <h1 className="serif text-28 text-ink md:text-[2rem] md:leading-[2.25rem]">
+          <h1 className="display-title text-28 text-ink md:text-[2rem] md:leading-[2.25rem]">
             {title}
           </h1>
           {description ? (

@@ -20,6 +20,7 @@ export function SettingsAccountSection({
   isOwner,
   perUserMcp,
   user,
+  settings,
   zones,
   detected,
   updateSettings,
@@ -28,6 +29,7 @@ export function SettingsAccountSection({
   isOwner: boolean;
   perUserMcp: boolean;
   user: ReturnType<typeof useAppData>["user"];
+  settings: ReturnType<typeof useAppData>["settings"];
   zones: string[];
   detected: string;
   updateSettings: ReturnType<typeof useUpdateSettings>;
@@ -44,14 +46,23 @@ export function SettingsAccountSection({
     signOut,
   } = account;
 
+  const savedAccountTimezone = user?.timezone || detected;
+  const timezoneDirty = accountTimezone !== savedAccountTimezone;
+  const savedWeekStartsOn = settings["weekStartsOn"] === 1 ? 1 : 0;
+  const savedDefaultRemindTime =
+    typeof settings["defaultRemindTime"] === "string"
+      ? (settings["defaultRemindTime"] as string)
+      : "09:00";
+  const preferencesDirty =
+    weekStartsOn !== savedWeekStartsOn ||
+    defaultRemindTime !== savedDefaultRemindTime;
+
   return (
     <div className="space-y-4">
       <div>
         <h2 className="serif text-22">Account</h2>
         <p className="mt-1 text-13 text-muted">
-          {isOwner
-            ? "Your account. Add more people below; each account starts private."
-            : "Your account. The workspace owner manages additional people."}
+          Profile, timezone, and workspace accounts.
         </p>
       </div>
 
@@ -68,14 +79,28 @@ export function SettingsAccountSection({
               {user?.email || "Local account · no email"}
             </p>
           </div>
-          <StatusPill tone="success">Local</StatusPill>
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusPill tone="success">Local</StatusPill>
+            <button
+              type="button"
+              className="btn btn-danger shrink-0"
+              onClick={() => void signOut()}
+              disabled={signingOut}
+            >
+              <LogOut className="h-4 w-4" aria-hidden="true" />
+              {signingOut ? "Signing out…" : "Sign out"}
+            </button>
+          </div>
         </div>
         <div className="mt-4">
           <Row label="Username" value={user?.username || "owner"} />
           <Row label="Session" value="7-day idle · 30-day absolute" />
           <Row label="Workspace" value="Self-hosted · private accounts" />
         </div>
-        <div className="mt-4">
+      </Panel>
+
+      <Panel title="Preferences">
+        <div>
           <label htmlFor="account-timezone" className="field-label">
             Account timezone
           </label>
@@ -96,14 +121,13 @@ export function SettingsAccountSection({
             </select>
             <button
               type="button"
-              className="btn btn-primary"
+              className={
+                timezoneDirty ? "btn btn-primary" : "btn btn-secondary"
+              }
               onClick={() =>
                 updateMyTimezone.mutate(accountTimezone)
               }
-              disabled={
-                updateMyTimezone.isPending ||
-                accountTimezone === (user?.timezone || detected)
-              }
+              disabled={updateMyTimezone.isPending || !timezoneDirty}
               aria-busy={updateMyTimezone.isPending}
             >
               {updateMyTimezone.isPending ? "Saving…" : "Save timezone"}
@@ -152,8 +176,10 @@ export function SettingsAccountSection({
             <div className="mt-2 flex justify-end">
               <button
                 type="button"
-                className="btn btn-secondary"
-                disabled={updateSettings.isPending}
+                className={
+                  preferencesDirty ? "btn btn-primary" : "btn btn-secondary"
+                }
+                disabled={updateSettings.isPending || !preferencesDirty}
                 onClick={() =>
                   updateSettings.mutate({
                     weekStartsOn,
@@ -166,15 +192,6 @@ export function SettingsAccountSection({
             </div>
           </div>
         ) : null}
-        <button
-          type="button"
-          className="btn btn-danger mt-4"
-          onClick={() => void signOut()}
-          disabled={signingOut}
-        >
-          <LogOut className="h-4 w-4" aria-hidden="true" />
-          {signingOut ? "Signing out…" : "Sign out"}
-        </button>
       </Panel>
 
       <PasswordPanel />

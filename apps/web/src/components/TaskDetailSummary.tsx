@@ -20,6 +20,9 @@ import {
 import { scheduleForTask } from "@/lib/schedule";
 import type { TaskEditField } from "./TaskDetailEditForm";
 
+const editButtonClass =
+  "btn btn-ghost ml-auto min-h-11 shrink-0 gap-1 px-2 text-12 text-faint hover:text-ink";
+
 export function TaskDetailSummary({
   task,
   accountTimezone,
@@ -76,7 +79,7 @@ export function TaskDetailSummary({
     <button
       type="button"
       ref={reminderEditButtonRef}
-      className="btn btn-ghost min-h-11 px-2 text-12"
+      className={editButtonClass}
       aria-label={`Edit reminder, currently ${reminderLabel}`}
       onClick={() => beginEdit("reminder")}
     >
@@ -87,114 +90,108 @@ export function TaskDetailSummary({
 
   return (
     <dl className="mt-7 divide-y divide-hairline overflow-hidden rounded-md border border-hairline bg-canvas text-13">
-      <div className="flex gap-3 px-3 py-3">
+      <div className="flex items-center justify-between gap-3 px-3 py-3">
         <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
           <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
           When
         </dt>
-        <dd className="min-w-0 text-ink-soft">
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <span>{whenLabel}</span>
-            <button
-              type="button"
-              ref={dateEditButtonRef}
-              className="btn btn-ghost min-h-11 px-2 text-12"
-              aria-label={`Edit when, currently ${whenLabel}`}
-              onClick={() => beginEdit("date")}
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              Edit
-            </button>
-          </span>
+        <dd className="flex min-w-0 flex-1 items-center gap-2 text-ink-soft">
+          <span className="min-w-0 flex-1">{whenLabel}</span>
+          <button
+            type="button"
+            ref={dateEditButtonRef}
+            className={editButtonClass}
+            aria-label={`Edit when, currently ${whenLabel}`}
+            onClick={() => beginEdit("date")}
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            Edit
+          </button>
         </dd>
       </div>
-      <div className="flex gap-3 px-3 py-3">
+      <div className="flex items-center justify-between gap-3 px-3 py-3">
         <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
           <ListIcon className="h-3.5 w-3.5" aria-hidden="true" />
           List
         </dt>
-        <dd className="min-w-0 text-ink-soft">
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <span className="truncate">{listLabel}</span>
-            <button
-              type="button"
-              ref={listEditButtonRef}
-              className="btn btn-ghost min-h-11 px-2 text-12"
-              aria-label={`Edit list, currently ${listLabel}`}
-              onClick={() => beginEdit("list")}
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              Edit
-            </button>
-          </span>
+        <dd className="flex min-w-0 flex-1 items-center gap-2 text-ink-soft">
+          <span className="min-w-0 flex-1 truncate">{listLabel}</span>
+          <button
+            type="button"
+            ref={listEditButtonRef}
+            className={editButtonClass}
+            aria-label={`Edit list, currently ${listLabel}`}
+            onClick={() => beginEdit("list")}
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            Edit
+          </button>
         </dd>
       </div>
-      <div className="flex gap-3 px-3 py-3">
+      <div className="flex items-center justify-between gap-3 px-3 py-3">
         <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
           <Repeat2 className="h-3.5 w-3.5" aria-hidden="true" />
           Repeat
         </dt>
-        <dd className="min-w-0 text-ink-soft">
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <span>{repeatSummary}</span>
-            <button
-              type="button"
-              ref={repeatEditButtonRef}
-              className="btn btn-ghost min-h-11 px-2 text-12"
-              aria-label={`Edit repeat, currently ${repeatSummary}`}
-              onClick={() => beginEdit("repeat")}
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              Edit
-            </button>
-          </span>
+        <dd className="flex min-w-0 flex-1 items-center gap-2 text-ink-soft">
+          <span className="min-w-0 flex-1">{repeatSummary}</span>
+          <button
+            type="button"
+            ref={repeatEditButtonRef}
+            className={editButtonClass}
+            aria-label={`Edit repeat, currently ${repeatSummary}`}
+            onClick={() => beginEdit("repeat")}
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            Edit
+          </button>
         </dd>
       </div>
-      <div className="flex gap-3 px-3 py-3">
+      <div className="flex items-center justify-between gap-3 px-3 py-3">
         <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
           <Flag className="h-3.5 w-3.5" aria-hidden="true" />
           Priority
         </dt>
-        <dd className="min-w-0 text-ink-soft">
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <span>{priorityLabel}</span>
-            <button
-              type="button"
-              ref={priorityEditButtonRef}
-              className="btn btn-ghost min-h-11 px-2 text-12"
-              aria-label={`Edit priority, currently ${priorityLabel}`}
-              onClick={() => beginEdit("priority")}
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              Edit
-            </button>
-          </span>
+        <dd className="flex min-w-0 flex-1 items-center gap-2 text-ink-soft">
+          <span className="min-w-0 flex-1">{priorityLabel}</span>
+          <button
+            type="button"
+            ref={priorityEditButtonRef}
+            className={editButtonClass}
+            aria-label={`Edit priority, currently ${priorityLabel}`}
+            onClick={() => beginEdit("priority")}
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            Edit
+          </button>
         </dd>
       </div>
-      <div className="flex gap-3 px-3 py-3">
+      <div className="flex items-center justify-between gap-3 px-3 py-3">
         <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
           <Bell className="h-3.5 w-3.5" aria-hidden="true" />
           Reminder
         </dt>
-        <dd className="min-w-0 text-ink-soft">
+        <dd className="flex min-w-0 flex-1 items-center gap-2 text-ink-soft">
           {snoozed ? (
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <span>
-                Snoozed until {snoozeUntilLabel(task, accountTimezone)}
+            <>
+              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <span className="tabular">
+                  Snoozed until {snoozeUntilLabel(task, accountTimezone)}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost min-h-11 px-2 text-12"
+                  onClick={clearSnooze}
+                  disabled={updateTaskPending}
+                >
+                  Clear snooze
+                </button>
               </span>
-              <button
-                type="button"
-                className="btn btn-ghost min-h-11 px-2 text-12"
-                onClick={clearSnooze}
-                disabled={updateTaskPending}
-              >
-                Clear snooze
-              </button>
               {reminderEditButton}
-            </span>
+            </>
           ) : (
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <span>
+            <>
+              <span className="min-w-0 flex-1 tabular">
                 {task.remindAt ? (
                   formatTimestamp(task.remindAt, accountTimezone)
                 ) : task.nextOccurrenceAt ? (
@@ -204,17 +201,17 @@ export function TaskDetailSummary({
                 )}
               </span>
               {reminderEditButton}
-            </span>
+            </>
           )}
         </dd>
       </div>
       {task.completedAt ? (
-        <div className="flex gap-3 px-3 py-3">
+        <div className="flex items-center justify-between gap-3 px-3 py-3">
           <dt className="flex w-24 shrink-0 items-center gap-2 text-muted">
             <Check className="h-3.5 w-3.5" aria-hidden="true" />
             Completed
           </dt>
-          <dd className="min-w-0 text-ink-soft">
+          <dd className="min-w-0 flex-1 text-ink-soft tabular">
             {formatTimestamp(task.completedAt, accountTimezone)}
           </dd>
         </div>
