@@ -490,12 +490,12 @@ export function TaskDetailNotesSection({
           <h3 id="task-notes-heading" className="label-caps shrink-0">
             Notes
           </h3>
-          <p className="mt-0.5 text-11 text-faint">Markdown supported</p>
+          <p className="mt-0.5 text-12 text-faint">Markdown supported</p>
         </div>
         <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
           {noteStatus !== "idle" ? (
             <span
-              className="text-11 text-faint"
+              className="text-12 text-faint"
               role="status"
               aria-live="polite"
             >
@@ -554,7 +554,7 @@ export function TaskDetailNotesSection({
           }}
         >
           <Markdown className="leading-relaxed">{noteDraft}</Markdown>
-          <p className="mt-2 text-11 text-faint">
+          <p className="mt-2 text-12 text-faint">
             Click to edit · links open normally
           </p>
         </div>

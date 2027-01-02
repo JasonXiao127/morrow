@@ -715,7 +715,7 @@ export function HermesPocketBar({
             >
               <p
                 className={cn(
-                  "text-11 font-semibold uppercase tracking-wide",
+                  "text-12 font-semibold uppercase tracking-wide",
                   turn.role === "user" ? "text-faint" : "text-accent",
                 )}
               >
@@ -730,7 +730,7 @@ export function HermesPocketBar({
 
         {exchange ? (
           <div className="rounded-md border border-hairline bg-surface/70 px-2.5 py-2">
-            <p className="text-11 font-semibold uppercase tracking-wide text-accent">
+            <p className="text-12 font-semibold uppercase tracking-wide text-accent">
               Hermes
             </p>
             <p className="mt-0.5 whitespace-pre-line text-12 leading-relaxed text-ink-soft">
@@ -750,7 +750,7 @@ export function HermesPocketBar({
             aria-live="off"
             className="rounded-md border border-hairline bg-canvas/70 px-2.5 py-2"
           >
-            <p className="text-11 font-semibold uppercase tracking-wide text-faint">
+            <p className="text-12 font-semibold uppercase tracking-wide text-faint">
               You
             </p>
             <p className="mt-0.5 whitespace-pre-line text-12 leading-relaxed text-ink-soft">
@@ -797,7 +797,7 @@ export function HermesPocketBar({
 
         {isPending && pendingPrompt ? (
           <div className="rounded-md border border-hairline bg-canvas/70 px-2.5 py-2">
-            <p className="text-11 font-semibold uppercase tracking-wide text-faint">
+            <p className="text-12 font-semibold uppercase tracking-wide text-faint">
               You
             </p>
             <p className="mt-0.5 whitespace-pre-line text-12 leading-relaxed text-ink-soft">
@@ -835,7 +835,7 @@ export function HermesPocketBar({
               </p>
               <span
                 data-testid="hermes-elapsed"
-                className="font-mono text-11 tabular-nums text-faint"
+                className="font-mono text-12 tabular-nums text-faint"
                 aria-hidden="true"
               >
                 {formatElapsed(elapsedMs)}
@@ -872,7 +872,7 @@ export function HermesPocketBar({
             {progress?.steps.length ? (
               <ol
                 aria-label="Hermes progress steps"
-                className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-11 text-faint"
+                className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-12 text-faint"
               >
                 {progress.steps.map((step, index) => (
                   <li
@@ -902,7 +902,7 @@ export function HermesPocketBar({
       ) : null}
 
       <form
-        className="shrink-0 border-t border-hairline p-2"
+        className="shrink-0 border-t border-hairline p-2 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] md:pb-2"
         onSubmit={(event) => {
           event.preventDefault();
           send(prompt);
@@ -936,7 +936,7 @@ export function HermesPocketBar({
             <ArrowUp className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-        <p className="mt-1 px-1 text-[10px] leading-relaxed text-faint">
+        <p className="mt-1 px-1 text-12 leading-relaxed text-faint">
           {activeView === "list" && activeList
             ? `Context: ${listDisplayName(activeList)} list note`
             : activeView === "day"

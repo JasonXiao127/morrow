@@ -13,7 +13,10 @@ import {
 } from "lucide-react";
 import type { Task } from "@/api";
 import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
-import { useMenuCollisionPadding } from "@/lib/useMobileViewport";
+import {
+  useMenuCollisionPadding,
+  useMenuSheetOpenGuard,
+} from "@/lib/useMobileViewport";
 import type { TaskEditField } from "./TaskDetailEditForm";
 
 export function TaskDetailFooter({
@@ -54,13 +57,15 @@ export function TaskDetailFooter({
   setConfirmDelete: Dispatch<SetStateAction<boolean>>;
 }) {
   const collisionPadding = useMenuCollisionPadding();
+  const snoozeSheet = useMenuSheetOpenGuard();
+  const actionsSheet = useMenuSheetOpenGuard();
   return (
-    <div className="safe-bottom flex shrink-0 flex-nowrap items-center gap-2 overflow-x-auto border-t border-hairline bg-surface px-4 py-3 md:justify-end">
+    <div className="safe-bottom flex shrink-0 flex-nowrap items-center gap-2 overflow-x-auto border-t border-hairline bg-canvas/95 px-4 py-3 backdrop-blur-sm md:justify-end">
       {editing ? (
         <>
           <button
             type="button"
-            className="btn btn-secondary min-w-max flex-1 whitespace-nowrap md:min-w-[110px] md:flex-none"
+            className="btn btn-secondary flex-1 whitespace-nowrap md:min-w-[110px] md:flex-none"
             onClick={cancelEdit}
             disabled={updateTaskPending}
           >
@@ -68,7 +73,7 @@ export function TaskDetailFooter({
           </button>
           <button
             type="button"
-            className="btn btn-primary min-w-max flex-1 whitespace-nowrap md:min-w-[150px] md:flex-none"
+            className="btn btn-primary flex-1 whitespace-nowrap md:min-w-[150px] md:flex-none"
             onClick={() => void save()}
             disabled={updateTaskPending}
             aria-busy={updateTaskPending}
@@ -80,7 +85,7 @@ export function TaskDetailFooter({
         <>
       <button
         type="button"
-        className="btn btn-primary min-w-max flex-1 whitespace-nowrap md:min-w-[160px] md:flex-none"
+        className="btn btn-primary flex-1 whitespace-nowrap md:min-w-[160px] md:flex-none"
         onClick={() => (done ? reopen(task) : complete(task))}
         disabled={completing || (done && reopening)}
         aria-busy={done ? reopening : completing}
@@ -99,7 +104,9 @@ export function TaskDetailFooter({
             : "Mark done"}
       </button>
 
-      <DropdownMenu.Root>
+      <DropdownMenu.Root
+        onOpenChange={(open) => snoozeSheet.onOpenChange(open, () => undefined)}
+      >
         <DropdownMenu.Trigger asChild>
           <button
             type="button"
@@ -107,6 +114,7 @@ export function TaskDetailFooter({
             disabled={done || snoozing}
             aria-label="Snooze task"
             aria-busy={snoozing}
+            onPointerDown={snoozeSheet.onTriggerPointerDown}
           >
             <Clock3 className="h-4 w-4" aria-hidden="true" />
             Snooze
@@ -117,6 +125,7 @@ export function TaskDetailFooter({
             sideOffset={6}
             align="end"
             collisionPadding={collisionPadding}
+            {...snoozeSheet.openingProps}
             className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1.5 text-13 shadow-lg"
           >
             {[
@@ -139,12 +148,15 @@ export function TaskDetailFooter({
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
-      <DropdownMenu.Root>
+      <DropdownMenu.Root
+        onOpenChange={(open) => actionsSheet.onOpenChange(open, () => undefined)}
+      >
         <DropdownMenu.Trigger asChild>
           <button
             type="button"
             className="icon-btn border border-hairline-strong"
             aria-label="More task actions"
+            onPointerDown={actionsSheet.onTriggerPointerDown}
           >
             <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -154,6 +166,7 @@ export function TaskDetailFooter({
             sideOffset={6}
             align="end"
             collisionPadding={collisionPadding}
+            {...actionsSheet.openingProps}
             className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto min-w-52 rounded-md border border-hairline bg-canvas p-1.5 text-13 shadow-lg"
           >
             {variant === "inspector" ? (

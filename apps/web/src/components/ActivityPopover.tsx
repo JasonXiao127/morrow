@@ -118,7 +118,7 @@ export function ActivityPopover() {
                       </p>
                     ) : null}
                     {at ? (
-                      <p className="mt-0.5 tabular text-[11px] text-faint">
+                      <p className="mt-0.5 tabular text-12 text-faint">
                         {formatRelativeTime(Date.parse(at), now)}
                       </p>
                     ) : null}

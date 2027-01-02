@@ -1,6 +1,8 @@
 import { useId, useState, type FormEvent } from "react";
 import * as Switch from "@radix-ui/react-switch";
 import { Pencil, Plus, Send, Trash2 } from "lucide-react";
+import { formatTimestamp } from "@/lib/format";
+import { useAppData } from "@/lib/queries";
 import { Panel, StatusPill } from "@/components/settings/SettingsPrimitives";
 import {
   notificationTargetCapabilitiesCopy,
@@ -30,15 +32,9 @@ const NTFY_PRIORITY_LABELS: Record<number, string> = {
 
 /** Shared Radix switch styling, matching HermesMcpPanel. */
 const SWITCH_CLASS =
-  "relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60";
+  "relative h-6 w-10 shrink-0 rounded-full before:absolute before:-inset-[10px] before:content-['']";
 const SWITCH_THUMB_CLASS =
-  "block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]";
-
-function formatTimestamp(value: string | null): string {
-  if (!value) return "Never";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
+  "block h-5 w-5 translate-x-0.5 rounded-full transition-transform data-[state=checked]:translate-x-[18px]";
 
 function targetHealth(target: NotificationTarget): {
   tone: StatusTone;
@@ -66,7 +62,8 @@ function targetConfigSummary(target: NotificationTarget): string {
     const baseUrl = target.config.baseUrl || "Server URL not set";
     const topic = target.config.topic || "topic not set";
     const priority = target.config.priority ?? 3;
-    return `${baseUrl} · topic ${topic} · priority ${priority}`;
+    const priorityLabel = NTFY_PRIORITY_LABELS[priority] ?? priority;
+    return `${baseUrl} · topic ${topic} · priority ${priorityLabel}`;
   }
   return `${target.config.url || "URL not set"} · auth ${target.config.authMode ?? "none"}`;
 }
@@ -87,6 +84,7 @@ export function SettingsNotificationTargetsPanel() {
   const deleteTarget = useDeleteNotificationTarget();
   const testTarget = useTestNotificationTarget();
 
+  const { user } = useAppData();
   const uid = useId();
   const fieldId = (name: string) => `${uid}-${name}`;
 
@@ -701,7 +699,7 @@ export function SettingsNotificationTargetsPanel() {
                     </p>
                     <p className="mt-1 text-12 leading-relaxed text-muted">
                       {target.lastSuccessAt
-                        ? `Last success ${formatTimestamp(target.lastSuccessAt)}`
+                        ? `Last success ${formatTimestamp(target.lastSuccessAt, user?.timezone ?? undefined)}`
                         : "No successful delivery yet"}
                       {target.failCount > 0
                         ? ` · ${target.failCount} failure${target.failCount === 1 ? "" : "s"}`

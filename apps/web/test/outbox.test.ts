@@ -1860,7 +1860,7 @@ describe("offline outbox", () => {
           target: "settings",
           patch: { theme: "light", hermesMode: "on", password: "hunter2" },
         },
-        createdAt: "2027-01-01T00:00:00.000Z",
+        createdAt: new Date(Date.now() + 86_400_000).toISOString(),
         attempts: 0,
       });
 

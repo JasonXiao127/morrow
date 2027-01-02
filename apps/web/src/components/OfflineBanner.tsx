@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import { announce } from "@/lib/announce";
 import { useOnline, useOutboxState } from "@/lib/hooks";
+import { useAppData } from "@/lib/queries";
 import { replayOutbox } from "@/lib/outbox";
 import {
   getPersistedSnapshotTimestamp,
@@ -21,6 +22,7 @@ import { OutboxPanel } from "./OutboxPanel";
  */
 export function OfflineBanner() {
   const online = useOnline();
+  const { user } = useAppData();
   const outbox = useOutboxState();
   const queryClient = useQueryClient();
   const [panelOpen, setPanelOpen] = useState(false);
@@ -137,7 +139,11 @@ export function OfflineBanner() {
         </span>
       </div>
 
-      <OutboxPanel open={panelOpen} onOpenChange={setPanelOpen} />
+      <OutboxPanel
+        open={panelOpen}
+        onOpenChange={setPanelOpen}
+        timezone={user?.timezone ?? undefined}
+      />
     </>
   );
 }

@@ -4,6 +4,7 @@ import * as Switch from "@radix-ui/react-switch";
 import { Copy, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage, authApi } from "@/api";
+import { formatTimestamp } from "@/lib/format";
 import { useAppData, useUpdateSettings } from "@/lib/queries";
 import {
   Panel,
@@ -22,20 +23,16 @@ import {
   type McpToken,
 } from "@/lib/mcp";
 
-function formatTimestamp(value: string | null): string {
-  if (!value) return "Never";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
-
 function McpTokenList({
   tokens,
   onRevoke,
   revokingId,
+  timeZone,
 }: {
   tokens: McpToken[];
   onRevoke: (token: McpToken) => void;
   revokingId: string | null;
+  timeZone?: string;
 }) {
   if (tokens.length === 0) {
     return (
@@ -66,16 +63,18 @@ function McpTokenList({
             </div>
             <p className="mono mt-0.5 truncate text-12 text-muted">{token.id}</p>
             <p className="mt-1 text-12 leading-relaxed text-muted">
-              Created {formatTimestamp(token.createdAt)} · Last used{" "}
-              {token.lastUsedAt ? formatTimestamp(token.lastUsedAt) : "never"}
+              Created {formatTimestamp(token.createdAt, timeZone)} · Last used{" "}
+              {token.lastUsedAt
+                ? formatTimestamp(token.lastUsedAt, timeZone)
+                : "never"}
               {token.revokedAt
-                ? ` · Revoked ${formatTimestamp(token.revokedAt)}`
+                ? ` · Revoked ${formatTimestamp(token.revokedAt, timeZone)}`
                 : ""}
             </p>
             <p className="mt-0.5 text-12 text-faint">
               Scopes: {token.scopes.join(", ") || "none"}
               {token.expiresAt
-                ? ` · Expires ${formatTimestamp(token.expiresAt)}`
+                ? ` · Expires ${formatTimestamp(token.expiresAt, timeZone)}`
                 : ""}
             </p>
           </div>
@@ -105,7 +104,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
   const [password, setPassword] = useState("");
   const [plaintext, setPlaintext] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const { settings } = useAppData();
+  const { settings, user } = useAppData();
   const updateSettings = useUpdateSettings();
   const [mode, setMode] = useState(
     typeof settings["hermesMode"] === "string"
@@ -253,10 +252,11 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                     In-app Hermes
                   </p>
                   <p className="mt-0.5 text-12 leading-relaxed text-muted">
-                    Off by default. Direct LLM uses HERMES_LLM_API_KEY (or
-                    OPENAI_API_KEY); the gateway forwards to an owner-configured
-                    endpoint. Credentials never enter bootstrap, settings, or
-                    backups.
+                    Off by default. Direct LLM uses{" "}
+                    <code className="mono text-12">HERMES_LLM_API_KEY</code>{" "}
+                    (or <code className="mono text-12">OPENAI_API_KEY</code>);
+                    the gateway forwards to an owner-configured endpoint.
+                    Credentials never enter bootstrap, settings, or backups.
                   </p>
                 </div>
                 <StatusPill tone={mode === "off" ? "muted" : "success"}>
@@ -303,9 +303,15 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                     aria-label="Hermes gateway URL"
                   />
                   <span className="field-help">
-                    HTTPS only by default. Private/loopback hosts need
-                    HERMES_GATEWAY_ALLOW_PRIVATE=1; plain HTTP needs
-                    HERMES_GATEWAY_ALLOW_HTTP=1.
+                    HTTPS only by default. Private/loopback hosts need{" "}
+                    <code className="mono text-12">
+                      HERMES_GATEWAY_ALLOW_PRIVATE=1
+                    </code>
+                    ; plain HTTP needs{" "}
+                    <code className="mono text-12">
+                      HERMES_GATEWAY_ALLOW_HTTP=1
+                    </code>
+                    .
                   </span>
                 </label>
               ) : null}
@@ -315,7 +321,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                     Notify me about Hermes proposals
                   </p>
                   <p className="mt-0.5 text-12 leading-relaxed text-muted">
-                    Push notification when Hermes creates a proposal for your
+                    Notification when Hermes creates a proposal for your
                     review. Only takes effect when Hermes is enabled and Web
                     Push is configured on this server.
                   </p>
@@ -325,9 +331,9 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                   disabled={mode === "off"}
                   onCheckedChange={setNotifyProposals}
                   aria-label="Notify me about Hermes proposals"
-                  className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
+                  className="relative h-6 w-10 shrink-0 rounded-full before:absolute before:-inset-[10px] before:content-['']"
                 >
-                  <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
+                  <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full transition-transform data-[state=checked]:translate-x-[18px]" />
                 </Switch.Root>
               </div>
               <div className="mt-3 flex justify-end">
@@ -353,9 +359,16 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                   MCP listener enabled
                 </p>
                 <p className="mt-0.5 text-12 leading-relaxed text-muted">
-                  {isOwner
-                    ? "A kill switch for new MCP requests. A deployment-level MCP_ENABLED=false always wins, and revoking tokens never touches your reminders."
-                    : "Workspace-wide switch. The owner controls it; your token stops working when the listener is off."}
+                  {isOwner ? (
+                    <>
+                      A kill switch for new MCP requests. A deployment-level{" "}
+                      <code className="mono text-12">MCP_ENABLED=false</code>{" "}
+                      always wins, and revoking tokens never touches your
+                      reminders.
+                    </>
+                  ) : (
+                    "Workspace-wide switch. The owner controls it; your token stops working when the listener is off."
+                  )}
                 </p>
               </div>
               {isOwner ? (
@@ -364,9 +377,9 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                   disabled={toggle.isPending}
                   onCheckedChange={(checked) => void toggleListener(checked)}
                   aria-label="Enable MCP listener"
-                  className="relative h-6 w-10 shrink-0 rounded-full bg-hairline-strong before:absolute before:-inset-[10px] before:content-[''] data-[state=checked]:bg-accent disabled:opacity-60"
+                  className="relative h-6 w-10 shrink-0 rounded-full before:absolute before:-inset-[10px] before:content-['']"
                 >
-                  <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-canvas transition-transform data-[state=checked]:translate-x-[18px]" />
+                  <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full transition-transform data-[state=checked]:translate-x-[18px]" />
                 </Switch.Root>
               ) : (
                 <StatusPill tone={status?.enabled ? "success" : "muted"}>
@@ -453,6 +466,7 @@ export function HermesMcpPanel({ isOwner = true }: { isOwner?: boolean }) {
                 tokens={tokens}
                 onRevoke={(token) => void revokeToken(token)}
                 revokingId={revoke.isPending ? (revoke.variables ?? null) : null}
+                timeZone={user?.timezone ?? undefined}
               />
             </div>
           </div>

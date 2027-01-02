@@ -424,7 +424,7 @@ export function DailyScratchpad({
           <div className="ml-auto flex items-center gap-2">
             {status !== "idle" ? (
               <span
-                className="text-11 text-faint"
+                className="text-12 text-faint"
                 role="status"
                 aria-live="polite"
               >
@@ -478,7 +478,7 @@ export function DailyScratchpad({
               window.requestAnimationFrame(() => textareaRef.current?.focus());
             }}
           >
-            <Markdown className="text-14">{value}</Markdown>
+            <Markdown className="text-15">{value}</Markdown>
           </div>
         ) : null}
 
@@ -497,7 +497,7 @@ export function DailyScratchpad({
           aria-label={`Scratchpad for ${date}`}
           rows={Math.max(3, Math.min(14, value.split("\n").length + 1))}
           className={cn(
-            "mt-2 w-full resize-none border-0 bg-transparent px-1 py-1 text-14 leading-relaxed text-ink outline-none placeholder:text-faint",
+            "mt-2 w-full resize-none border-0 bg-transparent px-1 py-1 text-15 leading-relaxed text-ink outline-none placeholder:text-faint",
             !focused && hasContent && "sr-only",
             !editorOpen && "hidden md:block",
           )}

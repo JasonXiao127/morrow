@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { CloudOff, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
+import { RefreshCw, Trash2, TriangleAlert, X } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import { formatTimestamp } from "@/lib/format";
@@ -83,14 +83,20 @@ function useBrowserOnline(): boolean {
 export function OutboxPanel({
   open,
   onOpenChange,
+  timezone,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  timezone?: string;
 }) {
   const outbox = useOutboxState();
   const online = useBrowserOnline();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
+  const [discardTarget, setDiscardTarget] = useState<{
+    opId: string;
+    title: string;
+  } | null>(null);
 
   const replay = async () => {
     if (!online) return;
@@ -131,17 +137,15 @@ export function OutboxPanel({
     }
   };
 
-  const discard = async (opId: string) => {
-    const confirmed = window.confirm(
-      "Discard this queued change? It was not applied to the server.",
-    );
-    if (!confirmed) return;
+  const confirmDiscard = async () => {
+    if (!discardTarget) return;
     setBusy(true);
     try {
-      await discardOutbox(opId);
+      await discardOutbox(discardTarget.opId);
       await invalidateTaskQueries(queryClient);
       announce("Queued change discarded.");
       toast.success("Queued change discarded.");
+      setDiscardTarget(null);
     } catch (error) {
       toast.error(apiErrorMessage(error));
     } finally {
@@ -151,6 +155,7 @@ export function OutboxPanel({
   };
 
   return (
+    <>
     <DialogFrame
       open={open}
       onOpenChange={onOpenChange}
@@ -165,7 +170,14 @@ export function OutboxPanel({
               Replayed on launch, reconnect, and when you return to Morrow.
             </p>
           </div>
-          <CloudOff className="mt-1 h-5 w-5 shrink-0 text-muted" aria-hidden="true" />
+          <button
+            type="button"
+            className="icon-btn -mr-2 -mt-2 shrink-0"
+            aria-label="Close"
+            onClick={() => onOpenChange(false)}
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
 
         <dl className="mt-4 grid grid-cols-2 gap-2 text-12">
@@ -176,7 +188,9 @@ export function OutboxPanel({
           <div className="rounded-md border border-hairline bg-canvas px-3 py-2">
             <dt className="text-muted">Last synced</dt>
             <dd className="mt-0.5 text-13 text-ink">
-              {outbox.lastSyncedAt ? formatTimestamp(outbox.lastSyncedAt) : "Not yet"}
+              {outbox.lastSyncedAt
+                ? formatTimestamp(outbox.lastSyncedAt, timezone)
+                : "Not yet"}
             </dd>
           </div>
         </dl>
@@ -242,7 +256,9 @@ export function OutboxPanel({
                           type="button"
                           className="btn btn-ghost min-h-11 px-3 text-12 text-danger"
                           disabled={busy}
-                          onClick={() => void discard(record.opId)}
+                          onClick={() =>
+                            setDiscardTarget({ opId: record.opId, title })
+                          }
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           Discard
@@ -284,5 +300,51 @@ export function OutboxPanel({
         </div>
       </div>
     </DialogFrame>
+    <DialogFrame
+      open={discardTarget !== null}
+      onOpenChange={(next) => {
+        if (!next) setDiscardTarget(null);
+      }}
+      title="Discard queued change"
+      description="This queued change was not applied to the server."
+    >
+      <div className="p-5 md:p-6">
+        <div className="flex items-start justify-between gap-3">
+          <h2 className="serif text-22">Discard this queued change?</h2>
+          <button
+            type="button"
+            className="icon-btn -mr-2 -mt-2 shrink-0"
+            aria-label="Close"
+            onClick={() => setDiscardTarget(null)}
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+        <p className="mt-2 text-13 leading-relaxed text-muted">
+          “{discardTarget?.title}” was not applied to the server. Discarding
+          removes it from this device and cannot be undone.
+        </p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setDiscardTarget(null)}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={busy}
+            aria-busy={busy}
+            onClick={() => void confirmDiscard()}
+          >
+            {busy ? "Discarding…" : "Discard change"}
+          </button>
+        </div>
+      </div>
+    </DialogFrame>
+    </>
   );
 }

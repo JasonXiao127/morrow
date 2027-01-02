@@ -73,7 +73,7 @@
 
   --list-persimmon: #b3401a;
   --list-moss: #5e6b4a;
-  --list-ochre: #9a6b1f;
+  --list-ochre: #855c16;
   --list-slate: #4f6473;
   --list-plum: #6e4a5a;
   --list-rose: #9a4f58;
@@ -551,8 +551,8 @@ hr {
     border: 1px solid transparent;
     border-radius: 999px;
     padding: 0 0.5rem;
-    font-size: 11px;
-    line-height: 1;
+    font-size: 12px;
+    line-height: 16px;
     font-weight: 500;
     color: var(--muted);
     cursor: pointer;
@@ -663,11 +663,13 @@ hr {
     width: 100%;
     min-width: 0;
     min-height: 44px;
-    padding-left: 2.25rem;
     text-align: left;
     color-scheme: inherit;
     -webkit-appearance: none;
     appearance: none;
+  }
+  .date-input-icon {
+    padding-left: 2.25rem;
   }
   .date-input::-webkit-date-and-time-value {
     min-height: 1.25rem;
@@ -682,7 +684,6 @@ hr {
   }
   .dark .date-input::-webkit-calendar-picker-indicator {
     opacity: 0.9;
-    filter: invert(0.85);
   }
 
   .textarea {
@@ -1181,10 +1182,6 @@ hr {
     padding-right: env(safe-area-inset-right, 0px);
   }
 
-  .scroll-fade {
-    mask-image: linear-gradient(to bottom, transparent, black 8px);
-  }
-
   /* Pass 2 stationery system: editorial type, tactile controls, paper tools. */
   .display-title {
     font-family: var(--font-display);
@@ -1244,12 +1241,6 @@ hr {
   }
   .task-row[data-completing="true"] {
     opacity: 0.55;
-  }
-
-  .quick-add-rest {
-    border-top: 1px solid color-mix(in srgb, var(--hairline) 68%, transparent);
-    margin-top: 0.25rem;
-    padding-top: 0.25rem;
   }
 
   .proposal-strip {
@@ -1549,7 +1540,7 @@ hr {
   }
 
   [data-sonner-toaster] {
-    bottom: calc(150px + env(safe-area-inset-bottom, 0px)) !important;
+    bottom: calc(124px + env(safe-area-inset-bottom, 0px)) !important;
     right: 12px !important;
     left: 12px !important;
     width: auto !important;
@@ -1641,6 +1632,13 @@ hr {
     box-shadow: 0 -12px 40px -20px rgb(0 0 0 / 0.45);
     overscroll-behavior: contain;
     animation: morrow-slide-up 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* While a bottom-sheet menu opens from a pointer gesture, swallow the
+     paired pointerup/click so it cannot select a menuitem that just appeared
+     under the finger/cursor. */
+  .task-menu-sheet[data-sheet-opening="true"] {
+    pointer-events: none;
   }
 }
 

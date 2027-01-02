@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { RotateCcw, Trash2 } from "lucide-react";
+import { RotateCcw, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   activityApi,
@@ -120,7 +120,17 @@ function PurgeDialog({
     >
       {target ? (
         <div className="p-5 md:p-6">
-          <h2 className="serif text-22">Purge “{target.title}”?</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">Purge “{target.title}”?</h2>
+            <button
+              type="button"
+              className="icon-btn -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={onClose}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <p className="mt-2 text-13 leading-relaxed text-muted">
             This permanently deletes the {target.kind}. It cannot be restored
             and cannot be undone. Purging needs a fresh password confirmation
@@ -317,12 +327,14 @@ export function RecentlyDeletedPage() {
         <div className="mt-7 space-y-6">
           {lists.length > 0 ? (
             <section aria-labelledby="trash-lists-heading">
-              <h2
-                id="trash-lists-heading"
-                className="label-caps mb-2"
-              >
-                Lists · {lists.length}
-              </h2>
+              <div className="mb-2 flex items-baseline gap-2">
+                <h2 id="trash-lists-heading" className="label-caps">
+                  Lists
+                </h2>
+                <span className="text-12 tabular-nums text-faint">
+                  {lists.length}
+                </span>
+              </div>
               <ul className="divide-y divide-hairline border-y border-hairline">
                 {lists.map((list) => {
                   const title = listDisplayName(list);
@@ -387,12 +399,14 @@ export function RecentlyDeletedPage() {
 
           {tasks.length > 0 ? (
             <section aria-labelledby="trash-tasks-heading">
-              <h2
-                id="trash-tasks-heading"
-                className="label-caps mb-2"
-              >
-                Tasks · {tasks.length}
-              </h2>
+              <div className="mb-2 flex items-baseline gap-2">
+                <h2 id="trash-tasks-heading" className="label-caps">
+                  Tasks
+                </h2>
+                <span className="text-12 tabular-nums text-faint">
+                  {tasks.length}
+                </span>
+              </div>
               <ul className="divide-y divide-hairline border-y border-hairline">
                 {tasks.map((task) => {
                   const busy =
@@ -414,9 +428,6 @@ export function RecentlyDeletedPage() {
                         </p>
                         <p className="mt-0.5 text-12 text-faint">
                           deleted {formatTimestamp(task.deletedAt)}
-                          {typeof task.rev === "number"
-                            ? ` · rev ${task.rev} → ${task.rev + 1} on restore`
-                            : null}
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-2">

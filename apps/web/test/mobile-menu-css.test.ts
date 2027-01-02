@@ -96,6 +96,10 @@ describe("mobile date input styling", () => {
       ".dark .date-input::-webkit-calendar-picker-indicator",
     );
     expect(indicatorDark).toBeDefined();
-    expect(getDeclaration(indicatorDark, "filter")?.value).toBe("invert(0.85)");
+    // Under `color-scheme: dark` Chromium already renders a light picker
+    // indicator; an invert() filter flipped it back to dark grey on the dark
+    // input surface. Rely on opacity only.
+    expect(getDeclaration(indicatorDark, "filter")).toBeUndefined();
+    expect(getDeclaration(indicatorDark, "opacity")?.value).toBe("0.9");
   });
 });

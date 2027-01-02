@@ -634,7 +634,7 @@ export function CaptureSheet({
           </p>
           {parserAvailable ? (
             <p className="field-help">
-              For example: “Read #p1 @home every Monday” - #p1 is most
+              For example: “Read #p1 @home every Monday” — #p1 is most
               urgent and @home names one list.
             </p>
           ) : null}
@@ -679,7 +679,7 @@ export function CaptureSheet({
             ) : null}
             {priorityPreview ? (
               <span
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft"
                 title={`Priority: ${priorityPreview.name}`}
               >
                 <Flag className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
@@ -687,7 +687,7 @@ export function CaptureSheet({
               </span>
             ) : null}
             {reminderLabel ? (
-              <span className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft">
+              <span className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-12 text-ink-soft">
                 <Bell className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
                 {reminderLabel}
               </span>
@@ -742,7 +742,7 @@ export function CaptureSheet({
                 id="capture-when"
                 ref={dateRef}
                 type={allDay ? "date" : "datetime-local"}
-                className="input"
+                className="input date-input"
                 value={allDay ? dateValue.slice(0, 10) : dateValue}
                 onChange={(event) => {
                   setDateValue(event.target.value);

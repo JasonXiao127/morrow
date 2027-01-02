@@ -10,8 +10,9 @@ import {
   Row,
   StatusPill,
 } from "@/components/settings/SettingsPrimitives";
+import { formatTimestamp } from "@/lib/format";
 import type { PushStatus } from "@/lib/push";
-import type { useAppData } from "@/lib/queries";
+import { useAppData } from "@/lib/queries";
 import { statusToneForPermission } from "@/lib/status";
 import { formatStorageBytes } from "@/lib/storage";
 import type { SettingsDevicesState } from "./useSettingsDevices";
@@ -35,6 +36,7 @@ export function SettingsDevicesSection({
 }) {
   const { storageState, snapshotPersistStatus, snapshotSavedAt, isLocalhost } =
     devices;
+  const { user } = useAppData();
   const {
     testBusy,
     enableNotifications,
@@ -42,9 +44,11 @@ export function SettingsDevicesSection({
     removeDevice,
     sendTestPing,
   } = pushActions;
-  const snapshotSavedLabel = snapshotSavedAt
-    ? new Date(snapshotSavedAt).toLocaleString()
-    : null;
+  const snapshotDate = snapshotSavedAt ? new Date(snapshotSavedAt) : null;
+  const snapshotSavedLabel =
+    snapshotDate && !Number.isNaN(snapshotDate.getTime())
+      ? formatTimestamp(snapshotDate.toISOString(), user?.timezone ?? undefined)
+      : null;
   const snapshotValue = !snapshotPersistStatus
     ? "Checking…"
     : snapshotPersistStatus.status === "cap"
@@ -152,7 +156,7 @@ export function SettingsDevicesSection({
             }
           />
           <Row
-            label="Last sync"
+            label="Connection"
             value={online ? "Online" : "Offline"}
             status={
               <StatusPill tone={online ? "success" : "warning"}>

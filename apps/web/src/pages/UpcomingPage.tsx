@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CalendarDays, FileText, List, Plus } from "lucide-react";
+import { CalendarDays, FileText, List, Plus, X } from "lucide-react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { EmptyState } from "@/components/EmptyState";
 import { InlineQuickAdd } from "@/components/InlineQuickAdd";
@@ -10,8 +10,10 @@ import { useShell } from "@/components/shell-context";
 import {
   formatGroupDate,
   formatMonthYear,
+  formatShortDate,
   groupTasksByDay,
   isOpenTaskForDisplay,
+  parseDateKey,
   plural,
   sortTasks,
   taskDayKey,
@@ -98,6 +100,7 @@ export function UpcomingPage() {
   const params = new URLSearchParams(searchStr);
   const mode = params.get("view") === "month" ? "month" : "list";
   const dateFilter = params.get("date");
+  const filterDate = dateFilter ? parseDateKey(dateFilter) : null;
   const now = new Date();
   const zone = user?.timezone ?? undefined;
   const upcoming = view.tasks
@@ -187,12 +190,14 @@ export function UpcomingPage() {
           {dateFilter ? (
             <button
               type="button"
-              className="btn btn-secondary mt-2 min-h-8 gap-1.5 px-2.5 text-12"
+              className="btn btn-secondary mt-2 min-h-8 gap-1.5 rounded-full px-2.5 text-12"
               onClick={() =>
                 void navigate({ to: "/upcoming", search: { view: "list" } })
               }
             >
-              Clear the {formatGroupDate(dateFilter, now, zone)} filter
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear filter:{" "}
+              {filterDate ? formatShortDate(filterDate, zone) : dateFilter}
             </button>
           ) : null}
 

@@ -85,7 +85,7 @@ export function TodayPage() {
   const total = overdue.length + dueToday.length;
   const summaryParts: string[] = [];
   if (overdueCount === 0 && todayCount === 0) {
-    summaryParts.push("No reminders due.");
+    summaryParts.push("Nothing due today");
   } else {
     if (overdueCount > 0) summaryParts.push(`${overdueCount} overdue`);
     if (todayCount > 0) summaryParts.push(`${todayCount} today`);
@@ -185,7 +185,6 @@ export function TodayPage() {
 
       <div className="mt-5">
         <InlineQuickAdd
-          className="quick-add-rest"
           defaultDate={todayKey}
           autoFocusKey
           placeholder="Add a reminder for today…"

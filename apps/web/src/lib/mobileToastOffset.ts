@@ -62,9 +62,16 @@ export function dialogToastTopForDialogs(
     const { rect } = dialog;
     if (!visible(rect) || rect.top >= DIALOG_TOAST_ZONE_PX) continue;
 
+    const fallbackTop = Math.ceil(rect.top + DIALOG_HEADER_CLEARANCE_PX);
+    const closeZoneLimit = Math.max(DIALOG_TOAST_ZONE_PX, fallbackTop);
+
     let candidate: number | null = null;
     for (const closeRect of dialog.closeRects) {
-      if (!visible(closeRect) || closeRect.top >= DIALOG_TOAST_ZONE_PX) {
+      if (!visible(closeRect)) continue;
+      // Measure close controls inside the top toast band OR overlapping the
+      // fallback header toast band, so the fallback can never land on a
+      // dialog's close button just past DIALOG_TOAST_ZONE_PX.
+      if (closeRect.top >= closeZoneLimit || closeRect.bottom <= rect.top) {
         continue;
       }
       const next = Math.ceil(closeRect.bottom + DIALOG_TOAST_GAP_PX);
@@ -94,7 +101,7 @@ export function dialogToastTopForDialogs(
     // rename/delete dialogs) still have a header row: clear the standard
     // header height and any visible heading that extends below it.
     if (candidate === null) {
-      candidate = Math.ceil(rect.top + DIALOG_HEADER_CLEARANCE_PX);
+      candidate = fallbackTop;
     }
     if (headingCandidate !== null) {
       candidate = Math.max(candidate, headingCandidate);

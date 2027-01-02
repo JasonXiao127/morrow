@@ -334,9 +334,9 @@ export function InlineQuickAdd({
   return (
     <form
       className={cn(
-        "rounded-lg border px-1.5 py-0.5 transition-all duration-150",
+        "input-shell rounded-lg border px-1.5 py-0.5 transition-all duration-150",
         expanded
-          ? "border-solid border-accent/60 bg-raised py-1.5 shadow-sm ring-2 ring-[var(--accent-ring)]"
+          ? "border-solid border-accent/60 bg-raised py-1.5 shadow-sm"
           : "border-dashed border-hairline-strong/80 bg-surface/40 hover:border-hairline-strong hover:bg-surface/75",
         className,
       )}
@@ -394,7 +394,7 @@ export function InlineQuickAdd({
 
       {expanded ? (
         <p className="px-2 pt-1 text-12 leading-relaxed text-muted">
-          For example: “Read #p1 @home every Monday” - #p1 is most urgent
+          For example: “Read #p1 @home every Monday” — #p1 is most urgent
           and @home names one list.
         </p>
       ) : null}
@@ -496,7 +496,7 @@ export function InlineQuickAdd({
         <div className="flex flex-wrap items-center gap-2 border-t border-hairline px-2 py-2">
           <input
             type="date"
-            className="input min-h-10 w-auto flex-1 text-13"
+            className="input date-input min-h-10 w-auto flex-1 text-13"
             value={date}
             onChange={(event) => {
               setDate(event.target.value);
@@ -531,7 +531,7 @@ export function InlineQuickAdd({
         <div className="flex items-center gap-2 border-t border-hairline px-2 py-2">
           <input
             type="time"
-            className="input min-h-10 w-auto flex-1 text-13"
+            className="input date-input min-h-10 w-auto flex-1 text-13"
             value={time}
             onChange={(event) => setTime(event.target.value)}
             aria-label="Reminder time"

@@ -165,7 +165,7 @@ export function SettingsAccountSection({
                 </span>
                 <input
                   type="time"
-                  className="input"
+                  className="input date-input max-w-[160px]"
                   value={defaultRemindTime}
                   onChange={(event) =>
                     setDefaultRemindTime(event.target.value)

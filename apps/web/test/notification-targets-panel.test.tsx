@@ -405,7 +405,7 @@ describe("SettingsNotificationTargetsPanel", () => {
     expect(within(ntfyRow).getByText("ok")).toBeTruthy();
     expect(within(ntfyRow).getByText(/Last success/)).toBeTruthy();
     expect(within(ntfyRow).getByText(/secret stored \(hidden\)/)).toBeTruthy();
-    expect(within(ntfyRow).getByText(/priority 4/)).toBeTruthy();
+    expect(within(ntfyRow).getByText(/priority high/)).toBeTruthy();
 
     expect(within(hookRow).getByText("Ops hook")).toBeTruthy();
     expect(within(hookRow).getByText("webhook")).toBeTruthy();
@@ -504,7 +504,7 @@ describe("SettingsNotificationTargetsPanel", () => {
     const row = screen.getByTestId("notification-target-row");
     expect(within(row).getByText("privacy mode")).toBeTruthy();
     expect(within(row).getByText(/secret stored \(hidden\)/)).toBeTruthy();
-    expect(within(row).getByText(/priority 5/)).toBeTruthy();
+    expect(within(row).getByText(/priority urgent/)).toBeTruthy();
   });
 
   it("switches to webhook fields with bearer/HMAC secret labeling and sends config", async () => {

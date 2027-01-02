@@ -100,7 +100,7 @@ export function CalendarPanel({ tasks }: { tasks: Task[] }) {
 
         {note?.content.trim() ? (
           <div className="mt-3 rounded-md border border-hairline bg-canvas/60 px-3 py-2">
-            <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-faint">
+            <p className="flex items-center gap-1.5 text-12 font-semibold uppercase tracking-wide text-faint">
               <FileText className="h-3 w-3" aria-hidden="true" />
               Scratchpad
             </p>

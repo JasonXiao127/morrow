@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/api";
 import type { ConflictReport } from "@/lib/conflict";
@@ -112,19 +112,29 @@ export function ConflictDialog({
       description={report?.message ?? "Reload the latest copy before saving."}
     >
       <div className="p-5 md:p-6">
-        <div className="flex items-start gap-3">
-          <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-warning/30 bg-warning-soft text-warning">
-            <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-          </span>
-          <div className="min-w-0">
-            <h2 className="serif text-22">
-              {report?.title ?? "This changed somewhere else"}
-            </h2>
-            <p className="mt-1.5 text-13 leading-relaxed text-muted">
-              {report?.message ??
-                "Reload the latest copy before saving. Nothing was overwritten."}
-            </p>
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-warning/30 bg-warning-soft text-warning">
+              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="serif text-22">
+                {report?.title ?? "This changed somewhere else"}
+              </h2>
+              <p className="mt-1.5 text-13 leading-relaxed text-muted">
+                {report?.message ??
+                  "Reload the latest copy before saving. Nothing was overwritten."}
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            className="icon-btn -mr-2 -mt-2 shrink-0"
+            aria-label="Close"
+            onClick={onClose}
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
 
         {report?.currentTask ? (

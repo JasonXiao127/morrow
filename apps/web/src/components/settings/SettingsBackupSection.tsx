@@ -1,5 +1,7 @@
 import { CloudDownload, Database } from "lucide-react";
 import { BackupRestorePanel } from "@/components/SettingsExtras";
+import { formatTimestamp } from "@/lib/format";
+import { useAppData } from "@/lib/queries";
 import {
   Panel,
   Row,
@@ -12,6 +14,7 @@ export function SettingsBackupSection({
 }: {
   backup: SettingsBackupState;
 }) {
+  const { user } = useAppData();
   const {
     snapshotBusy,
     snapshotPassword,
@@ -43,7 +46,7 @@ export function SettingsBackupSection({
               backupRunsPending
                 ? "Checking…"
                 : lastBackup
-                  ? new Date(lastBackup).toLocaleString()
+                  ? formatTimestamp(lastBackup, user?.timezone ?? undefined)
                   : "No backup recorded yet"
             }
             status={
@@ -107,8 +110,9 @@ export function SettingsBackupSection({
           </button>
         </div>
         <p className="mt-3 text-12 leading-relaxed text-muted">
-          Downloads are plain JSON unless BACKUP_AGE_RECIPIENT is
-          set on the server.
+          Downloads are plain JSON unless{" "}
+          <code className="mono">BACKUP_AGE_RECIPIENT</code> is set on the
+          server.
         </p>
         <p className="mt-3 text-12 leading-relaxed text-muted">
           Restore replaces current tasks. Morrow keeps a copy first and

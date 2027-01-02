@@ -15,7 +15,10 @@ import {
 import type { Task, TaskList } from "@/api";
 import { addDays, dateKey, listDisplayName } from "@/lib/format";
 import { inMinutes, snoozeLabel, tomorrowAtNine } from "@/lib/schedule";
-import { useMenuCollisionPadding } from "@/lib/useMobileViewport";
+import {
+  useMenuCollisionPadding,
+  useMenuSheetOpenGuard,
+} from "@/lib/useMobileViewport";
 import {
   MenuPickDateInput,
   handlePickDateCloseAutoFocus,
@@ -82,13 +85,15 @@ export function TriageToolbar({
   sendToScratchpadPending: boolean;
 }) {
   const collisionPadding = useMenuCollisionPadding();
+  const scheduleSheet = useMenuSheetOpenGuard();
+  const moveSheet = useMenuSheetOpenGuard();
   return (
     <div className="touch-reveal-visible flex shrink-0 items-center opacity-100 transition-opacity focus-within:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100 max-md:ml-auto">
       <DropdownMenu.Root
         open={scheduleOpen}
         onOpenChange={(open) => {
           if (open) scheduleDismissSourceRef.current = null;
-          setScheduleOpen(open);
+          scheduleSheet.onOpenChange(open, setScheduleOpen);
         }}
       >
         <DropdownMenu.Trigger asChild>
@@ -99,6 +104,7 @@ export function TriageToolbar({
             data-schedule-trigger={task.id}
             aria-label={`Schedule ${task.title}`}
             title="Schedule"
+            onPointerDown={scheduleSheet.onTriggerPointerDown}
           >
             <CalendarDays className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -108,6 +114,7 @@ export function TriageToolbar({
             align="end"
             sideOffset={4}
             collisionPadding={collisionPadding}
+            {...scheduleSheet.openingProps}
             onEscapeKeyDown={() => {
               scheduleDismissSourceRef.current = "escape";
             }}
@@ -188,13 +195,16 @@ export function TriageToolbar({
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
-      <DropdownMenu.Root>
+      <DropdownMenu.Root
+        onOpenChange={(open) => moveSheet.onOpenChange(open, () => undefined)}
+      >
         <DropdownMenu.Trigger asChild>
           <button
             type="button"
             className="icon-btn h-10 w-10 max-md:h-11 max-md:w-11"
             aria-label={`Move ${task.title} to a list`}
             title="Move to list"
+            onPointerDown={moveSheet.onTriggerPointerDown}
           >
             <ListPlus className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -204,6 +214,7 @@ export function TriageToolbar({
             align="end"
             sideOffset={4}
             collisionPadding={collisionPadding}
+            {...moveSheet.openingProps}
             className="task-menu-sheet z-[60] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-48 overflow-y-auto rounded-md border border-hairline bg-canvas p-1.5 text-13 text-ink shadow-lg"
           >
             <DropdownMenu.Item
@@ -299,12 +310,13 @@ export function ActionsMenu({
   setConfirmDelete: (open: boolean) => void;
 }) {
   const collisionPadding = useMenuCollisionPadding();
+  const actionsSheet = useMenuSheetOpenGuard();
   return (
     <DropdownMenu.Root
       open={actionsOpen}
       onOpenChange={(open) => {
         if (open) actionsDismissSourceRef.current = null;
-        setActionsOpen(open);
+        actionsSheet.onOpenChange(open, setActionsOpen);
       }}
     >
       <DropdownMenu.Trigger asChild>
@@ -314,6 +326,7 @@ export function ActionsMenu({
           className="icon-btn touch-reveal-action h-11 w-11 shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 data-[state=open]:opacity-100 md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100"
           data-actions-trigger={task.id}
           aria-label={`Actions for ${task.title}`}
+          onPointerDown={actionsSheet.onTriggerPointerDown}
         >
           <MoreHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />
         </button>
@@ -323,6 +336,7 @@ export function ActionsMenu({
           align="end"
           sideOffset={4}
           collisionPadding={collisionPadding}
+          {...actionsSheet.openingProps}
           onEscapeKeyDown={() => {
             actionsDismissSourceRef.current = "escape";
           }}

@@ -91,6 +91,13 @@ function sourceFiles(dir: string): string[] {
   return files;
 }
 
+/** Remove comments while preserving line numbers so guardrails ignore prose. */
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
+    .replace(/(^|[ \t])\/\/[^\n]*/gm, "$1");
+}
+
 const light = tokensIn(blockFor(css, ":root"));
 const dark = tokensIn(blockFor(css, ".dark"));
 
@@ -212,4 +219,36 @@ describe("theme --faint contrast", () => {
     }
     expect(offenders).toEqual([]);
   });
+});
+
+describe("source guardrails", () => {
+  const guardrails = [
+    {
+      label: "undefined text scale classes",
+      pattern: /\btext-(?:11|14|16)\b/,
+    },
+    {
+      label: "hardcoded white/black with opacity",
+      pattern: /\b(?:bg|text|border)-(?:white|black)\//,
+    },
+    {
+      label: "native window dialog calls",
+      pattern: /\bwindow\.(?:confirm|alert|prompt)\s*\(/,
+    },
+  ];
+
+  for (const { label, pattern } of guardrails) {
+    it(`forbids ${label} in web source`, () => {
+      const offenders: string[] = [];
+      for (const file of sourceFiles(join(webRoot, "src"))) {
+        const lines = stripComments(readFileSync(file, "utf8")).split("\n");
+        lines.forEach((line, index) => {
+          if (pattern.test(line)) {
+            offenders.push(`${file.slice(webRoot.length + 1)}:${index + 1}`);
+          }
+        });
+      }
+      expect(offenders).toEqual([]);
+    });
+  }
 });

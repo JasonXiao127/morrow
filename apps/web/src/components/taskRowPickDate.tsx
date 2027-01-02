@@ -280,7 +280,7 @@ export function MenuPickDateInput({
           id={id}
           ref={inputRef}
           type="date"
-          className="input date-input min-h-10 w-full min-w-0 text-13"
+          className="input date-input date-input-icon min-h-10 w-full min-w-0 text-13"
           value={value}
           onChange={(event) => {
             updateValue(event.target.value);

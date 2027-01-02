@@ -16,6 +16,7 @@ import {
 import { toast } from "sonner";
 import { authApi, userApi, type Tag } from "@/api";
 import { apiErrorMessage } from "@/api";
+import { formatTimestamp } from "@/lib/format";
 import { copyToClipboard } from "@/lib/mcp";
 import { useAppData, useUpdateSettings } from "@/lib/queries";
 import { Panel } from "@/components/settings/SettingsPrimitives";
@@ -30,13 +31,6 @@ import {
   useTags,
   useUpdateTag,
 } from "@/lib/product";
-
-function formatWhen(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString();
-}
 
 function describeUserAgent(raw: string | null | undefined): string {
   const ua = (raw ?? "").trim();
@@ -164,6 +158,8 @@ export function PasswordPanel() {
 
 export function SessionsPanel() {
   const query = useSessions();
+  const { user } = useAppData();
+  const timeZone = user?.timezone ?? undefined;
   const { revoke } = useSessionMutations();
   const [password, setPassword] = useState("");
   const revokeOther = async (id: string): Promise<void> => {
@@ -221,18 +217,18 @@ export function SessionsPanel() {
                     {deviceLabel}
                   </p>
                   {session.current ? (
-                    <span className="inline-flex shrink-0 items-center rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-11 font-medium text-success">
+                    <span className="inline-flex shrink-0 items-center rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-12 font-medium text-success">
                       This device
                     </span>
                   ) : null}
                 </div>
                 <p className="mt-0.5 flex flex-wrap gap-x-1 text-12 text-faint tabular">
                   <span className="whitespace-nowrap">
-                    Last seen {formatWhen(session.lastSeenAt)}
+                    Last seen {formatTimestamp(session.lastSeenAt, timeZone)}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="whitespace-nowrap">
-                    expires {formatWhen(session.expiresAt)}
+                    expires {formatTimestamp(session.expiresAt, timeZone)}
                   </span>
                 </p>
               </div>
@@ -242,7 +238,7 @@ export function SessionsPanel() {
                   className="btn btn-ghost min-h-11 px-2 text-12 text-danger"
                   onClick={() => void revokeOther(session.id)}
                   disabled={revoke.isPending}
-                  aria-label={`Revoke session for ${deviceLabel} (last seen ${formatWhen(session.lastSeenAt)})`}
+                  aria-label={`Revoke session for ${deviceLabel} (last seen ${formatTimestamp(session.lastSeenAt, timeZone)})`}
                 >
                   Revoke
                 </button>
@@ -316,15 +312,15 @@ export function PeoplePanel() {
       <ul className="divide-y divide-hairline overflow-hidden rounded-md border border-hairline bg-canvas">
         {(users.data ?? []).map((user) => (
           <li key={user.id} className="flex min-h-11 items-center gap-2 px-3 py-2">
-            <span className="flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-surface text-11 font-semibold text-accent">
+            <span className="flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-surface text-12 font-semibold text-accent">
               {user.username.slice(0, 1).toUpperCase()}
             </span>
             <div className="min-w-0 flex-1">
               <p className="truncate text-13 text-ink-soft">{user.username}</p>
-              <p className="text-11 text-faint">{user.timezone}</p>
+              <p className="text-12 text-faint">{user.timezone}</p>
             </div>
             {user.current ? (
-              <span className="rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-11 text-success">
+              <span className="rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-12 text-success">
                 you
               </span>
             ) : null}
@@ -442,7 +438,7 @@ export function QuietHoursPanel() {
           <span className="field-label">From</span>
           <input
             type="time"
-            className="input max-w-[160px]"
+            className="input date-input max-w-[160px]"
             value={start}
             disabled={!enabled}
             onChange={(event) => setStart(event.target.value)}
@@ -452,7 +448,7 @@ export function QuietHoursPanel() {
           <span className="field-label">Until</span>
           <input
             type="time"
-            className="input max-w-[160px]"
+            className="input date-input max-w-[160px]"
             value={end}
             disabled={!enabled}
             onChange={(event) => setEnd(event.target.value)}
@@ -545,43 +541,41 @@ export function DigestPanel() {
           </label>
           <input
             type="time"
-            className="input max-w-[160px]"
+            className="input date-input max-w-[160px]"
             value={morningTime}
             disabled={!morning}
             onChange={(event) => setMorningTime(event.target.value)}
             aria-label="Morning brief time"
           />
         </div>
-        <div className="grid items-center gap-2.5 sm:grid-cols-[1fr_160px]">
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-13 text-ink-soft">
-              <input
-                type="checkbox"
-                className="h-4 w-4 accent-[var(--accent)]"
-                checked={weekly}
-                onChange={(event) => setWeekly(event.target.checked)}
-              />
-              Weekly review
-            </label>
-            <select
-              className="select"
-              value={weeklyDay}
-              disabled={!weekly}
-              onChange={(event) => setWeeklyDay(event.target.value)}
-              aria-label="Weekly review day"
-            >
-              {["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map(
-                (day, index) => (
-                  <option key={day} value={index}>
-                    {day}
-                  </option>
-                ),
-              )}
-            </select>
-          </div>
+        <div className="grid items-center gap-2.5 sm:grid-cols-[auto_minmax(130px,1fr)_160px]">
+          <label className="flex min-h-11 cursor-pointer items-center gap-2 text-13 text-ink-soft">
+            <input
+              type="checkbox"
+              className="h-4 w-4 accent-[var(--accent)]"
+              checked={weekly}
+              onChange={(event) => setWeekly(event.target.checked)}
+            />
+            Weekly review
+          </label>
+          <select
+            className="select"
+            value={weeklyDay}
+            disabled={!weekly}
+            onChange={(event) => setWeeklyDay(event.target.value)}
+            aria-label="Weekly review day"
+          >
+            {["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map(
+              (day, index) => (
+                <option key={day} value={index}>
+                  {day}
+                </option>
+              ),
+            )}
+          </select>
           <input
             type="time"
-            className="input max-w-[160px] sm:max-w-none"
+            className="input date-input max-w-[160px] sm:max-w-none"
             value={weeklyTime}
             disabled={!weekly}
             onChange={(event) => setWeeklyTime(event.target.value)}
@@ -754,6 +748,8 @@ export function TagsSettingsPanel({
 
 export function CaptureTokensPanel() {
   const query = useCaptureTokens();
+  const { user } = useAppData();
+  const timeZone = user?.timezone ?? undefined;
   const { create, revoke } = useCaptureTokenMutations();
   const [name, setName] = useState("");
   const [kind, setKind] = useState<"capture" | "caldav">("capture");
@@ -864,7 +860,7 @@ export function CaptureTokensPanel() {
           </p>
           <p className="mt-1 text-12 text-ink-soft">
             {freshToken.name}
-            <span className="ml-2 rounded-full border border-hairline bg-surface px-1.5 py-0.5 text-11 uppercase tracking-wide text-muted">
+            <span className="ml-2 rounded-full border border-hairline bg-surface px-1.5 py-0.5 text-12 uppercase tracking-wide text-muted">
               {freshToken.kind === "caldav" ? "CalDAV" : "Capture"}
             </span>{" "}
             -{" "}
@@ -913,14 +909,14 @@ export function CaptureTokensPanel() {
             <div className="min-w-0 flex-1">
               <p className="truncate text-13 text-ink-soft">
                 {token.name}
-                <span className="ml-2 rounded-full border border-hairline bg-surface px-1.5 py-0.5 text-11 uppercase tracking-wide text-muted">
+                <span className="ml-2 rounded-full border border-hairline bg-surface px-1.5 py-0.5 text-12 uppercase tracking-wide text-muted">
                   {token.kind === "caldav" ? "CalDAV" : "Capture"}
                 </span>
               </p>
               <p className="font-mono text-12 text-faint tabular">
-                last used {formatWhen(token.lastUsedAt)}
+                last used {formatTimestamp(token.lastUsedAt, timeZone)}
                 {token.expiresAt
-                  ? ` · expires ${formatWhen(token.expiresAt)}`
+                  ? ` · expires ${formatTimestamp(token.expiresAt, timeZone)}`
                   : " · no expiry (legacy)"}
               </p>
             </div>
@@ -981,7 +977,7 @@ export function CalendarIntegrationPanel() {
               {copiedField === "feed" ? "Copied" : "Copy"}
             </button>
           </div>
-          <p className="mono mt-1 break-all rounded-md border border-hairline bg-canvas px-2.5 py-2 text-11">
+          <p className="mono mt-1 break-all rounded-md border border-hairline bg-canvas px-2.5 py-2 text-12">
             {feedUrl}
           </p>
         </div>
@@ -998,7 +994,7 @@ export function CalendarIntegrationPanel() {
               {copiedField === "caldav" ? "Copied" : "Copy"}
             </button>
           </div>
-          <p className="mono mt-1 break-all rounded-md border border-hairline bg-canvas px-2.5 py-2 text-11">
+          <p className="mono mt-1 break-all rounded-md border border-hairline bg-canvas px-2.5 py-2 text-12">
             {caldavUrl}
           </p>
           <p className="mt-1">
@@ -1223,7 +1219,7 @@ export function BackupRestorePanel() {
             return (
               <div
                 role="alert"
-                className="mt-2 rounded-md border border-danger/40 bg-danger/5 p-2 text-danger"
+                className="mt-2 rounded-md border border-danger/30 bg-danger-soft p-2 text-danger"
               >
                 <p>
                   {plural(deleted, "existing record")} will be deleted;{" "}
@@ -1245,7 +1241,7 @@ export function BackupRestorePanel() {
           <label className="mt-2 flex items-start gap-2 text-12 text-ink-soft">
             <input
               type="checkbox"
-              className="mt-0.5"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
               checked={acknowledged}
               onChange={(event) => setAcknowledged(event.target.checked)}
             />
@@ -1277,6 +1273,7 @@ export function BackupRestorePanel() {
           disabled={
             importBackup.isPending ||
             !file ||
+            !password ||
             confirm !== "RESTORE" ||
             !preview ||
             !acknowledged

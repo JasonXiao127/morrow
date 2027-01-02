@@ -226,7 +226,7 @@ export function TaskDetailEditForm({
               id="task-date"
               ref={dateRef}
               type={allDay ? "date" : "datetime-local"}
-              className="input date-input"
+              className="input date-input date-input-icon"
               value={dateValue}
               onChange={(event) => setDateValue(event.target.value)}
             />
@@ -340,7 +340,7 @@ export function TaskDetailEditForm({
                   />
                   <input
                     type="date"
-                    className="input date-input"
+                    className="input date-input date-input-icon"
                     value={repeatUntilDate}
                     min={dateValue.slice(0, 10)}
                     onChange={(event) => setRepeatUntilDate(event.target.value)}
@@ -450,7 +450,7 @@ export function TaskDetailEditForm({
               <input
                 id="task-reminder-time"
                 type="time"
-                className="input date-input"
+                className="input date-input date-input-icon"
                 value={reminderTime}
                 onChange={(event) => setReminderTime(event.target.value)}
               />

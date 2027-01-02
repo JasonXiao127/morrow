@@ -95,12 +95,22 @@ describe("dialogToastTopForDialogs", () => {
     expect(top).toBe(Math.ceil(headingBottom + DIALOG_TOAST_GAP_PX));
   });
 
-  it("falls back to header clearance when a close control sits below the zone", () => {
+  it("clears a close control overlapping the fallback header clearance", () => {
     const top = dialogToastTopForDialogs([
       dialog(150, { closeRects: [rect(175, 44)] }),
     ]);
-    expect(top).toBe(Math.ceil(150 + DIALOG_HEADER_CLEARANCE_PX));
-    expect(top).toBeGreaterThan(175 + 44);
+    expect(top).toBe(Math.ceil(175 + 44 + DIALOG_TOAST_GAP_PX));
+    expect(top).toBe(243);
+  });
+
+  it("clears a close control just past the toast zone inside the fallback band", () => {
+    // Mobile BottomSheet + TaskDetail header: close top 177 is past the
+    // 172px zone but inside the 101 + 92 = 193 fallback toast band.
+    const top = dialogToastTopForDialogs([
+      dialog(101, { closeRects: [rect(177, 44)] }),
+    ]);
+    expect(top).toBe(Math.ceil(177 + 44 + DIALOG_TOAST_GAP_PX));
+    expect(top).toBe(245);
   });
 
   it("takes the lowest clearance across multiple open dialogs", () => {

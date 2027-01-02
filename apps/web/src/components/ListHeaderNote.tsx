@@ -296,13 +296,13 @@ export function ListHeaderNote({
 
   return (
     <section
-      className="group mt-3 rounded-md border border-hairline bg-white/[0.02]"
+      className="group mt-3 rounded-md border border-hairline bg-surface/60"
       aria-label={`Note for ${listDisplayName(list)}`}
     >
       <div className="flex items-center gap-2 px-3 py-2">
         <button
           type="button"
-          className="touch-min-44 inline-flex min-h-8 items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-faint hover:text-ink-soft"
+          className="touch-min-44 inline-flex min-h-8 items-center gap-1.5 text-12 font-semibold uppercase tracking-wide text-faint hover:text-ink-soft"
           aria-expanded={!collapsed}
           onClick={() => {
             const next = !collapsed;
@@ -322,7 +322,7 @@ export function ListHeaderNote({
         </button>
         <div className="ml-auto flex items-center gap-2">
           {status !== "idle" ? (
-            <span className="text-11 text-faint" role="status" aria-live="polite">
+            <span className="text-12 text-faint" role="status" aria-live="polite">
               {status === "saving" ? "Saving…" : "Saved"}
             </span>
           ) : null}

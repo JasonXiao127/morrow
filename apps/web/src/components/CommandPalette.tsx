@@ -40,6 +40,7 @@ import {
   useTaskDetail,
 } from "@/lib/queries";
 import { focusTaskField } from "@/lib/shortcuts";
+import { useOnline } from "@/lib/hooks";
 import { canUseMcpProposals } from "@/lib/mcp";
 import { useTheme } from "@/lib/theme";
 import { useUndoState } from "@/lib/undo";
@@ -102,6 +103,7 @@ export function CommandPalette({
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
+  const online = useOnline();
   const { lists, tasks, dailyNotes, user, bootstrap } = useAppData();
   const canUseProposals = canUseMcpProposals(bootstrap, user);
   const { toggle } = useTheme();
@@ -231,6 +233,14 @@ export function CommandPalette({
           />
           <kbd className="kbd hidden sm:inline-flex">esc</kbd>
         </div>
+        {!online ? (
+          <p
+            className="border-b border-hairline px-3 py-2 text-12 text-muted"
+            role="status"
+          >
+            Offline — showing saved reminders
+          </p>
+        ) : null}
         <Command.List className="min-h-0 flex-1 overflow-y-auto p-2">
           <Command.Empty className="px-3 py-8 text-center">
             <p className="text-13 font-medium text-ink">No matches.</p>
@@ -242,15 +252,16 @@ export function CommandPalette({
               className="btn btn-secondary mt-4"
               onClick={() =>
                 go(() =>
-                  window.setTimeout(
-                    () => openCapture(undefined, { title: search.trim() }),
-                    50,
-                  ),
+                  window.setTimeout(() => {
+                    const trimmed = search.trim();
+                    if (trimmed) openCapture(undefined, { title: trimmed });
+                    else openCapture();
+                  }, 50),
                 )
               }
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              {`Add "${search.trim()}"`}
+              {search.trim() ? `Add "${search.trim()}"` : "Add a reminder"}
             </button>
           </Command.Empty>
 
@@ -480,7 +491,7 @@ export function CommandPalette({
               noteMatches.length === 0 &&
               !searchQuery.isError ? (
                 <p className="px-2.5 py-3 text-13 text-faint">
-                  No matches. Try a different word, or add it as something new.
+                  No matching reminders.
                 </p>
               ) : null}
               {searchQuery.isError ? (

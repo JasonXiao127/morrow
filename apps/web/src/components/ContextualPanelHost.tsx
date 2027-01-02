@@ -236,7 +236,9 @@ export function ContextualPanelHost({
                   <TaskDetail
                     task={task}
                     lists={lists}
-                    onClose={shell.closeInspector}
+                    onClose={
+                      variant === "sheet" ? shell.closePanel : shell.closeInspector
+                    }
                   />
                 );
               })()

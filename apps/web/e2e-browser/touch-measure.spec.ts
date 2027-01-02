@@ -94,7 +94,7 @@ async function measureKeyControls(
   // --- Today: date eyebrow button, quick-add chips + Add, task title ---
   await page.goto("/today");
   await expect(page.getByRole("button", { name: TITLE, exact: true })).toBeVisible();
-  await measure("todayDateButton", page.locator("button.serif.text-17"));
+  await measure("todayDateButton", page.locator("button.today-date-btn"));
   await measure(
     "taskTitleButton",
     page.getByRole("button", { name: TITLE, exact: true }),
@@ -102,11 +102,12 @@ async function measureKeyControls(
 
   const quickInput = page.getByLabel("Quick add title");
   await quickInput.click();
-  await expect(page.locator(".chip").first()).toBeVisible();
-  const chipCount = await page.locator(".chip").count();
+  const quickChips = page.locator('form[aria-label="Quick add"] .chip');
+  await expect(quickChips.first()).toBeVisible();
+  const chipCount = await quickChips.count();
   expect(chipCount, "quick-add should show at least one chip").toBeGreaterThan(0);
   for (let i = 0; i < chipCount; i++) {
-    await measure(`quickAddChip[${i}]`, page.locator(".chip").nth(i));
+    await measure(`quickAddChip[${i}]`, quickChips.nth(i));
   }
   await measure(
     "quickAddAddButton",
@@ -485,7 +486,7 @@ test.describe("mobile toast geometry over open sheets", () => {
     // BottomSheet sits directly below the 12px top slot: the single-front
     // cap keeps a 3-toast stack from marching down over its close button.
     await page.getByRole("button", { name: title, exact: true }).click();
-    const panelClose = page.getByRole("button", { name: "Close panel" });
+    const panelClose = page.getByRole("button", { name: "Close task details" });
     await expect(panelClose).toBeVisible({ timeout: 15_000 });
     await expectSingleToastClearOf(page, panelClose);
     await panelClose.click();

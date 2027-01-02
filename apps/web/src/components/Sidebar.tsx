@@ -709,7 +709,17 @@ export function Sidebar({
             void saveRename();
           }}
         >
-          <h2 className="serif text-22">Rename list</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">Rename list</h2>
+            <button
+              type="button"
+              className="icon-btn -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={() => setRenameList(null)}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <label htmlFor="sidebar-list-rename" className="field-label mt-4 block">
             Name
           </label>
@@ -755,7 +765,17 @@ export function Sidebar({
         description="The list is soft-deleted; its tasks stay."
       >
         <div className="p-5 md:p-6">
-          <h2 className="serif text-22">Delete this list?</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">Delete this list?</h2>
+            <button
+              type="button"
+              className="icon-btn -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={() => setDeleteTarget(null)}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <p className="mt-2 text-13 leading-relaxed text-muted">
             “{deleteTarget ? listDisplayName(deleteTarget) : "This list"}” is
             removed, but its tasks are kept. Restore it from Recently deleted

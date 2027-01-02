@@ -140,7 +140,7 @@ function CalendarTask({
     <div
       data-list-color={listColorSlug(list?.color)}
       className={cn(
-        "calendar-task-pill group flex max-w-full items-center gap-1 py-0.5 text-left text-[11px] leading-tight",
+        "calendar-task-pill group flex max-w-full items-center gap-1 py-0.5 text-left text-12 leading-tight",
         done ? "text-faint" : "text-ink-soft",
       )}
     >
@@ -311,7 +311,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
               </button>
               <button
                 type="button"
-                className="btn btn-ghost min-h-11 px-2 text-[11px]"
+                className="btn btn-ghost min-h-11 px-2 text-12"
                 onClick={() =>
                   applyAnchor(new Date(today.getFullYear(), today.getMonth(), 1))
                 }
@@ -349,7 +349,7 @@ export function MonthView({ embedded = false }: { embedded?: boolean } = {}) {
             <div
               key={day}
               className={cn(
-                "px-1 py-2 text-center text-[10px] font-semibold uppercase tracking-wide text-faint",
+                "px-1 py-2 text-center text-12 font-semibold uppercase tracking-wide text-faint",
                 (day === "Sat" || day === "Sun") && "bg-surface/75",
               )}
             >

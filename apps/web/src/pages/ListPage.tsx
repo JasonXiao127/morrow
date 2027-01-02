@@ -15,12 +15,14 @@ import {
   Trash2,
   Undo2,
   Users,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiErrorMessage, authApi, listApi, type Task } from "@/api";
 import { DialogFrame } from "@/components/DialogFrame";
 import { EmptyState } from "@/components/EmptyState";
 import { InlineQuickAdd } from "@/components/InlineQuickAdd";
+import { ListColorPicker } from "@/components/ListColorPicker";
 import { ListHeaderNote } from "@/components/ListHeaderNote";
 import { PageHeader } from "@/components/PageHeader";
 import { CompletedGroup, TaskGroup } from "@/components/TaskGroup";
@@ -260,7 +262,7 @@ export function ListPage() {
             <span className="list-dot h-3 w-3" aria-hidden="true" />
             {listDisplayName(list)}
             {list.shared ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-surface px-2 py-0.5 text-11 font-medium text-muted">
+              <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-surface px-2 py-0.5 text-12 font-medium text-muted">
                 <Users className="h-3 w-3" aria-hidden="true" />
                 Shared
               </span>
@@ -515,7 +517,17 @@ export function ListPage() {
             void saveName();
           }}
         >
-          <h2 className="serif text-22">Rename list</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">Rename list</h2>
+            <button
+              type="button"
+              className="icon-btn touch-icon-44 -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={() => setRenameOpen(false)}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <p className="mt-1 text-13 text-muted">
             Tasks stay where they are; only the name changes.
           </p>
@@ -532,26 +544,7 @@ export function ListPage() {
               maxLength={200}
             />
           </div>
-          <div className="mt-3">
-            <span className="field-label">Colour</span>
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {["persimmon", "moss", "ochre", "slate", "plum", "rose"].map(
-                (option) => (
-                  <button
-                    key={option}
-                    type="button"
-                    data-list-color={option}
-                    aria-label={option}
-                    aria-pressed={color === option}
-                    className="touch-icon-44 flex h-10 w-10 items-center justify-center rounded-md border border-transparent hover:bg-selection aria-pressed:border-hairline-strong aria-pressed:bg-selection"
-                    onClick={() => setColor(option)}
-                  >
-                    <span className="list-dot h-4 w-4" aria-hidden="true" />
-                  </button>
-                ),
-              )}
-            </div>
-          </div>
+          <ListColorPicker value={color} onChange={setColor} className="mt-3" />
           {formError ? (
             <p role="alert" className="mt-3 text-13 text-danger">
               {formError}
@@ -584,7 +577,17 @@ export function ListPage() {
         description="The list is soft-deleted; its tasks stay."
       >
         <div className="p-5 md:p-6">
-          <h2 className="serif text-22">Delete this list?</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">Delete this list?</h2>
+            <button
+              type="button"
+              className="icon-btn touch-icon-44 -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={() => setDeleteOpen(false)}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <p className="mt-2 text-13 leading-relaxed text-muted">
             The list is removed, but its tasks are kept. Tasks without a list
             still appear in Inbox and Today. Restore the list from Recently
@@ -626,7 +629,17 @@ export function ListPage() {
         description="People can see and edit tasks in this list. Their own lists stay private."
       >
         <div className="p-5 md:p-6">
-          <h2 className="serif text-22">List access</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">List access</h2>
+            <button
+              type="button"
+              className="icon-btn touch-icon-44 -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={() => setShareOpen(false)}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <p className="mt-1 text-13 text-muted">
             {list.shared
               ? "You are a member of this shared list. Only the owner can change access."
@@ -636,12 +649,12 @@ export function ListPage() {
           <ul className="mt-4 divide-y divide-hairline overflow-hidden rounded-md border border-hairline bg-canvas">
             {members.map((member) => (
               <li key={member.id} className="flex min-h-11 items-center gap-2 px-3 py-2">
-                <span className="flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-surface text-11 font-semibold text-accent">
+                <span className="flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-surface text-12 font-semibold text-accent">
                   {member.username.slice(0, 1).toUpperCase()}
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-13 text-ink-soft">{member.username}</p>
-                  <p className="text-11 text-faint">{member.role}</p>
+                  <p className="text-12 text-faint">{member.role}</p>
                 </div>
                 {!list.shared && member.role !== "owner" ? (
                   <button

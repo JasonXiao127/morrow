@@ -2,17 +2,9 @@ import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { apiErrorMessage } from "@/api";
 import { useCreateList } from "@/lib/queries";
-import { cn, uuidv7 } from "@/lib/utils";
+import { uuidv7 } from "@/lib/utils";
 import { DialogFrame } from "./DialogFrame";
-
-const COLORS = [
-  { id: "persimmon", label: "Persimmon" },
-  { id: "moss", label: "Moss" },
-  { id: "ochre", label: "Ochre" },
-  { id: "slate", label: "Slate" },
-  { id: "plum", label: "Plum" },
-  { id: "rose", label: "Rose" },
-] as const;
+import { ListColorPicker } from "./ListColorPicker";
 
 export function NewListDialog({
   open,
@@ -102,36 +94,7 @@ export function NewListDialog({
           />
         </div>
 
-        <fieldset className="mt-5">
-          <legend className="field-label">Colour</legend>
-          <div
-            role="radiogroup"
-            aria-label="List colour"
-            className="flex flex-wrap gap-1.5"
-          >
-            {COLORS.map((option) => {
-              const active = color === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  data-list-color={option.id}
-                  aria-label={option.label}
-                  className={cn(
-                    "flex h-11 w-11 items-center justify-center rounded-md border border-transparent hover:bg-selection",
-                    active &&
-                      "ring-2 ring-accent ring-offset-2 ring-offset-canvas",
-                  )}
-                  onClick={() => setColor(option.id)}
-                >
-                  <span className="list-dot h-4 w-4" aria-hidden="true" />
-                </button>
-              );
-            })}
-          </div>
-        </fieldset>
+        <ListColorPicker value={color} onChange={setColor} className="mt-5" />
 
         <fieldset className="mt-5">
           <legend className="field-label">Style</legend>

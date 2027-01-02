@@ -86,7 +86,7 @@ function DiffCard({
               className={cn("h-3.5 w-3.5 shrink-0", meta.tone)}
               aria-hidden="true"
             />
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+            <span className="text-12 font-semibold uppercase tracking-wide text-muted">
               {meta.label}
             </span>
           </div>
@@ -94,10 +94,10 @@ function DiffCard({
             {item.detail}
           </p>
           {canMove ? (
-            <label className="mt-1.5 flex min-w-0 flex-col gap-1 text-[11px] text-muted">
+            <label className="mt-1.5 flex min-w-0 flex-col gap-1 text-12 text-muted">
               <span className="shrink-0">● List</span>
               <select
-                className="touch-min-44 min-h-8 w-full min-w-[140px] rounded border border-hairline bg-canvas px-1.5 text-[11px] text-ink-soft"
+                className="touch-min-44 min-h-8 w-full min-w-[140px] rounded border border-hairline bg-canvas px-1.5 text-12 text-ink-soft"
                 value={listId === undefined ? "" : (listId ?? "__inbox__")}
                 disabled={!pending}
                 onChange={(event) => {
@@ -296,7 +296,7 @@ export function ProposalReviewPanel({
             ))}
           </ul>
         )}
-        <p className="mt-3 text-[11px] leading-relaxed text-faint">
+        <p className="mt-3 text-12 leading-relaxed text-faint">
           Nothing changes until you apply. Apply is one atomic transaction.
         </p>
       </div>

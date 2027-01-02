@@ -5,7 +5,7 @@ import {
   type TouchEvent as ReactTouchEvent,
 } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { Check, Clock3, Cloud, FileText, Flag } from "lucide-react";
+import { Check, Clock3, Cloud, FileText, Flag, X } from "lucide-react";
 import type { Task, TaskList } from "@/api";
 import {
   isCompletedOccurrenceToday,
@@ -1034,7 +1034,17 @@ export function TaskRow({
         description="The task is soft-deleted on the server."
       >
         <div className="p-5 md:p-6">
-          <h2 className="serif text-22">Delete this task?</h2>
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="serif text-22">Delete this task?</h2>
+            <button
+              type="button"
+              className="icon-btn -mr-2 -mt-2 shrink-0"
+              aria-label="Close"
+              onClick={() => setConfirmDelete(false)}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
           <p className="mt-2 text-13 leading-relaxed text-muted">
             “{task.title}” will be removed from every view. It is soft-deleted,
             but restore it from Recently deleted within 30 days.

@@ -114,8 +114,13 @@ test("offline edit stops on a newer server revision and requires a decision", as
   await expect(page.getByRole("button", { name: /keep mine/i })).toBeVisible();
   await expect(page.getByRole("button", { name: /discard/i })).toBeVisible();
 
-  page.on("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: /discard/i }).click();
+  await expect(
+    page.getByRole("heading", { name: "Discard this queued change?" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Discard change", exact: true })
+    .click();
   await expect(
     page.getByText(/needs a decision before syncing/i),
   ).toHaveCount(0, { timeout: 15_000 });

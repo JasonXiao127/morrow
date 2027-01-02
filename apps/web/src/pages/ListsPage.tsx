@@ -81,13 +81,13 @@ function ListCard({
       {checklist || list.shared ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {checklist ? (
-            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-12 font-semibold uppercase tracking-wide text-muted">
               <CheckSquare className="h-3 w-3" aria-hidden="true" />
               checklist
             </span>
           ) : null}
           {list.shared ? (
-            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-12 font-semibold uppercase tracking-wide text-muted">
               <Users className="h-3 w-3" aria-hidden="true" />
               Shared
             </span>
@@ -97,7 +97,7 @@ function ListCard({
 
       <ul className="mt-2.5 min-h-0 flex-1 space-y-0.5">
         {preview.length === 0 ? (
-          <li className="text-[11px] text-faint">Nothing open.</li>
+          <li className="text-12 text-faint">Nothing open.</li>
         ) : (
           preview.map((task) => (
             <li key={task.id} className="flex items-center gap-1.5 text-12">
@@ -118,7 +118,7 @@ function ListCard({
       <Link
         to="/lists/$listId"
         params={{ listId: list.id }}
-        className="mt-auto inline-flex items-center gap-1 border-t border-hairline/70 pt-3 text-[11px] text-faint transition-colors group-hover:text-accent"
+        className="mt-auto inline-flex items-center gap-1 border-t border-hairline/70 pt-3 text-12 text-faint transition-colors group-hover:text-accent"
         tabIndex={-1}
         aria-hidden="true"
       >
@@ -137,7 +137,7 @@ export function ListsPage() {
   return (
     <div className="mx-auto w-full max-w-[980px] px-4 pb-36 pt-6 md:px-8 md:pb-10 md:pt-8">
       <PageHeader
-        eyebrow={<span className="label-caps">Lists</span>}
+        eyebrow={<span className="label-caps">Workspace</span>}
         title="Lists"
         description="Group related tasks or keep reusable checklists."
         actions={

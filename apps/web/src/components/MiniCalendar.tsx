@@ -230,7 +230,7 @@ export function MiniCalendar({
         aria-hidden="true"
       >
         {weekdays.map((day, index) => (
-          <span key={`${day}-${index}`} className="py-1 text-[10px] text-faint">
+          <span key={`${day}-${index}`} className="py-1 text-12 text-faint">
             {day}
           </span>
         ))}
@@ -262,7 +262,7 @@ export function MiniCalendar({
               }`}
               aria-current={isToday ? "date" : undefined}
               className={cn(
-                "touch-min-44 relative flex h-9 flex-col items-center justify-center gap-0.5 rounded-md text-[11px] tabular-nums transition-colors hover:bg-selection",
+                "touch-min-44 relative flex h-9 flex-col items-center justify-center gap-0.5 rounded-md text-12 tabular-nums transition-colors hover:bg-selection",
                 isToday
                   ? "bg-accent font-semibold text-accent-ink"
                   : !inMonth
@@ -304,7 +304,7 @@ export function MiniCalendar({
           );
         })}
       </div>
-      <p className="mt-1 px-1 text-[10px] leading-relaxed text-faint">
+      <p className="mt-1 px-1 text-12 leading-relaxed text-faint">
         Dots mark scheduled days; bars mark scratchpads. Click a day to open it.
       </p>
     </section>

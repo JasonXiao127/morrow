@@ -397,11 +397,15 @@ describe("Settings Devices storage rows", () => {
       </QueryClientProvider>,
     );
     expect(await screen.findByText("JSON (plain text)")).toBeTruthy();
-    expect(
-      await screen.findByText(
-        /Downloads are plain JSON unless BACKUP_AGE_RECIPIENT is set on the server/,
-      ),
-    ).toBeTruthy();
+    const backupFormatNote = await screen.findByText(
+      /Downloads are plain JSON unless/,
+    );
+    expect(backupFormatNote.textContent).toBe(
+      "Downloads are plain JSON unless BACKUP_AGE_RECIPIENT is set on the server.",
+    );
+    expect(backupFormatNote.querySelector("code")?.textContent).toBe(
+      "BACKUP_AGE_RECIPIENT",
+    );
     plainView.unmount();
 
     mocks.backupRuns.mockResolvedValue({

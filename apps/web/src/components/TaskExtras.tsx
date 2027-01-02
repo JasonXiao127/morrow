@@ -264,7 +264,7 @@ export function SubtaskSection({ task }: { task: Task }) {
           Subtasks
         </h3>
         {subtasks.length > 0 ? (
-          <span className="mono text-11 text-faint">
+          <span className="mono text-12 text-faint">
             {done}/{subtasks.length}
           </span>
         ) : null}
@@ -470,7 +470,7 @@ export function AttachmentSection({ task }: { task: Task }) {
                   {attachment.filename}
                 </span>
               )}
-              <span className="mono shrink-0 text-11 text-faint">
+              <span className="mono shrink-0 text-12 text-faint">
                 {formatBytes(attachment.bytes)}
               </span>
               {attachment.url ? (

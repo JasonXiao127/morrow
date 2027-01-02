@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { BellOff, ChevronRight } from "lucide-react";
+import { BellOff } from "lucide-react";
 import { ledgerApi, type Task } from "@/api";
 import {
   deliveryNextLabel,
@@ -103,33 +103,24 @@ export function DeliveryLedger({ task }: { task: Task }) {
           <span>Push is off. Reminders will wait inside the app.</span>
         </p>
       ) : null}
-      <details className="group mt-2">
-        <summary className="inline-flex min-h-11 cursor-pointer list-none items-center gap-1 text-12 text-muted hover:text-ink [&::-webkit-details-marker]:hidden">
-          Details
-          <ChevronRight
-            className="h-3.5 w-3.5 transition-transform group-open:rotate-90"
-            aria-hidden="true"
-          />
-        </summary>
-        <dl className="mt-1 space-y-1 border-t border-hairline pt-2 text-12">
-          <div className="flex gap-2">
-            <dt className="w-24 shrink-0 text-faint">Devices</dt>
-            <dd className="mono">{ledger.devices}</dd>
-          </div>
-          <div className="flex gap-2">
-            <dt className="w-24 shrink-0 text-faint">Last status</dt>
-            <dd className="mono">{ledger.lastStatus ?? "—"}</dd>
-          </div>
-          <div className="flex gap-2">
-            <dt className="w-24 shrink-0 text-faint">Last sent</dt>
-            <dd className="mono">
-              {ledger.lastSent
-                ? formatTimestamp(ledger.lastSent, timezone)
-                : "—"}
-            </dd>
-          </div>
-        </dl>
-      </details>
+      <dl className="mt-2 space-y-1 border-t border-hairline pt-2 text-12">
+        <div className="flex gap-2">
+          <dt className="w-24 shrink-0 text-faint">Devices</dt>
+          <dd className="mono">{ledger.devices}</dd>
+        </div>
+        <div className="flex gap-2">
+          <dt className="w-24 shrink-0 text-faint">Last status</dt>
+          <dd className="mono">{ledger.lastStatus ?? "—"}</dd>
+        </div>
+        <div className="flex gap-2">
+          <dt className="w-24 shrink-0 text-faint">Last sent</dt>
+          <dd className="mono">
+            {ledger.lastSent
+              ? formatTimestamp(ledger.lastSent, timezone)
+              : "—"}
+          </dd>
+        </div>
+      </dl>
       <p className="mt-2 text-12 text-faint">
         Delivery is at-least-once. A duplicate push is possible after a crash;
         the service worker dedupes by delivery ID.
